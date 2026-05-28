@@ -359,7 +359,7 @@ impl StarTreeBuilder {
             &copied_metrics,
             &self.metric_specs,
             self.num_dimensions,
-        );
+        )?;
 
         // Append the aggregated rows to the document table.
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -453,7 +453,7 @@ impl StarTreeBuilder {
         let mut metric_values: Vec<MetricValue> = Vec::with_capacity(self.metric_specs.len());
 
         for (m_idx, (_col_name, func)) in self.metric_specs.iter().enumerate() {
-            let agg = aggregate_metric_range(&self.metric_columns[m_idx], start, end, *func);
+            let agg = aggregate_metric_range(&self.metric_columns[m_idx], start, end, *func)?;
             metric_values.push(agg);
         }
 
@@ -491,7 +491,7 @@ impl StarTreeBuilder {
         let mut metric_values: Vec<MetricValue> = Vec::with_capacity(self.metric_specs.len());
 
         for (m_idx, (_col_name, func)) in self.metric_specs.iter().enumerate() {
-            let agg = aggregate_metric_docs(&self.metric_columns[m_idx], doc_ids, *func);
+            let agg = aggregate_metric_docs(&self.metric_columns[m_idx], doc_ids, *func)?;
             metric_values.push(agg);
         }
 
@@ -534,25 +534,27 @@ impl StarTreeBuilder {
                 DataType::Int64 => {
                     let values: Vec<i64> = col
                         .iter()
-                        .map(|v| match v {
-                            MetricValue::Int64(val) => *val,
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            MetricValue::Int64(val) => Ok(*val),
                             MetricValue::Float64(_) => {
-                                panic!("type mismatch: expected Int64 metric value")
+                                bail!("type mismatch at row {i}: expected Int64 metric value")
                             }
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
                     let values: Vec<f64> = col
                         .iter()
-                        .map(|v| match v {
-                            MetricValue::Float64(val) => *val,
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            MetricValue::Float64(val) => Ok(*val),
                             MetricValue::Int64(_) => {
-                                panic!("type mismatch: expected Float64 metric value")
+                                bail!("type mismatch at row {i}: expected Float64 metric value")
                             }
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Arc::new(Float64Array::from(values))
                 }
                 other => bail!("unexpected metric data type: {other}"),
@@ -729,7 +731,7 @@ fn aggregate_consecutive_rows(
     metric_columns: &[Vec<MetricValue>],
     metric_specs: &[(String, AggregationFunction)],
     num_dimensions: usize,
-) -> (Vec<Vec<i32>>, Vec<Vec<MetricValue>>) {
+) -> Result<(Vec<Vec<i32>>, Vec<Vec<MetricValue>>)> {
     let num_rows = dim_columns[0].len();
     let num_metrics = metric_columns.len();
 
@@ -737,7 +739,7 @@ fn aggregate_consecutive_rows(
     let mut out_metrics: Vec<Vec<MetricValue>> = (0..num_metrics).map(|_| Vec::new()).collect();
 
     if num_rows == 0 {
-        return (out_dims, out_metrics);
+        return Ok((out_dims, out_metrics));
     }
 
     let mut group_start = 0;
@@ -755,14 +757,15 @@ fn aggregate_consecutive_rows(
 
         // Aggregate metrics across the group.
         for (m_idx, (_col_name, func)) in metric_specs.iter().enumerate() {
-            let agg = aggregate_metric_range(&metric_columns[m_idx], group_start, group_end, *func);
+            let agg =
+                aggregate_metric_range(&metric_columns[m_idx], group_start, group_end, *func)?;
             out_metrics[m_idx].push(agg);
         }
 
         group_start = group_end;
     }
 
-    (out_dims, out_metrics)
+    Ok((out_dims, out_metrics))
 }
 
 /// Check if two rows have identical dimension values across all columns.
@@ -771,23 +774,22 @@ fn dims_equal(dim_columns: &[Vec<i32>], row_a: usize, row_b: usize) -> bool {
 }
 
 /// Aggregate a contiguous range of metric values `[start..end)`.
-fn aggregate_metric_range(
+/// Accumulate metric values at given indices with the specified function.
+fn accumulate_metric_values(
     values: &[MetricValue],
-    start: usize,
-    end: usize,
+    indices: impl Iterator<Item = usize>,
     func: AggregationFunction,
-) -> MetricValue {
-    // Determine the type from the first value.
-    match values[start] {
+) -> Result<MetricValue> {
+    match values.first().context("empty metric values slice")? {
         MetricValue::Int64(_) => {
             let mut acc = match func {
                 AggregationFunction::Sum | AggregationFunction::Count => 0i64,
                 AggregationFunction::Min => i64::MAX,
                 AggregationFunction::Max => i64::MIN,
             };
-            for val in &values[start..end] {
-                let MetricValue::Int64(v) = *val else {
-                    panic!("type mismatch in metric column")
+            for idx in indices {
+                let MetricValue::Int64(v) = values[idx] else {
+                    bail!("type mismatch: expected Int64 metric value at index {idx}");
                 };
                 match func {
                     AggregationFunction::Sum | AggregationFunction::Count => acc += v,
@@ -803,7 +805,7 @@ fn aggregate_metric_range(
                     }
                 }
             }
-            MetricValue::Int64(acc)
+            Ok(MetricValue::Int64(acc))
         }
         MetricValue::Float64(_) => {
             let mut acc = match func {
@@ -811,9 +813,9 @@ fn aggregate_metric_range(
                 AggregationFunction::Min => f64::INFINITY,
                 AggregationFunction::Max => f64::NEG_INFINITY,
             };
-            for val in &values[start..end] {
-                let MetricValue::Float64(v) = *val else {
-                    panic!("type mismatch in metric column")
+            for idx in indices {
+                let MetricValue::Float64(v) = values[idx] else {
+                    bail!("type mismatch: expected Float64 metric value at index {idx}");
                 };
                 match func {
                     AggregationFunction::Sum | AggregationFunction::Count => acc += v,
@@ -829,9 +831,19 @@ fn aggregate_metric_range(
                     }
                 }
             }
-            MetricValue::Float64(acc)
+            Ok(MetricValue::Float64(acc))
         }
     }
+}
+
+/// Aggregate a contiguous range of metric values `[start..end)`.
+fn aggregate_metric_range(
+    values: &[MetricValue],
+    start: usize,
+    end: usize,
+    func: AggregationFunction,
+) -> Result<MetricValue> {
+    accumulate_metric_values(values, start..end, func)
 }
 
 /// Aggregate metric values at specific document IDs (non-contiguous).
@@ -840,62 +852,8 @@ fn aggregate_metric_docs(
     values: &[MetricValue],
     doc_ids: &[i32],
     func: AggregationFunction,
-) -> MetricValue {
-    let first_idx = doc_ids[0] as usize;
-    match values[first_idx] {
-        MetricValue::Int64(_) => {
-            let mut acc = match func {
-                AggregationFunction::Sum | AggregationFunction::Count => 0i64,
-                AggregationFunction::Min => i64::MAX,
-                AggregationFunction::Max => i64::MIN,
-            };
-            for &doc_id in doc_ids {
-                let MetricValue::Int64(v) = values[doc_id as usize] else {
-                    panic!("type mismatch in metric column")
-                };
-                match func {
-                    AggregationFunction::Sum | AggregationFunction::Count => acc += v,
-                    AggregationFunction::Min => {
-                        if v < acc {
-                            acc = v;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if v > acc {
-                            acc = v;
-                        }
-                    }
-                }
-            }
-            MetricValue::Int64(acc)
-        }
-        MetricValue::Float64(_) => {
-            let mut acc = match func {
-                AggregationFunction::Sum | AggregationFunction::Count => 0.0f64,
-                AggregationFunction::Min => f64::INFINITY,
-                AggregationFunction::Max => f64::NEG_INFINITY,
-            };
-            for &doc_id in doc_ids {
-                let MetricValue::Float64(v) = values[doc_id as usize] else {
-                    panic!("type mismatch in metric column")
-                };
-                match func {
-                    AggregationFunction::Sum | AggregationFunction::Count => acc += v,
-                    AggregationFunction::Min => {
-                        if v < acc {
-                            acc = v;
-                        }
-                    }
-                    AggregationFunction::Max => {
-                        if v > acc {
-                            acc = v;
-                        }
-                    }
-                }
-            }
-            MetricValue::Float64(acc)
-        }
-    }
+) -> Result<MetricValue> {
+    accumulate_metric_values(values, doc_ids.iter().map(|&id| id as usize), func)
 }
 
 #[cfg(test)]
