@@ -2,6 +2,7 @@ mod catalog;
 mod ingestion;
 mod schema_provider;
 mod segment;
+mod star_tree;
 mod table_provider;
 
 use std::path::{Path, PathBuf};

@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 
+use crate::star_tree::StarTreeConfig;
+
 // ---------------------------------------------------------------------------
 // Serde-friendly intermediate types for Arrow schema
 // ---------------------------------------------------------------------------
@@ -77,6 +79,10 @@ impl SchemaDef {
 struct TableMetadataDef {
     schema: SchemaDef,
     segments: Vec<SegmentMetadata>,
+    /// Optional star-tree index config. Uses `#[serde(default)]` so that
+    /// existing catalog files without this field deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    star_tree_config: Option<StarTreeConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -101,6 +107,7 @@ pub struct SegmentMetadata {
 pub struct TableMetadata {
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
+    pub(crate) star_tree_config: Option<StarTreeConfig>,
 }
 
 impl TableMetadata {
@@ -164,6 +171,7 @@ impl Catalog {
                 TableMetadata {
                     schema,
                     segments: def.segments,
+                    star_tree_config: def.star_tree_config,
                 },
             );
         }
@@ -189,6 +197,7 @@ impl Catalog {
                 TableMetadataDef {
                     schema: SchemaDef::from_arrow_schema(&meta.schema),
                     segments: meta.segments.clone(),
+                    star_tree_config: meta.star_tree_config.clone(),
                 },
             );
         }
@@ -220,8 +229,29 @@ impl Catalog {
     ///
     /// Returns an error if a table with the same name already exists.
     pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
+        self.create_table_with_config(name, schema, None)
+    }
+
+    /// Create a new table with the given name, schema, and optional star-tree
+    /// index configuration.
+    ///
+    /// If `star_tree_config` is `Some`, validates the config against the schema
+    /// before creating the table. Returns an error if a table with the same
+    /// name already exists or if the config is invalid.
+    pub fn create_table_with_config(
+        &mut self,
+        name: &str,
+        schema: SchemaRef,
+        star_tree_config: Option<StarTreeConfig>,
+    ) -> Result<()> {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
+        }
+
+        if let Some(ref config) = star_tree_config {
+            config
+                .validate(&schema)
+                .with_context(|| format!("invalid star-tree config for table '{name}'"))?;
         }
 
         self.tables.insert(
@@ -229,6 +259,7 @@ impl Catalog {
             TableMetadata {
                 schema,
                 segments: Vec::new(),
+                star_tree_config,
             },
         );
 
@@ -358,6 +389,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::star_tree::config::{AggregationFunction, MetricAggregation};
     use chrono::TimeZone;
     use tempfile::TempDir;
 
@@ -879,5 +911,236 @@ mod tests {
         assert_eq!(segments[0]["id"], "01ABC");
         assert_eq!(segments[0]["row_count"], 1000);
         assert_eq!(segments[0]["size_bytes"], 50_000);
+    }
+
+    // -- Star-tree config in catalog tests --
+
+    /// Helper: create a schema suitable for star-tree config tests.
+    fn olap_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("city", DataType::Utf8, true),
+            Field::new("revenue", DataType::Float64, false),
+            Field::new("impressions", DataType::Int64, false),
+        ]))
+    }
+
+    /// Helper: create a valid `StarTreeConfig` for the olap_schema.
+    fn test_star_tree_config() -> StarTreeConfig {
+        StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "revenue".to_owned(),
+                    functions: vec![AggregationFunction::Sum, AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 10_000,
+        }
+    }
+
+    #[test]
+    fn catalog_round_trip_with_star_tree_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
+        let config = test_star_tree_config();
+        catalog
+            .create_table_with_config("analytics", olap_schema(), Some(config.clone()))
+            .expect("should create table with star-tree config");
+        catalog.save().expect("should save catalog");
+
+        // Reload and verify
+        let loaded = Catalog::load(data_dir).expect("should load catalog");
+        let table = loaded.get_table("analytics").expect("table should exist");
+        assert_eq!(
+            table.star_tree_config.as_ref(),
+            Some(&config),
+            "star-tree config should survive catalog round-trip"
+        );
+    }
+
+    #[test]
+    fn catalog_round_trip_without_star_tree_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table without star-tree config");
+        catalog.save().expect("should save catalog");
+
+        // Reload and verify star_tree_config is None
+        let loaded = Catalog::load(data_dir).expect("should load catalog");
+        let table = loaded.get_table("events").expect("table should exist");
+        assert!(
+            table.star_tree_config.is_none(),
+            "star-tree config should be None for table created without config"
+        );
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_star_tree_field() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Write a catalog JSON that does NOT include the star_tree_config field,
+        // simulating a catalog file created before star-tree support was added.
+        let old_format_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy_table": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false},
+                            {"name": "value", "data_type": "Float64", "nullable": true}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+
+        std::fs::write(data_dir.join("catalog.json"), old_format_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format catalog");
+        let table = loaded
+            .get_table("legacy_table")
+            .expect("legacy table should exist");
+        assert!(
+            table.star_tree_config.is_none(),
+            "star-tree config should be None for old catalog without the field"
+        );
+        assert_eq!(table.schema().fields().len(), 2);
+    }
+
+    #[test]
+    fn catalog_json_omits_star_tree_config_when_none() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create table");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        // The star_tree_config field should not be present in the JSON
+        // (skip_serializing_if = "Option::is_none").
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("star_tree_config"),
+            "star_tree_config key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn catalog_json_includes_star_tree_config_when_present() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .expect("should create table");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let stc = &value["tables"]["analytics"]["star_tree_config"];
+        assert!(
+            stc.is_object(),
+            "star_tree_config should be present in JSON when set"
+        );
+
+        let dims = stc["dimensions_split_order"]
+            .as_array()
+            .expect("dimensions should be array");
+        assert_eq!(dims[0], "country");
+        assert_eq!(dims[1], "city");
+
+        let metrics = stc["metric_aggregations"]
+            .as_array()
+            .expect("metrics should be array");
+        assert_eq!(metrics[0]["column"], "revenue");
+        assert_eq!(metrics[0]["functions"][0], "SUM");
+        assert_eq!(metrics[0]["functions"][1], "COUNT");
+        assert_eq!(metrics[1]["column"], "*");
+        assert_eq!(metrics[1]["functions"][0], "COUNT");
+
+        assert_eq!(stc["max_leaf_records"], 10_000);
+    }
+
+    #[test]
+    fn create_table_with_config_rejects_invalid_star_tree_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let invalid_config = StarTreeConfig {
+            dimensions_split_order: vec!["nonexistent_dim".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "revenue".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let result =
+            catalog.create_table_with_config("analytics", olap_schema(), Some(invalid_config));
+        assert!(result.is_err(), "should reject invalid star-tree config");
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("nonexistent_dim"),
+            "error should mention the invalid dimension, got: {err_msg}"
+        );
+
+        // Table should NOT have been created.
+        assert!(
+            catalog.get_table("analytics").is_none(),
+            "table should not exist after failed creation"
+        );
+    }
+
+    #[test]
+    fn create_table_with_config_rejects_non_numeric_metric() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let bad_metric_config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "city".to_owned(), // Utf8, not numeric
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let result =
+            catalog.create_table_with_config("analytics", olap_schema(), Some(bad_metric_config));
+        assert!(result.is_err(), "should reject non-numeric metric column");
+
+        let err = result.unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("non-numeric type"),
+            "error should mention non-numeric type, got: {err_msg}"
+        );
     }
 }
