@@ -409,17 +409,20 @@ fn start_ingestion_pipeline(
         Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths))
     };
 
-    let mutable_provider = MutableTableProvider::new(
+    let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
         immutable_table,
         Arc::clone(&mutable_segments),
-    );
+    ));
     let table_ref = format!("public.{table_name}");
     if let Err(e) = ctx.deregister_table(&table_ref) {
         eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
     }
-    ctx.register_table(table_ref, Arc::new(mutable_provider))
-        .context("failed to register MutableTableProvider with DataFusion")?;
+    ctx.register_table(
+        table_ref,
+        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .context("failed to register MutableTableProvider with DataFusion")?;
 
     let topic = config.topic.clone();
 
@@ -431,6 +434,7 @@ fn start_ingestion_pipeline(
         data_dir.to_path_buf(),
         &checkpoint,
         partition,
+        mutable_provider,
     )
     .context("failed to start ingestion task")?;
 

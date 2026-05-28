@@ -34,7 +34,7 @@ use super::mutable_segment::MutableSegment;
 /// add or remove segments concurrently with query execution.
 pub(crate) struct MutableTableProvider {
     schema: SchemaRef,
-    immutable_table: Arc<dyn TableProvider>,
+    immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
 }
 
@@ -59,8 +59,16 @@ impl MutableTableProvider {
     ) -> Self {
         Self {
             schema,
-            immutable_table,
+            immutable_table: RwLock::new(immutable_table),
             mutable_segments,
+        }
+    }
+
+    /// Replace the immutable backing table (e.g. after a flush writes a new
+    /// Parquet segment that the old `SegmentTable` doesn't know about).
+    pub(crate) fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) {
+        if let Ok(mut guard) = self.immutable_table.write() {
+            *guard = new_table;
         }
     }
 }
@@ -93,12 +101,17 @@ impl TableProvider for MutableTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        // Delegate to the immutable table for Parquet segments. Projection and
-        // filter pushdown pass through directly.
-        let immutable_plan = self
-            .immutable_table
-            .scan(state, projection, filters, limit)
-            .await?;
+        // Clone the immutable table Arc under a brief read lock, then scan
+        // outside the lock to avoid holding it across async work.
+        let immutable = {
+            let guard = self.immutable_table.read().map_err(|e| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "immutable table lock poisoned: {e}"
+                ))
+            })?;
+            Arc::clone(&guard)
+        };
+        let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
 
         // Snapshot all mutable segments under a brief read lock.
         let snapshots = {

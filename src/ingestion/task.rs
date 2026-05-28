@@ -88,6 +88,7 @@ struct LoopContext {
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
     partition: i32,
+    table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -122,6 +123,7 @@ impl IngestionTask {
         data_dir: PathBuf,
         checkpoint: &OffsetCheckpoint,
         partition: i32,
+        table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
     ) -> Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers)
@@ -141,9 +143,7 @@ impl IngestionTask {
             None => Offset::Beginning,
         };
         tpl.set_partition_offset(&config.topic, partition, start_offset)
-            .with_context(|| {
-                format!("failed to set start offset for partition {partition}")
-            })?;
+            .with_context(|| format!("failed to set start offset for partition {partition}"))?;
         consumer
             .assign(&tpl)
             .context("failed to assign Kafka partition")?;
@@ -160,6 +160,7 @@ impl IngestionTask {
             catalog: Arc::clone(&catalog),
             data_dir: data_dir.clone(),
             partition,
+            table_provider,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -321,6 +322,33 @@ impl IngestionTask {
             checkpoint
                 .save(&checkpoint_path)
                 .context("failed to save offset checkpoint")?;
+
+            // Rebuild the immutable SegmentTable from the updated catalog so
+            // queries see the newly flushed segment.
+            {
+                let cat = ctx
+                    .catalog
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+                if let Some(table_meta) = cat.get_table(&ctx.config.table_name) {
+                    let segment_paths: Vec<std::path::PathBuf> = table_meta
+                        .segments()
+                        .iter()
+                        .map(|seg| {
+                            cat.data_dir()
+                                .join("tables")
+                                .join(&ctx.config.table_name)
+                                .join(&seg.id)
+                                .join("data.parquet")
+                        })
+                        .collect();
+                    let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+                        Arc::clone(&ctx.schema),
+                        segment_paths,
+                    ));
+                    ctx.table_provider.swap_immutable(new_immutable);
+                }
+            }
 
             ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         }
