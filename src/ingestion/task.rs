@@ -131,31 +131,22 @@ impl IngestionTask {
             .create()
             .context("failed to create Kafka StreamConsumer")?;
 
-        // Assign the specific partition (explicit assignment, not subscribe).
+        // Assign the specific partition with the starting offset baked in.
+        // This avoids the race between assign() and seek() — rdkafka will
+        // start consuming from the specified offset immediately.
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition(&config.topic, partition);
+        let start_offset = match checkpoint.get(partition) {
+            Some(offset) => Offset::Offset(offset + 1),
+            None => Offset::Beginning,
+        };
+        tpl.set_partition_offset(&config.topic, partition, start_offset)
+            .with_context(|| {
+                format!("failed to set start offset for partition {partition}")
+            })?;
         consumer
             .assign(&tpl)
             .context("failed to assign Kafka partition")?;
-
-        // Seek to checkpoint offset + 1 if available (start after the last
-        // committed offset). Otherwise, `auto.offset.reset = earliest` takes
-        // effect.
-        if let Some(offset) = checkpoint.get(partition) {
-            consumer
-                .seek(
-                    &config.topic,
-                    partition,
-                    Offset::Offset(offset + 1),
-                    Duration::from_secs(5),
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to seek partition {partition} to offset {}",
-                        offset + 1
-                    )
-                })?;
-        }
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(IngestionStats::new());

@@ -3,5 +3,6 @@ pub mod builder;
 pub mod config;
 mod dictionary;
 pub mod format;
+pub mod query;
 
 pub use config::StarTreeConfig;
