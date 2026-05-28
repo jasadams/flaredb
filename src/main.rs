@@ -192,6 +192,9 @@ async fn handle_input(
             println!("Usage: .drop <table_name>");
             return Ok(false);
         }
+        if repl_state.active_ingestions.contains_key(table_name) {
+            handle_stop(ctx, table_name, catalog, repl_state).await?;
+        }
         handle_drop(catalog, data_dir, table_name)?;
         return Ok(false);
     }
