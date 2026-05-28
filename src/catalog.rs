@@ -269,6 +269,82 @@ impl Catalog {
         self.tables.get(name)
     }
 
+    /// Validate that `new_schema` is compatible with the canonical schema of an
+    /// existing table.
+    ///
+    /// Returns `Ok(())` if the table does not exist (new table — nothing to
+    /// validate against) or if the schemas match exactly. Returns an error
+    /// describing every mismatch when they differ.
+    pub fn validate_schema(&self, table_name: &str, new_schema: &Schema) -> Result<()> {
+        let Some(table) = self.tables.get(table_name) else {
+            return Ok(()); // New table — no existing schema to compare.
+        };
+
+        let existing = &table.schema;
+        let existing_fields = existing.fields();
+        let new_fields = new_schema.fields();
+
+        let mut mismatches: Vec<String> = Vec::new();
+
+        // Check field count first.
+        if existing_fields.len() != new_fields.len() {
+            mismatches.push(format!(
+                "field count mismatch: table has {} fields, source has {} fields",
+                existing_fields.len(),
+                new_fields.len()
+            ));
+        }
+
+        // Compare fields that exist in the existing schema.
+        for (i, existing_field) in existing_fields.iter().enumerate() {
+            // Find matching field in new schema by name.
+            let Ok(new_field) = new_schema.field_with_name(existing_field.name()) else {
+                mismatches.push(format!(
+                    "missing field '{}' (position {i}): expected in source but not found",
+                    existing_field.name()
+                ));
+                continue;
+            };
+
+            if existing_field.data_type() != new_field.data_type() {
+                mismatches.push(format!(
+                    "type mismatch for field '{}': expected {}, got {}",
+                    existing_field.name(),
+                    existing_field.data_type(),
+                    new_field.data_type()
+                ));
+            }
+
+            if existing_field.is_nullable() != new_field.is_nullable() {
+                mismatches.push(format!(
+                    "nullability mismatch for field '{}': expected nullable={}, got nullable={}",
+                    existing_field.name(),
+                    existing_field.is_nullable(),
+                    new_field.is_nullable()
+                ));
+            }
+        }
+
+        // Check for extra fields in the new schema that don't exist in the table.
+        for new_field in new_fields {
+            if existing.field_with_name(new_field.name()).is_err() {
+                mismatches.push(format!(
+                    "unexpected field '{}': not present in table schema",
+                    new_field.name()
+                ));
+            }
+        }
+
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            bail!(
+                "schema mismatch for table '{table_name}':\n  - {}",
+                mismatches.join("\n  - ")
+            );
+        }
+    }
+
     /// The data directory this catalog is associated with.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
@@ -571,6 +647,185 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load");
         assert_eq!(catalog.data_dir(), tmp.path());
+    }
+
+    // -- validate_schema tests --
+
+    #[test]
+    fn validate_schema_new_table_always_passes() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Utf8, true),
+        ]);
+        let result = catalog.validate_schema("nonexistent", &schema);
+        assert!(
+            result.is_ok(),
+            "validate_schema should pass for a table that does not exist"
+        );
+    }
+
+    #[test]
+    fn validate_schema_matching_schemas_pass() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Use the same schema — should pass.
+        let result = catalog.validate_schema("events", &test_schema());
+        assert!(
+            result.is_ok(),
+            "validate_schema should pass when schemas match exactly"
+        );
+    }
+
+    #[test]
+    fn validate_schema_different_field_names_fails() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Different field names: "id" → "user_id", "name" → "label"
+        let different_names = Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("amount", DataType::Float64, false),
+        ]);
+
+        let result = catalog.validate_schema("events", &different_names);
+        assert!(result.is_err(), "should reject different field names");
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("missing field 'id'"),
+            "error should mention missing field 'id', got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("missing field 'name'"),
+            "error should mention missing field 'name', got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("unexpected field 'user_id'"),
+            "error should mention unexpected field 'user_id', got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("unexpected field 'label'"),
+            "error should mention unexpected field 'label', got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_schema_different_data_types_fails() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Same field names but wrong types: Int64 → Float64, Float64 → Int32
+        let wrong_types = Schema::new(vec![
+            Field::new("id", DataType::Float64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("amount", DataType::Int32, false),
+        ]);
+
+        let result = catalog.validate_schema("events", &wrong_types);
+        assert!(result.is_err(), "should reject different data types");
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("type mismatch for field 'id': expected Int64, got Float64"),
+            "error should describe id type mismatch, got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("type mismatch for field 'amount': expected Float64, got Int32"),
+            "error should describe amount type mismatch, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_schema_different_field_count_fails() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Fewer fields than the table schema (3 vs 2).
+        let fewer_fields = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+
+        let result = catalog.validate_schema("events", &fewer_fields);
+        assert!(result.is_err(), "should reject different field count");
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("field count mismatch: table has 3 fields, source has 2 fields"),
+            "error should describe field count mismatch, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_schema_nullability_mismatch_fails() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Same names and types but different nullability on "name".
+        let wrong_null = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false), // was true
+            Field::new("amount", DataType::Float64, false),
+        ]);
+
+        let result = catalog.validate_schema("events", &wrong_null);
+        assert!(result.is_err(), "should reject nullability mismatch");
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("nullability mismatch for field 'name'"),
+            "error should describe nullability mismatch, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_schema_extra_fields_fails() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Same fields plus an extra one.
+        let extra = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("amount", DataType::Float64, false),
+            Field::new("extra_col", DataType::Boolean, false),
+        ]);
+
+        let result = catalog.validate_schema("events", &extra);
+        assert!(result.is_err(), "should reject extra fields");
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("field count mismatch"),
+            "error should describe field count mismatch, got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("unexpected field 'extra_col'"),
+            "error should mention unexpected extra_col, got: {err_msg}"
+        );
     }
 
     // -- Segment metadata serialization --

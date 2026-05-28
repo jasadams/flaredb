@@ -258,10 +258,30 @@ async fn handle_load(
     let row_count = metadata.row_count;
     let segment_id = metadata.id.clone();
 
+    let cleanup_segment = |reason: &str| {
+        let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
+        if segment_dir.exists() {
+            match std::fs::remove_dir_all(&segment_dir) {
+                Ok(()) => {
+                    eprintln!("Cleaned up orphaned segment {segment_id} after {reason}");
+                }
+                Err(e) => {
+                    eprintln!("Warning: failed to clean up orphaned segment {segment_id}: {e}");
+                }
+            }
+        }
+    };
+
     let save_result = {
         let mut cat = catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        // Validate schema compatibility before modifying the catalog.
+        if let Err(e) = cat.validate_schema(table_name, &schema) {
+            cleanup_segment("schema validation failure");
+            return Err(e);
+        }
 
         if cat.get_table(table_name).is_none() {
             cat.create_table(table_name, schema)?;
@@ -272,14 +292,93 @@ async fn handle_load(
     };
 
     if let Err(e) = &save_result {
-        let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
-        if segment_dir.exists() {
-            let _ = std::fs::remove_dir_all(&segment_dir);
-        }
-        eprintln!("Cleaned up orphaned segment {segment_id} after save failure");
+        cleanup_segment("save failure");
         return Err(anyhow::anyhow!("{e:#}"));
     }
 
     println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, content).expect("failed to write CSV file");
+        path
+    }
+
+    #[tokio::test]
+    async fn handle_load_rejects_incompatible_schema() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_a = write_csv(
+            &csv_dir,
+            "cities.csv",
+            "city,country,population\nTokyo,Japan,13960000\n",
+        );
+        let csv_b = write_csv(
+            &csv_dir,
+            "weather.csv",
+            "location,temperature,humidity\nTokyo,25,60\n",
+        );
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        handle_load(&catalog_arc, &data_dir, csv_a.to_str().unwrap(), "cities")
+            .await
+            .expect("first load should succeed");
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert_eq!(
+                table.segments().len(),
+                1,
+                "should have 1 segment after first load"
+            );
+        }
+
+        let result = handle_load(&catalog_arc, &data_dir, csv_b.to_str().unwrap(), "cities").await;
+        assert!(
+            result.is_err(),
+            "second load should fail due to schema mismatch"
+        );
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("schema mismatch"),
+            "error should mention schema mismatch, got: {err_msg}"
+        );
+
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should still exist");
+            assert_eq!(
+                table.segments().len(),
+                1,
+                "should still have 1 segment — incompatible load should not add a segment"
+            );
+        }
+
+        let tables_dir = data_dir.join("tables").join("cities");
+        let segment_dirs: Vec<_> = std::fs::read_dir(&tables_dir)
+            .expect("read tables/cities dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(
+            segment_dirs.len(),
+            1,
+            "should have exactly 1 segment directory — rejected segment should be cleaned up"
+        );
+    }
 }
