@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, ArrayRef, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::compute::{concat_batches, lexsort_to_indices, take, SortColumn, SortOptions};
+use datafusion::arrow::compute::{
+    SortColumn, SortOptions, concat_batches, lexsort_to_indices, take,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -95,17 +97,19 @@ impl MetricAccumulator {
             _ => match output_type {
                 DataType::Float64 => Self::Float64 {
                     value: match function {
-                        AggregationFunction::Sum | AggregationFunction::Count => 0.0,
+                        AggregationFunction::Sum => 0.0,
                         AggregationFunction::Min => f64::INFINITY,
                         AggregationFunction::Max => f64::NEG_INFINITY,
+                        AggregationFunction::Count => unreachable!(),
                     },
                     function,
                 },
                 _ => Self::Int64 {
                     value: match function {
-                        AggregationFunction::Sum | AggregationFunction::Count => 0,
+                        AggregationFunction::Sum => 0,
                         AggregationFunction::Min => i64::MAX,
                         AggregationFunction::Max => i64::MIN,
+                        AggregationFunction::Count => unreachable!(),
                     },
                     function,
                 },
@@ -115,7 +119,7 @@ impl MetricAccumulator {
 
     /// Feed a single row value into the accumulator. For `COUNT`, the
     /// `source_array` and `row_idx` are unused — we just count rows.
-    fn accumulate(&mut self, source_array: Option<&dyn Array>, row_idx: usize) {
+    fn accumulate(&mut self, source_array: Option<&dyn Array>, row_idx: usize) -> Result<()> {
         match self {
             Self::Count { value } => {
                 *value += 1;
@@ -123,9 +127,9 @@ impl MetricAccumulator {
             Self::Int64 { value, function } => {
                 let arr = source_array.expect("non-COUNT metric must have a source array");
                 if arr.is_null(row_idx) {
-                    return;
+                    return Ok(());
                 }
-                let raw = extract_i64(arr, row_idx);
+                let raw = extract_i64(arr, row_idx)?;
                 match function {
                     AggregationFunction::Sum => *value += raw,
                     AggregationFunction::Min => {
@@ -144,7 +148,7 @@ impl MetricAccumulator {
             Self::Float64 { value, function } => {
                 let arr = source_array.expect("non-COUNT metric must have a source array");
                 if arr.is_null(row_idx) {
-                    return;
+                    return Ok(());
                 }
                 let raw = extract_f64(arr, row_idx);
                 match function {
@@ -163,12 +167,13 @@ impl MetricAccumulator {
                 }
             }
         }
+        Ok(())
     }
 }
 
 /// Extract a value from any integer-typed Arrow array as `i64`.
-fn extract_i64(array: &dyn Array, idx: usize) -> i64 {
-    match array.data_type() {
+fn extract_i64(array: &dyn Array, idx: usize) -> Result<i64> {
+    let val = match array.data_type() {
         DataType::Int8 => i64::from(array.as_any().downcast_ref::<Int8Array>().expect("Int8Array").value(idx)),
         DataType::Int16 => i64::from(array.as_any().downcast_ref::<Int16Array>().expect("Int16Array").value(idx)),
         DataType::Int32 => i64::from(array.as_any().downcast_ref::<Int32Array>().expect("Int32Array").value(idx)),
@@ -178,17 +183,30 @@ fn extract_i64(array: &dyn Array, idx: usize) -> i64 {
         DataType::UInt32 => i64::from(array.as_any().downcast_ref::<UInt32Array>().expect("UInt32Array").value(idx)),
         DataType::UInt64 => {
             let v = array.as_any().downcast_ref::<UInt64Array>().expect("UInt64Array").value(idx);
-            i64::try_from(v).unwrap_or(i64::MAX)
+            i64::try_from(v).map_err(|_| {
+                anyhow::anyhow!("UInt64 value {v} exceeds i64::MAX — cannot aggregate without data loss")
+            })?
         }
-        other => panic!("extract_i64 called on unsupported type: {other}"),
-    }
+        other => bail!("extract_i64 called on unsupported type: {other}"),
+    };
+    Ok(val)
 }
 
 /// Extract a value from any float-typed Arrow array as `f64`.
 fn extract_f64(array: &dyn Array, idx: usize) -> f64 {
     match array.data_type() {
-        DataType::Float32 => f64::from(array.as_any().downcast_ref::<Float32Array>().expect("Float32Array").value(idx)),
-        DataType::Float64 => array.as_any().downcast_ref::<Float64Array>().expect("Float64Array").value(idx),
+        DataType::Float32 => f64::from(
+            array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .expect("Float32Array")
+                .value(idx),
+        ),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("Float64Array")
+            .value(idx),
         other => panic!("extract_f64 called on unsupported type: {other}"),
     }
 }
@@ -284,8 +302,7 @@ fn sort_by_dimensions(batch: &RecordBatch, dimensions: &[String]) -> Result<Reco
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let indices = lexsort_to_indices(&sort_columns, None)
-        .context("lexsort_to_indices failed")?;
+    let indices = lexsort_to_indices(&sort_columns, None).context("lexsort_to_indices failed")?;
 
     // Reorder every column according to the sort indices.
     let sorted_columns: Vec<ArrayRef> = batch
@@ -320,11 +337,12 @@ fn resolve_metrics(
             } else {
                 // Look up the source column in the encoded batch schema
                 // (metric columns are passed through unchanged by encode_dimensions).
-                let col_idx = encoded_schema
-                    .index_of(&metric.column)
-                    .with_context(|| {
-                        format!("metric column '{}' not found in batch schema", metric.column)
-                    })?;
+                let col_idx = encoded_schema.index_of(&metric.column).with_context(|| {
+                    format!(
+                        "metric column '{}' not found in batch schema",
+                        metric.column
+                    )
+                })?;
 
                 // Get the original data type to determine the output type.
                 let original_field = original_schema
@@ -360,14 +378,20 @@ fn dimensions_match(
 ) -> bool {
     for dim in dimensions {
         // We know dimensions are Int32 after encoding, so index_of is safe here.
-        let col_idx = batch.schema().index_of(dim).expect("dimension column must exist in schema");
+        let col_idx = batch
+            .schema()
+            .index_of(dim)
+            .expect("dimension column must exist in schema");
         let col = batch
             .column(col_idx)
             .as_any()
             .downcast_ref::<Int32Array>()
             .expect("dimension column must be Int32 after encoding");
 
-        if col.value(row_a) != col.value(row_b) {
+        if col.is_null(row_a) != col.is_null(row_b) {
+            return false;
+        }
+        if !col.is_null(row_a) && col.value(row_a) != col.value(row_b) {
             return false;
         }
     }
@@ -386,7 +410,12 @@ fn aggregate_sorted_rows(
     // Pre-compute dimension column indices.
     let dim_col_indices: Vec<usize> = dimensions
         .iter()
-        .map(|d| sorted.schema().index_of(d).expect("dimension column must exist"))
+        .map(|d| {
+            sorted
+                .schema()
+                .index_of(d)
+                .expect("dimension column must exist")
+        })
         .collect();
 
     // Builders for output columns: one Vec<i32> per dimension, one Vec per metric.
@@ -404,9 +433,7 @@ fn aggregate_sorted_rows(
     while group_start < num_rows {
         // Find the end of the current group (exclusive).
         let mut group_end = group_start + 1;
-        while group_end < num_rows
-            && dimensions_match(sorted, dimensions, group_start, group_end)
-        {
+        while group_end < num_rows && dimensions_match(sorted, dimensions, group_start, group_end) {
             group_end += 1;
         }
 
@@ -424,7 +451,7 @@ fn aggregate_sorted_rows(
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
             let mut acc = MetricAccumulator::new(rm.function, &rm.output_type);
             for row in group_start..group_end {
-                acc.accumulate(metric_source_arrays[m_idx], row);
+                acc.accumulate(metric_source_arrays[m_idx], row)?;
             }
             metric_builders[m_idx].push(match acc {
                 MetricAccumulator::Int64 { value, .. } | MetricAccumulator::Count { value } => {
@@ -444,7 +471,9 @@ fn aggregate_sorted_rows(
     // Dimension columns.
     for (i, dim) in dimensions.iter().enumerate() {
         fields.push(Field::new(dim, DataType::Int32, false));
-        columns.push(Arc::new(Int32Array::from(std::mem::take(&mut dim_builders[i]))));
+        columns.push(Arc::new(Int32Array::from(std::mem::take(
+            &mut dim_builders[i],
+        ))));
     }
 
     // Metric columns.
@@ -493,7 +522,9 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{AsArray, Float64Array, Int32Array, Int64Array};
-    use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type, Schema};
+    use datafusion::arrow::datatypes::{
+        DataType, Field, Float64Type, Int32Type, Int64Type, Schema,
+    };
     use datafusion::arrow::record_batch::RecordBatch;
 
     use super::*;
@@ -643,7 +674,11 @@ mod tests {
             "DE,Berlin revenue SUM should be 900.0, got {}",
             revenue_sum.value(0)
         );
-        assert_eq!(revenue_count.value(0), 3, "DE,Berlin revenue COUNT should be 3");
+        assert_eq!(
+            revenue_count.value(0),
+            3,
+            "DE,Berlin revenue COUNT should be 3"
+        );
         assert!(
             (revenue_min.value(0) - 250.0).abs() < f64::EPSILON,
             "DE,Berlin revenue MIN should be 250.0, got {}",
@@ -656,10 +691,26 @@ mod tests {
         );
 
         // DE, Berlin: impressions [30, 25, 35] → SUM=90, COUNT=3, MIN=25, MAX=35
-        assert_eq!(impressions_sum.value(0), 90, "DE,Berlin impressions SUM should be 90");
-        assert_eq!(impressions_count.value(0), 3, "DE,Berlin impressions COUNT should be 3");
-        assert_eq!(impressions_min.value(0), 25, "DE,Berlin impressions MIN should be 25");
-        assert_eq!(impressions_max.value(0), 35, "DE,Berlin impressions MAX should be 35");
+        assert_eq!(
+            impressions_sum.value(0),
+            90,
+            "DE,Berlin impressions SUM should be 90"
+        );
+        assert_eq!(
+            impressions_count.value(0),
+            3,
+            "DE,Berlin impressions COUNT should be 3"
+        );
+        assert_eq!(
+            impressions_min.value(0),
+            25,
+            "DE,Berlin impressions MIN should be 25"
+        );
+        assert_eq!(
+            impressions_max.value(0),
+            35,
+            "DE,Berlin impressions MAX should be 35"
+        );
         assert_eq!(star_count.value(0), 3, "DE,Berlin *_COUNT should be 3");
 
         // ─── US, NYC: rows with revenue [100, 150, 120, 130], impressions [10, 15, 12, 13] ───
@@ -668,7 +719,11 @@ mod tests {
             "US,NYC revenue SUM should be 500.0, got {}",
             revenue_sum.value(1)
         );
-        assert_eq!(revenue_count.value(1), 4, "US,NYC revenue COUNT should be 4");
+        assert_eq!(
+            revenue_count.value(1),
+            4,
+            "US,NYC revenue COUNT should be 4"
+        );
         assert!(
             (revenue_min.value(1) - 100.0).abs() < f64::EPSILON,
             "US,NYC revenue MIN should be 100.0, got {}",
@@ -679,10 +734,26 @@ mod tests {
             "US,NYC revenue MAX should be 150.0, got {}",
             revenue_max.value(1)
         );
-        assert_eq!(impressions_sum.value(1), 50, "US,NYC impressions SUM should be 50");
-        assert_eq!(impressions_count.value(1), 4, "US,NYC impressions COUNT should be 4");
-        assert_eq!(impressions_min.value(1), 10, "US,NYC impressions MIN should be 10");
-        assert_eq!(impressions_max.value(1), 15, "US,NYC impressions MAX should be 15");
+        assert_eq!(
+            impressions_sum.value(1),
+            50,
+            "US,NYC impressions SUM should be 50"
+        );
+        assert_eq!(
+            impressions_count.value(1),
+            4,
+            "US,NYC impressions COUNT should be 4"
+        );
+        assert_eq!(
+            impressions_min.value(1),
+            10,
+            "US,NYC impressions MIN should be 10"
+        );
+        assert_eq!(
+            impressions_max.value(1),
+            15,
+            "US,NYC impressions MAX should be 15"
+        );
         assert_eq!(star_count.value(1), 4, "US,NYC *_COUNT should be 4");
 
         // ─── US, SF: rows with revenue [200, 180, 220], impressions [20, 18, 22] ───
@@ -702,10 +773,26 @@ mod tests {
             "US,SF revenue MAX should be 220.0, got {}",
             revenue_max.value(2)
         );
-        assert_eq!(impressions_sum.value(2), 60, "US,SF impressions SUM should be 60");
-        assert_eq!(impressions_count.value(2), 3, "US,SF impressions COUNT should be 3");
-        assert_eq!(impressions_min.value(2), 18, "US,SF impressions MIN should be 18");
-        assert_eq!(impressions_max.value(2), 22, "US,SF impressions MAX should be 22");
+        assert_eq!(
+            impressions_sum.value(2),
+            60,
+            "US,SF impressions SUM should be 60"
+        );
+        assert_eq!(
+            impressions_count.value(2),
+            3,
+            "US,SF impressions COUNT should be 3"
+        );
+        assert_eq!(
+            impressions_min.value(2),
+            18,
+            "US,SF impressions MIN should be 18"
+        );
+        assert_eq!(
+            impressions_max.value(2),
+            22,
+            "US,SF impressions MAX should be 22"
+        );
         assert_eq!(star_count.value(2), 3, "US,SF *_COUNT should be 3");
     }
 
@@ -721,23 +808,67 @@ mod tests {
         let schema = result.batch.schema();
 
         // Dimension columns: Int32.
-        assert_eq!(schema.field(0).data_type(), &DataType::Int32, "country should be Int32");
-        assert_eq!(schema.field(1).data_type(), &DataType::Int32, "city should be Int32");
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Int32,
+            "country should be Int32"
+        );
+        assert_eq!(
+            schema.field(1).data_type(),
+            &DataType::Int32,
+            "city should be Int32"
+        );
 
         // revenue is Float64 source → SUM=Float64, COUNT=Int64, MIN=Float64, MAX=Float64
-        assert_eq!(schema.field(2).data_type(), &DataType::Float64, "revenue_SUM should be Float64");
-        assert_eq!(schema.field(3).data_type(), &DataType::Int64, "revenue_COUNT should be Int64");
-        assert_eq!(schema.field(4).data_type(), &DataType::Float64, "revenue_MIN should be Float64");
-        assert_eq!(schema.field(5).data_type(), &DataType::Float64, "revenue_MAX should be Float64");
+        assert_eq!(
+            schema.field(2).data_type(),
+            &DataType::Float64,
+            "revenue_SUM should be Float64"
+        );
+        assert_eq!(
+            schema.field(3).data_type(),
+            &DataType::Int64,
+            "revenue_COUNT should be Int64"
+        );
+        assert_eq!(
+            schema.field(4).data_type(),
+            &DataType::Float64,
+            "revenue_MIN should be Float64"
+        );
+        assert_eq!(
+            schema.field(5).data_type(),
+            &DataType::Float64,
+            "revenue_MAX should be Float64"
+        );
 
         // impressions is Int64 source → SUM=Int64, COUNT=Int64, MIN=Int64, MAX=Int64
-        assert_eq!(schema.field(6).data_type(), &DataType::Int64, "impressions_SUM should be Int64");
-        assert_eq!(schema.field(7).data_type(), &DataType::Int64, "impressions_COUNT should be Int64");
-        assert_eq!(schema.field(8).data_type(), &DataType::Int64, "impressions_MIN should be Int64");
-        assert_eq!(schema.field(9).data_type(), &DataType::Int64, "impressions_MAX should be Int64");
+        assert_eq!(
+            schema.field(6).data_type(),
+            &DataType::Int64,
+            "impressions_SUM should be Int64"
+        );
+        assert_eq!(
+            schema.field(7).data_type(),
+            &DataType::Int64,
+            "impressions_COUNT should be Int64"
+        );
+        assert_eq!(
+            schema.field(8).data_type(),
+            &DataType::Int64,
+            "impressions_MIN should be Int64"
+        );
+        assert_eq!(
+            schema.field(9).data_type(),
+            &DataType::Int64,
+            "impressions_MAX should be Int64"
+        );
 
         // COUNT(*) → Int64
-        assert_eq!(schema.field(10).data_type(), &DataType::Int64, "*_COUNT should be Int64");
+        assert_eq!(
+            schema.field(10).data_type(),
+            &DataType::Int64,
+            "*_COUNT should be Int64"
+        );
     }
 
     #[test]
@@ -775,7 +906,11 @@ mod tests {
         let result =
             sort_and_aggregate(&[batch], &config).expect("sort_and_aggregate should succeed");
 
-        assert_eq!(result.batch.num_rows(), 1, "single row should produce one output row");
+        assert_eq!(
+            result.batch.num_rows(),
+            1,
+            "single row should produce one output row"
+        );
 
         let revenue_sum = result.batch.column(2).as_primitive::<Float64Type>();
         assert!(
@@ -956,8 +1091,7 @@ mod tests {
     #[test]
     fn rejects_empty_batches() {
         let config = full_config();
-        let err = sort_and_aggregate(&[], &config)
-            .expect_err("should reject empty batches");
+        let err = sort_and_aggregate(&[], &config).expect_err("should reject empty batches");
         assert!(
             err.to_string().contains("batches must not be empty"),
             "error should mention empty batches, got: {err}"
@@ -976,8 +1110,8 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let err = sort_and_aggregate(&[batch], &config)
-            .expect_err("should reject missing metric column");
+        let err =
+            sort_and_aggregate(&[batch], &config).expect_err("should reject missing metric column");
         assert!(
             err.to_string().contains("nonexistent"),
             "error should mention missing column, got: {err}"

@@ -92,7 +92,7 @@ impl<'a> StarTreeQuerier<'a> {
             0, // root node index
             &mut Vec::with_capacity(num_dimensions),
             &mut collected_docs,
-        );
+        )?;
 
         // ── Build output RecordBatch ─────────────────────────────────
         self.build_output(&collected_docs, &resolved_group_by, &resolved_metrics)
@@ -128,11 +128,7 @@ impl<'a> StarTreeQuerier<'a> {
     }
 
     /// Resolve group-by dimension names to dimension indices.
-    fn resolve_group_by(
-        &self,
-        group_by: &[String],
-        num_dimensions: usize,
-    ) -> Result<Vec<usize>> {
+    fn resolve_group_by(&self, group_by: &[String], num_dimensions: usize) -> Result<Vec<usize>> {
         group_by
             .iter()
             .map(|dim_name| self.find_dimension_index(dim_name, num_dimensions))
@@ -176,9 +172,7 @@ impl<'a> StarTreeQuerier<'a> {
     fn find_dimension_index(&self, dim_name: &str, num_dimensions: usize) -> Result<usize> {
         (0..num_dimensions)
             .find(|&i| self.index.dictionaries[i].column_name() == dim_name)
-            .with_context(|| {
-                format!("dimension '{dim_name}' not found in star-tree index")
-            })
+            .with_context(|| format!("dimension '{dim_name}' not found in star-tree index"))
     }
 
     /// Recursively traverse the star-tree, collecting `aggregated_doc_id`s
@@ -190,7 +184,7 @@ impl<'a> StarTreeQuerier<'a> {
         node_idx: usize,
         dim_values_so_far: &mut Vec<(usize, i32)>,
         collected: &mut Vec<CollectedDoc>,
-    ) {
+    ) -> Result<()> {
         let node = &self.index.nodes[node_idx];
 
         if node.first_child_id == -1 {
@@ -198,7 +192,7 @@ impl<'a> StarTreeQuerier<'a> {
                 aggregated_doc_id: node.aggregated_doc_id,
                 dim_values: dim_values_so_far.clone(),
             });
-            return;
+            return Ok(());
         }
 
         #[allow(clippy::cast_sign_loss)]
@@ -210,7 +204,8 @@ impl<'a> StarTreeQuerier<'a> {
         #[allow(clippy::cast_sign_loss)]
         let child_dim_level = child_dim_id as usize;
 
-        let predicate_for_dim = ctx.predicates
+        let predicate_for_dim = ctx
+            .predicates
             .iter()
             .find(|p| p.dimension_idx == child_dim_level);
         let is_group_by = ctx.group_by_dims.contains(&child_dim_level);
@@ -222,11 +217,11 @@ impl<'a> StarTreeQuerier<'a> {
                     if is_group_by {
                         dim_values_so_far.push((child_dim_level, child.dimension_value));
                     }
-                    self.traverse_node(ctx, idx, dim_values_so_far, collected);
+                    self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
                     if is_group_by {
                         dim_values_so_far.pop();
                     }
-                    return;
+                    return Ok(());
                 }
             }
         } else if is_group_by {
@@ -236,27 +231,27 @@ impl<'a> StarTreeQuerier<'a> {
                     continue;
                 }
                 dim_values_so_far.push((child_dim_level, child.dimension_value));
-                self.traverse_node(ctx, idx, dim_values_so_far, collected);
+                self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
                 dim_values_so_far.pop();
             }
         } else {
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == STAR_VALUE {
-                    self.traverse_node(ctx, idx, dim_values_so_far, collected);
-                    return;
+                    self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
+                    return Ok(());
                 }
             }
             if last_child - first_child == 1 {
-                self.traverse_node(ctx, first_child, dim_values_so_far, collected);
+                self.traverse_node(ctx, first_child, dim_values_so_far, collected)?;
             } else {
-                debug_assert!(
-                    false,
+                bail!(
                     "node {node_idx}: no star node found and {} children (expected 1)",
                     last_child - first_child
                 );
             }
         }
+        Ok(())
     }
 
     /// Build the output `RecordBatch` from collected aggregated doc IDs.
@@ -268,8 +263,10 @@ impl<'a> StarTreeQuerier<'a> {
     ) -> Result<RecordBatch> {
         let num_rows = collected.len();
 
-        let mut fields: Vec<Field> = Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
+        let mut fields: Vec<Field> =
+            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
+        let mut columns: Vec<ArrayRef> =
+            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
         // ── Group-by dimension columns (Utf8, decoded from dictionaries) ──
         for &dim_idx in resolved_group_by {
@@ -312,9 +309,12 @@ impl<'a> StarTreeQuerier<'a> {
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
-                    let src = source_col.as_any().downcast_ref::<Int64Array>().with_context(|| {
-                        format!("metric column {m_idx} ('{field_name}') expected Int64")
-                    })?;
+                    let src = source_col
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .with_context(|| {
+                            format!("metric column {m_idx} ('{field_name}') expected Int64")
+                        })?;
                     let values: Vec<i64> = collected
                         .iter()
                         .map(|doc| {
@@ -326,9 +326,12 @@ impl<'a> StarTreeQuerier<'a> {
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
-                    let src = source_col.as_any().downcast_ref::<Float64Array>().with_context(|| {
-                        format!("metric column {m_idx} ('{field_name}') expected Float64")
-                    })?;
+                    let src = source_col
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .with_context(|| {
+                            format!("metric column {m_idx} ('{field_name}') expected Float64")
+                        })?;
                     let values: Vec<f64> = collected
                         .iter()
                         .map(|doc| {
@@ -744,12 +747,7 @@ mod tests {
 
         assert_eq!(
             results,
-            vec![
-                ("Berlin", 300),
-                ("LA", 200),
-                ("Munich", 400),
-                ("NYC", 100),
-            ],
+            vec![("Berlin", 300), ("LA", 200), ("Munich", 400), ("NYC", 100),],
             "each city should have the correct population"
         );
     }
@@ -915,11 +913,7 @@ mod tests {
 
         // Total.
         let total = querier
-            .query(
-                &[],
-                &[],
-                &[("value".to_owned(), AggregationFunction::Sum)],
-            )
+            .query(&[], &[], &[("value".to_owned(), AggregationFunction::Sum)])
             .expect("total query should succeed");
         assert_eq!(total.num_rows(), 1);
         let total_val = total.column(0).as_primitive::<Int64Type>();

@@ -100,8 +100,13 @@ fn read_i32<R: Read>(r: &mut R) -> Result<i32> {
     Ok(i32::from_le_bytes(buf))
 }
 
+const MAX_STRING_LEN: u32 = 10 * 1024 * 1024; // 10 MiB
+
 fn read_string<R: Read>(r: &mut R) -> Result<String> {
     let len = read_u32(r)?;
+    if len > MAX_STRING_LEN {
+        bail!("string length {len} exceeds maximum ({MAX_STRING_LEN})");
+    }
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)
         .with_context(|| format!("failed to read string of length {len}"))?;
@@ -158,7 +163,8 @@ impl StarTreeIndex {
 
         // ── Tree nodes section ──────────────────────────────────────
         w.flush().context("failed to flush before nodes section")?;
-        let nodes_offset = w.stream_position()
+        let nodes_offset = w
+            .stream_position()
             .context("failed to get stream position for nodes offset")?;
 
         for node in &self.nodes {
@@ -174,7 +180,8 @@ impl StarTreeIndex {
         // ── Aggregated records section (Arrow IPC) ──────────────────
         w.flush()
             .context("failed to flush before records section")?;
-        let records_offset = w.stream_position()
+        let records_offset = w
+            .stream_position()
             .context("failed to get stream position for records offset")?;
 
         // Serialize the RecordBatch to an in-memory buffer via Arrow IPC,
@@ -233,16 +240,12 @@ impl StarTreeIndex {
         // ── Read and validate header ────────────────────────────────
         let magic = read_u64(&mut r).context("failed to read magic number")?;
         if magic != MAGIC {
-            bail!(
-                "invalid star-tree file: expected magic 0x{MAGIC:016X}, got 0x{magic:016X}"
-            );
+            bail!("invalid star-tree file: expected magic 0x{MAGIC:016X}, got 0x{magic:016X}");
         }
 
         let version = read_u32(&mut r).context("failed to read version")?;
         if version != VERSION {
-            bail!(
-                "unsupported star-tree format version: expected {VERSION}, got {version}"
-            );
+            bail!("unsupported star-tree format version: expected {VERSION}, got {version}");
         }
 
         let num_dimensions = read_u32(&mut r)?;
@@ -304,8 +307,8 @@ impl StarTreeIndex {
             .context("failed to read Arrow IPC data")?;
 
         let cursor = Cursor::new(ipc_buf);
-        let mut ipc_reader = IpcFileReader::try_new(cursor, None)
-            .context("failed to create Arrow IPC reader")?;
+        let mut ipc_reader =
+            IpcFileReader::try_new(cursor, None).context("failed to create Arrow IPC reader")?;
 
         let records = ipc_reader
             .next()
@@ -372,9 +375,7 @@ mod tests {
         let batch = make_batch(
             &["US", "US", "DE", "DE", "JP"],
             &["NYC", "LA", "Berlin", "Munich", "Tokyo"],
-            &[
-                8_000_000, 4_000_000, 3_700_000, 1_500_000, 14_000_000,
-            ],
+            &[8_000_000, 4_000_000, 3_700_000, 1_500_000, 14_000_000],
         );
         StarTreeBuilder::build(&[batch], &simple_config()).expect("build should succeed")
     }
@@ -397,10 +398,7 @@ mod tests {
             "node count should match"
         );
         for (i, (orig, rest)) in original.nodes.iter().zip(&restored.nodes).enumerate() {
-            assert_eq!(
-                orig, rest,
-                "node {i} should match after round-trip"
-            );
+            assert_eq!(orig, rest, "node {i} should match after round-trip");
         }
 
         // Verify dictionaries match.
@@ -608,10 +606,7 @@ mod tests {
         let err = StarTreeIndex::read_from(&path).expect_err("should reject truncated file");
         // The error could be about failing to read the magic number or another field.
         // Just verify it returns an error, which it does if we get here.
-        assert!(
-            !err.to_string().is_empty(),
-            "error should have a message"
-        );
+        assert!(!err.to_string().is_empty(), "error should have a message");
     }
 
     // ─── Aggregated record data integrity after round-trip ──────────────
@@ -627,7 +622,10 @@ mod tests {
 
         // Check root node's aggregated doc has the correct population total.
         let root = &restored.nodes[0];
-        assert_ne!(root.aggregated_doc_id, -1, "root should have aggregated doc");
+        assert_ne!(
+            root.aggregated_doc_id, -1,
+            "root should have aggregated doc"
+        );
 
         let pop_col_idx = restored.dictionaries.len(); // first metric column
         let pop_col = restored
@@ -739,7 +737,8 @@ mod tests {
     fn aggregation_function_from_invalid_byte_returns_error() {
         let err = aggregation_function_from_u8(42).expect_err("should reject invalid byte");
         assert!(
-            err.to_string().contains("invalid aggregation function byte"),
+            err.to_string()
+                .contains("invalid aggregation function byte"),
             "error should mention invalid byte, got: {err}"
         );
     }

@@ -1,11 +1,12 @@
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchemaRef, DataFusionError, Result, ScalarValue};
@@ -559,26 +560,213 @@ impl StarTreeExec {
             }
         }
 
-        // If no results from any segment, return an empty batch with the
-        // expected schema.
         if all_batches.is_empty() {
-            return RecordBatch::try_new(Arc::clone(&self.schema), vec![])
-                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None));
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
         }
 
-        // For a single segment, return the batch directly. For multiple
-        // segments, concatenate. Note: if there are multiple segments
-        // with group-by results, we'd ideally need to re-aggregate, but
-        // for phase 1 we keep it simple — each segment is independently
-        // queried and results are concatenated. A follow-up phase will
-        // handle cross-segment aggregation.
-        if all_batches.len() == 1 {
+        if all_batches.len() == 1 && self.segment_dirs.len() == 1 {
             return Ok(all_batches.into_iter().next().expect("checked non-empty"));
         }
 
-        datafusion::arrow::compute::concat_batches(&self.schema, &all_batches)
+        let concatenated = datafusion::arrow::compute::concat_batches(&self.schema, &all_batches)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+
+        if self.group_by.is_empty() {
+            return self.reaggregate_total(&concatenated);
+        }
+
+        self.reaggregate_grouped(&concatenated)
+    }
+
+    /// Re-aggregate a concatenated batch with no GROUP BY into a single row.
+    fn reaggregate_total(
+        &self,
+        batch: &RecordBatch,
+    ) -> std::result::Result<RecordBatch, DataFusionError> {
+        let num_gb = self.group_by.len();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.agg_funcs.len());
+
+        for (m_idx, agg) in self.agg_funcs.iter().enumerate() {
+            let col_idx = num_gb + m_idx;
+            let col = batch.column(col_idx);
+            let merged = merge_metric_column(col, agg.function)?;
+            columns.push(merged);
+        }
+
+        let metric_fields: Vec<Field> = self
+            .agg_funcs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| self.schema.field(num_gb + i).clone())
+            .collect();
+        let schema = Arc::new(Schema::new(metric_fields));
+        RecordBatch::try_new(schema, columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
     }
+
+    /// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
+    fn reaggregate_grouped(
+        &self,
+        batch: &RecordBatch,
+    ) -> std::result::Result<RecordBatch, DataFusionError> {
+        let num_gb = self.group_by.len();
+        let num_rows = batch.num_rows();
+
+        // Build group key → list of row indices.
+        let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+        let gb_arrays: Vec<&StringArray> = (0..num_gb)
+            .map(|i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("group-by column should be StringArray")
+            })
+            .collect();
+
+        for row in 0..num_rows {
+            let key: Vec<String> = gb_arrays.iter().map(|a| a.value(row).to_owned()).collect();
+            groups.entry(key).or_default().push(row);
+        }
+
+        // Sort group keys for deterministic output.
+        let mut sorted_keys: Vec<Vec<String>> = groups.keys().cloned().collect();
+        sorted_keys.sort();
+
+        let out_rows = sorted_keys.len();
+        let mut gb_builders: Vec<Vec<String>> = vec![Vec::with_capacity(out_rows); num_gb];
+
+        // Pre-build per-metric accumulators for each group.
+        let mut metric_values: Vec<Vec<f64>> = vec![Vec::new(); self.agg_funcs.len()];
+        let mut metric_i64_values: Vec<Vec<i64>> = vec![Vec::new(); self.agg_funcs.len()];
+
+        for key in &sorted_keys {
+            let row_indices = &groups[key];
+            for (g, val) in key.iter().enumerate() {
+                gb_builders[g].push(val.clone());
+            }
+
+            for (m_idx, agg) in self.agg_funcs.iter().enumerate() {
+                let col_idx = num_gb + m_idx;
+                let col = batch.column(col_idx);
+                let dt = col.data_type();
+
+                match dt {
+                    DataType::Int64 => {
+                        let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
+                        let merged = merge_i64_values(arr, row_indices, agg.function);
+                        metric_i64_values[m_idx].push(merged);
+                    }
+                    DataType::Float64 => {
+                        let arr = col.as_any().downcast_ref::<Float64Array>().expect("Float64");
+                        let merged = merge_f64_values(arr, row_indices, agg.function);
+                        metric_values[m_idx].push(merged);
+                    }
+                    _ => {
+                        return Err(DataFusionError::Execution(format!(
+                            "unexpected metric type: {dt}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + self.agg_funcs.len());
+        for gb_col in &gb_builders {
+            all_columns.push(Arc::new(StringArray::from(gb_col.clone())));
+        }
+        for (m_idx, _agg) in self.agg_funcs.iter().enumerate() {
+            let col_idx = num_gb + m_idx;
+            let dt = batch.column(col_idx).data_type();
+            match dt {
+                DataType::Int64 => {
+                    all_columns.push(Arc::new(Int64Array::from(metric_i64_values[m_idx].clone())));
+                }
+                DataType::Float64 => {
+                    all_columns.push(Arc::new(Float64Array::from(metric_values[m_idx].clone())));
+                }
+                _ => {}
+            }
+        }
+
+        RecordBatch::try_new(Arc::clone(&self.schema), all_columns)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+fn merge_metric_column(
+    col: &dyn datafusion::arrow::array::Array,
+    func: AggregationFunction,
+) -> std::result::Result<ArrayRef, DataFusionError> {
+    match col.data_type() {
+        DataType::Int64 => {
+            let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
+            let indices: Vec<usize> = (0..arr.len()).collect();
+            Ok(Arc::new(Int64Array::from(vec![merge_i64_values(
+                arr, &indices, func,
+            )])))
+        }
+        DataType::Float64 => {
+            let arr = col.as_any().downcast_ref::<Float64Array>().expect("Float64");
+            let indices: Vec<usize> = (0..arr.len()).collect();
+            Ok(Arc::new(Float64Array::from(vec![merge_f64_values(
+                arr, &indices, func,
+            )])))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unexpected metric type in re-aggregation: {other}"
+        ))),
+    }
+}
+
+fn merge_i64_values(arr: &Int64Array, indices: &[usize], func: AggregationFunction) -> i64 {
+    let mut acc = match func {
+        AggregationFunction::Sum | AggregationFunction::Count => 0i64,
+        AggregationFunction::Min => i64::MAX,
+        AggregationFunction::Max => i64::MIN,
+    };
+    for &i in indices {
+        let v = arr.value(i);
+        match func {
+            AggregationFunction::Sum | AggregationFunction::Count => acc += v,
+            AggregationFunction::Min => {
+                if v < acc {
+                    acc = v;
+                }
+            }
+            AggregationFunction::Max => {
+                if v > acc {
+                    acc = v;
+                }
+            }
+        }
+    }
+    acc
+}
+
+fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggregationFunction) -> f64 {
+    let mut acc = match func {
+        AggregationFunction::Sum | AggregationFunction::Count => 0.0f64,
+        AggregationFunction::Min => f64::INFINITY,
+        AggregationFunction::Max => f64::NEG_INFINITY,
+    };
+    for &i in indices {
+        let v = arr.value(i);
+        match func {
+            AggregationFunction::Sum | AggregationFunction::Count => acc += v,
+            AggregationFunction::Min => {
+                if v < acc {
+                    acc = v;
+                }
+            }
+            AggregationFunction::Max => {
+                if v > acc {
+                    acc = v;
+                }
+            }
+        }
+    }
+    acc
 }
 
 impl DisplayAs for StarTreeExec {
@@ -654,6 +842,40 @@ impl datafusion::physical_planner::ExtensionPlanner for StarTreePlanner {
 
         let exec = StarTreeExec::from_scan_node(scan_node);
         Ok(Some(Arc::new(exec)))
+    }
+}
+
+// ─── Query planner wrapper ──────────────────────────────────────────────
+
+/// A [`QueryPlanner`] that delegates to [`DefaultPhysicalPlanner`] with
+/// [`StarTreePlanner`] registered as an extension planner.
+pub(crate) struct StarTreeQueryPlanner {
+    pub(crate) extension_planners:
+        Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>,
+}
+
+impl fmt::Debug for StarTreeQueryPlanner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StarTreeQueryPlanner")
+            .field("extension_planners_count", &self.extension_planners.len())
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
+    async fn create_physical_plan(
+        &self,
+        logical_plan: &LogicalPlan,
+        session_state: &datafusion::execution::SessionState,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_planner::PhysicalPlanner;
+        let planner = datafusion::physical_planner::DefaultPhysicalPlanner::with_extension_planners(
+            self.extension_planners.clone(),
+        );
+        planner
+            .create_physical_plan(logical_plan, session_state)
+            .await
     }
 }
 

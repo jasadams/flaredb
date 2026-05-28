@@ -156,6 +156,14 @@ impl StarTreeBuilder {
 
         let total_rows = batch.num_rows();
 
+        if total_rows > i32::MAX as usize {
+            bail!(
+                "aggregated batch has {total_rows} rows, exceeding i32::MAX ({}) — \
+                 star-tree node format cannot address this many documents",
+                i32::MAX
+            );
+        }
+
         // Phase 2: Build tree structure.
         // Create root node spanning all initial records.
         let root = StarTreeNode {

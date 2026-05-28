@@ -13,7 +13,6 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::physical_planner::PhysicalPlanner;
 use datafusion::prelude::*;
 use rustyline::DefaultEditor;
 
@@ -27,7 +26,9 @@ use crate::ingestion::task::IngestionTask;
 use crate::schema_provider::OlapSchema;
 use crate::segment::{build_star_tree_for_segment, write_segment};
 use crate::star_tree::StarTreeConfig;
-use crate::star_tree::optimizer::{STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner};
+use crate::star_tree::optimizer::{
+    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner,
+};
 use crate::table_provider::SegmentTable;
 
 /// rust-olap — a single-binary columnar OLAP database
@@ -57,36 +58,6 @@ impl ReplState {
         Self {
             active_ingestions: HashMap::new(),
         }
-    }
-}
-
-/// A [`QueryPlanner`] wrapper that delegates to [`DefaultPhysicalPlanner`]
-/// with the star-tree extension planner for [`StarTreeScanNode`] nodes.
-struct StarTreeQueryPlanner {
-    extension_planners: Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>,
-}
-
-impl std::fmt::Debug for StarTreeQueryPlanner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StarTreeQueryPlanner")
-            .field("extension_planners_count", &self.extension_planners.len())
-            .finish()
-    }
-}
-
-#[async_trait::async_trait]
-impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
-    async fn create_physical_plan(
-        &self,
-        logical_plan: &datafusion::logical_expr::LogicalPlan,
-        session_state: &datafusion::execution::SessionState,
-    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        let planner = datafusion::physical_planner::DefaultPhysicalPlanner::with_extension_planners(
-            self.extension_planners.clone(),
-        );
-        planner
-            .create_physical_plan(logical_plan, session_state)
-            .await
     }
 }
 
@@ -1013,6 +984,7 @@ fn handle_status(repl_state: &ReplState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{Int64Array, StringArray};
     use tempfile::TempDir;
 
     fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
@@ -1345,5 +1317,115 @@ mod tests {
         let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
         let result = handle_star_tree(&catalog_arc, &data_dir, "nonexistent", json_config).await;
         assert!(result.is_err(), "should fail for nonexistent table");
+    }
+
+    /// Multi-segment test: two segments with overlapping dimension values must
+    /// produce correctly re-aggregated results (not duplicate rows).
+    #[tokio::test]
+    async fn multi_segment_star_tree_reaggregates_group_by() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_a = write_csv(
+            &csv_dir,
+            "seg1.csv",
+            "country,city,population\nUS,NYC,8000000\nUS,LA,4000000\nDE,Berlin,3700000\n",
+        );
+        let csv_b = write_csv(
+            &csv_dir,
+            "seg2.csv",
+            "country,city,population\nUS,Chicago,2700000\nDE,Munich,1500000\nJP,Tokyo,14000000\n",
+        );
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        // Load first segment.
+        handle_load(&catalog_arc, &data_dir, csv_a.to_str().unwrap(), "cities")
+            .await
+            .expect("load seg1");
+
+        // Configure star-tree.
+        let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM","COUNT"]}]}"#;
+        handle_star_tree(&catalog_arc, &data_dir, "cities", json_config)
+            .await
+            .expect("set star-tree config");
+
+        // Load second segment (auto-builds star-tree).
+        handle_load(&catalog_arc, &data_dir, csv_b.to_str().unwrap(), "cities")
+            .await
+            .expect("load seg2");
+
+        // Verify both segments have star-tree indexes.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table");
+            assert_eq!(table.segments().len(), 2, "should have 2 segments");
+            for seg in table.segments() {
+                let idx_path = data_dir
+                    .join("tables")
+                    .join("cities")
+                    .join(&seg.id)
+                    .join("startree.idx");
+                assert!(idx_path.exists(), "segment {} should have startree.idx", seg.id);
+            }
+        }
+
+        // Set up DataFusion session with star-tree optimizer.
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        let planner = StarTreePlanner;
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let state = datafusion::execution::SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+
+        let cat = catalog_arc.read().unwrap();
+        let table_meta = cat.get_table("cities").expect("table");
+        let seg_paths: Vec<std::path::PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                data_dir
+                    .join("tables")
+                    .join("cities")
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        let schema = Arc::clone(table_meta.schema());
+        drop(cat);
+
+        let table = crate::table_provider::SegmentTable::new(schema, seg_paths);
+        ctx.register_table("cities", Arc::new(table)).expect("register");
+
+        // GROUP BY country — US appears in both segments, must be merged.
+        let df = ctx
+            .sql("SELECT country, SUM(population) AS total_pop FROM cities GROUP BY country ORDER BY country")
+            .await
+            .expect("SQL should parse");
+        let results = df.collect().await.expect("collect");
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &results {
+            let country_col = batch.column(0).as_any().downcast_ref::<StringArray>().expect("StringArray");
+            let pop_col = batch.column(1).as_any().downcast_ref::<Int64Array>().expect("Int64Array");
+            for i in 0..batch.num_rows() {
+                rows.push((country_col.value(i).to_owned(), pop_col.value(i)));
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(rows.len(), 3, "should have 3 countries: DE, JP, US");
+        assert_eq!(rows[0], ("DE".to_owned(), 5_200_000), "DE: 3700000 + 1500000");
+        assert_eq!(rows[1], ("JP".to_owned(), 14_000_000), "JP: 14000000");
+        assert_eq!(rows[2], ("US".to_owned(), 14_700_000), "US: 8000000 + 4000000 + 2700000");
     }
 }
