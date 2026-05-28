@@ -1,4 +1,5 @@
 pub(crate) mod catalog;
+pub(crate) mod segment;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
