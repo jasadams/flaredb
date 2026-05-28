@@ -658,7 +658,10 @@ impl StarTreeExec {
                         metric_i64_values[m_idx].push(merged);
                     }
                     DataType::Float64 => {
-                        let arr = col.as_any().downcast_ref::<Float64Array>().expect("Float64");
+                        let arr = col
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .expect("Float64");
                         let merged = merge_f64_values(arr, row_indices, agg.function);
                         metric_values[m_idx].push(merged);
                     }
@@ -707,7 +710,10 @@ fn merge_metric_column(
             )])))
         }
         DataType::Float64 => {
-            let arr = col.as_any().downcast_ref::<Float64Array>().expect("Float64");
+            let arr = col
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("Float64");
             let indices: Vec<usize> = (0..arr.len()).collect();
             Ok(Arc::new(Float64Array::from(vec![merge_f64_values(
                 arr, &indices, func,

@@ -674,9 +674,7 @@ mod tests {
     fn config_hash_different_dimensions_produce_different_hash() {
         let config_a = valid_config();
         let mut config_b = valid_config();
-        config_b
-            .dimensions_split_order
-            .push("device".to_owned());
+        config_b.dimensions_split_order.push("device".to_owned());
 
         assert_ne!(
             config_a.config_hash(),
@@ -716,11 +714,7 @@ mod tests {
     #[test]
     fn config_hash_is_valid_hex_and_correct_length() {
         let hash = valid_config().config_hash();
-        assert_eq!(
-            hash.len(),
-            64,
-            "SHA-256 hex digest should be 64 characters"
-        );
+        assert_eq!(hash.len(), 64, "SHA-256 hex digest should be 64 characters");
         assert!(
             hash.chars().all(|c| c.is_ascii_hexdigit()),
             "hash should only contain hex characters, got: {hash}"
@@ -734,8 +728,7 @@ mod tests {
 
         // Round-trip through JSON serialization/deserialization.
         let json = serde_json::to_string(&config).expect("should serialize");
-        let restored: StarTreeConfig =
-            serde_json::from_str(&json).expect("should deserialize");
+        let restored: StarTreeConfig = serde_json::from_str(&json).expect("should deserialize");
         let hash_after = restored.config_hash();
 
         assert_eq!(

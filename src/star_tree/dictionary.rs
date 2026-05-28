@@ -133,7 +133,9 @@ fn collect_unique_values(batches: &[RecordBatch], column_name: &str) -> Result<V
         let array = batch.column(col_idx);
         match array.data_type() {
             DataType::Utf8 => {
-                let string_array = array.as_any().downcast_ref::<StringArray>()
+                let string_array = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
                     .context("downcast to StringArray failed")?;
                 for i in 0..string_array.len() {
                     if !string_array.is_null(i) {
@@ -179,14 +181,18 @@ fn encode_column(
 
     match array.data_type() {
         DataType::Utf8 => {
-            let string_array = array.as_any().downcast_ref::<StringArray>()
+            let string_array = array
+                .as_any()
+                .downcast_ref::<StringArray>()
                 .context("downcast to StringArray failed")?;
             for opt_val in string_array {
                 match opt_val {
                     None => builder.append_null(),
                     Some(val) => {
                         let id = dict.encode(val).with_context(|| {
-                            format!("value '{val}' not found in dictionary for column '{column_name}'")
+                            format!(
+                                "value '{val}' not found in dictionary for column '{column_name}'"
+                            )
                         })?;
                         builder.append_value(id);
                     }

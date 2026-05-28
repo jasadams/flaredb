@@ -174,17 +174,63 @@ impl MetricAccumulator {
 /// Extract a value from any integer-typed Arrow array as `i64`.
 fn extract_i64(array: &dyn Array, idx: usize) -> Result<i64> {
     let val = match array.data_type() {
-        DataType::Int8 => i64::from(array.as_any().downcast_ref::<Int8Array>().expect("Int8Array").value(idx)),
-        DataType::Int16 => i64::from(array.as_any().downcast_ref::<Int16Array>().expect("Int16Array").value(idx)),
-        DataType::Int32 => i64::from(array.as_any().downcast_ref::<Int32Array>().expect("Int32Array").value(idx)),
-        DataType::Int64 => array.as_any().downcast_ref::<Int64Array>().expect("Int64Array").value(idx),
-        DataType::UInt8 => i64::from(array.as_any().downcast_ref::<UInt8Array>().expect("UInt8Array").value(idx)),
-        DataType::UInt16 => i64::from(array.as_any().downcast_ref::<UInt16Array>().expect("UInt16Array").value(idx)),
-        DataType::UInt32 => i64::from(array.as_any().downcast_ref::<UInt32Array>().expect("UInt32Array").value(idx)),
+        DataType::Int8 => i64::from(
+            array
+                .as_any()
+                .downcast_ref::<Int8Array>()
+                .expect("Int8Array")
+                .value(idx),
+        ),
+        DataType::Int16 => i64::from(
+            array
+                .as_any()
+                .downcast_ref::<Int16Array>()
+                .expect("Int16Array")
+                .value(idx),
+        ),
+        DataType::Int32 => i64::from(
+            array
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("Int32Array")
+                .value(idx),
+        ),
+        DataType::Int64 => array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array")
+            .value(idx),
+        DataType::UInt8 => i64::from(
+            array
+                .as_any()
+                .downcast_ref::<UInt8Array>()
+                .expect("UInt8Array")
+                .value(idx),
+        ),
+        DataType::UInt16 => i64::from(
+            array
+                .as_any()
+                .downcast_ref::<UInt16Array>()
+                .expect("UInt16Array")
+                .value(idx),
+        ),
+        DataType::UInt32 => i64::from(
+            array
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .expect("UInt32Array")
+                .value(idx),
+        ),
         DataType::UInt64 => {
-            let v = array.as_any().downcast_ref::<UInt64Array>().expect("UInt64Array").value(idx);
+            let v = array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .expect("UInt64Array")
+                .value(idx);
             i64::try_from(v).map_err(|_| {
-                anyhow::anyhow!("UInt64 value {v} exceeds i64::MAX — cannot aggregate without data loss")
+                anyhow::anyhow!(
+                    "UInt64 value {v} exceeds i64::MAX — cannot aggregate without data loss"
+                )
             })?
         }
         other => bail!("extract_i64 called on unsupported type: {other}"),

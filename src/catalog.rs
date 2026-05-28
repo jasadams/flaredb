@@ -549,9 +549,7 @@ impl Catalog {
             .segments
             .iter_mut()
             .find(|s| s.id == segment_id)
-            .with_context(|| {
-                format!("segment '{segment_id}' not found in table '{table_name}'")
-            })?;
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.index_config_hash = Some(config_hash.to_owned());
         segment.index_size_bytes = Some(size_bytes);
@@ -574,9 +572,7 @@ impl Catalog {
             .segments
             .iter_mut()
             .find(|s| s.id == segment_id)
-            .with_context(|| {
-                format!("segment '{segment_id}' not found in table '{table_name}'")
-            })?;
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.index_config_hash = None;
         segment.index_size_bytes = None;
@@ -1877,8 +1873,7 @@ mod tests {
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
 
         let ts = Utc::now();
-        let result =
-            catalog.update_segment_index("nonexistent", "seg1", "h", 0, ts);
+        let result = catalog.update_segment_index("nonexistent", "seg1", "h", 0, ts);
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("not found"),
@@ -1895,8 +1890,7 @@ mod tests {
             .expect("should create table");
 
         let ts = Utc::now();
-        let result =
-            catalog.update_segment_index("events", "nonexistent", "h", 0, ts);
+        let result = catalog.update_segment_index("events", "nonexistent", "h", 0, ts);
         assert!(result.is_err());
 
         let err_msg = result.unwrap_err().to_string();
@@ -1953,7 +1947,10 @@ mod tests {
 
         // Verify it's set.
         let seg = &catalog.get_table("events").unwrap().segments()[0];
-        assert!(seg.index_config_hash.is_some(), "should be set before clear");
+        assert!(
+            seg.index_config_hash.is_some(),
+            "should be set before clear"
+        );
 
         // Clear it.
         catalog
@@ -2035,11 +2032,7 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config(
-                "analytics",
-                olap_schema(),
-                Some(test_star_tree_config()),
-            )
+            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
             .expect("should create table with config");
 
         assert!(
@@ -2108,11 +2101,7 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config(
-                "analytics",
-                olap_schema(),
-                Some(test_star_tree_config()),
-            )
+            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
             .expect("should create table with config");
         catalog
             .clear_star_tree_config("analytics")
@@ -2133,8 +2122,7 @@ mod tests {
         // Verify it's omitted from the JSON.
         let contents =
             std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
-        let value: serde_json::Value =
-            serde_json::from_str(&contents).expect("should parse JSON");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
         assert!(
             !value["tables"]["analytics"]
                 .as_object()
