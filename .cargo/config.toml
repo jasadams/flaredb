@@ -1,0 +1,14 @@
+# Workaround for rdkafka-sys 4.10.0 build bug:
+# librdkafka's config.h.in uses #cmakedefine01 for WITH_OAUTHBEARER_OIDC,
+# which defines the macro as 0 (not undefined). The source code uses #ifdef,
+# which triggers even when the value is 0, causing an unconditional
+# #include <curl/curl.h> even though curl support is disabled.
+#
+# C_INCLUDE_PATH is a GCC/Clang environment variable that adds directories
+# to the system include search path. Unlike CFLAGS -I, it doesn't need a
+# flag prefix — just the path. Cargo's relative = true resolves it to an
+# absolute path based on the workspace root.
+#
+# Remove this workaround once rdkafka-sys ships a fix upstream.
+[env]
+C_INCLUDE_PATH = { value = ".cargo/stub-includes", relative = true }

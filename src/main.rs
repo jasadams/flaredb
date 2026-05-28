@@ -1,4 +1,5 @@
 mod catalog;
+mod ingestion;
 mod schema_provider;
 mod segment;
 mod table_provider;
