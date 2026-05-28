@@ -1,3 +1,4 @@
+pub mod aggregate;
 pub mod config;
 mod dictionary;
 
