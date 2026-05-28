@@ -289,11 +289,23 @@ impl IngestionTask {
             return Ok(());
         }
 
+        // Look up the table's star-tree config from the catalog so we can
+        // build the index inline during the flush (avoids background catch-up).
+        let star_tree_config = {
+            let cat = ctx
+                .catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.get_table(&ctx.config.table_name)
+                .and_then(|t| t.star_tree_config().cloned())
+        };
+
         let segment_meta = flush_batches(
             frozen,
             &ctx.config.table_name,
             &ctx.data_dir,
             Arc::clone(&ctx.schema),
+            star_tree_config.as_ref(),
         )
         .await
         .context("failed to flush batches to Parquet")?;

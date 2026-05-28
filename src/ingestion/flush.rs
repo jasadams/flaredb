@@ -21,6 +21,9 @@ use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::prelude::*;
 
 use crate::catalog::SegmentMetadata;
+use crate::star_tree::StarTreeConfig;
+use crate::star_tree::builder::StarTreeBuilder;
+use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
 /// Concatenate frozen `RecordBatch`es into a single Parquet segment on disk.
 ///
@@ -32,6 +35,7 @@ pub(crate) async fn flush_batches(
     table_name: &str,
     data_dir: &Path,
     schema: SchemaRef,
+    star_tree_config: Option<&StarTreeConfig>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -59,7 +63,7 @@ pub(crate) async fn flush_batches(
     let parquet_path = segment_dir.join("data.parquet");
     let ctx = SessionContext::new();
     let df = ctx
-        .read_batch(merged)
+        .read_batch(merged.clone())
         .context("failed to create DataFrame from merged batch")?;
 
     df.write_parquet(
@@ -87,14 +91,56 @@ pub(crate) async fn flush_batches(
         })?
         .len();
 
+    // Build star-tree index inline if the table has a star-tree config.
+    // The build is CPU-intensive, so run it on a blocking thread to avoid
+    // starving the tokio async runtime.
+    let (index_config_hash, index_size_bytes, indexed_at) = if let Some(config) = star_tree_config {
+        let config_clone = config.clone();
+        let seg_dir = segment_dir.clone();
+        let (idx_size, config_hash) = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, String)> {
+            let index = StarTreeBuilder::build(&[merged], &config_clone)
+                .context("failed to build star-tree index during flush")?;
+
+            let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+            let final_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
+            index
+                .write_to(&tmp_path)
+                .context("failed to write star-tree index temp file")?;
+            std::fs::rename(&tmp_path, &final_path).with_context(|| {
+                format!(
+                    "failed to rename star-tree index: {} -> {}",
+                    tmp_path.display(),
+                    final_path.display()
+                )
+            })?;
+            let size = std::fs::metadata(&final_path)
+                .with_context(|| {
+                    format!(
+                        "failed to read metadata for star-tree index: {}",
+                        final_path.display()
+                    )
+                })?
+                .len();
+
+            Ok((size, config_clone.config_hash()))
+        })
+        .await
+        .context("star-tree build task panicked")?
+        .context("star-tree build failed during flush")?;
+
+        (Some(config_hash), Some(idx_size), Some(Utc::now()))
+    } else {
+        (None, None, None)
+    };
+
     Ok(Some(SegmentMetadata {
         id: segment_id,
         row_count,
         size_bytes,
         created_at: Utc::now(),
-        index_config_hash: None,
-        index_size_bytes: None,
-        indexed_at: None,
+        index_config_hash,
+        index_size_bytes,
+        indexed_at,
     }))
 }
 
@@ -148,7 +194,7 @@ mod tests {
             &[7.5, 6.0, 9.0],
         );
 
-        let metadata = flush_batches(vec![b1, b2], "users", tmp.path(), Arc::clone(&schema))
+        let metadata = flush_batches(vec![b1, b2], "users", tmp.path(), Arc::clone(&schema), None)
             .await
             .expect("flush_batches should succeed")
             .expect("should return Some for non-empty batches");
@@ -191,10 +237,16 @@ mod tests {
         let b1 = make_batch(&schema, &[10, 20], &["x", "y"], &[1.0, 2.0]);
         let b2 = make_batch(&schema, &[30], &["z"], &[3.0]);
 
-        let metadata = flush_batches(vec![b1, b2], "scores", tmp.path(), Arc::clone(&schema))
-            .await
-            .expect("flush_batches should succeed")
-            .expect("should return Some for non-empty batches");
+        let metadata = flush_batches(
+            vec![b1, b2],
+            "scores",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+        )
+        .await
+        .expect("flush_batches should succeed")
+        .expect("should return Some for non-empty batches");
 
         // Read the Parquet file back and verify contents.
         let parquet_path = tmp
@@ -243,9 +295,15 @@ mod tests {
         let schema = test_schema();
 
         // Completely empty vec.
-        let result = flush_batches(Vec::new(), "empty_table", tmp.path(), Arc::clone(&schema))
-            .await
-            .expect("flush_batches should succeed for empty input");
+        let result = flush_batches(
+            Vec::new(),
+            "empty_table",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+        )
+        .await
+        .expect("flush_batches should succeed for empty input");
         assert!(result.is_none(), "empty batches should return None");
 
         // Vec with zero-row batches.
@@ -255,6 +313,7 @@ mod tests {
             "empty_table",
             tmp.path(),
             Arc::clone(&schema),
+            None,
         )
         .await
         .expect("flush_batches should succeed for zero-row batch");
@@ -275,10 +334,16 @@ mod tests {
         let before = Utc::now();
 
         let batch = make_batch(&schema, &[1], &["test"], &[1.0]);
-        let metadata = flush_batches(vec![batch], "ts_test", tmp.path(), Arc::clone(&schema))
-            .await
-            .expect("flush_batches should succeed")
-            .expect("should return Some for non-empty batch");
+        let metadata = flush_batches(
+            vec![batch],
+            "ts_test",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+        )
+        .await
+        .expect("flush_batches should succeed")
+        .expect("should return Some for non-empty batch");
 
         let after = Utc::now();
         assert!(
@@ -293,7 +358,7 @@ mod tests {
         let schema = test_schema();
 
         let batch = make_batch(&schema, &[42, 43], &["a", "b"], &[1.1, 2.2]);
-        let metadata = flush_batches(vec![batch], "single", tmp.path(), Arc::clone(&schema))
+        let metadata = flush_batches(vec![batch], "single", tmp.path(), Arc::clone(&schema), None)
             .await
             .expect("flush_batches should succeed")
             .expect("should return Some for non-empty batch");

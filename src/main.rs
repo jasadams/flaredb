@@ -18,7 +18,7 @@ use datafusion::prelude::*;
 use rustyline::DefaultEditor;
 
 use crate::catalog::Catalog;
-use crate::indexer::BackgroundIndexer;
+use crate::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use crate::ingestion::checkpoint::OffsetCheckpoint;
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::flush::flush_batches;
@@ -26,11 +26,9 @@ use crate::ingestion::mutable_segment::MutableSegment;
 use crate::ingestion::mutable_table_provider::MutableTableProvider;
 use crate::ingestion::task::IngestionTask;
 use crate::schema_provider::OlapSchema;
-use crate::segment::{build_star_tree_for_segment, write_segment};
+use crate::segment::write_segment;
 use crate::star_tree::StarTreeConfig;
-use crate::star_tree::optimizer::{
-    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner,
-};
+use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner};
 use crate::table_provider::SegmentTable;
 
 /// rust-olap — a single-binary columnar OLAP database
@@ -117,24 +115,27 @@ async fn main() -> Result<()> {
     println!("Data directory: {}", data_dir.display());
     println!("Commands:");
     println!(
-        "  .load <path> <table_name>                   — load a CSV or Parquet file as a table"
+        "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
     );
-    println!("  .tables                                     — list registered tables");
-    println!("  .schema <table_name>                        — show table schema");
-    println!("  .drop <table_name>                          — drop a table and delete its data");
+    println!("  .tables                                      — list registered tables");
+    println!("  .schema <table_name>                         — show table schema");
+    println!("  .drop <table_name>                           — drop a table and delete its data");
     println!(
-        "  .star_tree <table_name> <json_config>       — set star-tree index config on a table"
+        "  .index <table> set '<json>'                  — set star-tree index config on a table"
     );
+    println!("  .index <table> drop                          — drop the star-tree index");
+    println!("  .index <table> status                        — show index build status");
+    println!("  .index <table> show                          — show current index config");
     println!(
         "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
     );
-    println!("  .stop <table_name>                          — stop streaming ingestion and flush");
+    println!("  .stop <table_name>                           — stop streaming ingestion and flush");
     println!(
-        "  .flush <table_name>                         — force-flush mutable segments to Parquet"
+        "  .flush <table_name>                          — force-flush mutable segments to Parquet"
     );
-    println!("  .status                                     — show active ingestion tasks");
-    println!("  .quit                                       — exit");
-    println!("  <SQL>                                       — run a SQL query");
+    println!("  .status                                      — show active ingestion tasks");
+    println!("  .quit                                        — exit");
+    println!("  <SQL>                                        — run a SQL query");
     println!();
 
     repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
@@ -227,19 +228,8 @@ async fn handle_input(
         return Ok(false);
     }
 
-    if let Some(rest) = input.strip_prefix(".star_tree") {
-        let rest = rest.trim();
-        if let Some(space_idx) = rest.find(char::is_whitespace) {
-            let table_name = rest[..space_idx].trim();
-            let json_config = rest[space_idx..].trim();
-            if table_name.is_empty() || json_config.is_empty() {
-                println!("Usage: .star_tree <table_name> <json_config>");
-                return Ok(false);
-            }
-            handle_star_tree(catalog, data_dir, table_name, json_config).await?;
-        } else {
-            println!("Usage: .star_tree <table_name> <json_config>");
-        }
+    if let Some(rest) = input.strip_prefix(".index") {
+        handle_index(catalog, data_dir, rest.trim(), repl_state)?;
         return Ok(false);
     }
 
@@ -251,7 +241,7 @@ async fn handle_input(
         }
         let path = parts[0];
         let table_name = parts[1];
-        handle_load(catalog, data_dir, path, table_name).await?;
+        handle_load(catalog, data_dir, path, table_name, repl_state).await?;
         return Ok(false);
     }
 
@@ -567,6 +557,7 @@ async fn handle_load(
     data_dir: &Path,
     path: &str,
     table_name: &str,
+    repl_state: &ReplState,
 ) -> Result<()> {
     let source_path = Path::new(path);
     if !source_path.exists() {
@@ -615,7 +606,8 @@ async fn handle_load(
         return Err(anyhow::anyhow!("{e:#}"));
     }
 
-    // If the table has a star-tree config, build the index for the new segment.
+    // If the table has a star-tree config, submit a background index build
+    // job for the newly loaded segment.
     let star_tree_config = {
         let cat = catalog
             .read()
@@ -625,38 +617,88 @@ async fn handle_load(
     };
 
     if let Some(config) = star_tree_config {
-        let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
-        match build_star_tree_for_segment(&segment_dir, &config).await {
-            Ok(_index_size) => {
-                println!("Built star-tree index for segment {segment_id} in '{table_name}'");
-            }
-            Err(e) => {
-                eprintln!(
-                    "Warning: failed to build star-tree index for segment {segment_id} \
-                     in '{table_name}': {e:#}. Queries will use Parquet scan for this segment."
-                );
-            }
-        }
+        let config_hash = config.config_hash();
+        repl_state.indexer.submit(vec![IndexJob {
+            table_name: table_name.to_owned(),
+            segment_id: segment_id.clone(),
+            config,
+            config_hash,
+            action: IndexAction::Build,
+        }]);
     }
 
     println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
 }
 
+/// Dispatch `.index` subcommands.
+///
+/// Parses the subcommand from the rest of the input after `.index` and
+/// delegates to the appropriate handler.
+fn handle_index(
+    catalog: &Arc<RwLock<Catalog>>,
+    _data_dir: &Path,
+    rest: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+        return Ok(());
+    }
+
+    // Extract table name (first token) and subcommand (everything after).
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let json_config = set_args.trim();
+        if json_config.is_empty() {
+            println!("Usage: .index <table> set '<json_config>'");
+            return Ok(());
+        }
+        handle_index_set(catalog, table_name, json_config, repl_state)?;
+    } else if subcmd == "drop" || subcmd == "status" || subcmd == "show" {
+        println!("not yet implemented");
+    } else {
+        println!("Unknown .index subcommand: {subcmd}");
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+    }
+
+    Ok(())
+}
+
 /// Set or update the star-tree index configuration for a table.
 ///
-/// Parses the JSON config, validates it against the table schema, persists it
-/// in the catalog, and builds star-tree indexes for all existing segments that
-/// do not already have one.
-async fn handle_star_tree(
+/// Parses the JSON config, validates it against the table schema, computes
+/// its config hash, persists it in the catalog, and submits background
+/// `IndexJob`s for all segments that need building or rebuilding.
+fn handle_index_set(
     catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
     table_name: &str,
     json_config: &str,
+    repl_state: &ReplState,
 ) -> Result<()> {
+    // Strip optional surrounding single quotes from the JSON config.
+    let json_config = json_config
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(json_config)
+        .trim();
+
     // Parse the JSON config.
     let config: StarTreeConfig = serde_json::from_str(json_config)
         .with_context(|| format!("failed to parse star-tree config JSON: {json_config}"))?;
+
+    let config_hash = config.config_hash();
 
     // Validate and persist the config in the catalog.
     {
@@ -669,43 +711,46 @@ async fn handle_star_tree(
             .context("failed to save catalog after setting star-tree config")?;
     }
 
-    println!("Star-tree config set for table '{table_name}'");
-
-    // Build star-tree indexes for existing segments that don't already have one.
-    let segment_ids: Vec<String> = {
+    // Scan all segments and create index jobs for those that need building or
+    // rebuilding (no hash or different hash).
+    let jobs: Vec<IndexJob> = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table_meta = cat
             .get_table(table_name)
             .context("table disappeared after setting config")?;
-        let ids = table_meta
+
+        let collected: Vec<IndexJob> = table_meta
             .segments()
             .iter()
-            .map(|seg| seg.id.clone())
+            .filter_map(|seg| {
+                let action = match &seg.index_config_hash {
+                    None => IndexAction::Build,
+                    Some(existing_hash) if existing_hash != &config_hash => IndexAction::Rebuild,
+                    Some(_) => return None, // Hash matches — skip.
+                };
+
+                Some(IndexJob {
+                    table_name: table_name.to_owned(),
+                    segment_id: seg.id.clone(),
+                    config: config.clone(),
+                    config_hash: config_hash.clone(),
+                    action,
+                })
+            })
             .collect();
         drop(cat);
-        ids
+        collected
     };
 
-    let mut built_count = 0;
-    for seg_id in &segment_ids {
-        let segment_dir = data_dir.join("tables").join(table_name).join(seg_id);
-        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+    let job_count = jobs.len();
+    repl_state.indexer.submit(jobs);
 
-        if idx_path.exists() {
-            continue; // Already has a star-tree index.
-        }
-
-        build_star_tree_for_segment(&segment_dir, &config)
-            .await
-            .with_context(|| format!("failed to build star-tree index for segment {seg_id}"))?;
-        built_count += 1;
-    }
-
-    if built_count > 0 {
-        println!("Built star-tree indexes for {built_count} existing segment(s)");
-    }
+    println!(
+        "Index config saved for '{table_name}'. \
+         Background indexing started for {job_count} segments."
+    );
 
     Ok(())
 }
@@ -888,7 +933,7 @@ async fn handle_flush(
         guard.clone()
     };
 
-    let schema = {
+    let (schema, star_tree_config) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -896,8 +941,9 @@ async fn handle_flush(
             .get_table(table_name)
             .context("table disappeared from catalog during flush")?;
         let s = Arc::clone(table_meta.schema());
+        let stc = table_meta.star_tree_config().cloned();
         drop(cat);
-        s
+        (s, stc)
     };
 
     let mut total_flushed: usize = 0;
@@ -917,9 +963,15 @@ async fn handle_flush(
             .sum();
         total_flushed += row_count;
 
-        let segment_meta = flush_batches(frozen, table_name, data_dir, Arc::clone(&schema))
-            .await
-            .context("failed to flush batches to Parquet during manual flush")?;
+        let segment_meta = flush_batches(
+            frozen,
+            table_name,
+            data_dir,
+            Arc::clone(&schema),
+            star_tree_config.as_ref(),
+        )
+        .await
+        .context("failed to flush batches to Parquet during manual flush")?;
 
         if let Some(meta) = segment_meta {
             let mut cat = catalog
@@ -1001,6 +1053,14 @@ mod tests {
         path
     }
 
+    /// Create a `ReplState` for testing, with a background indexer that is
+    /// started and ready to process jobs.
+    fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
+        let mut state = ReplState::new(Arc::clone(catalog), data_dir.to_path_buf());
+        state.indexer.start();
+        state
+    }
+
     #[tokio::test]
     async fn handle_load_rejects_incompatible_schema() {
         let tmp = TempDir::new().expect("should create temp dir");
@@ -1022,10 +1082,17 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
 
-        handle_load(&catalog_arc, &data_dir, csv_a.to_str().unwrap(), "cities")
-            .await
-            .expect("first load should succeed");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("first load should succeed");
 
         {
             let cat = catalog_arc.read().unwrap();
@@ -1037,7 +1104,14 @@ mod tests {
             );
         }
 
-        let result = handle_load(&catalog_arc, &data_dir, csv_b.to_str().unwrap(), "cities").await;
+        let result = handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await;
         assert!(
             result.is_err(),
             "second load should fail due to schema mismatch"
@@ -1070,6 +1144,8 @@ mod tests {
             1,
             "should have exactly 1 segment directory — rejected segment should be cleaned up"
         );
+
+        repl_state.indexer.shutdown().await;
     }
 
     /// Helper: set up a session context with the star-tree optimizer and
@@ -1097,8 +1173,8 @@ mod tests {
     }
 
     /// End-to-end test: load CSV data, configure star-tree, load more data
-    /// (which triggers star-tree build), run aggregation query, verify
-    /// results come from the star-tree.
+    /// (which triggers background star-tree build), run aggregation query,
+    /// verify results come from the star-tree.
     #[tokio::test]
     async fn end_to_end_star_tree_integration() {
         let tmp = TempDir::new().expect("should create temp dir");
@@ -1116,10 +1192,17 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
 
-        handle_load(&catalog_arc, &data_dir, csv_a.to_str().unwrap(), "cities")
-            .await
-            .expect("first load should succeed");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("first load should succeed");
 
         // Verify: no star-tree index exists yet.
         {
@@ -1127,7 +1210,7 @@ mod tests {
             let table = cat.get_table("cities").expect("table should exist");
             assert!(
                 table.star_tree_config().is_none(),
-                "star-tree config should be None before .star_tree command"
+                "star-tree config should be None before .index set command"
             );
             let seg_dir = data_dir
                 .join("tables")
@@ -1139,11 +1222,16 @@ mod tests {
             );
         }
 
-        // Step 2: Set star-tree config (triggers build for existing segment).
+        // Step 2: Set star-tree config (triggers background build for existing
+        // segment). Shut down and restart indexer to ensure jobs complete.
         let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM"]},{"column":"*","functions":["COUNT"]}],"max_leaf_records":1}"#;
-        handle_star_tree(&catalog_arc, &data_dir, "cities", json_config)
-            .await
-            .expect("handle_star_tree should succeed");
+        handle_index_set(&catalog_arc, "cities", json_config, &repl_state)
+            .expect("handle_index_set should succeed");
+
+        // Drain background indexer to ensure index files are written.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
 
         // Verify: config is persisted and star-tree index was built for
         // the existing segment.
@@ -1152,7 +1240,7 @@ mod tests {
             let table = cat.get_table("cities").expect("table should exist");
             assert!(
                 table.star_tree_config().is_some(),
-                "star-tree config should be persisted after .star_tree command"
+                "star-tree config should be persisted after .index set command"
             );
             let seg_dir = data_dir
                 .join("tables")
@@ -1174,15 +1262,27 @@ mod tests {
             );
         }
 
-        // Step 3: Load more data (triggers star-tree build for the new segment).
+        // Step 3: Load more data (triggers background star-tree build for the
+        // new segment).
         let csv_b = write_csv(
             &csv_dir,
             "cities2.csv",
             "city,country,population\nTokyo,JP,14000000\nMunich,DE,1500000\nChicago,US,2700000\n",
         );
-        handle_load(&catalog_arc, &data_dir, csv_b.to_str().unwrap(), "cities")
-            .await
-            .expect("second load should succeed");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("second load should succeed");
+
+        // Drain background indexer to ensure index files are written.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
 
         // Verify: second segment also has a star-tree index.
         {
@@ -1199,11 +1299,7 @@ mod tests {
             }
         }
 
-        // Step 4: Run aggregation query on a single segment first (before
-        // loading the second batch) to verify star-tree produces correct results.
-        // With multiple segments, the phase 1 star-tree concatenates per-segment
-        // results without cross-segment re-aggregation. We test single-segment
-        // correctness here and multi-segment data presence below.
+        // Step 4: Run aggregation query.
         let ctx = create_star_tree_session(&catalog_arc, &data_dir);
 
         // SUM(population) GROUP BY country — with 2 segments, the star-tree
@@ -1271,11 +1367,13 @@ mod tests {
             "Tokyo",
             "highest population city should be Tokyo via Parquet fallback"
         );
+
+        repl_state.indexer.shutdown().await;
     }
 
-    /// Test that `.star_tree` rejects invalid JSON config.
+    /// Test that `.index set` rejects invalid JSON config.
     #[tokio::test]
-    async fn handle_star_tree_rejects_invalid_json() {
+    async fn handle_index_set_rejects_invalid_json() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
@@ -1290,17 +1388,24 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        handle_load(&catalog_arc, &data_dir, csv.to_str().unwrap(), "t")
-            .await
-            .expect("load should succeed");
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv.to_str().unwrap(),
+            "t",
+            &repl_state,
+        )
+        .await
+        .expect("load should succeed");
 
         // Invalid JSON.
-        let result = handle_star_tree(&catalog_arc, &data_dir, "t", "not json").await;
+        let result = handle_index_set(&catalog_arc, "t", "not json", &repl_state);
         assert!(result.is_err(), "should reject invalid JSON");
 
         // Valid JSON but invalid config (nonexistent dimension).
         let bad_config = r#"{"dimensions_split_order":["nope"],"metric_aggregations":[{"column":"population","functions":["SUM"]}]}"#;
-        let result = handle_star_tree(&catalog_arc, &data_dir, "t", bad_config).await;
+        let result = handle_index_set(&catalog_arc, "t", bad_config, &repl_state);
         assert!(result.is_err(), "should reject invalid star-tree config");
 
         // Config should NOT be set.
@@ -1310,21 +1415,27 @@ mod tests {
             table.star_tree_config().is_none(),
             "star-tree config should not be set after failed command"
         );
+
+        drop(cat);
+        repl_state.indexer.shutdown().await;
     }
 
-    /// Test that `.star_tree` on a nonexistent table fails gracefully.
+    /// Test that `.index set` on a nonexistent table fails gracefully.
     #[tokio::test]
-    async fn handle_star_tree_rejects_missing_table() {
+    async fn handle_index_set_rejects_missing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
 
         let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
-        let result = handle_star_tree(&catalog_arc, &data_dir, "nonexistent", json_config).await;
+        let result = handle_index_set(&catalog_arc, "nonexistent", json_config, &repl_state);
         assert!(result.is_err(), "should fail for nonexistent table");
+
+        repl_state.indexer.shutdown().await;
     }
 
     /// Multi-segment test: two segments with overlapping dimension values must
@@ -1350,22 +1461,44 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
 
         // Load first segment.
-        handle_load(&catalog_arc, &data_dir, csv_a.to_str().unwrap(), "cities")
-            .await
-            .expect("load seg1");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("load seg1");
 
         // Configure star-tree.
         let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM","COUNT"]}]}"#;
-        handle_star_tree(&catalog_arc, &data_dir, "cities", json_config)
-            .await
+        handle_index_set(&catalog_arc, "cities", json_config, &repl_state)
             .expect("set star-tree config");
 
-        // Load second segment (auto-builds star-tree).
-        handle_load(&catalog_arc, &data_dir, csv_b.to_str().unwrap(), "cities")
-            .await
-            .expect("load seg2");
+        // Drain indexer to ensure first segment's index is built.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
+
+        // Load second segment (triggers background star-tree build).
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("load seg2");
+
+        // Drain indexer to ensure second segment's index is built.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
 
         // Verify both segments have star-tree indexes.
         {
@@ -1378,7 +1511,11 @@ mod tests {
                     .join("cities")
                     .join(&seg.id)
                     .join("startree.idx");
-                assert!(idx_path.exists(), "segment {} should have startree.idx", seg.id);
+                assert!(
+                    idx_path.exists(),
+                    "segment {} should have startree.idx",
+                    seg.id
+                );
             }
         }
 
@@ -1412,7 +1549,8 @@ mod tests {
         drop(cat);
 
         let table = crate::table_provider::SegmentTable::new(schema, seg_paths);
-        ctx.register_table("cities", Arc::new(table)).expect("register");
+        ctx.register_table("cities", Arc::new(table))
+            .expect("register");
 
         // GROUP BY country — US appears in both segments, must be merged.
         let df = ctx
@@ -1423,8 +1561,16 @@ mod tests {
 
         let mut rows: Vec<(String, i64)> = Vec::new();
         for batch in &results {
-            let country_col = batch.column(0).as_any().downcast_ref::<StringArray>().expect("StringArray");
-            let pop_col = batch.column(1).as_any().downcast_ref::<Int64Array>().expect("Int64Array");
+            let country_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("StringArray");
+            let pop_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array");
             for i in 0..batch.num_rows() {
                 rows.push((country_col.value(i).to_owned(), pop_col.value(i)));
             }
@@ -1432,8 +1578,18 @@ mod tests {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
 
         assert_eq!(rows.len(), 3, "should have 3 countries: DE, JP, US");
-        assert_eq!(rows[0], ("DE".to_owned(), 5_200_000), "DE: 3700000 + 1500000");
+        assert_eq!(
+            rows[0],
+            ("DE".to_owned(), 5_200_000),
+            "DE: 3700000 + 1500000"
+        );
         assert_eq!(rows[1], ("JP".to_owned(), 14_000_000), "JP: 14000000");
-        assert_eq!(rows[2], ("US".to_owned(), 14_700_000), "US: 8000000 + 4000000 + 2700000");
+        assert_eq!(
+            rows[2],
+            ("US".to_owned(), 14_700_000),
+            "US: 8000000 + 4000000 + 2700000"
+        );
+
+        repl_state.indexer.shutdown().await;
     }
 }
