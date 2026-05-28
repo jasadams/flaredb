@@ -32,7 +32,7 @@ use super::mutable_segment::MutableSegment;
 ///
 /// The mutable segments list is behind an `RwLock` so the ingestion task can
 /// add or remove segments concurrently with query execution.
-pub(crate) struct MutableTableProvider {
+pub struct MutableTableProvider {
     schema: SchemaRef,
     immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
@@ -52,7 +52,7 @@ impl MutableTableProvider {
     /// Create a new `MutableTableProvider` from the table schema, an immutable
     /// table provider (typically a `SegmentTable`), and a shared list of active
     /// mutable segments.
-    pub(crate) fn new(
+    pub fn new(
         schema: SchemaRef,
         immutable_table: Arc<dyn TableProvider>,
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
@@ -66,7 +66,7 @@ impl MutableTableProvider {
 
     /// Replace the immutable backing table (e.g. after a flush writes a new
     /// Parquet segment that the old `SegmentTable` doesn't know about).
-    pub(crate) fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) {
+    pub fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) {
         if let Ok(mut guard) = self.immutable_table.write() {
             *guard = new_table;
         }

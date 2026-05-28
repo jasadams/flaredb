@@ -25,18 +25,18 @@ use serde::{Deserialize, Serialize};
 /// as JSON on disk so operators can inspect and, if necessary, manually
 /// adjust offsets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct OffsetCheckpoint {
+pub struct OffsetCheckpoint {
     /// The Kafka topic these offsets belong to.
-    pub(crate) topic: String,
+    pub topic: String,
     /// Partition → last committed offset.
-    pub(crate) partitions: HashMap<i32, i64>,
+    pub partitions: HashMap<i32, i64>,
     /// When the checkpoint was last written (for operator visibility in JSON).
     last_updated: DateTime<Utc>,
 }
 
 impl OffsetCheckpoint {
     /// Create a new, empty checkpoint for the given topic.
-    pub(crate) fn new(topic: String) -> Self {
+    pub fn new(topic: String) -> Self {
         Self {
             topic,
             partitions: HashMap::new(),
@@ -45,13 +45,13 @@ impl OffsetCheckpoint {
     }
 
     /// Record (or update) the offset for a partition.
-    pub(crate) fn update(&mut self, partition: i32, offset: i64) {
+    pub fn update(&mut self, partition: i32, offset: i64) {
         self.partitions.insert(partition, offset);
         self.last_updated = Utc::now();
     }
 
     /// Look up the stored offset for a partition, if any.
-    pub(crate) fn get(&self, partition: i32) -> Option<i64> {
+    pub fn get(&self, partition: i32) -> Option<i64> {
         self.partitions.get(&partition).copied()
     }
 
@@ -60,7 +60,7 @@ impl OffsetCheckpoint {
     /// Writes to a temporary file in the same directory, then renames it into
     /// place. This ensures readers always see a complete file — the same
     /// pattern used by [`crate::catalog::Catalog::save`].
-    pub(crate) fn save(&self, path: &Path) -> Result<()> {
+    pub fn save(&self, path: &Path) -> Result<()> {
         let temp_path = path.with_extension("json.tmp");
 
         let json =
@@ -89,7 +89,7 @@ impl OffsetCheckpoint {
     /// If the file does not exist, returns an empty checkpoint for the given
     /// topic (with the current timestamp). If the file exists but is
     /// malformed or belongs to a different topic, returns an error.
-    pub(crate) fn load(path: &Path, topic: &str) -> Result<Self> {
+    pub fn load(path: &Path, topic: &str) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::new(topic.to_owned()));
         }

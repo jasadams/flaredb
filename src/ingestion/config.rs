@@ -19,7 +19,7 @@ const DEFAULT_MAX_SEGMENT_DURATION: Duration = Duration::from_secs(60);
 
 /// The message format used for deserializing Kafka payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MessageFormat {
+pub enum MessageFormat {
     /// JSON object per message.
     Json,
 }
@@ -29,26 +29,26 @@ pub(crate) enum MessageFormat {
 /// Describes which Kafka topic to consume, how to identify the consumer group,
 /// which table to write into, and the flush trigger thresholds.
 #[derive(Debug, Clone)]
-pub(crate) struct IngestionConfig {
+pub struct IngestionConfig {
     /// Kafka broker addresses (comma-separated), e.g. `"localhost:9092"`.
-    pub(crate) kafka_brokers: String,
+    pub kafka_brokers: String,
     /// Kafka topic to consume from.
-    pub(crate) topic: String,
+    pub topic: String,
     /// Target table name in the catalog.
-    pub(crate) table_name: String,
+    pub table_name: String,
     /// Consumer group ID for offset tracking.
-    pub(crate) group_id: String,
+    pub group_id: String,
     /// Maximum number of rows per mutable segment before triggering a flush.
-    pub(crate) max_rows_per_segment: usize,
+    pub max_rows_per_segment: usize,
     /// Maximum wall-clock time a mutable segment can remain open before flush.
-    pub(crate) max_segment_duration: Duration,
+    pub max_segment_duration: Duration,
     /// Deserialization format for Kafka message payloads.
-    pub(crate) format: MessageFormat,
+    pub format: MessageFormat,
 }
 
 impl IngestionConfig {
     /// Create a new `IngestionConfig` with default flush thresholds.
-    pub(crate) fn new(
+    pub fn new(
         kafka_brokers: String,
         topic: String,
         table_name: String,

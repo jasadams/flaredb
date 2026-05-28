@@ -29,7 +29,7 @@ use serde_json::Value;
 /// `usize` counts how many rows were skipped.
 ///
 /// For nullable fields, missing or `null` JSON values become Arrow nulls.
-pub(crate) fn deserialize_json_batch(
+pub fn deserialize_json_batch(
     messages: &[&[u8]],
     schema: &SchemaRef,
 ) -> Result<(RecordBatch, usize)> {

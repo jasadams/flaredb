@@ -73,7 +73,7 @@ impl StarTreeConfig {
     /// Serializes the config to canonical JSON via `serde_json::to_string`
     /// (which produces deterministic output for the same struct layout),
     /// then returns the hex-encoded SHA-256 digest.
-    pub(crate) fn config_hash(&self) -> String {
+    pub fn config_hash(&self) -> String {
         // serde_json::to_string is deterministic for a given struct with fixed
         // field order — the JSON keys follow Rust struct declaration order.
         let json = serde_json::to_string(self).expect("StarTreeConfig serialization is infallible");

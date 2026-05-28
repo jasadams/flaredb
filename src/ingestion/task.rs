@@ -43,7 +43,7 @@ use crate::catalog::Catalog;
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
-pub(crate) struct IngestionStats {
+pub struct IngestionStats {
     /// Total rows successfully ingested.
     rows_ingested: AtomicU64,
     /// Total rows that failed deserialization.
@@ -62,17 +62,17 @@ impl IngestionStats {
     }
 
     /// Total rows successfully ingested (relaxed read).
-    pub(crate) fn rows_ingested(&self) -> u64 {
+    pub fn rows_ingested(&self) -> u64 {
         self.rows_ingested.load(Ordering::Relaxed)
     }
 
     /// Total rows that failed deserialization (relaxed read).
-    pub(crate) fn errors(&self) -> u64 {
+    pub fn errors(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
     }
 
     /// Number of segment flushes completed (relaxed read).
-    pub(crate) fn flushes(&self) -> u64 {
+    pub fn flushes(&self) -> u64 {
         self.flushes.load(Ordering::Relaxed)
     }
 }
@@ -98,7 +98,7 @@ struct LoopContext {
 /// mutable segment. The task shuts down cooperatively when
 /// [`IngestionTask::shutdown`] is called.
 #[derive(Debug)]
-pub(crate) struct IngestionTask {
+pub struct IngestionTask {
     config: IngestionConfig,
     schema: SchemaRef,
     mutable_segment: Arc<MutableSegment>,
@@ -115,7 +115,7 @@ impl IngestionTask {
     /// Builds a `StreamConsumer`, assigns it to `partition`, seeks to the
     /// checkpoint offset (or earliest if no checkpoint exists), and spawns
     /// the ingestion loop as a background tokio task.
-    pub(crate) fn start(
+    pub fn start(
         config: IngestionConfig,
         schema: SchemaRef,
         mutable_segment: Arc<MutableSegment>,
@@ -179,7 +179,7 @@ impl IngestionTask {
 
     /// Signal the ingestion loop to stop, flush remaining data, and wait for
     /// the task to complete.
-    pub(crate) async fn shutdown(&mut self) -> Result<()> {
+    pub async fn shutdown(&mut self) -> Result<()> {
         self.shutdown.store(true, Ordering::Relaxed);
 
         if let Some(handle) = self.handle.take() {
@@ -190,12 +190,12 @@ impl IngestionTask {
     }
 
     /// Read-only access to ingestion statistics.
-    pub(crate) fn stats(&self) -> &IngestionStats {
+    pub fn stats(&self) -> &IngestionStats {
         &self.stats
     }
 
     /// Whether the shutdown flag has been set.
-    pub(crate) fn is_shutdown(&self) -> bool {
+    pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Relaxed)
     }
 

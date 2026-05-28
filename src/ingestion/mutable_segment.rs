@@ -32,7 +32,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 /// Callers share a `MutableSegment` via `Arc<MutableSegment>` — the struct
 /// itself is not `Arc`-wrapped internally.
 #[derive(Debug)]
-pub(crate) struct MutableSegment {
+pub struct MutableSegment {
     schema: SchemaRef,
     partition: i32,
     start_offset: i64,
@@ -45,7 +45,7 @@ pub(crate) struct MutableSegment {
 
 impl MutableSegment {
     /// Create a new, empty mutable segment for the given partition.
-    pub(crate) fn new(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
+    pub fn new(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
         Self {
             schema,
             partition,
@@ -62,7 +62,7 @@ impl MutableSegment {
     /// Takes a write lock, pushes the batch, and updates the row count and
     /// latest offset atomics. The `offset` parameter is the Kafka offset of
     /// the last record in the batch.
-    pub(crate) fn append(&self, batch: RecordBatch, offset: i64) -> Result<()> {
+    pub fn append(&self, batch: RecordBatch, offset: i64) -> Result<()> {
         let row_count = batch.num_rows();
         {
             let mut guard = self
@@ -81,7 +81,7 @@ impl MutableSegment {
     /// Takes a read lock and clones the `Vec`. Because `RecordBatch` is
     /// internally `Arc`-backed, this clone is cheap — it increments
     /// reference counts without copying data.
-    pub(crate) fn snapshot(&self) -> Result<Vec<RecordBatch>> {
+    pub fn snapshot(&self) -> Result<Vec<RecordBatch>> {
         let guard = self
             .batches
             .read()
@@ -94,7 +94,7 @@ impl MutableSegment {
     ///
     /// The offset is read under the same write lock as the batch swap to
     /// ensure the checkpoint accurately reflects the data that was frozen.
-    pub(crate) fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
+    pub fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
         let (frozen, offset) = {
             let mut guard = self
                 .batches
@@ -112,32 +112,32 @@ impl MutableSegment {
     }
 
     /// Current row count across all accumulated batches (relaxed read).
-    pub(crate) fn row_count(&self) -> usize {
+    pub fn row_count(&self) -> usize {
         self.num_rows.load(Ordering::Relaxed)
     }
 
     /// Latest Kafka offset stored in this segment (relaxed read).
-    pub(crate) fn latest_offset(&self) -> i64 {
+    pub fn latest_offset(&self) -> i64 {
         self.latest_offset.load(Ordering::Relaxed)
     }
 
     /// Arrow schema for this segment.
-    pub(crate) const fn schema(&self) -> &SchemaRef {
+    pub const fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
     /// Kafka partition ID this segment is collecting from.
-    pub(crate) const fn partition(&self) -> i32 {
+    pub const fn partition(&self) -> i32 {
         self.partition
     }
 
     /// Kafka offset of the first record in this segment.
-    pub(crate) const fn start_offset(&self) -> i64 {
+    pub const fn start_offset(&self) -> i64 {
         self.start_offset
     }
 
     /// Wall-clock time this segment was created (or last frozen).
-    pub(crate) fn created_at(&self) -> Instant {
+    pub fn created_at(&self) -> Instant {
         *self.created_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 }

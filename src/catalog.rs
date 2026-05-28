@@ -157,23 +157,23 @@ struct TableMetadataDef {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SegmentMetadata {
     /// ULID identifier for this segment.
-    pub(crate) id: String,
+    pub id: String,
     /// Number of rows in this segment's Parquet file.
-    pub(crate) row_count: usize,
+    pub row_count: usize,
     /// Size of the Parquet file in bytes.
-    pub(crate) size_bytes: u64,
+    pub size_bytes: u64,
     /// When this segment was created.
-    pub(crate) created_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
     /// Hash of the star-tree index config used to build this segment's index.
     /// Used to detect when the config has changed and re-indexing is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) index_config_hash: Option<String>,
+    pub index_config_hash: Option<String>,
     /// Size of the star-tree index file for this segment, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) index_size_bytes: Option<u64>,
+    pub index_size_bytes: Option<u64>,
     /// When the star-tree index was last built for this segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) indexed_at: Option<DateTime<Utc>>,
+    pub indexed_at: Option<DateTime<Utc>>,
 }
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
@@ -181,7 +181,7 @@ pub struct SegmentMetadata {
 pub struct TableMetadata {
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
-    pub(crate) star_tree_config: Option<StarTreeConfig>,
+    pub star_tree_config: Option<StarTreeConfig>,
     ingestion_config: Option<IngestionConfig>,
 }
 

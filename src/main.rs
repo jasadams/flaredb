@@ -1,11 +1,3 @@
-mod catalog;
-mod indexer;
-mod ingestion;
-mod schema_provider;
-mod segment;
-mod star_tree;
-mod table_provider;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -16,22 +8,21 @@ use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rustyline::DefaultEditor;
-
-use crate::catalog::Catalog;
-use crate::indexer::{BackgroundIndexer, IndexAction, IndexJob};
-use crate::ingestion::checkpoint::OffsetCheckpoint;
-use crate::ingestion::config::IngestionConfig;
-use crate::ingestion::flush::flush_batches;
-use crate::ingestion::mutable_segment::MutableSegment;
-use crate::ingestion::mutable_table_provider::MutableTableProvider;
-use crate::ingestion::task::IngestionTask;
-use crate::schema_provider::OlapSchema;
-use crate::segment::write_segment;
-use crate::star_tree::StarTreeConfig;
-use crate::star_tree::optimizer::{
+use rust_olap::catalog::Catalog;
+use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
+use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+use rust_olap::ingestion::task::IngestionTask;
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::segment::write_segment;
+use rust_olap::star_tree::StarTreeConfig;
+use rust_olap::star_tree::optimizer::{
     STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner,
 };
-use crate::table_provider::SegmentTable;
+use rust_olap::table_provider::SegmentTable;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -310,7 +301,7 @@ fn recover_indexes(
     repl_state: &ReplState,
 ) -> Result<()> {
     // Collect tables that have star-tree configs (brief read lock).
-    let tables_with_config: Vec<(String, StarTreeConfig, Vec<crate::catalog::SegmentMetadata>)> = {
+    let tables_with_config: Vec<(String, StarTreeConfig, Vec<rust_olap::catalog::SegmentMetadata>)> = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -1886,7 +1877,7 @@ mod tests {
         let schema = Arc::clone(table_meta.schema());
         drop(cat);
 
-        let table = crate::table_provider::SegmentTable::new(schema, seg_paths);
+        let table = rust_olap::table_provider::SegmentTable::new(schema, seg_paths);
         ctx.register_table("cities", Arc::new(table))
             .expect("register");
 

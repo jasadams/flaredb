@@ -17,7 +17,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 // ---------------------------------------------------------------------------
 
 /// A single index build/rebuild/delete job for the background indexer.
-pub(crate) struct IndexJob {
+pub struct IndexJob {
     pub table_name: String,
     pub segment_id: String,
     pub config: StarTreeConfig,
@@ -26,7 +26,7 @@ pub(crate) struct IndexJob {
 }
 
 /// The action to perform on a segment's star-tree index.
-pub(crate) enum IndexAction {
+pub enum IndexAction {
     /// Build a new star-tree index (segment has no index yet).
     Build,
     /// Rebuild an existing star-tree index (config has changed).
@@ -36,7 +36,7 @@ pub(crate) enum IndexAction {
 }
 
 /// Snapshot of the indexer's progress.
-pub(crate) struct IndexerStatus {
+pub struct IndexerStatus {
     /// Number of jobs still waiting in the queue.
     pub pending: usize,
     /// Number of jobs completed so far.
@@ -54,7 +54,7 @@ pub(crate) struct IndexerStatus {
 /// Jobs are submitted via [`submit`] and processed sequentially in FIFO order
 /// by a single background loop. The loop is started lazily on the first call
 /// to [`start`] and runs until [`shutdown`] is called.
-pub(crate) struct BackgroundIndexer {
+pub struct BackgroundIndexer {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     pending: Arc<Mutex<VecDeque<IndexJob>>>,
@@ -68,7 +68,7 @@ impl BackgroundIndexer {
     /// Create a new `BackgroundIndexer` that is not yet running.
     ///
     /// Call [`start`] to spawn the background processing loop.
-    pub(crate) fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
         Self {
             catalog,
             data_dir,
@@ -81,7 +81,7 @@ impl BackgroundIndexer {
     }
 
     /// Add jobs to the processing queue and update the total counter.
-    pub(crate) fn submit(&self, jobs: Vec<IndexJob>) {
+    pub fn submit(&self, jobs: Vec<IndexJob>) {
         let count = jobs.len();
         if count == 0 {
             return;
@@ -105,7 +105,7 @@ impl BackgroundIndexer {
     /// sleeps briefly when the queue is empty. It exits when the shutdown
     /// flag is set and the queue is drained (or immediately if the flag is
     /// set while sleeping).
-    pub(crate) fn start(&mut self) {
+    pub fn start(&mut self) {
         if self.handle.is_some() {
             return;
         }
@@ -148,7 +148,7 @@ impl BackgroundIndexer {
     ///
     /// The loop will drain remaining queued jobs before exiting, so all
     /// pending work completes before this method returns.
-    pub(crate) async fn shutdown(&mut self) {
+    pub async fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
 
         if let Some(handle) = self.handle.take() {
@@ -161,7 +161,7 @@ impl BackgroundIndexer {
     }
 
     /// Return a snapshot of the indexer's current progress.
-    pub(crate) fn status(&self) -> IndexerStatus {
+    pub fn status(&self) -> IndexerStatus {
         let pending = self
             .pending
             .lock()
@@ -178,7 +178,7 @@ impl BackgroundIndexer {
     }
 
     /// Count pending jobs for a specific table in the queue.
-    pub(crate) fn pending_for_table(&self, table_name: &str) -> usize {
+    pub fn pending_for_table(&self, table_name: &str) -> usize {
         let queue = self
             .pending
             .lock()
@@ -191,7 +191,7 @@ impl BackgroundIndexer {
     /// Jobs that are currently being processed are not affected. The total
     /// counter is adjusted downward to reflect the cancelled jobs so that
     /// the status remains consistent.
-    pub(crate) fn cancel_jobs_for_table(&self, table_name: &str) {
+    pub fn cancel_jobs_for_table(&self, table_name: &str) {
         let removed = {
             let mut queue = self
                 .pending

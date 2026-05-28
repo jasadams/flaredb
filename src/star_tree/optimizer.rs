@@ -31,7 +31,7 @@ use crate::star_tree::query::{DimensionPredicate, StarTreeQuerier};
 // ─── Constants ──────────────────────────────────────────────────────────
 
 /// The file name of the star-tree index within each segment directory.
-pub(crate) const STAR_TREE_INDEX_FILENAME: &str = "startree.idx";
+pub const STAR_TREE_INDEX_FILENAME: &str = "startree.idx";
 
 // ─── Mapping from `DataFusion` aggregate function names to our `AggregationFunction` ─
 
@@ -855,8 +855,8 @@ impl datafusion::physical_planner::ExtensionPlanner for StarTreePlanner {
 
 /// A [`QueryPlanner`] that delegates to [`DefaultPhysicalPlanner`] with
 /// [`StarTreePlanner`] registered as an extension planner.
-pub(crate) struct StarTreeQueryPlanner {
-    pub(crate) extension_planners:
+pub struct StarTreeQueryPlanner {
+    pub extension_planners:
         Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>,
 }
 
