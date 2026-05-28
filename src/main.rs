@@ -1,4 +1,5 @@
 pub(crate) mod catalog;
+pub(crate) mod schema_provider;
 pub(crate) mod segment;
 pub(crate) mod table_provider;
 
