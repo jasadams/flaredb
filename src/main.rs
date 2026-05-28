@@ -28,7 +28,9 @@ use crate::ingestion::task::IngestionTask;
 use crate::schema_provider::OlapSchema;
 use crate::segment::write_segment;
 use crate::star_tree::StarTreeConfig;
-use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner};
+use crate::star_tree::optimizer::{
+    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner,
+};
 use crate::table_provider::SegmentTable;
 
 /// rust-olap — a single-binary columnar OLAP database
@@ -107,6 +109,8 @@ async fn main() -> Result<()> {
 
     let mut repl_state = ReplState::new(Arc::clone(&catalog_arc), data_dir.clone());
     repl_state.indexer.start();
+
+    recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
 
     // Recover any ingestions that were active before the last shutdown.
     recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
@@ -290,6 +294,102 @@ async fn handle_input(
     println!("{row_count} row(s) in {elapsed:.2?}");
 
     Ok(false)
+}
+
+/// Scan the catalog for tables with star-tree configs and verify that every
+/// segment has a valid, up-to-date index file on disk. Segments with missing
+/// or outdated indexes are queued for background (re)building.
+///
+/// Also cleans up orphaned `.startree.idx.tmp` files left behind by incomplete
+/// builds (e.g. from a crash during index construction).
+///
+/// Called once during startup, after the background indexer is started.
+fn recover_indexes(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    repl_state: &ReplState,
+) -> Result<()> {
+    // Collect tables that have star-tree configs (brief read lock).
+    let tables_with_config: Vec<(String, StarTreeConfig, Vec<crate::catalog::SegmentMetadata>)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let config = table.star_tree_config()?.clone();
+                let segments = table.segments().to_vec();
+                Some((name.to_owned(), config, segments))
+            })
+            .collect()
+    };
+
+    if tables_with_config.is_empty() {
+        return Ok(());
+    }
+
+    let mut all_jobs: Vec<IndexJob> = Vec::new();
+    let mut tables_needing_indexing = 0;
+
+    for (table_name, config, segments) in &tables_with_config {
+        let config_hash = config.config_hash();
+        let table_dir = data_dir.join("tables").join(table_name);
+        let mut table_jobs: Vec<IndexJob> = Vec::new();
+
+        for seg in segments {
+            let seg_dir = table_dir.join(&seg.id);
+
+            // Clean up orphaned .tmp files from incomplete builds.
+            let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+            if tmp_path.exists() {
+                if let Err(e) = std::fs::remove_file(&tmp_path) {
+                    eprintln!(
+                        "Warning: failed to clean up orphaned temp file {}: {e}",
+                        tmp_path.display()
+                    );
+                }
+            }
+
+            // Check if this segment needs (re)building.
+            let needs_build = match &seg.index_config_hash {
+                None => true,
+                Some(existing_hash) if existing_hash != &config_hash => true,
+                Some(_) => {
+                    // Hash matches — verify the file actually exists on disk.
+                    !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists()
+                }
+            };
+
+            if needs_build {
+                table_jobs.push(IndexJob {
+                    table_name: table_name.clone(),
+                    segment_id: seg.id.clone(),
+                    config: config.clone(),
+                    config_hash: config_hash.clone(),
+                    action: IndexAction::Build,
+                });
+            }
+        }
+
+        if !table_jobs.is_empty() {
+            tables_needing_indexing += 1;
+            all_jobs.append(&mut table_jobs);
+        }
+    }
+
+    if all_jobs.is_empty() {
+        return Ok(());
+    }
+
+    let job_count = all_jobs.len();
+    repl_state.indexer.submit(all_jobs);
+
+    println!(
+        "Index recovery: {job_count} segments need indexing for {tables_needing_indexing} tables"
+    );
+
+    Ok(())
 }
 
 /// Scan the catalog for tables with saved ingestion configs and auto-resume
@@ -705,6 +805,32 @@ fn handle_index_set(
 
     let config_hash = config.config_hash();
 
+    // Check if the table already has a star-tree config and whether the new
+    // config actually differs. This avoids unnecessary rebuilds when the user
+    // re-runs the same `.index set` command.
+    let existing_hash = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.star_tree_config())
+            .map(StarTreeConfig::config_hash)
+    };
+
+    let is_unchanged = existing_hash.as_deref() == Some(config_hash.as_str());
+    if is_unchanged {
+        println!("Index config unchanged");
+        return Ok(());
+    }
+
+    let is_rebuild = existing_hash.is_some();
+
+    // If the config changed (not a first-time set), cancel any in-progress
+    // jobs for this table before submitting new ones.
+    if is_rebuild {
+        repl_state.indexer.cancel_jobs_for_table(table_name);
+    }
+
     // Validate and persist the config in the catalog.
     {
         let mut cat = catalog
@@ -716,8 +842,10 @@ fn handle_index_set(
             .context("failed to save catalog after setting star-tree config")?;
     }
 
-    // Scan all segments and create index jobs for those that need building or
-    // rebuilding (no hash or different hash).
+    // Scan all segments and create index jobs. When the config has changed
+    // (is_rebuild), ALL segments get Rebuild jobs regardless of their current
+    // index state. For a first-time set, only segments without a matching
+    // hash get Build jobs.
     let jobs: Vec<IndexJob> = {
         let cat = catalog
             .read()
@@ -730,19 +858,30 @@ fn handle_index_set(
             .segments()
             .iter()
             .filter_map(|seg| {
-                let action = match &seg.index_config_hash {
-                    None => IndexAction::Build,
-                    Some(existing_hash) if existing_hash != &config_hash => IndexAction::Rebuild,
-                    Some(_) => return None, // Hash matches — skip.
-                };
-
-                Some(IndexJob {
-                    table_name: table_name.to_owned(),
-                    segment_id: seg.id.clone(),
-                    config: config.clone(),
-                    config_hash: config_hash.clone(),
-                    action,
-                })
+                if is_rebuild {
+                    // Config changed — rebuild ALL segments unconditionally.
+                    Some(IndexJob {
+                        table_name: table_name.to_owned(),
+                        segment_id: seg.id.clone(),
+                        config: config.clone(),
+                        config_hash: config_hash.clone(),
+                        action: IndexAction::Rebuild,
+                    })
+                } else {
+                    // First-time set — only build segments without a matching hash.
+                    let action = match &seg.index_config_hash {
+                        None => IndexAction::Build,
+                        Some(existing) if existing != &config_hash => IndexAction::Rebuild,
+                        Some(_) => return None,
+                    };
+                    Some(IndexJob {
+                        table_name: table_name.to_owned(),
+                        segment_id: seg.id.clone(),
+                        config: config.clone(),
+                        config_hash: config_hash.clone(),
+                        action,
+                    })
+                }
             })
             .collect();
         drop(cat);
@@ -752,10 +891,16 @@ fn handle_index_set(
     let job_count = jobs.len();
     repl_state.indexer.submit(jobs);
 
-    println!(
-        "Index config saved for '{table_name}'. \
-         Background indexing started for {job_count} segments."
-    );
+    if is_rebuild {
+        println!(
+            "Index config updated for '{table_name}'. Rebuilding all {job_count} segments."
+        );
+    } else {
+        println!(
+            "Index config saved for '{table_name}'. \
+             Background indexing started for {job_count} segments."
+        );
+    }
 
     Ok(())
 }
