@@ -81,19 +81,21 @@ impl<'a> StarTreeQuerier<'a> {
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
 
         // ── Walk the tree and collect matching aggregated doc IDs ─────
+        let ctx = TraversalContext {
+            num_dimensions,
+            predicates: &resolved_predicates,
+            group_by_dims: &resolved_group_by,
+        };
         let mut collected_docs: Vec<CollectedDoc> = Vec::new();
         self.traverse_node(
+            &ctx,
             0, // root node index
-            0, // starting at dimension level 0
-            num_dimensions,
-            &resolved_predicates,
-            &resolved_group_by,
             &mut Vec::with_capacity(num_dimensions),
             &mut collected_docs,
         );
 
         // ── Build output RecordBatch ─────────────────────────────────
-        self.build_output(&collected_docs, group_by, &resolved_metrics)
+        self.build_output(&collected_docs, &resolved_group_by, &resolved_metrics)
     }
 
     /// Resolve predicate dimension names to dimension indices and
@@ -182,25 +184,16 @@ impl<'a> StarTreeQuerier<'a> {
     /// Recursively traverse the star-tree, collecting `aggregated_doc_id`s
     /// from terminal nodes that match the query predicates and group-by
     /// specification.
-    ///
-    /// `dim_values_so_far` tracks the encoded dimension values accumulated
-    /// along the traversal path, used for building the output GROUP BY columns.
-    #[allow(clippy::too_many_arguments)]
     fn traverse_node(
         &self,
+        ctx: &TraversalContext<'_>,
         node_idx: usize,
-        current_dim_level: usize,
-        num_dimensions: usize,
-        predicates: &[ResolvedPredicate],
-        group_by_dims: &[usize],
         dim_values_so_far: &mut Vec<(usize, i32)>,
         collected: &mut Vec<CollectedDoc>,
     ) {
         let node = &self.index.nodes[node_idx];
 
-        // If this node is a leaf or we have processed all dimensions,
-        // collect the aggregated doc ID.
-        if node.first_child_id == -1 || current_dim_level >= num_dimensions {
+        if node.first_child_id == -1 {
             collected.push(CollectedDoc {
                 aggregated_doc_id: node.aggregated_doc_id,
                 dim_values: dim_values_so_far.clone(),
@@ -213,94 +206,54 @@ impl<'a> StarTreeQuerier<'a> {
         #[allow(clippy::cast_sign_loss)]
         let last_child = node.last_child_id as usize;
 
-        // Determine the dimension level of the children. Children always
-        // represent the dimension at `current_dim_level` (for the root) or
-        // the next dimension for deeper nodes. However, we should use the
-        // actual dimension_id from the children to know what level they are at.
-        // The children's dimension_id tells us which dimension they split on.
         let child_dim_id = self.index.nodes[first_child].dimension_id;
         #[allow(clippy::cast_sign_loss)]
         let child_dim_level = child_dim_id as usize;
 
-        // Check what action to take at this dimension level.
-        let predicate_for_dim = predicates
+        let predicate_for_dim = ctx.predicates
             .iter()
             .find(|p| p.dimension_idx == child_dim_level);
-        let is_group_by = group_by_dims.contains(&child_dim_level);
+        let is_group_by = ctx.group_by_dims.contains(&child_dim_level);
 
         if let Some(pred) = predicate_for_dim {
-            // Filtered dimension: find the child matching the predicate value.
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == pred.encoded_value {
                     if is_group_by {
                         dim_values_so_far.push((child_dim_level, child.dimension_value));
                     }
-                    self.traverse_node(
-                        idx,
-                        child_dim_level + 1,
-                        num_dimensions,
-                        predicates,
-                        group_by_dims,
-                        dim_values_so_far,
-                        collected,
-                    );
+                    self.traverse_node(ctx, idx, dim_values_so_far, collected);
                     if is_group_by {
                         dim_values_so_far.pop();
                     }
                     return;
                 }
             }
-            // No child matched the predicate — no results for this path.
         } else if is_group_by {
-            // GROUP BY dimension: follow all non-star children.
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == STAR_VALUE {
-                    continue; // Skip star nodes for GROUP BY.
+                    continue;
                 }
                 dim_values_so_far.push((child_dim_level, child.dimension_value));
-                self.traverse_node(
-                    idx,
-                    child_dim_level + 1,
-                    num_dimensions,
-                    predicates,
-                    group_by_dims,
-                    dim_values_so_far,
-                    collected,
-                );
+                self.traverse_node(ctx, idx, dim_values_so_far, collected);
                 dim_values_so_far.pop();
             }
         } else {
-            // Non-filtered, non-grouped dimension: follow the star node.
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == STAR_VALUE {
-                    self.traverse_node(
-                        idx,
-                        child_dim_level + 1,
-                        num_dimensions,
-                        predicates,
-                        group_by_dims,
-                        dim_values_so_far,
-                        collected,
-                    );
+                    self.traverse_node(ctx, idx, dim_values_so_far, collected);
                     return;
                 }
             }
-            // No star node found — this happens when there was only one distinct
-            // value at this dimension level, so no star node was created.
-            // In this case, follow the single child (which aggregates the same
-            // as what a star node would).
             if last_child - first_child == 1 {
-                self.traverse_node(
-                    first_child,
-                    child_dim_level + 1,
-                    num_dimensions,
-                    predicates,
-                    group_by_dims,
-                    dim_values_so_far,
-                    collected,
+                self.traverse_node(ctx, first_child, dim_values_so_far, collected);
+            } else {
+                debug_assert!(
+                    false,
+                    "node {node_idx}: no star node found and {} children (expected 1)",
+                    last_child - first_child
                 );
             }
         }
@@ -310,26 +263,21 @@ impl<'a> StarTreeQuerier<'a> {
     fn build_output(
         &self,
         collected: &[CollectedDoc],
-        group_by: &[String],
+        resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
     ) -> Result<RecordBatch> {
         let num_rows = collected.len();
 
-        let mut fields: Vec<Field> = Vec::with_capacity(group_by.len() + resolved_metrics.len());
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(group_by.len() + resolved_metrics.len());
+        let mut fields: Vec<Field> = Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
         // ── Group-by dimension columns (Utf8, decoded from dictionaries) ──
-        for (gb_idx, dim_name) in group_by.iter().enumerate() {
+        for &dim_idx in resolved_group_by {
+            let dim_name = self.index.dictionaries[dim_idx].column_name();
             fields.push(Field::new(dim_name, DataType::Utf8, false));
-
-            let dim_idx = self
-                .find_dimension_index(dim_name, self.index.dictionaries.len())
-                .context("group-by dimension not found during output construction")?;
 
             let mut string_values: Vec<String> = Vec::with_capacity(num_rows);
             for doc in collected {
-                // Find the dimension value for this group-by dimension in the
-                // collected doc's dim_values.
                 let encoded_value = doc
                     .dim_values
                     .iter()
@@ -337,9 +285,9 @@ impl<'a> StarTreeQuerier<'a> {
                     .map(|(_, v)| *v)
                     .with_context(|| {
                         format!(
-                            "group-by dimension '{}' (index {gb_idx}) not found in collected \
+                            "group-by dimension '{dim_name}' not found in collected \
                              dimension values for doc with aggregated_doc_id={}",
-                            dim_name, doc.aggregated_doc_id
+                            doc.aggregated_doc_id
                         )
                     })?;
 
@@ -403,6 +351,13 @@ impl<'a> StarTreeQuerier<'a> {
 }
 
 // ─── Internal types ──────────────────────────────────────────────────────
+
+/// Immutable context for tree traversal, avoiding parameter threading.
+struct TraversalContext<'a> {
+    num_dimensions: usize,
+    predicates: &'a [ResolvedPredicate],
+    group_by_dims: &'a [usize],
+}
 
 /// A predicate resolved to dimension index and dictionary-encoded value.
 struct ResolvedPredicate {
