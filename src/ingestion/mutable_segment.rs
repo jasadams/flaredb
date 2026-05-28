@@ -89,20 +89,22 @@ impl MutableSegment {
     }
 
     /// Freeze the segment: swap out the internal buffer and return the owned
-    /// batches, resetting the row count to zero.
+    /// batches along with the latest offset, resetting the row count to zero.
     ///
-    /// This is a nanosecond operation — `std::mem::take` replaces the `Vec`
-    /// with an empty one and returns the old contents without copying data.
-    pub(crate) fn freeze(&self) -> Result<Vec<RecordBatch>> {
-        let frozen = {
+    /// The offset is read under the same write lock as the batch swap to
+    /// ensure the checkpoint accurately reflects the data that was frozen.
+    pub(crate) fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
+        let (frozen, offset) = {
             let mut guard = self
                 .batches
                 .write()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on freeze: {e}"))?;
-            std::mem::take(&mut *guard)
+            let batches = std::mem::take(&mut *guard);
+            let offset = self.latest_offset.load(Ordering::Relaxed);
+            (batches, offset)
         };
         self.num_rows.store(0, Ordering::Relaxed);
-        Ok(frozen)
+        Ok((frozen, offset))
     }
 
     /// Current row count across all accumulated batches (relaxed read).
@@ -214,8 +216,9 @@ mod tests {
 
         assert_eq!(seg.row_count(), 6);
 
-        let frozen = seg.freeze().expect("freeze should succeed");
+        let (frozen, offset) = seg.freeze().expect("freeze should succeed");
         assert_eq!(frozen.len(), 2);
+        assert_eq!(offset, 115, "frozen offset should match last append");
 
         let frozen_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(frozen_rows, 6);
@@ -247,7 +250,7 @@ mod tests {
             .expect("append should succeed");
         assert_eq!(seg.row_count(), 7);
 
-        let _ = seg.freeze().expect("freeze should succeed");
+        let (_batches, _offset) = seg.freeze().expect("freeze should succeed");
         assert_eq!(seg.row_count(), 0);
 
         seg.append(make_batch(&schema, &[8, 9]), 60)
