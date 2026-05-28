@@ -1,7 +1,10 @@
 # CLAUDE.md - rust-olap
 
 ## What is this project?
-A single-binary columnar OLAP database written in pure Rust (name TBD). The positioning: **Redpanda is to Kafka as rust-olap is to Apache Pinot.** Deliver Pinot's capabilities (low-latency OLAP, star-tree pre-aggregation indexing, real-time + historical segment queries, user-facing analytics dashboards) without the operational complexity (ZooKeeper, Helix, multiple JVM services). Single binary, pure Rust, built on Apache Arrow and DataFusion.
+A single-binary columnar OLAP database written in pure Rust (name TBD — see shortlist below). The positioning: **Redpanda is to Kafka as rust-olap is to Apache Pinot.** Deliver Pinot's capabilities (low-latency OLAP, star-tree pre-aggregation indexing, real-time + historical segment queries, user-facing analytics dashboards) without the operational complexity (ZooKeeper, Helix, multiple JVM services). Single binary, pure Rust, built on Apache Arrow and DataFusion.
+
+## Name shortlist
+- **FlareDB** — solar flare = sudden burst of energy/light; fast analytical queries lighting up data. `flaredb` available on crates.io. No conflicts in the database space.
 
 ## Product vision
 - **Not wire-compatible with Pinot** — we replicate the capability, not the interface
