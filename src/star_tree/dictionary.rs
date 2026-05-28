@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{Array, Int32Array, StringArray};
+use datafusion::arrow::array::{Array, AsArray, Int32Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -131,20 +131,29 @@ fn collect_unique_values(batches: &[RecordBatch], column_name: &str) -> Result<V
         })?;
 
         let array = batch.column(col_idx);
-        let string_array = array
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .with_context(|| {
-                format!(
-                    "dimension column '{column_name}' in batch {batch_idx} is not a StringArray \
-                     (got {:?})",
-                    array.data_type()
-                )
-            })?;
-
-        for i in 0..string_array.len() {
-            if !string_array.is_null(i) {
-                values.push(string_array.value(i).to_owned());
+        match array.data_type() {
+            DataType::Utf8 => {
+                let string_array = array.as_any().downcast_ref::<StringArray>()
+                    .context("downcast to StringArray failed")?;
+                for i in 0..string_array.len() {
+                    if !string_array.is_null(i) {
+                        values.push(string_array.value(i).to_owned());
+                    }
+                }
+            }
+            DataType::Utf8View => {
+                let view_array = array.as_string_view();
+                for i in 0..view_array.len() {
+                    if !view_array.is_null(i) {
+                        values.push(view_array.value(i).to_owned());
+                    }
+                }
+            }
+            other => {
+                bail!(
+                    "dimension column '{column_name}' in batch {batch_idx} has unsupported type \
+                     {other} (expected Utf8 or Utf8View)"
+                );
             }
         }
     }
@@ -165,28 +174,47 @@ fn encode_column(
         .with_context(|| format!("dimension column '{column_name}' not found in batch"))?;
 
     let array = batch.column(col_idx);
-    let string_array = array
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .with_context(|| {
-            format!(
-                "dimension column '{column_name}' is not a StringArray (got {:?})",
-                array.data_type()
-            )
-        })?;
+    let len = array.len();
+    let mut builder = datafusion::arrow::array::Int32Builder::with_capacity(len);
 
-    let mut builder = datafusion::arrow::array::Int32Builder::with_capacity(string_array.len());
-    for opt_val in string_array {
-        match opt_val {
-            None => builder.append_null(),
-            Some(val) => {
-                let id = dict.encode(val).with_context(|| {
-                    format!("value '{val}' not found in dictionary for column '{column_name}'")
-                })?;
-                builder.append_value(id);
+    match array.data_type() {
+        DataType::Utf8 => {
+            let string_array = array.as_any().downcast_ref::<StringArray>()
+                .context("downcast to StringArray failed")?;
+            for opt_val in string_array {
+                match opt_val {
+                    None => builder.append_null(),
+                    Some(val) => {
+                        let id = dict.encode(val).with_context(|| {
+                            format!("value '{val}' not found in dictionary for column '{column_name}'")
+                        })?;
+                        builder.append_value(id);
+                    }
+                }
             }
         }
+        DataType::Utf8View => {
+            let view_array = array.as_string_view();
+            for i in 0..len {
+                if view_array.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let val = view_array.value(i);
+                    let id = dict.encode(val).with_context(|| {
+                        format!("value '{val}' not found in dictionary for column '{column_name}'")
+                    })?;
+                    builder.append_value(id);
+                }
+            }
+        }
+        other => {
+            bail!(
+                "dimension column '{column_name}' has unsupported type {other} \
+                 (expected Utf8 or Utf8View)"
+            );
+        }
     }
+
     Ok(builder.finish())
 }
 
