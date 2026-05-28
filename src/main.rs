@@ -5,6 +5,7 @@ mod segment;
 mod star_tree;
 mod table_provider;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -15,8 +16,15 @@ use datafusion::prelude::*;
 use rustyline::DefaultEditor;
 
 use crate::catalog::Catalog;
+use crate::ingestion::checkpoint::OffsetCheckpoint;
+use crate::ingestion::config::IngestionConfig;
+use crate::ingestion::flush::flush_batches;
+use crate::ingestion::mutable_segment::MutableSegment;
+use crate::ingestion::mutable_table_provider::MutableTableProvider;
+use crate::ingestion::task::IngestionTask;
 use crate::schema_provider::OlapSchema;
 use crate::segment::write_segment;
+use crate::table_provider::SegmentTable;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -25,6 +33,27 @@ struct Cli {
     /// Directory for persistent data storage (catalog, segments)
     #[arg(long, default_value = "./data")]
     data_dir: PathBuf,
+}
+
+/// Tracks the state of a single active streaming ingestion pipeline.
+struct ActiveIngestion {
+    task: IngestionTask,
+    mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+    topic: String,
+    partition: i32,
+}
+
+/// Mutable REPL state shared across command handlers.
+struct ReplState {
+    active_ingestions: HashMap<String, ActiveIngestion>,
+}
+
+impl ReplState {
+    fn new() -> Self {
+        Self {
+            active_ingestions: HashMap::new(),
+        }
+    }
 }
 
 #[tokio::main]
@@ -60,21 +89,27 @@ async fn main() -> Result<()> {
     println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
     println!("Data directory: {}", data_dir.display());
     println!("Commands:");
-    println!("  .load <path> <table_name>  — load a CSV or Parquet file as a table");
-    println!("  .tables                    — list registered tables");
-    println!("  .schema <table_name>       — show table schema");
-    println!("  .drop <table_name>         — drop a table and delete its data");
-    println!("  .quit                      — exit");
-    println!("  <SQL>                      — run a SQL query");
+    println!("  .load <path> <table_name>                   — load a CSV or Parquet file as a table");
+    println!("  .tables                                     — list registered tables");
+    println!("  .schema <table_name>                        — show table schema");
+    println!("  .drop <table_name>                          — drop a table and delete its data");
+    println!("  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka");
+    println!("  .stop <table_name>                          — stop streaming ingestion and flush");
+    println!("  .flush <table_name>                         — force-flush mutable segments to Parquet");
+    println!("  .status                                     — show active ingestion tasks");
+    println!("  .quit                                       — exit");
+    println!("  <SQL>                                       — run a SQL query");
     println!();
 
-    repl_loop(&ctx, &data_dir, &catalog_arc).await
+    let mut repl_state = ReplState::new();
+    repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await
 }
 
 async fn repl_loop(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
 ) -> Result<()> {
     let mut rl = DefaultEditor::new()?;
 
@@ -97,7 +132,7 @@ async fn repl_loop(
 
         let _ = rl.add_history_entry(trimmed);
 
-        match handle_input(ctx, trimmed, data_dir, catalog).await {
+        match handle_input(ctx, trimmed, data_dir, catalog, repl_state).await {
             Ok(should_quit) => {
                 if should_quit {
                     break;
@@ -115,6 +150,7 @@ async fn handle_input(
     input: &str,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
 ) -> Result<bool> {
     if input.eq_ignore_ascii_case(".quit") || input.eq_ignore_ascii_case(".exit") {
         return Ok(true);
@@ -122,6 +158,11 @@ async fn handle_input(
 
     if input.eq_ignore_ascii_case(".tables") {
         handle_tables(catalog)?;
+        return Ok(false);
+    }
+
+    if input.eq_ignore_ascii_case(".status") {
+        handle_status(repl_state);
         return Ok(false);
     }
 
@@ -154,6 +195,31 @@ async fn handle_input(
         let path = parts[0];
         let table_name = parts[1];
         handle_load(catalog, data_dir, path, table_name).await?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".ingest") {
+        handle_ingest(ctx, rest.trim(), data_dir, catalog, repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".stop") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .stop <table_name>");
+            return Ok(false);
+        }
+        handle_stop(ctx, table_name, catalog, repl_state).await?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".flush") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .flush <table_name>");
+            return Ok(false);
+        }
+        handle_flush(table_name, data_dir, catalog, repl_state).await?;
         return Ok(false);
     }
 
@@ -300,6 +366,352 @@ async fn handle_load(
 
     println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
+}
+
+/// Parse the `.ingest` command arguments.
+///
+/// Expects: `<topic> <table_name> [--brokers host:port]`
+/// Returns `(topic, table_name, brokers)`.
+fn parse_ingest_args(args: &str) -> Result<(&str, &str, String)> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+
+    if parts.len() < 2 {
+        bail!("Usage: .ingest <topic> <table_name> [--brokers host:port]");
+    }
+
+    let topic = parts[0];
+    let table_name = parts[1];
+    let mut brokers = "localhost:9092".to_owned();
+
+    // Parse optional --brokers flag.
+    let mut i = 2;
+    while i < parts.len() {
+        if parts[i] == "--brokers" {
+            if i + 1 >= parts.len() {
+                bail!("--brokers requires a value (e.g. --brokers localhost:9092)");
+            }
+            parts[i + 1].clone_into(&mut brokers);
+            i += 2;
+        } else {
+            bail!("Unknown argument: {}", parts[i]);
+        }
+    }
+
+    Ok((topic, table_name, brokers))
+}
+
+/// Start streaming ingestion from a Kafka topic into an existing table.
+fn handle_ingest(
+    ctx: &SessionContext,
+    args: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let (topic, table_name, brokers) = parse_ingest_args(args)?;
+
+    // Reject if already ingesting into this table.
+    if repl_state.active_ingestions.contains_key(table_name) {
+        bail!("ingestion is already active for table '{table_name}'");
+    }
+
+    // Validate table exists and get its schema.
+    let schema = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found in catalog"))?;
+        let s = Arc::clone(table_meta.schema());
+        drop(cat);
+        s
+    };
+
+    // Load offset checkpoint.
+    let checkpoint_path = data_dir
+        .join("tables")
+        .join(table_name)
+        .join("offsets.json");
+    let checkpoint = OffsetCheckpoint::load(&checkpoint_path, topic)
+        .context("failed to load offset checkpoint")?;
+
+    // Use partition 0 for now (multi-partition support is future work).
+    let partition: i32 = 0;
+    let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
+
+    // Create the mutable segment and shared segment list.
+    let mutable_segment = Arc::new(MutableSegment::new(
+        Arc::clone(&schema),
+        partition,
+        start_offset,
+    ));
+    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
+        Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
+
+    // Build a SegmentTable from the existing catalog segments as the immutable
+    // backing table.
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .context("table disappeared from catalog")?;
+        let segment_paths: Vec<PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                cat.data_dir()
+                    .join("tables")
+                    .join(table_name)
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        let table = Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths));
+        drop(cat);
+        table
+    };
+
+    // Create the MutableTableProvider and register it with DataFusion,
+    // replacing the existing table resolution.
+    let mutable_provider = MutableTableProvider::new(
+        Arc::clone(&schema),
+        immutable_table,
+        Arc::clone(&mutable_segments),
+    );
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+    }
+    ctx.register_table(
+        table_ref,
+        Arc::new(mutable_provider),
+    )
+    .context("failed to register MutableTableProvider with DataFusion")?;
+
+    // Create and start the ingestion task.
+    let config = IngestionConfig::new(
+        brokers,
+        topic.to_owned(),
+        table_name.to_owned(),
+        format!("rust-olap-{table_name}"),
+    );
+
+    let task = IngestionTask::start(
+        config,
+        Arc::clone(&schema),
+        Arc::clone(&mutable_segment),
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        &checkpoint,
+        partition,
+    )
+    .context("failed to start ingestion task")?;
+
+    repl_state.active_ingestions.insert(
+        table_name.to_owned(),
+        ActiveIngestion {
+            task,
+            mutable_segments,
+            topic: topic.to_owned(),
+            partition,
+        },
+    );
+
+    println!(
+        "Ingestion started: {topic} (partition {partition}) -> {table_name}"
+    );
+
+    Ok(())
+}
+
+/// Stop streaming ingestion for a table, flush remaining data, and restore
+/// the immutable table provider.
+async fn handle_stop(
+    ctx: &SessionContext,
+    table_name: &str,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let mut active = repl_state
+        .active_ingestions
+        .remove(table_name)
+        .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
+
+    // Shutdown the task (this flushes remaining data internally).
+    active
+        .task
+        .shutdown()
+        .await
+        .context("failed to shut down ingestion task")?;
+
+    // Re-register the table with a fresh SegmentTable built from the updated
+    // catalog (which now includes any segments flushed during ingestion).
+    let (table_schema, segment_paths) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found in catalog after stop"))?;
+        let segment_paths: Vec<PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                cat.data_dir()
+                    .join("tables")
+                    .join(table_name)
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        let s = Arc::clone(table_meta.schema());
+        drop(cat);
+        (s, segment_paths)
+    };
+
+    // Deregister the MutableTableProvider and register a fresh SegmentTable.
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister table '{table_name}' during stop: {e:#}");
+    }
+    let segment_table = SegmentTable::new(table_schema, segment_paths);
+    ctx.register_table(table_ref, Arc::new(segment_table))
+        .context("failed to re-register SegmentTable after ingestion stop")?;
+
+    println!("Ingestion stopped for '{table_name}'");
+
+    Ok(())
+}
+
+/// Force-flush mutable segments to Parquet without stopping ingestion.
+///
+/// Freezes each mutable segment (which atomically drains the internal buffer),
+/// writes the frozen data to disk, and updates the catalog and checkpoint.
+/// The existing `MutableSegment` objects remain valid — `freeze()` resets their
+/// internal buffer so the `IngestionTask` naturally continues writing new data
+/// into the same segment reference.
+async fn handle_flush(
+    table_name: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &ReplState,
+) -> Result<()> {
+    let active = repl_state
+        .active_ingestions
+        .get(table_name)
+        .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
+
+    let segments_snapshot: Vec<Arc<MutableSegment>> = {
+        let guard = active
+            .mutable_segments
+            .read()
+            .map_err(|e| anyhow::anyhow!("mutable segments lock poisoned: {e}"))?;
+        guard.clone()
+    };
+
+    let schema = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .context("table disappeared from catalog during flush")?;
+        let s = Arc::clone(table_meta.schema());
+        drop(cat);
+        s
+    };
+
+    let mut total_flushed: usize = 0;
+
+    for seg in &segments_snapshot {
+        let (frozen, latest_offset) = seg
+            .freeze()
+            .context("failed to freeze mutable segment during manual flush")?;
+
+        if frozen.is_empty() {
+            continue;
+        }
+
+        let row_count: usize = frozen.iter().map(datafusion::arrow::array::RecordBatch::num_rows).sum();
+        total_flushed += row_count;
+
+        let segment_meta = flush_batches(frozen, table_name, data_dir, Arc::clone(&schema))
+            .await
+            .context("failed to flush batches to Parquet during manual flush")?;
+
+        if let Some(meta) = segment_meta {
+            let mut cat = catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.add_segment(table_name, meta)
+                .context("failed to add flushed segment to catalog")?;
+            cat.save()
+                .context("failed to save catalog after manual flush")?;
+        }
+
+        // Update the offset checkpoint.
+        let checkpoint_path = data_dir
+            .join("tables")
+            .join(table_name)
+            .join("offsets.json");
+        let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &active.topic)
+            .context("failed to load offset checkpoint during manual flush")?;
+        checkpoint.update(seg.partition(), latest_offset);
+        checkpoint
+            .save(&checkpoint_path)
+            .context("failed to save offset checkpoint during manual flush")?;
+    }
+
+    println!("Flushed {total_flushed} rows for '{table_name}'");
+
+    Ok(())
+}
+
+/// Display the status of all active ingestion tasks.
+fn handle_status(repl_state: &ReplState) {
+    if repl_state.active_ingestions.is_empty() {
+        println!("No active ingestion tasks.");
+        return;
+    }
+
+    for (table_name, active) in &repl_state.active_ingestions {
+        let stats = active.task.stats();
+        let rows = stats.rows_ingested();
+        let errors = stats.errors();
+        let flushes = stats.flushes();
+
+        // Summarize mutable segment state.
+        let (seg_rows, seg_age_secs) = {
+            let guard = active.mutable_segments.read();
+            match guard {
+                Ok(segs) => {
+                    let r: usize = segs.iter().map(|s| s.row_count()).sum();
+                    let age = segs
+                        .first()
+                        .map_or(0.0, |s| s.created_at().elapsed().as_secs_f64());
+                    (r, age)
+                }
+                Err(e) => {
+                    eprintln!("Warning: mutable segments lock poisoned for '{table_name}': {e}");
+                    (0, 0.0)
+                }
+            }
+        };
+
+        println!(
+            "  {table_name}: ingesting from {} (partition {})",
+            active.topic, active.partition
+        );
+        println!(
+            "    rows: {rows}  errors: {errors}  flushes: {flushes}"
+        );
+        println!(
+            "    mutable segment: {seg_rows} rows ({seg_age_secs:.1}s old)"
+        );
+    }
 }
 
 #[cfg(test)]
