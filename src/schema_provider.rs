@@ -186,6 +186,9 @@ mod tests {
             row_count: 1000,
             size_bytes: 50_000,
             created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
         }
     }
 

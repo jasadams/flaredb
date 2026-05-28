@@ -619,7 +619,7 @@ async fn handle_load(
     if let Some(config) = star_tree_config {
         let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
         match build_star_tree_for_segment(&segment_dir, &config).await {
-            Ok(()) => {
+            Ok(_index_size) => {
                 println!("Built star-tree index for segment {segment_id} in '{table_name}'");
             }
             Err(e) => {

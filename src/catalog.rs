@@ -164,6 +164,16 @@ pub struct SegmentMetadata {
     pub(crate) size_bytes: u64,
     /// When this segment was created.
     pub(crate) created_at: DateTime<Utc>,
+    /// Hash of the star-tree index config used to build this segment's index.
+    /// Used to detect when the config has changed and re-indexing is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) index_config_hash: Option<String>,
+    /// Size of the star-tree index file for this segment, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) index_size_bytes: Option<u64>,
+    /// When the star-tree index was last built for this segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) indexed_at: Option<DateTime<Utc>>,
 }
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
@@ -516,6 +526,77 @@ impl Catalog {
         Ok(())
     }
 
+    /// Update the index metadata for a specific segment after building its
+    /// star-tree index.
+    ///
+    /// Sets the `index_config_hash`, `index_size_bytes`, and `indexed_at`
+    /// fields on the segment. Returns an error if the table or segment does
+    /// not exist.
+    pub fn update_segment_index(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        config_hash: &str,
+        size_bytes: u64,
+        indexed_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let segment = table
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .with_context(|| {
+                format!("segment '{segment_id}' not found in table '{table_name}'")
+            })?;
+
+        segment.index_config_hash = Some(config_hash.to_owned());
+        segment.index_size_bytes = Some(size_bytes);
+        segment.indexed_at = Some(indexed_at);
+        Ok(())
+    }
+
+    /// Clear the index metadata for a specific segment (e.g. when the index is
+    /// deleted or needs to be rebuilt).
+    ///
+    /// Resets `index_config_hash`, `index_size_bytes`, and `indexed_at` to
+    /// `None`. Returns an error if the table or segment does not exist.
+    pub fn clear_segment_index(&mut self, table_name: &str, segment_id: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let segment = table
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .with_context(|| {
+                format!("segment '{segment_id}' not found in table '{table_name}'")
+            })?;
+
+        segment.index_config_hash = None;
+        segment.index_size_bytes = None;
+        segment.indexed_at = None;
+        Ok(())
+    }
+
+    /// Clear the star-tree index configuration for a table (e.g. when running
+    /// `.index drop`).
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_star_tree_config(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.star_tree_config = None;
+        Ok(())
+    }
+
     /// The data directory this catalog is associated with.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
@@ -549,6 +630,9 @@ mod tests {
             row_count: 1000,
             size_bytes: 50_000,
             created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
         }
     }
 
@@ -1611,5 +1695,452 @@ mod tests {
         let json = serde_json::to_string(&def).expect("should serialize");
         let restored: IngestionConfigDef = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(def, restored);
+    }
+
+    // -- Segment index metadata tests --
+
+    #[test]
+    fn segment_metadata_with_index_fields_round_trip() {
+        let indexed_at = Utc.with_ymd_and_hms(2026, 5, 29, 12, 0, 0).unwrap();
+        let segment = SegmentMetadata {
+            id: "seg-indexed".to_owned(),
+            row_count: 5000,
+            size_bytes: 100_000,
+            created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
+            index_config_hash: Some("abc123def456".to_owned()),
+            index_size_bytes: Some(8_192),
+            indexed_at: Some(indexed_at),
+        };
+
+        let json = serde_json::to_string(&segment).expect("should serialize");
+        let restored: SegmentMetadata = serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(
+            segment, restored,
+            "segment with index fields should round-trip"
+        );
+    }
+
+    #[test]
+    fn segment_metadata_without_index_fields_deserializes_as_none() {
+        // Simulate a segment JSON from before index tracking was added.
+        let old_json = r#"{
+            "id": "seg-old",
+            "row_count": 1000,
+            "size_bytes": 50000,
+            "created_at": "2026-05-28T10:30:00Z"
+        }"#;
+
+        let segment: SegmentMetadata =
+            serde_json::from_str(old_json).expect("should deserialize old format");
+        assert_eq!(segment.id, "seg-old");
+        assert_eq!(segment.row_count, 1000);
+        assert!(
+            segment.index_config_hash.is_none(),
+            "index_config_hash should default to None"
+        );
+        assert!(
+            segment.index_size_bytes.is_none(),
+            "index_size_bytes should default to None"
+        );
+        assert!(
+            segment.indexed_at.is_none(),
+            "indexed_at should default to None"
+        );
+    }
+
+    #[test]
+    fn segment_metadata_none_index_fields_omitted_from_json() {
+        let segment = test_segment("seg-plain");
+        let json = serde_json::to_string(&segment).expect("should serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse JSON");
+        let obj = value.as_object().expect("should be an object");
+
+        assert!(
+            !obj.contains_key("index_config_hash"),
+            "index_config_hash should be absent when None"
+        );
+        assert!(
+            !obj.contains_key("index_size_bytes"),
+            "index_size_bytes should be absent when None"
+        );
+        assert!(
+            !obj.contains_key("indexed_at"),
+            "indexed_at should be absent when None"
+        );
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_segments_without_index_fields() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old catalog where segments lack index tracking fields.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "events": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": [
+                        {
+                            "id": "seg-legacy",
+                            "row_count": 2000,
+                            "size_bytes": 80000,
+                            "created_at": "2026-05-28T10:30:00Z"
+                        }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format catalog");
+        let table = loaded.get_table("events").expect("table should exist");
+        assert_eq!(table.segments().len(), 1);
+
+        let seg = &table.segments()[0];
+        assert_eq!(seg.id, "seg-legacy");
+        assert!(
+            seg.index_config_hash.is_none(),
+            "index_config_hash should be None for old segment"
+        );
+        assert!(
+            seg.index_size_bytes.is_none(),
+            "index_size_bytes should be None for old segment"
+        );
+        assert!(
+            seg.indexed_at.is_none(),
+            "indexed_at should be None for old segment"
+        );
+    }
+
+    #[test]
+    fn catalog_round_trip_with_index_fields() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let indexed_at = Utc.with_ymd_and_hms(2026, 5, 29, 14, 0, 0).unwrap();
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add segment");
+        catalog
+            .update_segment_index("events", "seg1", "hash42", 4096, indexed_at)
+            .expect("should update segment index");
+        catalog.save().expect("should save");
+
+        // Reload and verify index fields survived.
+        let loaded = Catalog::load(data_dir).expect("should load catalog");
+        let seg = &loaded
+            .get_table("events")
+            .expect("table should exist")
+            .segments()[0];
+        assert_eq!(seg.index_config_hash.as_deref(), Some("hash42"));
+        assert_eq!(seg.index_size_bytes, Some(4096));
+        assert_eq!(seg.indexed_at, Some(indexed_at));
+    }
+
+    // -- update_segment_index tests --
+
+    #[test]
+    fn update_segment_index_success() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add segment");
+
+        let ts = Utc.with_ymd_and_hms(2026, 5, 29, 15, 0, 0).unwrap();
+        catalog
+            .update_segment_index("events", "seg1", "cfg_hash", 16_384, ts)
+            .expect("should update segment index");
+
+        let seg = &catalog.get_table("events").unwrap().segments()[0];
+        assert_eq!(seg.index_config_hash.as_deref(), Some("cfg_hash"));
+        assert_eq!(seg.index_size_bytes, Some(16_384));
+        assert_eq!(seg.indexed_at, Some(ts));
+    }
+
+    #[test]
+    fn update_segment_index_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let ts = Utc::now();
+        let result =
+            catalog.update_segment_index("nonexistent", "seg1", "h", 0, ts);
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn update_segment_index_missing_segment_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let ts = Utc::now();
+        let result =
+            catalog.update_segment_index("events", "nonexistent", "h", 0, ts);
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("segment 'nonexistent' not found"),
+            "error should mention missing segment, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn update_segment_index_overwrites_previous_values() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add segment");
+
+        let ts1 = Utc.with_ymd_and_hms(2026, 5, 29, 10, 0, 0).unwrap();
+        catalog
+            .update_segment_index("events", "seg1", "hash_v1", 1000, ts1)
+            .expect("should set first index");
+
+        let ts2 = Utc.with_ymd_and_hms(2026, 5, 29, 12, 0, 0).unwrap();
+        catalog
+            .update_segment_index("events", "seg1", "hash_v2", 2000, ts2)
+            .expect("should overwrite with second index");
+
+        let seg = &catalog.get_table("events").unwrap().segments()[0];
+        assert_eq!(seg.index_config_hash.as_deref(), Some("hash_v2"));
+        assert_eq!(seg.index_size_bytes, Some(2000));
+        assert_eq!(seg.indexed_at, Some(ts2));
+    }
+
+    // -- clear_segment_index tests --
+
+    #[test]
+    fn clear_segment_index_success() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add segment");
+
+        let ts = Utc.with_ymd_and_hms(2026, 5, 29, 15, 0, 0).unwrap();
+        catalog
+            .update_segment_index("events", "seg1", "hash", 4096, ts)
+            .expect("should set index");
+
+        // Verify it's set.
+        let seg = &catalog.get_table("events").unwrap().segments()[0];
+        assert!(seg.index_config_hash.is_some(), "should be set before clear");
+
+        // Clear it.
+        catalog
+            .clear_segment_index("events", "seg1")
+            .expect("should clear segment index");
+
+        let seg = &catalog.get_table("events").unwrap().segments()[0];
+        assert!(
+            seg.index_config_hash.is_none(),
+            "index_config_hash should be None after clear"
+        );
+        assert!(
+            seg.index_size_bytes.is_none(),
+            "index_size_bytes should be None after clear"
+        );
+        assert!(
+            seg.indexed_at.is_none(),
+            "indexed_at should be None after clear"
+        );
+    }
+
+    #[test]
+    fn clear_segment_index_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_segment_index("nonexistent", "seg1");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_segment_index_missing_segment_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let result = catalog.clear_segment_index("events", "nonexistent");
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("segment 'nonexistent' not found"),
+            "error should mention missing segment, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn clear_segment_index_is_idempotent() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add segment");
+
+        // Clear on a segment that was never indexed — should succeed.
+        catalog
+            .clear_segment_index("events", "seg1")
+            .expect("should clear even when already None");
+
+        let seg = &catalog.get_table("events").unwrap().segments()[0];
+        assert!(seg.index_config_hash.is_none());
+        assert!(seg.index_size_bytes.is_none());
+        assert!(seg.indexed_at.is_none());
+    }
+
+    // -- clear_star_tree_config tests --
+
+    #[test]
+    fn clear_star_tree_config_success() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+            )
+            .expect("should create table with config");
+
+        assert!(
+            catalog
+                .get_table("analytics")
+                .unwrap()
+                .star_tree_config()
+                .is_some(),
+            "config should be set initially"
+        );
+
+        catalog
+            .clear_star_tree_config("analytics")
+            .expect("should clear star-tree config");
+
+        assert!(
+            catalog
+                .get_table("analytics")
+                .unwrap()
+                .star_tree_config()
+                .is_none(),
+            "star-tree config should be None after clear"
+        );
+    }
+
+    #[test]
+    fn clear_star_tree_config_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_star_tree_config("nonexistent");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_star_tree_config_is_idempotent() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create table without config");
+
+        // Clear on a table that never had a config — should succeed.
+        catalog
+            .clear_star_tree_config("plain")
+            .expect("should clear even when already None");
+
+        assert!(
+            catalog
+                .get_table("plain")
+                .unwrap()
+                .star_tree_config()
+                .is_none(),
+            "star-tree config should remain None"
+        );
+    }
+
+    #[test]
+    fn clear_star_tree_config_round_trip() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+            )
+            .expect("should create table with config");
+        catalog
+            .clear_star_tree_config("analytics")
+            .expect("should clear config");
+        catalog.save().expect("should save");
+
+        // Reload and verify the config is still None.
+        let loaded = Catalog::load(data_dir).expect("should load catalog");
+        assert!(
+            loaded
+                .get_table("analytics")
+                .unwrap()
+                .star_tree_config()
+                .is_none(),
+            "star-tree config should be None after round-trip"
+        );
+
+        // Verify it's omitted from the JSON.
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value =
+            serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["analytics"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("star_tree_config"),
+            "star_tree_config should be absent from JSON after clear"
+        );
     }
 }

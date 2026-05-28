@@ -106,6 +106,9 @@ pub async fn write_segment(
         row_count,
         size_bytes,
         created_at: Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
     };
 
     Ok((schema, metadata))
@@ -115,12 +118,17 @@ pub async fn write_segment(
 ///
 /// Reads the segment's `data.parquet`, builds a star-tree index using the
 /// provided config, and writes `startree.idx` next to the Parquet file.
+/// Returns the index file size in bytes (0 if the segment was empty).
+///
+/// The write is atomic: data is first written to `startree.idx.tmp`, then
+/// renamed to `startree.idx`. This prevents corrupt index files if the
+/// process crashes mid-write.
 ///
 /// `segment_dir` must point to a directory containing `data.parquet`.
 pub async fn build_star_tree_for_segment(
     segment_dir: &Path,
     config: &StarTreeConfig,
-) -> Result<()> {
+) -> Result<u64> {
     let parquet_path = segment_dir.join("data.parquet");
     if !parquet_path.exists() {
         bail!(
@@ -155,7 +163,7 @@ pub async fn build_star_tree_for_segment(
 
     if batches.is_empty() {
         // Empty segment — nothing to index.
-        return Ok(());
+        return Ok(0);
     }
 
     // Build the star-tree index.
@@ -166,13 +174,32 @@ pub async fn build_star_tree_for_segment(
         )
     })?;
 
-    // Write the index file.
+    // Write atomically: write to a temporary file, then rename to the final path.
     let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-    index
-        .write_to(&idx_path)
-        .with_context(|| format!("failed to write star-tree index: {}", idx_path.display()))?;
+    let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
 
-    Ok(())
+    index
+        .write_to(&tmp_path)
+        .with_context(|| format!("failed to write star-tree index: {}", tmp_path.display()))?;
+
+    std::fs::rename(&tmp_path, &idx_path).with_context(|| {
+        format!(
+            "failed to rename temporary index {} → {}",
+            tmp_path.display(),
+            idx_path.display()
+        )
+    })?;
+
+    let size_bytes = std::fs::metadata(&idx_path)
+        .with_context(|| {
+            format!(
+                "failed to read metadata for star-tree index: {}",
+                idx_path.display()
+            )
+        })?
+        .len();
+
+    Ok(size_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -285,17 +312,78 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        build_star_tree_for_segment(&segment_dir, &config)
+        let index_size = build_star_tree_for_segment(&segment_dir, &config)
             .await
             .expect("build_star_tree_for_segment should succeed");
 
         // After: star-tree index exists and is non-empty.
         let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
         assert!(idx_path.exists(), "startree.idx should exist after build");
-        assert!(
-            std::fs::metadata(&idx_path).unwrap().len() > 0,
-            "startree.idx should be non-empty"
+        assert!(index_size > 0, "returned index size should be non-zero");
+        assert_eq!(
+            std::fs::metadata(&idx_path).unwrap().len(),
+            index_size,
+            "returned size should match actual file size on disk"
         );
+    }
+
+    #[tokio::test]
+    async fn build_star_tree_atomic_write_no_tmp_file_remains() {
+        use crate::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir)
+            .await
+            .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let index_size = build_star_tree_for_segment(&segment_dir, &config)
+            .await
+            .expect("build_star_tree_for_segment should succeed");
+
+        // The temporary file must not remain after a successful build.
+        let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+        assert!(
+            !tmp_path.exists(),
+            "startree.idx.tmp should not remain after successful build"
+        );
+
+        // The final index file must exist.
+        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        assert!(idx_path.exists(), "startree.idx should exist after build");
+
+        // The returned size must match the actual file size on disk.
+        let actual_size = std::fs::metadata(&idx_path)
+            .expect("should read index metadata")
+            .len();
+        assert_eq!(
+            index_size, actual_size,
+            "returned size ({index_size}) should match actual file size ({actual_size})"
+        );
+
+        // Sanity: size must be non-zero for a non-empty segment.
+        assert!(index_size > 0, "index size should be non-zero");
     }
 
     #[tokio::test]

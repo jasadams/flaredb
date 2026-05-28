@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Supported aggregation functions for star-tree pre-computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,6 +68,24 @@ const fn is_numeric_type(dt: &DataType) -> bool {
 }
 
 impl StarTreeConfig {
+    /// Compute a deterministic SHA-256 hash of this config for change detection.
+    ///
+    /// Serializes the config to canonical JSON via `serde_json::to_string`
+    /// (which produces deterministic output for the same struct layout),
+    /// then returns the hex-encoded SHA-256 digest.
+    pub(crate) fn config_hash(&self) -> String {
+        // serde_json::to_string is deterministic for a given struct with fixed
+        // field order — the JSON keys follow Rust struct declaration order.
+        let json = serde_json::to_string(self).expect("StarTreeConfig serialization is infallible");
+        let digest = Sha256::digest(json.as_bytes());
+        // Format each byte as two lowercase hex chars.
+        digest.iter().fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write;
+            write!(acc, "{b:02x}").expect("writing to String is infallible");
+            acc
+        })
+    }
+
     /// Validate this config against the given table schema.
     ///
     /// Checks:
@@ -624,6 +643,104 @@ mod tests {
         assert!(
             err_msg.contains("wildcard column '*' only supports COUNT"),
             "should include wildcard error, got: {err_msg}"
+        );
+    }
+
+    // -- Config hash tests --
+
+    #[test]
+    fn config_hash_same_config_produces_same_hash() {
+        let config = valid_config();
+        let hash1 = config.config_hash();
+        let hash2 = config.config_hash();
+        assert_eq!(
+            hash1, hash2,
+            "same config instance should produce the same hash"
+        );
+    }
+
+    #[test]
+    fn config_hash_equal_configs_produce_same_hash() {
+        let config_a = valid_config();
+        let config_b = valid_config();
+        assert_eq!(
+            config_a.config_hash(),
+            config_b.config_hash(),
+            "structurally equal configs should produce the same hash"
+        );
+    }
+
+    #[test]
+    fn config_hash_different_dimensions_produce_different_hash() {
+        let config_a = valid_config();
+        let mut config_b = valid_config();
+        config_b
+            .dimensions_split_order
+            .push("device".to_owned());
+
+        assert_ne!(
+            config_a.config_hash(),
+            config_b.config_hash(),
+            "configs with different dimensions should produce different hashes"
+        );
+    }
+
+    #[test]
+    fn config_hash_different_metrics_produce_different_hash() {
+        let config_a = valid_config();
+        let mut config_b = valid_config();
+        config_b.metric_aggregations[0]
+            .functions
+            .push(AggregationFunction::Max);
+
+        assert_ne!(
+            config_a.config_hash(),
+            config_b.config_hash(),
+            "configs with different metric functions should produce different hashes"
+        );
+    }
+
+    #[test]
+    fn config_hash_different_max_leaf_records_produce_different_hash() {
+        let config_a = valid_config();
+        let mut config_b = valid_config();
+        config_b.max_leaf_records = 5_000;
+
+        assert_ne!(
+            config_a.config_hash(),
+            config_b.config_hash(),
+            "configs with different max_leaf_records should produce different hashes"
+        );
+    }
+
+    #[test]
+    fn config_hash_is_valid_hex_and_correct_length() {
+        let hash = valid_config().config_hash();
+        assert_eq!(
+            hash.len(),
+            64,
+            "SHA-256 hex digest should be 64 characters"
+        );
+        assert!(
+            hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "hash should only contain hex characters, got: {hash}"
+        );
+    }
+
+    #[test]
+    fn config_hash_deterministic_across_deserialization() {
+        let config = valid_config();
+        let hash_before = config.config_hash();
+
+        // Round-trip through JSON serialization/deserialization.
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let restored: StarTreeConfig =
+            serde_json::from_str(&json).expect("should deserialize");
+        let hash_after = restored.config_hash();
+
+        assert_eq!(
+            hash_before, hash_after,
+            "hash should be identical after JSON round-trip"
         );
     }
 }

@@ -92,6 +92,9 @@ pub(crate) async fn flush_batches(
         row_count,
         size_bytes,
         created_at: Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
     }))
 }
 
