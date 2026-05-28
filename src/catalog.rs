@@ -85,7 +85,7 @@ struct TableMetadataDef {
 
 /// Metadata for a single immutable segment within a table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct SegmentMetadata {
+pub struct SegmentMetadata {
     /// ULID identifier for this segment.
     pub(crate) id: String,
     /// Number of rows in this segment's Parquet file.
@@ -98,19 +98,19 @@ pub(crate) struct SegmentMetadata {
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
-pub(crate) struct TableMetadata {
+pub struct TableMetadata {
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
 }
 
 impl TableMetadata {
     /// The Arrow schema for this table.
-    pub(crate) const fn schema(&self) -> &SchemaRef {
+    pub const fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
     /// The segments belonging to this table.
-    pub(crate) fn segments(&self) -> &[SegmentMetadata] {
+    pub fn segments(&self) -> &[SegmentMetadata] {
         &self.segments
     }
 }
@@ -127,7 +127,7 @@ struct CatalogFile {
 /// Persisted as `catalog.json` in the data directory. All mutations must be
 /// followed by a `save()` call to persist changes.
 #[derive(Debug)]
-pub(crate) struct Catalog {
+pub struct Catalog {
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
 }
@@ -137,7 +137,7 @@ impl Catalog {
     ///
     /// If the file does not exist, returns an empty catalog.
     /// If the file exists but is malformed, returns an error.
-    pub(crate) fn load(data_dir: &Path) -> Result<Self> {
+    pub fn load(data_dir: &Path) -> Result<Self> {
         let catalog_path = data_dir.join("catalog.json");
 
         if !catalog_path.exists() {
@@ -178,7 +178,7 @@ impl Catalog {
     ///
     /// Writes to a temporary file in the same directory, then renames it into
     /// place. This ensures readers always see a complete file.
-    pub(crate) fn save(&self) -> Result<()> {
+    pub fn save(&self) -> Result<()> {
         let catalog_path = self.data_dir.join("catalog.json");
         let temp_path = self.data_dir.join("catalog.json.tmp");
 
@@ -219,7 +219,7 @@ impl Catalog {
     /// Create a new table with the given name and schema.
     ///
     /// Returns an error if a table with the same name already exists.
-    pub(crate) fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
+    pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
         }
@@ -238,7 +238,7 @@ impl Catalog {
     /// Add a segment to an existing table.
     ///
     /// Returns an error if the table does not exist.
-    pub(crate) fn add_segment(&mut self, table_name: &str, segment: SegmentMetadata) -> Result<()> {
+    pub fn add_segment(&mut self, table_name: &str, segment: SegmentMetadata) -> Result<()> {
         let table = self
             .tables
             .get_mut(table_name)
@@ -252,7 +252,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     /// Does NOT delete segment files on disk — the caller is responsible for that.
-    pub(crate) fn drop_table(&mut self, name: &str) -> Result<()> {
+    pub fn drop_table(&mut self, name: &str) -> Result<()> {
         if self.tables.remove(name).is_none() {
             bail!("table '{name}' not found");
         }
@@ -260,17 +260,17 @@ impl Catalog {
     }
 
     /// List the names of all tables in the catalog.
-    pub(crate) fn list_tables(&self) -> Vec<&str> {
+    pub fn list_tables(&self) -> Vec<&str> {
         self.tables.keys().map(String::as_str).collect()
     }
 
     /// Get a reference to the metadata for a specific table, if it exists.
-    pub(crate) fn get_table(&self, name: &str) -> Option<&TableMetadata> {
+    pub fn get_table(&self, name: &str) -> Option<&TableMetadata> {
         self.tables.get(name)
     }
 
     /// The data directory this catalog is associated with.
-    pub(crate) fn data_dir(&self) -> &Path {
+    pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 }

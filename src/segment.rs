@@ -12,7 +12,7 @@ use crate::catalog::SegmentMetadata;
 ///
 /// Creates `{data_dir}/tables/{table_name}/{segment_id}/data.parquet` and returns
 /// the inferred Arrow schema together with the segment's metadata.
-pub(crate) async fn write_segment(
+pub async fn write_segment(
     source_path: &Path,
     table_name: &str,
     data_dir: &Path,

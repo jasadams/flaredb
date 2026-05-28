@@ -15,7 +15,7 @@ use crate::table_provider::SegmentTable;
 /// metadata from the shared [`Catalog`]. This is the glue that lets `DataFusion`'s
 /// SQL engine query tables managed by rust-olap without manual per-table
 /// registration.
-pub(crate) struct OlapSchema {
+pub struct OlapSchema {
     catalog: Arc<RwLock<Catalog>>,
 }
 
@@ -29,7 +29,7 @@ impl fmt::Debug for OlapSchema {
 
 impl OlapSchema {
     /// Create a new `OlapSchema` wrapping the given shared catalog.
-    pub(crate) const fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
+    pub const fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
         Self { catalog }
     }
 }

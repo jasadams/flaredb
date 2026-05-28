@@ -21,7 +21,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 /// `SegmentTable` presents all segments as a single logical table, with
 /// `DataFusion` handling projection pushdown, filter pushdown, and parallel
 /// scanning across segments.
-pub(crate) struct SegmentTable {
+pub struct SegmentTable {
     schema: SchemaRef,
     segment_paths: Vec<PathBuf>,
 }
@@ -39,7 +39,7 @@ impl fmt::Debug for SegmentTable {
 impl SegmentTable {
     /// Create a new `SegmentTable` from the table schema and paths to segment
     /// Parquet files.
-    pub(crate) const fn new(schema: SchemaRef, segment_paths: Vec<PathBuf>) -> Self {
+    pub const fn new(schema: SchemaRef, segment_paths: Vec<PathBuf>) -> Self {
         Self {
             schema,
             segment_paths,

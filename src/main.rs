@@ -1,15 +1,20 @@
-pub(crate) mod catalog;
-pub(crate) mod schema_provider;
-pub(crate) mod segment;
-pub(crate) mod table_provider;
+mod catalog;
+mod schema_provider;
+mod segment;
+mod table_provider;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::prelude::*;
 use rustyline::DefaultEditor;
+
+use crate::catalog::Catalog;
+use crate::schema_provider::OlapSchema;
+use crate::segment::write_segment;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -38,22 +43,37 @@ async fn main() -> Result<()> {
         )
     })?;
 
+    let catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
+    let catalog_arc = Arc::new(RwLock::new(catalog));
+
+    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
+
     let ctx = SessionContext::new();
+
+    ctx.catalog("datafusion")
+        .context("default catalog not found")?
+        .register_schema("public", Arc::new(olap_schema))
+        .context("failed to register OLAP schema")?;
 
     println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
     println!("Data directory: {}", data_dir.display());
     println!("Commands:");
-    println!("  .load <path> <table_name>  — register a CSV or Parquet file as a table");
+    println!("  .load <path> <table_name>  — load a CSV or Parquet file as a table");
     println!("  .tables                    — list registered tables");
     println!("  .schema <table_name>       — show table schema");
+    println!("  .drop <table_name>         — drop a table and delete its data");
     println!("  .quit                      — exit");
     println!("  <SQL>                      — run a SQL query");
     println!();
 
-    repl_loop(&ctx, &data_dir).await
+    repl_loop(&ctx, &data_dir, &catalog_arc).await
 }
 
-async fn repl_loop(ctx: &SessionContext, _data_dir: &Path) -> Result<()> {
+async fn repl_loop(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+) -> Result<()> {
     let mut rl = DefaultEditor::new()?;
 
     loop {
@@ -75,7 +95,7 @@ async fn repl_loop(ctx: &SessionContext, _data_dir: &Path) -> Result<()> {
 
         let _ = rl.add_history_entry(trimmed);
 
-        match handle_input(ctx, trimmed).await {
+        match handle_input(ctx, trimmed, data_dir, catalog).await {
             Ok(should_quit) => {
                 if should_quit {
                     break;
@@ -88,26 +108,18 @@ async fn repl_loop(ctx: &SessionContext, _data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn handle_input(ctx: &SessionContext, input: &str) -> Result<bool> {
+async fn handle_input(
+    ctx: &SessionContext,
+    input: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+) -> Result<bool> {
     if input.eq_ignore_ascii_case(".quit") || input.eq_ignore_ascii_case(".exit") {
         return Ok(true);
     }
 
     if input.eq_ignore_ascii_case(".tables") {
-        let catalog = ctx
-            .catalog("datafusion")
-            .context("default catalog not found")?;
-        let schema = catalog
-            .schema("public")
-            .context("public schema not found")?;
-        let tables = schema.table_names();
-        if tables.is_empty() {
-            println!("No tables registered. Use .load <path> <table_name>");
-        } else {
-            for name in tables {
-                println!("  {name}");
-            }
-        }
+        handle_tables(catalog)?;
         return Ok(false);
     }
 
@@ -117,13 +129,17 @@ async fn handle_input(ctx: &SessionContext, input: &str) -> Result<bool> {
             println!("Usage: .schema <table_name>");
             return Ok(false);
         }
-        let df = ctx
-            .sql(&format!("SELECT * FROM \"{table_name}\" LIMIT 0"))
-            .await?;
-        let schema = df.schema();
-        for field in schema.fields() {
-            println!("  {:<30} {}", field.name(), field.data_type());
+        handle_schema(catalog, table_name)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".drop") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .drop <table_name>");
+            return Ok(false);
         }
+        handle_drop(catalog, data_dir, table_name)?;
         return Ok(false);
     }
 
@@ -135,7 +151,7 @@ async fn handle_input(ctx: &SessionContext, input: &str) -> Result<bool> {
         }
         let path = parts[0];
         let table_name = parts[1];
-        load_file(ctx, path, table_name).await?;
+        handle_load(catalog, data_dir, path, table_name).await?;
         return Ok(false);
     }
 
@@ -160,33 +176,110 @@ async fn handle_input(ctx: &SessionContext, input: &str) -> Result<bool> {
     Ok(false)
 }
 
-async fn load_file(ctx: &SessionContext, path: &str, table_name: &str) -> Result<()> {
-    let p = Path::new(path);
-    if !p.exists() {
+fn handle_tables(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    let mut names: Vec<&str> = cat.list_tables();
+    names.sort_unstable();
+    let table_info: Vec<(String, usize, usize)> = names
+        .iter()
+        .filter_map(|name| {
+            cat.get_table(name).map(|table| {
+                let segment_count = table.segments().len();
+                let total_rows: usize = table.segments().iter().map(|s| s.row_count).sum();
+                ((*name).to_owned(), segment_count, total_rows)
+            })
+        })
+        .collect();
+    drop(cat);
+
+    if table_info.is_empty() {
+        println!("No tables registered. Use .load <path> <table_name>");
+        return Ok(());
+    }
+
+    for (name, segment_count, total_rows) in &table_info {
+        println!("  {name}  ({segment_count} segments, {total_rows} rows)");
+    }
+
+    Ok(())
+}
+
+fn handle_schema(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    let table = cat
+        .get_table(table_name)
+        .with_context(|| format!("table '{table_name}' not found"))?;
+    let schema = Arc::clone(table.schema());
+    drop(cat);
+
+    for field in schema.fields() {
+        println!("  {:<30} {}", field.name(), field.data_type());
+    }
+
+    Ok(())
+}
+
+fn handle_drop(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.drop_table(table_name)?;
+        cat.save().context("failed to save catalog after drop")?;
+    }
+
+    let table_dir = data_dir.join("tables").join(table_name);
+    if table_dir.exists() {
+        std::fs::remove_dir_all(&table_dir).with_context(|| {
+            format!("failed to delete table directory: {}", table_dir.display())
+        })?;
+    }
+
+    println!("Dropped table '{table_name}'");
+    Ok(())
+}
+
+async fn handle_load(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    path: &str,
+    table_name: &str,
+) -> Result<()> {
+    let source_path = Path::new(path);
+    if !source_path.exists() {
         bail!("File not found: {path}");
     }
 
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-    match ext {
-        "csv" => {
-            ctx.register_csv(table_name, path, CsvReadOptions::new())
-                .await?;
+    let (schema, metadata) = write_segment(source_path, table_name, data_dir).await?;
+    let row_count = metadata.row_count;
+    let segment_id = metadata.id.clone();
+
+    let save_result = {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        if cat.get_table(table_name).is_none() {
+            cat.create_table(table_name, schema)?;
         }
-        "parquet" => {
-            ctx.register_parquet(table_name, path, ParquetReadOptions::default())
-                .await?;
+
+        cat.add_segment(table_name, metadata)?;
+        cat.save().context("failed to save catalog after load")
+    };
+
+    if let Err(e) = &save_result {
+        let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
+        if segment_dir.exists() {
+            let _ = std::fs::remove_dir_all(&segment_dir);
         }
-        _ => {
-            bail!("Unsupported file type: .{ext} (use .csv or .parquet)");
-        }
+        eprintln!("Cleaned up orphaned segment {segment_id} after save failure");
+        return Err(anyhow::anyhow!("{e:#}"));
     }
 
-    let df = ctx
-        .sql(&format!("SELECT COUNT(*) AS rows FROM \"{table_name}\""))
-        .await?;
-    let results = df.collect().await?;
-    datafusion::common::arrow::util::pretty::print_batches(&results)?;
-    println!("Registered '{table_name}' from {path}");
-
+    println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
 }
