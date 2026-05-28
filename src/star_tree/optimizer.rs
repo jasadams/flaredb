@@ -394,22 +394,21 @@ impl StarTreeOptimizer {
             (config, ids)
         };
 
-        // Collect segment directories that have a startree.idx file.
-        // This is done outside the lock since it involves filesystem access.
-        let segment_dirs: Vec<PathBuf> = segment_ids
-            .iter()
-            .filter_map(|seg_id| {
-                let seg_dir = self.data_dir.join("tables").join(table_name).join(seg_id);
-                let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
-                if idx_path.exists() {
-                    Some(seg_dir)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // Check that ALL segments have a startree.idx file. If any segment
+        // is unindexed, fall back to the normal Parquet scan for the entire
+        // query — we can't mix star-tree and Parquet results without a union
+        // plan that the optimizer doesn't currently produce.
+        let mut segment_dirs: Vec<PathBuf> = Vec::with_capacity(segment_ids.len());
+        for seg_id in &segment_ids {
+            let seg_dir = self.data_dir.join("tables").join(table_name).join(seg_id);
+            let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
+            if idx_path.exists() {
+                segment_dirs.push(seg_dir);
+            } else {
+                return Ok(None);
+            }
+        }
 
-        // If no segments have a star-tree index, fall back.
         if segment_dirs.is_empty() {
             return Ok(None);
         }
