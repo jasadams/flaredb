@@ -30,7 +30,7 @@ use crate::star_tree::query::{DimensionPredicate, StarTreeQuerier};
 // ─── Constants ──────────────────────────────────────────────────────────
 
 /// The file name of the star-tree index within each segment directory.
-const STAR_TREE_INDEX_FILENAME: &str = "startree.idx";
+pub(crate) const STAR_TREE_INDEX_FILENAME: &str = "startree.idx";
 
 // ─── Mapping from `DataFusion` aggregate function names to our `AggregationFunction` ─
 

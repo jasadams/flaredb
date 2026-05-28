@@ -186,8 +186,13 @@ impl TableMetadata {
         &self.segments
     }
 
+    /// The star-tree index configuration, if any.
+    pub const fn star_tree_config(&self) -> Option<&StarTreeConfig> {
+        self.star_tree_config.as_ref()
+    }
+
     /// The saved ingestion config, if any.
-    pub fn ingestion_config(&self) -> Option<&IngestionConfig> {
+    pub const fn ingestion_config(&self) -> Option<&IngestionConfig> {
         self.ingestion_config.as_ref()
     }
 }
@@ -458,6 +463,29 @@ impl Catalog {
                 mismatches.join("\n  - ")
             );
         }
+    }
+
+    /// Set or update the star-tree index configuration for an existing table.
+    ///
+    /// Validates the config against the table's schema before applying.
+    /// Returns an error if the table does not exist or the config is invalid.
+    pub fn set_star_tree_config(&mut self, table_name: &str, config: StarTreeConfig) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        config
+            .validate(table.schema())
+            .with_context(|| format!("invalid star-tree config for table '{table_name}'"))?;
+
+        // Re-borrow mutably after validation (validation only needed shared ref).
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_star_tree_config")?;
+        table.star_tree_config = Some(config);
+        Ok(())
     }
 
     /// Save the ingestion config for a table so it can auto-resume on restart.
@@ -1253,6 +1281,95 @@ mod tests {
         assert!(
             err_msg.contains("non-numeric type"),
             "error should mention non-numeric type, got: {err_msg}"
+        );
+    }
+
+    // -- set_star_tree_config tests --
+
+    #[test]
+    fn set_star_tree_config_on_existing_table() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("analytics", olap_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("analytics")
+                .unwrap()
+                .star_tree_config()
+                .is_none(),
+            "star-tree config should be None initially"
+        );
+
+        // Set config.
+        let config = test_star_tree_config();
+        catalog
+            .set_star_tree_config("analytics", config.clone())
+            .expect("should set star-tree config");
+
+        assert_eq!(
+            catalog.get_table("analytics").unwrap().star_tree_config(),
+            Some(&config),
+            "star-tree config should be set"
+        );
+
+        // Round-trip through save/load.
+        catalog.save().expect("should save");
+        let loaded = Catalog::load(data_dir).expect("should load");
+        assert_eq!(
+            loaded.get_table("analytics").unwrap().star_tree_config(),
+            Some(&config),
+            "star-tree config should survive round-trip"
+        );
+    }
+
+    #[test]
+    fn set_star_tree_config_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let config = test_star_tree_config();
+        let result = catalog.set_star_tree_config("nonexistent", config);
+        assert!(result.is_err(), "should fail for missing table");
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn set_star_tree_config_rejects_invalid_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("analytics", olap_schema())
+            .expect("should create table");
+
+        let bad_config = StarTreeConfig {
+            dimensions_split_order: vec!["nonexistent_dim".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "revenue".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let result = catalog.set_star_tree_config("analytics", bad_config);
+        assert!(result.is_err(), "should reject invalid star-tree config");
+
+        // Config should remain None.
+        assert!(
+            catalog
+                .get_table("analytics")
+                .unwrap()
+                .star_tree_config()
+                .is_none(),
+            "star-tree config should not be set after failed validation"
         );
     }
 
