@@ -1,4 +1,5 @@
 mod catalog;
+mod indexer;
 mod ingestion;
 mod schema_provider;
 mod segment;
@@ -17,6 +18,7 @@ use datafusion::prelude::*;
 use rustyline::DefaultEditor;
 
 use crate::catalog::Catalog;
+use crate::indexer::BackgroundIndexer;
 use crate::ingestion::checkpoint::OffsetCheckpoint;
 use crate::ingestion::config::IngestionConfig;
 use crate::ingestion::flush::flush_batches;
@@ -51,12 +53,14 @@ struct ActiveIngestion {
 /// Mutable REPL state shared across command handlers.
 struct ReplState {
     active_ingestions: HashMap<String, ActiveIngestion>,
+    indexer: BackgroundIndexer,
 }
 
 impl ReplState {
-    fn new() -> Self {
+    fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
         Self {
             active_ingestions: HashMap::new(),
+            indexer: BackgroundIndexer::new(catalog, data_dir),
         }
     }
 }
@@ -103,7 +107,8 @@ async fn main() -> Result<()> {
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
 
-    let mut repl_state = ReplState::new();
+    let mut repl_state = ReplState::new(Arc::clone(&catalog_arc), data_dir.clone());
+    repl_state.indexer.start();
 
     // Recover any ingestions that were active before the last shutdown.
     recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
@@ -132,7 +137,10 @@ async fn main() -> Result<()> {
     println!("  <SQL>                                       — run a SQL query");
     println!();
 
-    repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await
+    repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
+
+    repl_state.indexer.shutdown().await;
+    Ok(())
 }
 
 async fn repl_loop(
