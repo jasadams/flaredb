@@ -177,6 +177,15 @@ impl BackgroundIndexer {
         }
     }
 
+    /// Count pending jobs for a specific table in the queue.
+    pub(crate) fn pending_for_table(&self, table_name: &str) -> usize {
+        let queue = self
+            .pending
+            .lock()
+            .expect("indexer pending queue lock poisoned");
+        queue.iter().filter(|job| job.table_name == table_name).count()
+    }
+
     /// Remove all pending jobs for a specific table from the queue.
     ///
     /// Jobs that are currently being processed are not affected. The total
@@ -218,9 +227,7 @@ async fn process_job(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, job: &Inde
 
     match job.action {
         IndexAction::Build | IndexAction::Rebuild => {
-            if let Err(e) =
-                process_build(catalog, &segment_dir, job).await
-            {
+            if let Err(e) = process_build(catalog, &segment_dir, job).await {
                 eprintln!(
                     "Error: failed to {} star-tree index for segment '{}' in table '{}': {e:#}",
                     match job.action {
@@ -254,12 +261,7 @@ async fn process_build(
     // for CPU-heavy work, so we can call the async function directly here.
     let index_size = build_star_tree_for_segment(segment_dir, &job.config)
         .await
-        .with_context(|| {
-            format!(
-                "star-tree build failed for segment '{}'",
-                job.segment_id
-            )
-        })?;
+        .with_context(|| format!("star-tree build failed for segment '{}'", job.segment_id))?;
 
     // Update the catalog with the new index metadata.
     let now = Utc::now();
@@ -275,14 +277,10 @@ async fn process_build(
             index_size,
             now,
         )
-        .with_context(|| {
-            format!(
-                "failed to update catalog for segment '{}'",
-                job.segment_id
-            )
-        })?;
+        .with_context(|| format!("failed to update catalog for segment '{}'", job.segment_id))?;
 
-        cat.save().context("failed to save catalog after index build")?;
+        cat.save()
+            .context("failed to save catalog after index build")?;
     }
 
     let action_word = match job.action {
@@ -362,12 +360,10 @@ mod tests {
             segment_id: segment_id.to_owned(),
             config: StarTreeConfig {
                 dimensions_split_order: vec!["dim".to_owned()],
-                metric_aggregations: vec![
-                    crate::star_tree::config::MetricAggregation {
-                        column: "*".to_owned(),
-                        functions: vec![crate::star_tree::config::AggregationFunction::Count],
-                    },
-                ],
+                metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![crate::star_tree::config::AggregationFunction::Count],
+                }],
                 max_leaf_records: 10_000,
             },
             config_hash: "test_hash_abc".to_owned(),
@@ -404,8 +400,14 @@ mod tests {
         ]);
 
         let status = indexer.status();
-        assert_eq!(status.pending, 2, "pending should be 2 after submitting 2 jobs");
-        assert_eq!(status.completed, 0, "completed should be 0 before processing");
+        assert_eq!(
+            status.pending, 2,
+            "pending should be 2 after submitting 2 jobs"
+        );
+        assert_eq!(
+            status.completed, 0,
+            "completed should be 0 before processing"
+        );
         assert_eq!(status.total, 2, "total should be 2 after submitting 2 jobs");
     }
 
@@ -425,10 +427,7 @@ mod tests {
             status.pending, 3,
             "pending should accumulate across submits"
         );
-        assert_eq!(
-            status.total, 3,
-            "total should accumulate across submits"
-        );
+        assert_eq!(status.total, 3, "total should accumulate across submits");
     }
 
     // -- cancel_jobs_for_table tests --
@@ -557,7 +556,8 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         {
             let mut cat = catalog_arc.write().expect("write lock");
-            cat.create_table("test_table", schema).expect("create table");
+            cat.create_table("test_table", schema)
+                .expect("create table");
             cat.add_segment(
                 "test_table",
                 crate::catalog::SegmentMetadata {
@@ -602,7 +602,10 @@ mod tests {
         indexer.shutdown().await;
 
         let status = indexer.status();
-        assert_eq!(status.completed, 1, "completed should be 1 after processing");
+        assert_eq!(
+            status.completed, 1,
+            "completed should be 1 after processing"
+        );
         assert_eq!(status.pending, 0, "pending should be 0 after processing");
         assert_eq!(status.total, 1, "total should remain 1");
     }

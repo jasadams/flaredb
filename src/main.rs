@@ -126,6 +126,7 @@ async fn main() -> Result<()> {
     println!("  .index <table> drop                          — drop the star-tree index");
     println!("  .index <table> status                        — show index build status");
     println!("  .index <table> show                          — show current index config");
+    println!("  .index                                       — list tables with indexes");
     println!(
         "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
     );
@@ -637,12 +638,12 @@ async fn handle_load(
 /// delegates to the appropriate handler.
 fn handle_index(
     catalog: &Arc<RwLock<Catalog>>,
-    _data_dir: &Path,
+    data_dir: &Path,
     rest: &str,
     repl_state: &ReplState,
 ) -> Result<()> {
     if rest.is_empty() {
-        println!("Usage: .index <table> set '<json>' | drop | status | show");
+        handle_index_list(catalog)?;
         return Ok(());
     }
 
@@ -666,8 +667,12 @@ fn handle_index(
             return Ok(());
         }
         handle_index_set(catalog, table_name, json_config, repl_state)?;
-    } else if subcmd == "drop" || subcmd == "status" || subcmd == "show" {
-        println!("not yet implemented");
+    } else if subcmd == "drop" {
+        handle_index_drop(catalog, data_dir, table_name, repl_state)?;
+    } else if subcmd == "status" {
+        handle_index_status(catalog, table_name, repl_state)?;
+    } else if subcmd == "show" {
+        handle_index_show(catalog, table_name)?;
     } else {
         println!("Unknown .index subcommand: {subcmd}");
         println!("Usage: .index <table> set '<json>' | drop | status | show");
@@ -751,6 +756,194 @@ fn handle_index_set(
         "Index config saved for '{table_name}'. \
          Background indexing started for {job_count} segments."
     );
+
+    Ok(())
+}
+
+/// Drop the star-tree index for a table.
+///
+/// Clears the `star_tree_config` from the catalog, saves it, and submits
+/// background `Delete` jobs for every segment that has an index.
+fn handle_index_drop(
+    catalog: &Arc<RwLock<Catalog>>,
+    _data_dir: &Path,
+    table_name: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    // Read phase: collect segment info and config under a read lock.
+    let (config, indexed_segment_ids) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let config = table_meta
+            .star_tree_config()
+            .cloned()
+            .with_context(|| format!("no star-tree index configured for '{table_name}'"))?;
+
+        let ids: Vec<String> = table_meta
+            .segments()
+            .iter()
+            .filter(|seg| seg.index_config_hash.is_some())
+            .map(|seg| seg.id.clone())
+            .collect();
+
+        (config, ids)
+    };
+
+    // Write phase: clear config and save (minimal lock hold time).
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.clear_star_tree_config(table_name)?;
+        cat.save()
+            .context("failed to save catalog after dropping star-tree config")?;
+    }
+
+    // Build jobs from the collected data (no lock held).
+    let config_hash = config.config_hash();
+    let jobs: Vec<IndexJob> = indexed_segment_ids
+        .into_iter()
+        .map(|seg_id| IndexJob {
+            table_name: table_name.to_owned(),
+            segment_id: seg_id,
+            config: config.clone(),
+            config_hash: config_hash.clone(),
+            action: IndexAction::Delete,
+        })
+        .collect();
+
+    // Cancel any pending build/rebuild jobs for this table before submitting
+    // delete jobs, to avoid races.
+    repl_state.indexer.cancel_jobs_for_table(table_name);
+
+    let job_count = jobs.len();
+    repl_state.indexer.submit(jobs);
+
+    println!("Index dropped for '{table_name}'. Cleaning up {job_count} star-tree files.");
+
+    Ok(())
+}
+
+/// Display indexing progress for a table.
+///
+/// Shows the config summary, total/indexed/pending segment counts, and a
+/// progress percentage.
+fn handle_index_status(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    let table_meta = cat
+        .get_table(table_name)
+        .with_context(|| format!("table '{table_name}' not found"))?;
+
+    let config = table_meta
+        .star_tree_config()
+        .with_context(|| format!("no star-tree index configured for '{table_name}'"))?;
+
+    let config_hash = config.config_hash();
+    let dim_count = config.dimensions_split_order.len();
+    let metric_count = config.metric_aggregations.len();
+
+    let total_segments = table_meta.segments().len();
+    let indexed_segments = table_meta
+        .segments()
+        .iter()
+        .filter(|seg| seg.index_config_hash.as_deref() == Some(config_hash.as_str()))
+        .count();
+
+    drop(cat);
+
+    let pending = repl_state.indexer.pending_for_table(table_name);
+
+    let progress_pct = if total_segments == 0 {
+        0
+    } else {
+        (indexed_segments * 100) / total_segments
+    };
+
+    println!("Index status for '{table_name}':");
+    println!("  Config: {dim_count} dimensions, {metric_count} metrics");
+    println!(
+        "  Segments: {total_segments} total, {indexed_segments} indexed, {pending} pending"
+    );
+    println!("  Progress: {progress_pct}%");
+
+    Ok(())
+}
+
+/// Display the current `StarTreeConfig` as formatted JSON.
+fn handle_index_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let config = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let config = table_meta.star_tree_config().cloned();
+        drop(cat);
+        config
+    };
+
+    let Some(config) = config else {
+        println!("No star-tree index configured for '{table_name}'.");
+        return Ok(());
+    };
+
+    let json = serde_json::to_string_pretty(&config)
+        .context("failed to serialize star-tree config for display")?;
+
+    println!("Star-tree config for '{table_name}':");
+    println!("{json}");
+
+    Ok(())
+}
+
+/// List all tables that have star-tree index configurations.
+fn handle_index_list(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
+    let mut indexed_tables: Vec<(String, usize, usize)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let config = table.star_tree_config()?;
+                Some((
+                    name.to_owned(),
+                    config.dimensions_split_order.len(),
+                    config.metric_aggregations.len(),
+                ))
+            })
+            .collect()
+    };
+
+    if indexed_tables.is_empty() {
+        println!("No tables have star-tree indexes configured.");
+        return Ok(());
+    }
+
+    indexed_tables.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
+
+    println!("Tables with star-tree indexes:");
+    for (name, dim_count, metric_count) in &indexed_tables {
+        println!("  {name}  ({dim_count} dimensions, {metric_count} metrics)");
+    }
 
     Ok(())
 }
