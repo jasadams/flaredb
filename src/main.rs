@@ -304,10 +304,52 @@ fn recover_ingestions(
 }
 
 /// Resume ingestion for a single table using a saved ingestion config.
-///
-/// Loads the offset checkpoint, creates mutable segments, registers a
-/// `MutableTableProvider` with DataFusion, and starts the `IngestionTask`.
 fn resume_ingestion(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: IngestionConfig,
+) -> Result<()> {
+    let topic = config.topic.clone();
+
+    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, config)?;
+
+    // Log recovery with partition and offset details.
+    let active = repl_state
+        .active_ingestions
+        .get(table_name)
+        .context("pipeline just started but not in active map")?;
+    let checkpoint_path = data_dir
+        .join("tables")
+        .join(table_name)
+        .join("offsets.json");
+    if let Ok(checkpoint) = OffsetCheckpoint::load(&checkpoint_path, &topic) {
+        for (&p, &offset) in &checkpoint.partitions {
+            println!(
+                "  Resuming ingestion for '{table_name}' from {topic} partition {p} offset {offset}"
+            );
+        }
+        if checkpoint.partitions.is_empty() {
+            println!("  Resuming ingestion for '{table_name}' from {topic} (no prior offsets)");
+        }
+    } else {
+        println!(
+            "  Resuming ingestion for '{table_name}' from {topic} partition {} (no prior offsets)",
+            active.partition
+        );
+    }
+
+    Ok(())
+}
+
+/// Shared pipeline assembly: load checkpoint, create mutable segment +
+/// table provider, register with DataFusion, start IngestionTask.
+///
+/// Called by both `handle_ingest` (new ingestion from REPL) and
+/// `resume_ingestion` (auto-recovery on startup).
+fn start_ingestion_pipeline(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
@@ -325,7 +367,6 @@ fn resume_ingestion(
         Arc::clone(table_meta.schema())
     };
 
-    // Load offset checkpoint.
     let checkpoint_path = data_dir
         .join("tables")
         .join(table_name)
@@ -336,7 +377,6 @@ fn resume_ingestion(
     let partition: i32 = 0;
     let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
 
-    // Create the mutable segment and shared segment list.
     let mutable_segment = Arc::new(MutableSegment::new(
         Arc::clone(&schema),
         partition,
@@ -345,7 +385,6 @@ fn resume_ingestion(
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
-    // Build a SegmentTable from existing catalog segments as the immutable base.
     let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = {
         let cat = catalog
             .read()
@@ -367,7 +406,6 @@ fn resume_ingestion(
         Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths))
     };
 
-    // Register the MutableTableProvider with DataFusion.
     let mutable_provider = MutableTableProvider::new(
         Arc::clone(&schema),
         immutable_table,
@@ -382,7 +420,6 @@ fn resume_ingestion(
 
     let topic = config.topic.clone();
 
-    // Start the ingestion task.
     let task = IngestionTask::start(
         config,
         Arc::clone(&schema),
@@ -393,16 +430,6 @@ fn resume_ingestion(
         partition,
     )
     .context("failed to start ingestion task")?;
-
-    // Log recovery with partition and offset details.
-    for (&p, &offset) in &checkpoint.partitions {
-        println!(
-            "  Resuming ingestion for '{table_name}' from {topic} partition {p} offset {offset}"
-        );
-    }
-    if checkpoint.partitions.is_empty() {
-        println!("  Resuming ingestion for '{table_name}' from {topic} (no prior offsets)");
-    }
 
     repl_state.active_ingestions.insert(
         table_name.to_owned(),
@@ -583,85 +610,20 @@ fn handle_ingest(
 ) -> Result<()> {
     let (topic, table_name, brokers) = parse_ingest_args(args)?;
 
-    // Reject if already ingesting into this table.
     if repl_state.active_ingestions.contains_key(table_name) {
         bail!("ingestion is already active for table '{table_name}'");
     }
 
-    // Validate table exists and get its schema.
-    let schema = {
+    // Validate table exists.
+    {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found in catalog"))?;
-        let s = Arc::clone(table_meta.schema());
-        drop(cat);
-        s
-    };
-
-    // Load offset checkpoint.
-    let checkpoint_path = data_dir
-        .join("tables")
-        .join(table_name)
-        .join("offsets.json");
-    let checkpoint = OffsetCheckpoint::load(&checkpoint_path, topic)
-        .context("failed to load offset checkpoint")?;
-
-    // Use partition 0 for now (multi-partition support is future work).
-    let partition: i32 = 0;
-    let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
-
-    // Create the mutable segment and shared segment list.
-    let mutable_segment = Arc::new(MutableSegment::new(
-        Arc::clone(&schema),
-        partition,
-        start_offset,
-    ));
-    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
-        Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
-
-    // Build a SegmentTable from the existing catalog segments as the immutable
-    // backing table.
-    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .context("table disappeared from catalog")?;
-        let segment_paths: Vec<PathBuf> = table_meta
-            .segments()
-            .iter()
-            .map(|seg| {
-                cat.data_dir()
-                    .join("tables")
-                    .join(table_name)
-                    .join(&seg.id)
-                    .join("data.parquet")
-            })
-            .collect();
-        let table = Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths));
-        drop(cat);
-        table
-    };
-
-    // Create the MutableTableProvider and register it with DataFusion,
-    // replacing the existing table resolution.
-    let mutable_provider = MutableTableProvider::new(
-        Arc::clone(&schema),
-        immutable_table,
-        Arc::clone(&mutable_segments),
-    );
-    let table_ref = format!("public.{table_name}");
-    if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+        if cat.get_table(table_name).is_none() {
+            bail!("table '{table_name}' not found in catalog");
+        }
     }
-    ctx.register_table(table_ref, Arc::new(mutable_provider))
-        .context("failed to register MutableTableProvider with DataFusion")?;
 
-    // Create the ingestion config.
     let config = IngestionConfig::new(
         brokers,
         topic.to_owned(),
@@ -681,28 +643,9 @@ fn handle_ingest(
             .context("failed to save catalog after setting ingestion config")?;
     }
 
-    let task = IngestionTask::start(
-        config,
-        Arc::clone(&schema),
-        Arc::clone(&mutable_segment),
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        &checkpoint,
-        partition,
-    )
-    .context("failed to start ingestion task")?;
+    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, config)?;
 
-    repl_state.active_ingestions.insert(
-        table_name.to_owned(),
-        ActiveIngestion {
-            task,
-            mutable_segments,
-            topic: topic.to_owned(),
-            partition,
-        },
-    );
-
-    println!("Ingestion started: {topic} (partition {partition}) -> {table_name}");
+    println!("Ingestion started: {topic} (partition 0) -> {table_name}");
 
     Ok(())
 }
