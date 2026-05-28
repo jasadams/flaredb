@@ -2,4 +2,6 @@
 
 pub(crate) mod checkpoint;
 pub(crate) mod deserialize;
+pub(crate) mod flush;
 pub(crate) mod mutable_segment;
+pub(crate) mod mutable_table_provider;
