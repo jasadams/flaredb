@@ -1,3 +1,5 @@
+pub(crate) mod catalog;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
