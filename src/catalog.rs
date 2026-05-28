@@ -7,7 +7,66 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 
+use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::star_tree::StarTreeConfig;
+
+// ---------------------------------------------------------------------------
+// Serde-friendly intermediate types for ingestion config
+// ---------------------------------------------------------------------------
+
+/// Serializable representation of an ingestion config for catalog persistence.
+///
+/// Stores only the fields needed to reconstruct an [`IngestionConfig`] on
+/// restart. The `format` field is stored as a string (e.g. `"json"`) rather
+/// than using the in-memory [`MessageFormat`] enum directly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct IngestionConfigDef {
+    kafka_brokers: String,
+    topic: String,
+    group_id: String,
+    max_rows_per_segment: usize,
+    max_segment_duration_secs: u64,
+    format: String,
+}
+
+impl IngestionConfigDef {
+    /// Convert from an in-memory [`IngestionConfig`] to the serializable form.
+    fn from_config(config: &IngestionConfig) -> Self {
+        let format = match config.format {
+            MessageFormat::Json => "json".to_owned(),
+        };
+        Self {
+            kafka_brokers: config.kafka_brokers.clone(),
+            topic: config.topic.clone(),
+            group_id: config.group_id.clone(),
+            max_rows_per_segment: config.max_rows_per_segment,
+            max_segment_duration_secs: config.max_segment_duration.as_secs(),
+            format,
+        }
+    }
+
+    /// Convert back to an in-memory [`IngestionConfig`].
+    ///
+    /// `table_name` is passed separately because it is the map key in the
+    /// catalog, not stored redundantly inside this struct.
+    fn to_config(&self, table_name: &str) -> Result<IngestionConfig> {
+        let format = match self.format.as_str() {
+            "json" => MessageFormat::Json,
+            other => bail!("unsupported ingestion format: '{other}'"),
+        };
+        let mut config = IngestionConfig::new(
+            self.kafka_brokers.clone(),
+            self.topic.clone(),
+            table_name.to_owned(),
+            self.group_id.clone(),
+        );
+        config.max_rows_per_segment = self.max_rows_per_segment;
+        config.max_segment_duration =
+            std::time::Duration::from_secs(self.max_segment_duration_secs);
+        config.format = format;
+        Ok(config)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Serde-friendly intermediate types for Arrow schema
@@ -83,6 +142,11 @@ struct TableMetadataDef {
     /// existing catalog files without this field deserialize as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     star_tree_config: Option<StarTreeConfig>,
+    /// Optional ingestion config, persisted so that ingestion can auto-resume
+    /// on startup. Uses `#[serde(default)]` for backward compatibility with
+    /// catalog files created before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ingestion_config: Option<IngestionConfigDef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +172,7 @@ pub struct TableMetadata {
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
     pub(crate) star_tree_config: Option<StarTreeConfig>,
+    ingestion_config: Option<IngestionConfig>,
 }
 
 impl TableMetadata {
@@ -119,6 +184,11 @@ impl TableMetadata {
     /// The segments belonging to this table.
     pub fn segments(&self) -> &[SegmentMetadata] {
         &self.segments
+    }
+
+    /// The saved ingestion config, if any.
+    pub fn ingestion_config(&self) -> Option<&IngestionConfig> {
+        self.ingestion_config.as_ref()
     }
 }
 
@@ -166,12 +236,21 @@ impl Catalog {
                 .schema
                 .to_arrow_schema()
                 .with_context(|| format!("failed to deserialize schema for table '{name}'"))?;
+            let ingestion_config = def
+                .ingestion_config
+                .as_ref()
+                .map(|ic| ic.to_config(&name))
+                .transpose()
+                .with_context(|| {
+                    format!("failed to deserialize ingestion config for table '{name}'")
+                })?;
             tables.insert(
                 name,
                 TableMetadata {
                     schema,
                     segments: def.segments,
                     star_tree_config: def.star_tree_config,
+                    ingestion_config,
                 },
             );
         }
@@ -198,6 +277,10 @@ impl Catalog {
                     schema: SchemaDef::from_arrow_schema(&meta.schema),
                     segments: meta.segments.clone(),
                     star_tree_config: meta.star_tree_config.clone(),
+                    ingestion_config: meta
+                        .ingestion_config
+                        .as_ref()
+                        .map(IngestionConfigDef::from_config),
                 },
             );
         }
@@ -260,6 +343,7 @@ impl Catalog {
                 schema,
                 segments: Vec::new(),
                 star_tree_config,
+                ingestion_config: None,
             },
         );
 
@@ -374,6 +458,34 @@ impl Catalog {
                 mismatches.join("\n  - ")
             );
         }
+    }
+
+    /// Save the ingestion config for a table so it can auto-resume on restart.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn set_ingestion_config(
+        &mut self,
+        table_name: &str,
+        config: IngestionConfig,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.ingestion_config = Some(config);
+        Ok(())
+    }
+
+    /// Clear the ingestion config for a table (e.g. when ingestion is stopped).
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_ingestion_config(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.ingestion_config = None;
+        Ok(())
     }
 
     /// The data directory this catalog is associated with.
@@ -1142,5 +1254,245 @@ mod tests {
             err_msg.contains("non-numeric type"),
             "error should mention non-numeric type, got: {err_msg}"
         );
+    }
+
+    // -- Ingestion config persistence tests --
+
+    /// Helper: create an `IngestionConfig` for testing.
+    fn test_ingestion_config(table_name: &str) -> IngestionConfig {
+        IngestionConfig::new(
+            "localhost:9092".to_owned(),
+            "events-topic".to_owned(),
+            table_name.to_owned(),
+            format!("rust-olap-{table_name}"),
+        )
+    }
+
+    #[test]
+    fn set_and_get_ingestion_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("events")
+                .expect("table should exist")
+                .ingestion_config()
+                .is_none(),
+            "ingestion_config should be None initially"
+        );
+
+        // Set config.
+        let config = test_ingestion_config("events");
+        catalog
+            .set_ingestion_config("events", config.clone())
+            .expect("should set ingestion config");
+
+        let stored = catalog
+            .get_table("events")
+            .expect("table should exist")
+            .ingestion_config()
+            .expect("ingestion config should be set");
+        assert_eq!(stored.kafka_brokers, "localhost:9092");
+        assert_eq!(stored.topic, "events-topic");
+        assert_eq!(stored.table_name, "events");
+        assert_eq!(stored.group_id, "rust-olap-events");
+    }
+
+    #[test]
+    fn clear_ingestion_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_ingestion_config("events", test_ingestion_config("events"))
+            .expect("should set");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .ingestion_config()
+                .is_some(),
+            "should be set"
+        );
+
+        catalog
+            .clear_ingestion_config("events")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .ingestion_config()
+                .is_none(),
+            "should be None after clear"
+        );
+    }
+
+    #[test]
+    fn set_ingestion_config_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.set_ingestion_config("nonexistent", test_ingestion_config("x"));
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_ingestion_config_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_ingestion_config("nonexistent");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn ingestion_config_round_trip_through_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let mut config = test_ingestion_config("events");
+        config.max_rows_per_segment = 50_000;
+        config.max_segment_duration = std::time::Duration::from_secs(120);
+        catalog
+            .set_ingestion_config("events", config)
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        // Reload and verify.
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let stored = loaded
+            .get_table("events")
+            .expect("table should exist")
+            .ingestion_config()
+            .expect("ingestion config should survive round-trip");
+        assert_eq!(stored.kafka_brokers, "localhost:9092");
+        assert_eq!(stored.topic, "events-topic");
+        assert_eq!(stored.table_name, "events");
+        assert_eq!(stored.group_id, "rust-olap-events");
+        assert_eq!(stored.max_rows_per_segment, 50_000);
+        assert_eq!(
+            stored.max_segment_duration,
+            std::time::Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn ingestion_config_none_omitted_from_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("ingestion_config"),
+            "ingestion_config key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn ingestion_config_present_in_json_when_set() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create");
+        catalog
+            .set_ingestion_config("events", test_ingestion_config("events"))
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let ic = &value["tables"]["events"]["ingestion_config"];
+        assert!(
+            ic.is_object(),
+            "ingestion_config should be present in JSON when set"
+        );
+        assert_eq!(ic["kafka_brokers"], "localhost:9092");
+        assert_eq!(ic["topic"], "events-topic");
+        assert_eq!(ic["group_id"], "rust-olap-events");
+        assert_eq!(ic["format"], "json");
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_ingestion_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old-format catalog without `ingestion_config`.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.ingestion_config().is_none(),
+            "ingestion_config should be None for old catalog format"
+        );
+    }
+
+    #[test]
+    fn ingestion_config_def_round_trip_serde() {
+        let def = IngestionConfigDef {
+            kafka_brokers: "broker:9092".to_owned(),
+            topic: "clicks".to_owned(),
+            group_id: "my-group".to_owned(),
+            max_rows_per_segment: 25_000,
+            max_segment_duration_secs: 300,
+            format: "json".to_owned(),
+        };
+
+        let json = serde_json::to_string(&def).expect("should serialize");
+        let restored: IngestionConfigDef = serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(def, restored);
     }
 }

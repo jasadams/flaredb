@@ -86,22 +86,32 @@ async fn main() -> Result<()> {
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
 
+    let mut repl_state = ReplState::new();
+
+    // Recover any ingestions that were active before the last shutdown.
+    recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
+
     println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
     println!("Data directory: {}", data_dir.display());
     println!("Commands:");
-    println!("  .load <path> <table_name>                   — load a CSV or Parquet file as a table");
+    println!(
+        "  .load <path> <table_name>                   — load a CSV or Parquet file as a table"
+    );
     println!("  .tables                                     — list registered tables");
     println!("  .schema <table_name>                        — show table schema");
     println!("  .drop <table_name>                          — drop a table and delete its data");
-    println!("  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka");
+    println!(
+        "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
+    );
     println!("  .stop <table_name>                          — stop streaming ingestion and flush");
-    println!("  .flush <table_name>                         — force-flush mutable segments to Parquet");
+    println!(
+        "  .flush <table_name>                         — force-flush mutable segments to Parquet"
+    );
     println!("  .status                                     — show active ingestion tasks");
     println!("  .quit                                       — exit");
     println!("  <SQL>                                       — run a SQL query");
     println!();
 
-    let mut repl_state = ReplState::new();
     repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await
 }
 
@@ -242,6 +252,169 @@ async fn handle_input(
     println!("{row_count} row(s) in {elapsed:.2?}");
 
     Ok(false)
+}
+
+/// Scan the catalog for tables with saved ingestion configs and auto-resume
+/// ingestion from the checkpointed offsets.
+///
+/// This is called once during startup, after the catalog and DataFusion schema
+/// have been initialized. Each table that has a saved `ingestion_config` is
+/// treated as if the user had typed `.ingest` for it.
+fn recover_ingestions(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    // Collect tables that need recovery while holding the read lock briefly.
+    let tables_to_recover: Vec<(String, IngestionConfig)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let config = table.ingestion_config()?.clone();
+                Some((name.to_owned(), config))
+            })
+            .collect()
+    };
+
+    if tables_to_recover.is_empty() {
+        return Ok(());
+    }
+
+    let total = tables_to_recover.len();
+    println!("Recovering {total} ingestion(s)...");
+
+    let mut failures = 0;
+    for (table_name, config) in tables_to_recover {
+        if let Err(e) = resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, config) {
+            eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
+            failures += 1;
+        }
+    }
+
+    if failures > 0 {
+        eprintln!("{failures} of {total} ingestion(s) failed to recover — run .status for details");
+    }
+
+    Ok(())
+}
+
+/// Resume ingestion for a single table using a saved ingestion config.
+///
+/// Loads the offset checkpoint, creates mutable segments, registers a
+/// `MutableTableProvider` with DataFusion, and starts the `IngestionTask`.
+fn resume_ingestion(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: IngestionConfig,
+) -> Result<()> {
+    let schema = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found in catalog"))?;
+        Arc::clone(table_meta.schema())
+    };
+
+    // Load offset checkpoint.
+    let checkpoint_path = data_dir
+        .join("tables")
+        .join(table_name)
+        .join("offsets.json");
+    let checkpoint = OffsetCheckpoint::load(&checkpoint_path, &config.topic)
+        .context("failed to load offset checkpoint")?;
+
+    let partition: i32 = 0;
+    let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
+
+    // Create the mutable segment and shared segment list.
+    let mutable_segment = Arc::new(MutableSegment::new(
+        Arc::clone(&schema),
+        partition,
+        start_offset,
+    ));
+    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
+        Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
+
+    // Build a SegmentTable from existing catalog segments as the immutable base.
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .context("table disappeared from catalog")?;
+        let segment_paths: Vec<PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                cat.data_dir()
+                    .join("tables")
+                    .join(table_name)
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths))
+    };
+
+    // Register the MutableTableProvider with DataFusion.
+    let mutable_provider = MutableTableProvider::new(
+        Arc::clone(&schema),
+        immutable_table,
+        Arc::clone(&mutable_segments),
+    );
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+    }
+    ctx.register_table(table_ref, Arc::new(mutable_provider))
+        .context("failed to register MutableTableProvider with DataFusion")?;
+
+    let topic = config.topic.clone();
+
+    // Start the ingestion task.
+    let task = IngestionTask::start(
+        config,
+        Arc::clone(&schema),
+        Arc::clone(&mutable_segment),
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        &checkpoint,
+        partition,
+    )
+    .context("failed to start ingestion task")?;
+
+    // Log recovery with partition and offset details.
+    for (&p, &offset) in &checkpoint.partitions {
+        println!(
+            "  Resuming ingestion for '{table_name}' from {topic} partition {p} offset {offset}"
+        );
+    }
+    if checkpoint.partitions.is_empty() {
+        println!("  Resuming ingestion for '{table_name}' from {topic} (no prior offsets)");
+    }
+
+    repl_state.active_ingestions.insert(
+        table_name.to_owned(),
+        ActiveIngestion {
+            task,
+            mutable_segments,
+            topic,
+            partition,
+        },
+    );
+
+    Ok(())
 }
 
 fn handle_tables(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
@@ -485,19 +658,28 @@ fn handle_ingest(
     if let Err(e) = ctx.deregister_table(&table_ref) {
         eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
     }
-    ctx.register_table(
-        table_ref,
-        Arc::new(mutable_provider),
-    )
-    .context("failed to register MutableTableProvider with DataFusion")?;
+    ctx.register_table(table_ref, Arc::new(mutable_provider))
+        .context("failed to register MutableTableProvider with DataFusion")?;
 
-    // Create and start the ingestion task.
+    // Create the ingestion config.
     let config = IngestionConfig::new(
         brokers,
         topic.to_owned(),
         table_name.to_owned(),
         format!("rust-olap-{table_name}"),
     );
+
+    // Persist the ingestion config before starting the task so a crash
+    // between here and task startup doesn't lose recoverability.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.set_ingestion_config(table_name, config.clone())
+            .context("failed to save ingestion config to catalog")?;
+        cat.save()
+            .context("failed to save catalog after setting ingestion config")?;
+    }
 
     let task = IngestionTask::start(
         config,
@@ -520,9 +702,7 @@ fn handle_ingest(
         },
     );
 
-    println!(
-        "Ingestion started: {topic} (partition {partition}) -> {table_name}"
-    );
+    println!("Ingestion started: {topic} (partition {partition}) -> {table_name}");
 
     Ok(())
 }
@@ -546,6 +726,17 @@ async fn handle_stop(
         .shutdown()
         .await
         .context("failed to shut down ingestion task")?;
+
+    // Clear the ingestion config so it won't auto-resume on next startup.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.clear_ingestion_config(table_name)
+            .context("failed to clear ingestion config from catalog")?;
+        cat.save()
+            .context("failed to save catalog after clearing ingestion config")?;
+    }
 
     // Re-register the table with a fresh SegmentTable built from the updated
     // catalog (which now includes any segments flushed during ingestion).
@@ -635,7 +826,10 @@ async fn handle_flush(
             continue;
         }
 
-        let row_count: usize = frozen.iter().map(datafusion::arrow::array::RecordBatch::num_rows).sum();
+        let row_count: usize = frozen
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
         total_flushed += row_count;
 
         let segment_meta = flush_batches(frozen, table_name, data_dir, Arc::clone(&schema))
@@ -705,12 +899,8 @@ fn handle_status(repl_state: &ReplState) {
             "  {table_name}: ingesting from {} (partition {})",
             active.topic, active.partition
         );
-        println!(
-            "    rows: {rows}  errors: {errors}  flushes: {flushes}"
-        );
-        println!(
-            "    mutable segment: {seg_rows} rows ({seg_age_secs:.1}s old)"
-        );
+        println!("    rows: {rows}  errors: {errors}  flushes: {flushes}");
+        println!("    mutable segment: {seg_rows} rows ({seg_age_secs:.1}s old)");
     }
 }
 
