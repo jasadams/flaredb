@@ -9,13 +9,20 @@
 //! reads for queries. See the streaming ingestion design doc for the full
 //! concurrency model.
 
+use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::datasource::MemTable;
+use datafusion::prelude::*;
+
+use crate::segment_query::{
+    AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
+};
 
 /// An in-memory write buffer for a single Kafka partition's real-time data.
 ///
@@ -141,6 +148,96 @@ impl MutableSegment {
         *self.created_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+
+// ─── Segment trait implementation ──────────────────────────────────────
+
+impl Segment for MutableSegment {
+    fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+        // Mutable segments have no star-tree index.
+        false
+    }
+
+    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        let handle = tokio::runtime::Handle::try_current()
+            .context("MutableSegment::query requires an active tokio runtime")?;
+        tokio::task::block_in_place(|| handle.block_on(self.query_async(request)))
+    }
+}
+
+impl MutableSegment {
+    /// Async implementation of the in-memory aggregation query.
+    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        let batches = self.snapshot()?;
+
+        // If the snapshot is empty, return an empty RecordBatch with the
+        // expected schema (group-by columns + aggregate columns).
+        if batches.is_empty() {
+            let schema = build_empty_result_schema(request, &self.schema)?;
+            return Ok(RecordBatch::new_empty(schema));
+        }
+
+        // Register the snapshot as a MemTable in a temporary SessionContext.
+        let mem_table = MemTable::try_new(Arc::clone(&self.schema), vec![batches])
+            .context("failed to create MemTable from mutable segment snapshot")?;
+
+        let ctx = SessionContext::new();
+        ctx.register_table("mutable_data", Arc::new(mem_table))
+            .context("failed to register MemTable in session context")?;
+
+        let mut df = ctx
+            .table("mutable_data")
+            .await
+            .context("failed to read MemTable as DataFrame")?;
+
+        // Apply equality predicates as filters.
+        for predicate in &request.predicates {
+            df = df
+                .filter(col(&predicate.column).eq(lit(&predicate.value)))
+                .with_context(|| {
+                    format!(
+                        "failed to apply filter: {} = '{}'",
+                        predicate.column, predicate.value
+                    )
+                })?;
+        }
+
+        // Build GROUP BY and aggregate expressions.
+        let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+        let agg_exprs: Vec<Expr> = request
+            .aggregates
+            .iter()
+            .map(build_datafusion_agg_expr)
+            .collect();
+
+        let df = df
+            .aggregate(group_exprs, agg_exprs)
+            .context("failed to run DataFrame aggregate")?;
+
+        let result_batches = df
+            .collect()
+            .await
+            .context("failed to collect aggregation results")?;
+
+        // Concatenate all result batches into a single RecordBatch.
+        if result_batches.is_empty() {
+            let schema = build_empty_result_schema(request, &self.schema)?;
+            return Ok(RecordBatch::new_empty(schema));
+        }
+
+        if result_batches.len() == 1 {
+            return result_batches
+                .into_iter()
+                .next()
+                .context("internal error: batch count was 1 but iterator was empty");
+        }
+
+        let result_schema = result_batches[0].schema();
+        datafusion::arrow::compute::concat_batches(&result_schema, &result_batches)
+            .context("failed to concatenate result batches")
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -297,5 +394,229 @@ mod tests {
         }
 
         assert_eq!(seg.row_count(), 100);
+    }
+
+    // ─── Segment trait tests ────────────────────────────────────────────
+
+    use datafusion::arrow::array::{Array, AsArray, StringArray};
+
+    use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment};
+
+    fn segment_test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("country", DataType::Utf8, false),
+            Field::new("population", DataType::Int64, false),
+        ]))
+    }
+
+    fn make_city_batch(
+        schema: &SchemaRef,
+        cities: &[&str],
+        countries: &[&str],
+        populations: &[i64],
+    ) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(StringArray::from(cities.iter().copied().collect::<Vec<_>>())),
+                Arc::new(StringArray::from(countries.iter().copied().collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(populations.to_vec())),
+            ],
+        )
+        .expect("failed to create test city RecordBatch")
+    }
+
+    /// Extract string values from an Arrow array (handles both Utf8 and Utf8View).
+    fn extract_string_values(array: &dyn Array) -> Vec<String> {
+        match array.data_type() {
+            DataType::Utf8 => {
+                let arr = array.as_string::<i32>();
+                (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
+            }
+            DataType::Utf8View => {
+                let arr = array.as_string_view();
+                (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
+            }
+            other => panic!("expected Utf8 or Utf8View string column, got {other}"),
+        }
+    }
+
+    /// Extract i64 values from an Arrow array.
+    fn extract_i64_values(array: &dyn Array) -> Vec<i64> {
+        let arr = array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("expected Int64Array");
+        (0..arr.len()).map(|i| arr.value(i)).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_group_by_returns_correct_aggregation() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(&schema, &["NYC", "LA", "Chicago"], &["US", "US", "US"], &[8_000_000, 4_000_000, 2_700_000]),
+            10,
+        )
+        .expect("append should succeed");
+        seg.append(
+            make_city_batch(&schema, &["Berlin", "Munich"], &["DE", "DE"], &[3_700_000, 1_500_000]),
+            20,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        let result = seg.query(&request).expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 2, "GROUP BY country should return 2 rows");
+        assert_eq!(result.num_columns(), 2, "should have 2 columns (country, sum)");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let pops = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "per-country population sums should be correct"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_with_predicate_returns_filtered_results() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Berlin", "Munich"],
+                &["US", "US", "DE", "DE"],
+                &[8_000_000, 4_000_000, 3_700_000, 1_500_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "country".to_owned(),
+                value: "US".to_owned(),
+            }],
+        };
+
+        let result = seg.query(&request).expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1, "filtered query should return 1 row");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let pops = extract_i64_values(result.column(1).as_ref());
+
+        assert_eq!(countries[0], "US", "filtered result should be US");
+        assert_eq!(pops[0], 12_000_000, "US population sum should be 12,000,000");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_count_star_returns_correct_counts() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo"],
+                &["US", "US", "US", "DE", "DE", "JP"],
+                &[8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        let result = seg.query(&request).expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 3, "COUNT(*) GROUP BY country should return 3 rows");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let counts = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(counts).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 2),
+                ("JP".to_owned(), 1),
+                ("US".to_owned(), 3),
+            ],
+            "COUNT(*) per country should match"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_always_returns_false() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]),
+            1,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        assert!(
+            !seg.can_use_index(&request),
+            "mutable segments should never report index availability"
+        );
+
+        // Also test with empty request.
+        let empty_request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![],
+            predicates: vec![],
+        };
+
+        assert!(
+            !seg.can_use_index(&empty_request),
+            "mutable segments should never report index availability, even for empty requests"
+        );
     }
 }

@@ -4,10 +4,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::prelude::*;
 
-use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
+use crate::segment_query::{
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
+    build_datafusion_agg_expr, build_empty_result_schema,
+};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
@@ -134,7 +136,7 @@ impl ParquetSegment {
         // Concatenate all result batches into a single RecordBatch.
         if batches.is_empty() {
             // Return an empty batch with the expected schema.
-            let schema = build_result_schema(request, &self.schema)?;
+            let schema = build_empty_result_schema(request, &self.schema)?;
             return Ok(RecordBatch::new_empty(schema));
         }
 
@@ -151,93 +153,6 @@ impl ParquetSegment {
     }
 }
 
-/// Build a `DataFusion` aggregate expression from our `AggregateExpr`.
-fn build_datafusion_agg_expr(agg: &AggregateExpr) -> Expr {
-    match agg.function {
-        AggFunction::Sum => sum(col(&agg.column)),
-        AggFunction::Count => {
-            if agg.column == "*" {
-                count(lit(1))
-            } else {
-                count(col(&agg.column))
-            }
-        }
-        AggFunction::Min => min(col(&agg.column)),
-        AggFunction::Max => max(col(&agg.column)),
-    }
-}
-
-/// Build the expected result schema for an empty result set.
-///
-/// This is only used when `DataFusion` returns zero batches so we can
-/// return a properly typed empty `RecordBatch`.
-fn build_result_schema(
-    request: &AggregationRequest,
-    table_schema: &SchemaRef,
-) -> Result<SchemaRef> {
-    use datafusion::arrow::datatypes::{DataType, Field};
-
-    let mut fields: Vec<Field> =
-        Vec::with_capacity(request.group_by.len() + request.aggregates.len());
-
-    for gb_col in &request.group_by {
-        let source_field = table_schema
-            .field_with_name(gb_col)
-            .with_context(|| format!("group-by column '{gb_col}' not found in schema"))?;
-        fields.push(source_field.clone());
-    }
-
-    for agg in &request.aggregates {
-        let (name, data_type) = match agg.function {
-            AggFunction::Count => {
-                let name = if agg.column == "*" {
-                    "count(Int64(1))".to_owned()
-                } else {
-                    format!("count({})", agg.column)
-                };
-                (name, DataType::Int64)
-            }
-            AggFunction::Sum => {
-                let source_type = if agg.column == "*" {
-                    DataType::Int64
-                } else {
-                    table_schema
-                        .field_with_name(&agg.column)
-                        .with_context(|| {
-                            format!("metric column '{}' not found in schema", agg.column)
-                        })?
-                        .data_type()
-                        .clone()
-                };
-                let name = format!("sum({})", agg.column);
-                (name, source_type)
-            }
-            AggFunction::Min => {
-                let source_type = table_schema
-                    .field_with_name(&agg.column)
-                    .with_context(|| format!("metric column '{}' not found in schema", agg.column))?
-                    .data_type()
-                    .clone();
-                let name = format!("min({})", agg.column);
-                (name, source_type)
-            }
-            AggFunction::Max => {
-                let source_type = table_schema
-                    .field_with_name(&agg.column)
-                    .with_context(|| format!("metric column '{}' not found in schema", agg.column))?
-                    .data_type()
-                    .clone();
-                let name = format!("max({})", agg.column);
-                (name, source_type)
-            }
-        };
-        fields.push(Field::new(name, data_type, true));
-    }
-
-    Ok(std::sync::Arc::new(
-        datafusion::arrow::datatypes::Schema::new(fields),
-    ))
-}
 
 // ─── Coverage checking ──────────────────────────────────────────────────
 

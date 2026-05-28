@@ -1,4 +1,10 @@
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
+use datafusion::prelude::*;
 
 use crate::star_tree::config::AggregationFunction;
 
@@ -46,6 +52,89 @@ pub trait Segment: Send + Sync {
 
     /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;
+}
+
+// ─── Shared helpers ─────────────────────────────────────────────────────
+
+/// Build a `DataFusion` aggregate expression from our [`AggregateExpr`].
+pub(crate) fn build_datafusion_agg_expr(agg: &AggregateExpr) -> Expr {
+    match agg.function {
+        AggFunction::Sum => sum(col(&agg.column)),
+        AggFunction::Count => {
+            if agg.column == "*" {
+                count(lit(1))
+            } else {
+                count(col(&agg.column))
+            }
+        }
+        AggFunction::Min => min(col(&agg.column)),
+        AggFunction::Max => max(col(&agg.column)),
+    }
+}
+
+/// Build the expected result schema for an empty aggregation result.
+///
+/// Used when a segment has no data or `DataFusion` returns zero batches, so
+/// callers can return a properly typed empty [`RecordBatch`].
+pub(crate) fn build_empty_result_schema(
+    request: &AggregationRequest,
+    table_schema: &SchemaRef,
+) -> Result<SchemaRef> {
+    let mut fields: Vec<Field> =
+        Vec::with_capacity(request.group_by.len() + request.aggregates.len());
+
+    for gb_col in &request.group_by {
+        let source_field = table_schema
+            .field_with_name(gb_col)
+            .with_context(|| format!("group-by column '{gb_col}' not found in schema"))?;
+        fields.push(source_field.clone());
+    }
+
+    for agg in &request.aggregates {
+        let (name, data_type) = match agg.function {
+            AggFunction::Count => {
+                let name = if agg.column == "*" {
+                    "count(Int64(1))".to_owned()
+                } else {
+                    format!("count({})", agg.column)
+                };
+                (name, DataType::Int64)
+            }
+            AggFunction::Sum => {
+                let source_type = if agg.column == "*" {
+                    DataType::Int64
+                } else {
+                    table_schema
+                        .field_with_name(&agg.column)
+                        .with_context(|| {
+                            format!("metric column '{}' not found in schema", agg.column)
+                        })?
+                        .data_type()
+                        .clone()
+                };
+                (format!("sum({})", agg.column), source_type)
+            }
+            AggFunction::Min => {
+                let source_type = table_schema
+                    .field_with_name(&agg.column)
+                    .with_context(|| format!("metric column '{}' not found in schema", agg.column))?
+                    .data_type()
+                    .clone();
+                (format!("min({})", agg.column), source_type)
+            }
+            AggFunction::Max => {
+                let source_type = table_schema
+                    .field_with_name(&agg.column)
+                    .with_context(|| format!("metric column '{}' not found in schema", agg.column))?
+                    .data_type()
+                    .clone();
+                (format!("max({})", agg.column), source_type)
+            }
+        };
+        fields.push(Field::new(name, data_type, true));
+    }
+
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 // ─── Conversions ─────────────────────────────────────────────────────────
@@ -98,12 +187,19 @@ mod tests {
             }],
         };
 
-        assert_eq!(request.group_by.len(), 2, "should have two group-by columns");
+        assert_eq!(
+            request.group_by.len(),
+            2,
+            "should have two group-by columns"
+        );
         assert_eq!(
             request.group_by[0], "country",
             "first group-by should be country"
         );
-        assert_eq!(request.group_by[1], "city", "second group-by should be city");
+        assert_eq!(
+            request.group_by[1], "city",
+            "second group-by should be city"
+        );
 
         assert_eq!(
             request.aggregates.len(),
