@@ -1,0 +1,63 @@
+# CLAUDE.md - rust-olap
+
+## What is this project?
+A single-binary columnar OLAP database written in pure Rust (name TBD). The positioning: **Redpanda is to Kafka as rust-olap is to Apache Pinot.** Deliver Pinot's capabilities (low-latency OLAP, star-tree pre-aggregation indexing, real-time + historical segment queries, user-facing analytics dashboards) without the operational complexity (ZooKeeper, Helix, multiple JVM services). Single binary, pure Rust, built on Apache Arrow and DataFusion.
+
+## Product vision
+- **Not wire-compatible with Pinot** — we replicate the capability, not the interface
+- **Single-node first, distributed later** — DataFusion's `TableProvider` trait enables this progression without ripping things out
+- **Leverage Rust's concurrency** (tokio + rayon), zero-cost abstractions, no GC pauses
+- **Build on proven foundations**: DataFusion (SQL engine), Arrow (columnar memory), Parquet (on-disk format)
+- **Build ourselves**: star-tree indexing, segment management (real-time mutable → immutable Parquet), ingestion layer (Kafka/Redpanda consumer), horizontal scaling (later phase)
+- **Guiding principle**: Every architecture decision should be evaluated against "does this keep us single-binary and operationally simple?"
+
+## Reference codebases
+- **Apache Pinot** (`~/repos/pinot`) — the capability reference. Study for: star-tree construction algorithm, segment format, dual real-time/offline segment model, scatter-gather query fan-out. The Java implementation details don't carry over, but the data structure and algorithm designs do.
+- **InfluxDB 3.0** (`~/repos/influxdb`) — the integration reference. Rust TSDB built on the same DataFusion + Arrow + Parquet stack. Study for: custom `TableProvider` implementations, DataFusion optimizer extensions, workspace crate organization. Went single-node first, distributed later — same path we're taking.
+
+## Storage architecture — split index/data model
+The key architectural idea: **store the star-tree index locally, store raw segment data in object storage (S3/GCS/Azure Blob).**
+
+- Star-tree index is small (1-5% of raw data) — keep it on local disk for microsecond reads
+- Raw columnar data (Parquet segments) lives in object storage — cheap, infinite, zero ops
+- Aggregation queries that hit pre-computed star-tree nodes never touch object storage
+- Detail queries or non-pre-aggregated dimensions fetch specific column chunks via range requests
+- No cache eviction pressure — the index always fits locally, no competition with cached segments
+- Compute scales independently — spin up a node, copy index files (small), immediately query terabytes in S3
+- This is a differentiator vs Pinot, which assumes co-located storage and can't do this split
+- DataFusion's `ObjectStore` trait already abstracts local/S3/GCS/Azure — pure Rust implementations exist in the `object_store` crate
+
+Design principle: support local-only storage first, add object storage backend later. The `TableProvider` abstraction means this is additive, not a rewrite.
+
+## Pure Rust policy
+This project is **pure Rust** — no C/C++ FFI, no JNI, no bindings to non-Rust libraries. All dependencies must be native Rust crates. If a task requires adding a dependency that uses FFI or non-Rust code (e.g., C libraries via `-sys` crates), **stop and ask the user before proceeding**.
+
+**Approved exception**: `rdkafka` (wraps librdkafka via C FFI) — approved because the pure-Rust Kafka clients (`rskafka`, `samsa`) are too immature for production use. This is the only approved FFI dependency.
+
+## Build & quality commands
+- **Build**: `cargo build`
+- **Run**: `cargo run`
+- **Test**: `cargo test`
+- **Lint**: `cargo clippy` (pedantic + nursery enabled — zero warnings required)
+- **Format**: `cargo fmt`
+- **Pre-commit check**: `cargo fmt --check && cargo clippy && cargo test`
+
+## Coding standards
+Read `CODING_STANDARDS.md` before writing any code. Key rules:
+- `anyhow::Result` for error handling, never `Box<dyn Error>` or `.unwrap()` in production paths
+- `unsafe` code is forbidden at the compiler level
+- All clippy pedantic + nursery warnings must be resolved (not suppressed) before merge
+- Zero-copy and columnar-first patterns — this is an OLAP engine
+- No fallback/degraded-mode code — fix root causes
+
+## Project structure
+- `src/main.rs` — SQL REPL with CSV/Parquet loading via DataFusion
+- `data/` — sample data files for testing
+- `CODING_STANDARDS.md` — full coding standards and patterns
+
+## Key dependencies
+- `datafusion` — SQL query engine (parsing, planning, execution)
+- `arrow` (via datafusion) — columnar memory format
+- `anyhow` — application error handling
+- `rustyline` — REPL line editing
+- `tokio` — async runtime

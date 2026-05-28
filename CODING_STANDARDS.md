@@ -1,0 +1,84 @@
+# Coding Standards — rust-olap
+
+Standards for writing performant, maintainable, idiomatic Rust in this codebase.
+
+## Toolchain
+
+- **Edition**: 2024
+- **Lints**: clippy pedantic + nursery enabled in `Cargo.toml` under `[lints.clippy]`
+- **Formatting**: `cargo fmt` (rustfmt) — run before every commit
+- **Checks before merge**: `cargo fmt --check && cargo clippy && cargo test`
+- **Unsafe code**: Forbidden via `unsafe_code = "forbid"` in `[lints.rust]`
+
+## Error handling
+
+- Use `anyhow::Result` for application-level functions (REPL, CLI, orchestration).
+- Use `thiserror` for library-level error types when callers need to match on variants.
+- Never use `.unwrap()` or `.expect()` in production code paths. Use `.context("why")?` from anyhow instead.
+- `.unwrap()` is acceptable only in tests and code provably infallible (e.g., regex compilation of a literal).
+- Never silently swallow errors. Either propagate with `?` or log/print the failure.
+
+## Performance
+
+- **Prefer zero-copy**: Use `&str`, `&[u8]`, and Arrow's zero-copy slicing over cloning data.
+- **Avoid unnecessary allocations**: Prefer iterators over collecting into `Vec` when possible. Use `with_capacity` when the size is known.
+- **Batch operations**: Work on Arrow `RecordBatch` and columnar arrays, not row-by-row. The entire point of this project is columnar performance.
+- **Async discipline**: Use `tokio` for I/O-bound work. Never block the async runtime with CPU-heavy work — use `tokio::task::spawn_blocking` for expensive computations.
+- **Minimize string formatting in hot paths**: Pre-compute or cache formatted strings when used repeatedly.
+
+## Code organization
+
+- One module per logical concern. As `main.rs` grows, extract into `src/lib.rs` with focused modules (e.g., `repl`, `storage`, `index`).
+- Public API surface should be minimal. Default to `pub(crate)` visibility; only use `pub` for items that need to be exposed externally.
+- Keep functions short and single-purpose. If a function has more than one reason to change, split it.
+
+## Naming
+
+- Follow Rust conventions: `snake_case` for functions/variables, `CamelCase` for types/traits, `SCREAMING_SNAKE_CASE` for constants.
+- Name things for what they represent, not how they're implemented. `table_schema` not `get_schema_from_catalog_hashmap`.
+- Boolean variables/functions: use `is_`, `has_`, `should_` prefixes.
+
+## Dependencies
+
+- **Pure Rust only**: No C/C++ FFI, no `-sys` crates, no JNI. If a dependency pulls in non-Rust code, find an alternative or ask the user.
+- **Minimize dependency count**: Prefer standard library when it's close enough. Don't add a crate for something achievable in 10 lines.
+- **Pin major versions**: Use `"53"` not `"*"` in Cargo.toml.
+
+## Testing
+
+- Every module should have a `#[cfg(test)] mod tests` block.
+- Test behavior, not implementation. Tests should survive refactoring.
+- Use `assert_eq!` with descriptive messages for clarity on failure.
+- Integration tests that exercise SQL end-to-end go in `tests/`.
+- Aim for tests that run in under 1 second each.
+
+## Patterns to follow
+
+```rust
+// GOOD: propagate errors with context
+let catalog = ctx.catalog("datafusion").context("default catalog not found")?;
+
+// BAD: panic on failure
+let catalog = ctx.catalog("datafusion").unwrap();
+
+// GOOD: zero-copy iteration
+let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+
+// BAD: unnecessary collect
+let counts: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+let count: usize = counts.iter().sum();
+
+// GOOD: bail with clear message
+bail!("Unsupported file type: .{ext} (use .csv or .parquet)");
+
+// BAD: generic error boxing
+Err(format!("bad: {ext}").into())
+```
+
+## Patterns to avoid
+
+- **No `Box<dyn Error>`**: Use `anyhow::Result` instead.
+- **No `std::process::exit()`**: Return from functions and let `main` handle shutdown.
+- **No string-based dispatch**: Use enums and match arms, not `if input == "thing"` chains as the codebase grows.
+- **No premature optimization**: Profile first, then optimize. But do write code that doesn't fight the optimizer (avoid unnecessary allocations, prefer stack values).
+- **No fallback/degraded-mode code**: Fix the root cause instead of papering over it.

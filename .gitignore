@@ -1,0 +1,32 @@
+# Build artifacts
+/target/
+
+# Cargo lock is committed for binaries (this is a binary project)
+# Cargo.lock — intentionally tracked
+
+# Editor/IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Rust build artifacts outside target
+*.rlib
+*.d
+*.o
+
+# Backup files
+*.bak
+*.bak_test
+
+# Data directory (runtime data, not source)
+/data/tables/
+/data/catalog.json
+
+# Keep sample data
+!/data/sample.csv
