@@ -8,5 +8,6 @@ pub mod indexer;
 pub mod ingestion;
 pub mod schema_provider;
 pub mod segment;
+pub mod segment_query;
 pub mod star_tree;
 pub mod table_provider;
