@@ -36,7 +36,8 @@ pub(crate) struct MutableSegment {
     schema: SchemaRef,
     partition: i32,
     start_offset: i64,
-    created_at: Instant,
+    /// Protected by the same `RwLock` as `batches` — reset on `freeze()`.
+    created_at: std::sync::Mutex<Instant>,
     batches: RwLock<Vec<RecordBatch>>,
     num_rows: AtomicUsize,
     latest_offset: AtomicI64,
@@ -49,7 +50,7 @@ impl MutableSegment {
             schema,
             partition,
             start_offset,
-            created_at: Instant::now(),
+            created_at: std::sync::Mutex::new(Instant::now()),
             batches: RwLock::new(Vec::with_capacity(32)),
             num_rows: AtomicUsize::new(0),
             latest_offset: AtomicI64::new(start_offset),
@@ -104,6 +105,9 @@ impl MutableSegment {
             (batches, offset)
         };
         self.num_rows.store(0, Ordering::Relaxed);
+        if let Ok(mut ts) = self.created_at.lock() {
+            *ts = Instant::now();
+        }
         Ok((frozen, offset))
     }
 
@@ -132,9 +136,9 @@ impl MutableSegment {
         self.start_offset
     }
 
-    /// Wall-clock time this segment was created.
-    pub(crate) const fn created_at(&self) -> Instant {
-        self.created_at
+    /// Wall-clock time this segment was created (or last frozen).
+    pub(crate) fn created_at(&self) -> Instant {
+        *self.created_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
