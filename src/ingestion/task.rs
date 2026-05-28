@@ -41,9 +41,6 @@ use super::flush::flush_batches;
 use super::mutable_segment::MutableSegment;
 use crate::catalog::Catalog;
 
-/// Maximum messages to collect per poll cycle before deserializing as a batch.
-const BATCH_SIZE: usize = 1000;
-
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
 pub(crate) struct IngestionStats {
@@ -213,43 +210,39 @@ impl IngestionTask {
                 break;
             }
 
-            // Collect a batch of messages before deserializing — avoids the
-            // overhead of one RecordBatch + one write-lock per Kafka message.
-            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(BATCH_SIZE);
-            let mut last_offset: i64 = 0;
+            // Poll with a timeout so we can check the shutdown flag periodically.
+            // tokio::time::timeout wraps the async recv() so we don't block
+            // indefinitely.
+            let recv_result =
+                tokio::time::timeout(Duration::from_millis(100), consumer.recv()).await;
 
-            for _ in 0..BATCH_SIZE {
-                let recv_result =
-                    tokio::time::timeout(Duration::from_millis(10), consumer.recv()).await;
-                match recv_result {
-                    Ok(Ok(msg)) => {
-                        last_offset = msg.offset();
-                        payloads.push(msg.payload().unwrap_or_default().to_vec());
-                    }
-                    Ok(Err(KafkaError::PartitionEOF(_))) | Err(_) => break,
-                    Ok(Err(e)) => {
-                        eprintln!("Kafka error: {e}");
-                        break;
-                    }
+            let msg = match recv_result {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(KafkaError::PartitionEOF(_))) | Err(_) => {
+                    // PartitionEOF is normal (no more messages), timeout means
+                    // nothing available — loop back to check shutdown.
+                    continue;
                 }
-            }
+                Ok(Err(e)) => {
+                    eprintln!("Kafka error: {e}");
+                    continue;
+                }
+            };
 
-            if payloads.is_empty() {
-                continue;
-            }
+            let payload = msg.payload().unwrap_or_default();
+            let messages = &[payload];
 
-            let msg_refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-
-            match deserialize_json_batch(&msg_refs, &ctx.schema) {
+            match deserialize_json_batch(messages, &ctx.schema) {
                 Ok((batch, error_count)) => {
                     if error_count > 0 {
+                        // error_count is at most messages.len() which fits in u64.
                         ctx.stats
                             .errors
                             .fetch_add(error_count as u64, Ordering::Relaxed);
                     }
                     let row_count = batch.num_rows();
                     if row_count > 0 {
-                        if let Err(e) = ctx.mutable_segment.append(batch, last_offset) {
+                        if let Err(e) = ctx.mutable_segment.append(batch, msg.offset()) {
                             eprintln!("Failed to append batch to mutable segment: {e:#}");
                             continue;
                         }
