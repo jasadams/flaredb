@@ -1,5 +1,6 @@
 pub(crate) mod catalog;
 pub(crate) mod segment;
+pub(crate) mod table_provider;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
