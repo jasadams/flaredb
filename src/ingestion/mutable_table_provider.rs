@@ -236,7 +236,7 @@ mod tests {
             "immutable.csv",
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
-        let (schema, meta) = write_segment(&csv, "hybrid_test", &data_dir, None, None)
+        let (schema, meta) = write_segment(&csv, "hybrid_test", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -304,7 +304,7 @@ mod tests {
             "immutable.csv",
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
-        let (schema, meta) = write_segment(&csv, "filter_hybrid", &data_dir, None, None)
+        let (schema, meta) = write_segment(&csv, "filter_hybrid", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 

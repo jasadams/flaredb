@@ -307,10 +307,10 @@ mod tests {
         );
 
         // Write segments to disk using the segment writer.
-        let (schema, meta1) = write_segment(&csv1, "cities", &data_dir, None, None)
+        let (schema, meta1) = write_segment(&csv1, "cities", &data_dir, None, None, None)
             .await
             .expect("write_segment for batch1 should succeed");
-        let (_schema2, meta2) = write_segment(&csv2, "cities", &data_dir, None, None)
+        let (_schema2, meta2) = write_segment(&csv2, "cities", &data_dir, None, None, None)
             .await
             .expect("write_segment for batch2 should succeed");
 

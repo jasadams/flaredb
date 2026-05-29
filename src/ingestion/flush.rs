@@ -11,17 +11,17 @@
 //! `{data_dir}/tables/{table_name}/{segment_id}/data.parquet`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::dataframe::DataFrameWriteOptions;
-use datafusion::prelude::*;
 
-use crate::catalog::SegmentMetadata;
+use crate::catalog::{BloomFilterColumnConfig, SegmentMetadata};
 use crate::inverted_index;
+use crate::segment::build_writer_properties;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
@@ -38,6 +38,7 @@ pub async fn flush_batches(
     schema: SchemaRef,
     star_tree_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -61,27 +62,28 @@ pub async fn flush_batches(
         )
     })?;
 
-    // Write data.parquet into the segment directory via DataFusion.
+    // Write data.parquet into the segment directory using ArrowWriter so we
+    // can pass bloom filter properties (DataFusion's write_parquet does not
+    // expose per-column WriterProperties).
     let parquet_path = segment_dir.join("data.parquet");
-    let ctx = SessionContext::new();
-    let df = ctx
-        .read_batch(merged.clone())
-        .context("failed to create DataFrame from merged batch")?;
-
-    df.write_parquet(
-        parquet_path
-            .to_str()
-            .context("segment path is not valid UTF-8")?,
-        DataFrameWriteOptions::new().with_single_file_output(true),
-        None,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "failed to write Parquet segment: {}",
-            parquet_path.display()
+    {
+        let file = std::fs::File::create(&parquet_path).with_context(|| {
+            format!("failed to create Parquet file: {}", parquet_path.display())
+        })?;
+        let props = build_writer_properties(bloom_filter_columns);
+        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+            file,
+            Arc::clone(&schema),
+            Some(props),
         )
-    })?;
+        .context("failed to create ArrowWriter for flush")?;
+        writer
+            .write(&merged)
+            .context("failed to write merged batch to Parquet")?;
+        writer
+            .close()
+            .context("failed to close ArrowWriter for flush")?;
+    }
 
     // Read back the file size from the written Parquet file.
     let size_bytes = std::fs::metadata(&parquet_path)
@@ -221,6 +223,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -269,6 +272,7 @@ mod tests {
             "scores",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
         )
@@ -330,6 +334,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed for empty input");
@@ -342,6 +347,7 @@ mod tests {
             "empty_table",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
         )
@@ -371,6 +377,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -394,6 +401,7 @@ mod tests {
             "single",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
         )

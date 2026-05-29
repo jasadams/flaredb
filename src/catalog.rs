@@ -10,6 +10,39 @@ use serde::{Deserialize, Serialize};
 use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::ingestion::transform::{TransformConfig, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
+use crate::upsert::UpsertConfig;
+
+// ---------------------------------------------------------------------------
+// Bloom filter configuration
+// ---------------------------------------------------------------------------
+
+/// Per-column bloom filter configuration for Parquet-native SBBF indexes.
+///
+/// `DataFusion` reads bloom filters by default (`bloom_filter_on_read: true`).
+/// This config controls the WRITE side: which columns get bloom filters and
+/// with what parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BloomFilterColumnConfig {
+    /// Column name to build a bloom filter on.
+    pub column: String,
+    /// False positive probability (default 0.01 = 1%).
+    #[serde(default = "default_fpp", skip_serializing_if = "is_default_fpp")]
+    pub fpp: f64,
+    /// Expected number of distinct values (optional sizing hint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndv: Option<u64>,
+}
+
+const fn default_fpp() -> f64 {
+    0.01
+}
+
+/// Serde's `skip_serializing_if` requires `fn(&T) -> bool`, so the reference
+/// parameter cannot be avoided here.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_fpp(fpp: &f64) -> bool {
+    (*fpp - 0.01).abs() < f64::EPSILON
+}
 
 // ---------------------------------------------------------------------------
 // Serde-friendly intermediate types for ingestion config
@@ -203,6 +236,12 @@ struct TableMetadataDef {
     /// for fast equality filtering during Parquet scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inverted_index_columns: Option<Vec<String>>,
+    /// Optional per-column bloom filter configs for Parquet-native SBBF indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
+    /// Optional upsert config for primary-key deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upsert_config: Option<UpsertConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +281,8 @@ pub struct TableMetadata {
     transform_configs: Option<Vec<TransformConfig>>,
     retention_period: Option<chrono::Duration>,
     inverted_index_columns: Option<Vec<String>>,
+    bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
+    upsert_config: Option<UpsertConfig>,
 }
 
 impl TableMetadata {
@@ -278,6 +319,16 @@ impl TableMetadata {
     /// The columns configured for inverted (bitmap) indexes, if any.
     pub fn inverted_index_columns(&self) -> Option<&[String]> {
         self.inverted_index_columns.as_deref()
+    }
+
+    /// The per-column bloom filter configs, if any.
+    pub fn bloom_filter_columns(&self) -> Option<&[BloomFilterColumnConfig]> {
+        self.bloom_filter_columns.as_deref()
+    }
+
+    /// The upsert (primary-key deduplication) config, if any.
+    pub const fn upsert_config(&self) -> Option<&UpsertConfig> {
+        self.upsert_config.as_ref()
     }
 }
 
@@ -392,6 +443,7 @@ impl Catalog {
                     transform_configs: def.transform_configs,
                     retention_period,
                     inverted_index_columns: def.inverted_index_columns,
+                    bloom_filter_columns: def.bloom_filter_columns,
                 },
             );
         }
@@ -442,6 +494,7 @@ impl Catalog {
                     transform_configs: meta.transform_configs.clone(),
                     retention_period_secs,
                     inverted_index_columns: meta.inverted_index_columns.clone(),
+                    bloom_filter_columns: meta.bloom_filter_columns.clone(),
                 },
             );
         }
@@ -508,6 +561,7 @@ impl Catalog {
                 transform_configs: None,
                 retention_period: None,
                 inverted_index_columns: None,
+                bloom_filter_columns: None,
             },
         );
 
@@ -895,6 +949,51 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.inverted_index_columns = None;
+        Ok(())
+    }
+
+    /// Set the per-column bloom filter configs for a table.
+    ///
+    /// Validates that all specified columns exist in the table schema.
+    /// Returns an error if the table does not exist or any column is missing.
+    pub fn set_bloom_filter_columns(
+        &mut self,
+        table_name: &str,
+        configs: Vec<BloomFilterColumnConfig>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        // Validate that every specified column exists in the table schema.
+        let schema = table.schema();
+        for cfg in &configs {
+            if schema.field_with_name(&cfg.column).is_err() {
+                bail!(
+                    "column '{}' not found in table '{table_name}' schema",
+                    cfg.column
+                );
+            }
+        }
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_bloom_filter_columns")?;
+        table.bloom_filter_columns = Some(configs);
+        Ok(())
+    }
+
+    /// Clear the bloom filter column configuration for a table.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_bloom_filter_columns(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.bloom_filter_columns = None;
         Ok(())
     }
 
@@ -3544,6 +3643,332 @@ mod tests {
         assert!(
             schema.field_with_name("event_hour").is_err(),
             "schema should NOT include old derived column 'event_hour'"
+        );
+    }
+
+    // -- Bloom filter config tests --
+
+    /// Helper: create test bloom filter configs.
+    fn test_bloom_configs() -> Vec<BloomFilterColumnConfig> {
+        vec![
+            BloomFilterColumnConfig {
+                column: "name".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            },
+            BloomFilterColumnConfig {
+                column: "id".to_owned(),
+                fpp: 0.05,
+                ndv: Some(100_000),
+            },
+        ]
+    }
+
+    #[test]
+    fn set_and_get_bloom_filter_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_none(),
+            "bloom_filter_columns should be None initially"
+        );
+
+        // Set configs.
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set bloom filter columns");
+
+        let stored = catalog
+            .get_table("events")
+            .unwrap()
+            .bloom_filter_columns()
+            .expect("bloom_filter_columns should be set");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].column, "name");
+        assert!((stored[0].fpp - 0.01).abs() < f64::EPSILON);
+        assert!(stored[0].ndv.is_none());
+        assert_eq!(stored[1].column, "id");
+        assert!((stored[1].fpp - 0.05).abs() < f64::EPSILON);
+        assert_eq!(stored[1].ndv, Some(100_000));
+    }
+
+    #[test]
+    fn clear_bloom_filter_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_some(),
+            "should be set"
+        );
+
+        catalog
+            .clear_bloom_filter_columns("events")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_none(),
+            "should be None after clear"
+        );
+    }
+
+    #[test]
+    fn set_bloom_filter_columns_validates_column_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let bad_configs = vec![BloomFilterColumnConfig {
+            column: "nonexistent".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+
+        let result = catalog.set_bloom_filter_columns("events", bad_configs);
+        assert!(result.is_err(), "should reject nonexistent column");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("column 'nonexistent' not found"),
+            "error should mention missing column, got: {err}"
+        );
+
+        // Configs should remain None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_none(),
+            "bloom_filter_columns should not be set after failed validation"
+        );
+    }
+
+    #[test]
+    fn set_bloom_filter_columns_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.set_bloom_filter_columns(
+            "nonexistent",
+            vec![BloomFilterColumnConfig {
+                column: "col".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            }],
+        );
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_bloom_filter_columns_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_bloom_filter_columns("nonexistent");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_columns_round_trip_through_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        // Reload and verify.
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let stored = loaded
+            .get_table("events")
+            .expect("table should exist")
+            .bloom_filter_columns()
+            .expect("bloom_filter_columns should survive round-trip");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].column, "name");
+        assert!((stored[0].fpp - 0.01).abs() < f64::EPSILON);
+        assert!(stored[0].ndv.is_none());
+        assert_eq!(stored[1].column, "id");
+        assert!((stored[1].fpp - 0.05).abs() < f64::EPSILON);
+        assert_eq!(stored[1].ndv, Some(100_000));
+    }
+
+    #[test]
+    fn bloom_filter_json_serialization_with_fpp_and_ndv() {
+        let configs = test_bloom_configs();
+        let json = serde_json::to_string_pretty(&configs).expect("should serialize");
+        let restored: Vec<BloomFilterColumnConfig> =
+            serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(
+            configs, restored,
+            "bloom filter configs should round-trip through JSON"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_json_omits_default_fpp() {
+        let config = BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01, // default
+            ndv: None,
+        };
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse JSON");
+        let obj = value.as_object().expect("should be an object");
+
+        assert!(
+            !obj.contains_key("fpp"),
+            "fpp should be omitted from JSON when at default (0.01)"
+        );
+        assert!(
+            !obj.contains_key("ndv"),
+            "ndv should be omitted from JSON when None"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_json_includes_non_default_fpp() {
+        let config = BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.05,
+            ndv: Some(50_000),
+        };
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse JSON");
+        let obj = value.as_object().expect("should be an object");
+
+        assert!(
+            obj.contains_key("fpp"),
+            "fpp should be present when non-default"
+        );
+        assert_eq!(value["fpp"], 0.05);
+        assert_eq!(value["ndv"], 50_000);
+    }
+
+    #[test]
+    fn bloom_filter_columns_none_omitted_from_catalog_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("bloom_filter_columns"),
+            "bloom_filter_columns key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_columns_present_in_catalog_json_when_set() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create");
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let bfc = &value["tables"]["events"]["bloom_filter_columns"];
+        assert!(
+            bfc.is_array(),
+            "bloom_filter_columns should be present in JSON when set"
+        );
+        let arr = bfc.as_array().expect("should be array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["column"], "name");
+        // Default FPP should be omitted.
+        assert!(
+            !arr[0].as_object().unwrap().contains_key("fpp"),
+            "default fpp should be omitted from JSON"
+        );
+        assert_eq!(arr[1]["column"], "id");
+        assert_eq!(arr[1]["fpp"], 0.05);
+        assert_eq!(arr[1]["ndv"], 100_000);
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_bloom_filter_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old-format catalog without `bloom_filter_columns`.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.bloom_filter_columns().is_none(),
+            "bloom_filter_columns should be None for old catalog format"
         );
     }
 }

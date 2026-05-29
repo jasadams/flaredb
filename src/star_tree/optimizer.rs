@@ -937,7 +937,7 @@ mod tests {
         );
 
         // Write the segment using the segment writer.
-        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None)
+        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 

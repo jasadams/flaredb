@@ -306,9 +306,10 @@ impl IngestionTask {
             return Ok(());
         }
 
-        // Look up the table's star-tree config and inverted index columns
-        // from the catalog so we can build indexes inline during the flush.
-        let (star_tree_config, inverted_index_columns) = {
+        // Look up the table's star-tree config, inverted index columns, and
+        // bloom filter columns from the catalog so we can build indexes inline
+        // during the flush.
+        let (star_tree_config, inverted_index_columns, bloom_filter_columns) = {
             let cat = ctx
                 .catalog
                 .read()
@@ -316,8 +317,9 @@ impl IngestionTask {
             let table = cat.get_table(&ctx.config.table_name);
             let stc = table.and_then(|t| t.star_tree_config().cloned());
             let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
+            let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
             drop(cat);
-            (stc, inv)
+            (stc, inv, bloom)
         };
 
         let segment_meta = flush_batches(
@@ -327,6 +329,7 @@ impl IngestionTask {
             Arc::clone(&ctx.schema),
             star_tree_config.as_ref(),
             inverted_index_columns.as_deref(),
+            bloom_filter_columns.as_deref(),
         )
         .await
         .context("failed to flush batches to Parquet")?;
