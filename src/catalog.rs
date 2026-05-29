@@ -153,6 +153,10 @@ struct TableMetadataDef {
     /// backward compatibility with catalog files created before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transform_configs: Option<Vec<TransformConfig>>,
+    /// Optional data retention period in seconds. Segments older than this
+    /// are automatically deleted by the background retention task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_period_secs: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +194,7 @@ pub struct TableMetadata {
     pub star_tree_config: Option<StarTreeConfig>,
     ingestion_config: Option<IngestionConfig>,
     transform_configs: Option<Vec<TransformConfig>>,
+    retention_period: Option<chrono::Duration>,
 }
 
 impl TableMetadata {
@@ -216,6 +221,11 @@ impl TableMetadata {
     /// The transform configs, if any.
     pub fn transform_configs(&self) -> Option<&[TransformConfig]> {
         self.transform_configs.as_deref()
+    }
+
+    /// The data retention period, if any.
+    pub const fn retention_period(&self) -> Option<&chrono::Duration> {
+        self.retention_period.as_ref()
     }
 }
 
@@ -304,6 +314,22 @@ impl Catalog {
                 schema
             };
 
+            let retention_period = def
+                .retention_period_secs
+                .map(|secs| {
+                    let secs_i64 = i64::try_from(secs).with_context(|| {
+                        format!(
+                            "retention_period_secs {secs} overflows i64 for table '{name}'"
+                        )
+                    })?;
+                    chrono::Duration::try_seconds(secs_i64).with_context(|| {
+                        format!(
+                            "retention_period_secs {secs} overflows chrono::Duration for table '{name}'"
+                        )
+                    })
+                })
+                .transpose()?;
+
             tables.insert(
                 name,
                 TableMetadata {
@@ -312,6 +338,7 @@ impl Catalog {
                     star_tree_config: def.star_tree_config,
                     ingestion_config,
                     transform_configs: def.transform_configs,
+                    retention_period,
                 },
             );
         }
@@ -337,6 +364,18 @@ impl Catalog {
             // recomputed from base + transform_configs at load time.
             let schema_to_save = base_schema_for(meta);
 
+            let retention_period_secs = meta
+                .retention_period
+                .map(|d| {
+                    u64::try_from(d.num_seconds()).with_context(|| {
+                        format!(
+                            "retention_period for table '{name}' has negative seconds ({})",
+                            d.num_seconds()
+                        )
+                    })
+                })
+                .transpose()?;
+
             table_defs.insert(
                 name.clone(),
                 TableMetadataDef {
@@ -348,6 +387,7 @@ impl Catalog {
                         .as_ref()
                         .map(IngestionConfigDef::from_config),
                     transform_configs: meta.transform_configs.clone(),
+                    retention_period_secs,
                 },
             );
         }
@@ -412,6 +452,7 @@ impl Catalog {
                 star_tree_config,
                 ingestion_config: None,
                 transform_configs: None,
+                retention_period: None,
             },
         );
 
@@ -710,6 +751,53 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.star_tree_config = None;
+        Ok(())
+    }
+
+    /// Remove a segment by ID from a table's segment list.
+    ///
+    /// Does NOT delete segment files on disk — the caller is responsible for
+    /// that. Returns an error if the table or segment does not exist.
+    pub fn remove_segment(&mut self, table_name: &str, segment_id: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let pos = table
+            .segments
+            .iter()
+            .position(|s| s.id == segment_id)
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+        table.segments.remove(pos);
+        Ok(())
+    }
+
+    /// Set the data retention period for a table.
+    ///
+    /// Segments older than `period` will be automatically deleted by the
+    /// background retention task. Returns an error if the table does not exist.
+    pub fn set_retention_period(
+        &mut self,
+        table_name: &str,
+        period: chrono::Duration,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.retention_period = Some(period);
+        Ok(())
+    }
+
+    /// Clear the data retention period for a table.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_retention_period(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.retention_period = None;
         Ok(())
     }
 
@@ -2702,6 +2790,281 @@ mod tests {
         assert!(
             table.schema().field_with_name("event_hour").is_ok(),
             "reloaded schema should include derived column 'event_hour'"
+        );
+    }
+
+    // -- remove_segment tests --
+
+    #[test]
+    fn remove_segment_success() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add seg1");
+        catalog
+            .add_segment("events", test_segment("seg2"))
+            .expect("should add seg2");
+
+        assert_eq!(
+            catalog.get_table("events").unwrap().segments().len(),
+            2,
+            "should have 2 segments before removal"
+        );
+
+        catalog
+            .remove_segment("events", "seg1")
+            .expect("should remove seg1");
+
+        let segments = catalog.get_table("events").unwrap().segments();
+        assert_eq!(segments.len(), 1, "should have 1 segment after removal");
+        assert_eq!(segments[0].id, "seg2", "remaining segment should be seg2");
+    }
+
+    #[test]
+    fn remove_segment_nonexistent_segment_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("events", test_segment("seg1"))
+            .expect("should add segment");
+
+        let result = catalog.remove_segment("events", "nonexistent");
+        assert!(result.is_err(), "should fail for nonexistent segment");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("segment 'nonexistent' not found"),
+            "error should mention missing segment"
+        );
+    }
+
+    #[test]
+    fn remove_segment_nonexistent_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.remove_segment("nonexistent", "seg1");
+        assert!(result.is_err(), "should fail for nonexistent table");
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    // -- retention_period tests --
+
+    #[test]
+    fn set_and_get_retention_period() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .retention_period()
+                .is_none(),
+            "retention_period should be None initially"
+        );
+
+        // Set retention period.
+        let period = chrono::Duration::try_days(90).expect("valid duration");
+        catalog
+            .set_retention_period("events", period)
+            .expect("should set retention period");
+
+        let stored = catalog
+            .get_table("events")
+            .unwrap()
+            .retention_period()
+            .expect("retention_period should be set");
+        assert_eq!(
+            stored.num_seconds(),
+            90 * 24 * 3600,
+            "retention period should be 90 days in seconds"
+        );
+    }
+
+    #[test]
+    fn clear_retention_period() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let period = chrono::Duration::try_hours(24).expect("valid duration");
+        catalog
+            .set_retention_period("events", period)
+            .expect("should set");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .retention_period()
+                .is_some(),
+            "should be set"
+        );
+
+        catalog
+            .clear_retention_period("events")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .retention_period()
+                .is_none(),
+            "should be None after clear"
+        );
+    }
+
+    #[test]
+    fn set_retention_period_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let period = chrono::Duration::try_days(7).expect("valid duration");
+        let result = catalog.set_retention_period("nonexistent", period);
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_retention_period_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_retention_period("nonexistent");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn retention_period_round_trip_through_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let period = chrono::Duration::try_days(30).expect("valid duration");
+        catalog
+            .set_retention_period("events", period)
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        // Reload and verify.
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let stored = loaded
+            .get_table("events")
+            .expect("table should exist")
+            .retention_period()
+            .expect("retention_period should survive round-trip");
+        assert_eq!(
+            stored.num_seconds(),
+            30 * 24 * 3600,
+            "retention period should be 30 days after round-trip"
+        );
+    }
+
+    #[test]
+    fn retention_period_none_omitted_from_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("retention_period_secs"),
+            "retention_period_secs key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn retention_period_present_in_json_when_set() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create");
+        let period = chrono::Duration::try_hours(48).expect("valid duration");
+        catalog
+            .set_retention_period("events", period)
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let rps = &value["tables"]["events"]["retention_period_secs"];
+        assert_eq!(
+            rps.as_u64(),
+            Some(48 * 3600),
+            "retention_period_secs should be 48 hours in seconds"
+        );
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_retention_period() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old-format catalog without `retention_period_secs`.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.retention_period().is_none(),
+            "retention_period should be None for old catalog format"
         );
     }
 
