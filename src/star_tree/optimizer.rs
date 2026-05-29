@@ -1,34 +1,18 @@
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
-use std::hash::Hash;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchemaRef, DataFusionError, Result, ScalarValue};
-use datafusion::execution::TaskContext;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::AggregateFunction as AggFuncExpr;
-use datafusion::logical_expr::{
-    Aggregate, Expr, Extension, LogicalPlan, Operator, UserDefinedLogicalNodeCore,
-};
+use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan, Operator};
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, PlanProperties};
-use datafusion::physical_plan::memory::MemoryStream;
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
-};
+use datafusion::physical_plan::ExecutionPlan;
 
 use crate::catalog::Catalog;
 use crate::query_exec::SegmentQueryNode;
 use crate::segment_query::{AggregateExpr, AggregationRequest, EqualityPredicate};
-use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
-use crate::star_tree::query::{DimensionPredicate, StarTreeQuerier};
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -223,94 +207,13 @@ fn all_predicates_covered(predicates: &[ExtractedPredicate], config: &StarTreeCo
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
-// ─── StarTreeScanNode (custom logical plan node) ────────────────────────
-
-/// A custom logical plan node that represents a star-tree scan.
-///
-/// This replaces the `Aggregate(Filter?(Scan))` subtree when the query
-/// is fully covered by the star-tree index. The physical planner
-/// converts this into a [`StarTreeExec`] execution plan.
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
-pub struct StarTreeScanNode {
-    /// The table name being scanned.
-    table_name: String,
-    /// Paths to segment directories containing `startree.idx` files.
-    segment_dirs: Vec<PathBuf>,
-    /// Equality predicates from the WHERE clause.
-    predicates: Vec<ExtractedPredicate>,
-    /// GROUP BY column names.
-    group_by: Vec<String>,
-    /// Requested aggregate functions.
-    agg_funcs: Vec<ExtractedAgg>,
-    /// Output schema of this node (matches the Aggregate output schema).
-    schema: DFSchemaRef,
-}
-
-impl StarTreeScanNode {
-    /// Build the Arrow schema for the output of this node.
-    ///
-    /// The schema consists of:
-    /// - One `Utf8` column per GROUP BY dimension (in order)
-    /// - One metric column per aggregate function (data type depends on the
-    ///   function: `Int64` for `Count`, `Float64` for `Sum`/`Min`/`Max`
-    ///   operating on float columns, `Int64` otherwise)
-    ///
-    /// For simplicity in this phase, we derive the output schema from the
-    /// original `Aggregate` schema since `DataFusion` already computed it.
-    fn output_arrow_schema(&self) -> SchemaRef {
-        Arc::clone(self.schema.inner())
-    }
-}
-
-impl PartialOrd for StarTreeScanNode {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        // Use table name for ordering as a reasonable default.
-        self.table_name.partial_cmp(&other.table_name)
-    }
-}
-
-impl UserDefinedLogicalNodeCore for StarTreeScanNode {
-    fn name(&self) -> &'static str {
-        "StarTreeScan"
-    }
-
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        // Leaf node — no inputs.
-        vec![]
-    }
-
-    fn schema(&self) -> &DFSchemaRef {
-        &self.schema
-    }
-
-    fn expressions(&self) -> Vec<Expr> {
-        // No expressions — all query info is stored in the node's fields.
-        vec![]
-    }
-
-    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "StarTreeScan: table={}, segments={}, predicates={}, group_by=[{}], agg_funcs={}",
-            self.table_name,
-            self.segment_dirs.len(),
-            self.predicates.len(),
-            self.group_by.join(", "),
-            self.agg_funcs.len(),
-        )
-    }
-
-    fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, _inputs: Vec<LogicalPlan>) -> Result<Self> {
-        // Nothing to rewrite — this is a leaf node with no expressions.
-        Ok(self.clone())
-    }
-}
-
 // ─── StarTreeOptimizer (OptimizerRule) ──────────────────────────────────
 
-/// A `DataFusion` optimizer rule that detects aggregation queries matching
-/// a table's star-tree configuration and rewrites them to use the
-/// pre-computed star-tree index instead of scanning raw Parquet data.
+/// Optimizer rule that rewrites star-tree-eligible aggregation queries.
+///
+/// Detects aggregation queries matching a table's star-tree configuration
+/// and rewrites them to use the pre-computed star-tree index instead of
+/// scanning raw Parquet data.
 ///
 /// The rule pattern-matches the logical plan for:
 ///   `Aggregate → optional Filter → TableScan`
@@ -379,10 +282,12 @@ impl StarTreeOptimizer {
                 return Ok(None);
             };
 
-            match &table_meta.star_tree_config {
+            let config = match &table_meta.star_tree_config {
                 Some(c) => c.clone(),
                 None => return Ok(None), // No star-tree config for this table.
-            }
+            };
+            drop(catalog);
+            config
         };
 
         // ── Step 5: Check that the query is fully covered ───────────
@@ -454,393 +359,10 @@ impl OptimizerRule for StarTreeOptimizer {
     }
 }
 
-// ─── StarTreeExec (physical execution plan) ─────────────────────────────
-
-/// Physical execution plan that reads pre-computed results from star-tree
-/// indexes.
-///
-/// For each segment directory, loads the `startree.idx` file, queries
-/// the star-tree using the stored predicates and group-by columns, and
-/// returns the combined results.
-#[derive(Debug)]
-pub struct StarTreeExec {
-    /// Paths to segment directories containing `startree.idx` files.
-    segment_dirs: Vec<PathBuf>,
-    /// Equality predicates to apply.
-    predicates: Vec<ExtractedPredicate>,
-    /// GROUP BY columns.
-    group_by: Vec<String>,
-    /// Requested aggregate functions.
-    agg_funcs: Vec<ExtractedAgg>,
-    /// The output schema.
-    schema: SchemaRef,
-    /// Cached plan properties.
-    properties: Arc<PlanProperties>,
-}
-
-impl StarTreeExec {
-    /// Create a new `StarTreeExec` from a `StarTreeScanNode`.
-    pub fn from_scan_node(node: &StarTreeScanNode) -> Self {
-        let schema = node.output_arrow_schema();
-
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&schema)),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-
-        Self {
-            segment_dirs: node.segment_dirs.clone(),
-            predicates: node.predicates.clone(),
-            group_by: node.group_by.clone(),
-            agg_funcs: node.agg_funcs.clone(),
-            schema,
-            properties,
-        }
-    }
-
-    /// Execute the star-tree query across all segment indexes and return
-    /// a single combined `RecordBatch`.
-    fn execute_query(&self) -> std::result::Result<RecordBatch, DataFusionError> {
-        let dim_predicates: Vec<DimensionPredicate> = self
-            .predicates
-            .iter()
-            .map(|p| DimensionPredicate {
-                dimension: p.column.clone(),
-                value: p.value.clone(),
-            })
-            .collect();
-
-        let group_by: Vec<String> = self.group_by.clone();
-
-        let agg_funcs: Vec<(String, AggregationFunction)> = self
-            .agg_funcs
-            .iter()
-            .map(|a| (a.column.clone(), a.function))
-            .collect();
-
-        let mut all_batches: Vec<RecordBatch> = Vec::with_capacity(self.segment_dirs.len());
-
-        for seg_dir in &self.segment_dirs {
-            let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
-            let index = StarTreeIndex::read_from(&idx_path).map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "failed to read star-tree index from {}: {e}",
-                    idx_path.display()
-                ))
-            })?;
-
-            let querier = StarTreeQuerier::new(&index);
-            let batch = querier
-                .query(&dim_predicates, &group_by, &agg_funcs)
-                .map_err(|e| {
-                    DataFusionError::Execution(format!(
-                        "star-tree query failed for segment {}: {e}",
-                        seg_dir.display()
-                    ))
-                })?;
-
-            if batch.num_rows() > 0 {
-                all_batches.push(batch);
-            }
-        }
-
-        if all_batches.is_empty() {
-            return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
-        }
-
-        if all_batches.len() == 1 && self.segment_dirs.len() == 1 {
-            return Ok(all_batches.into_iter().next().expect("checked non-empty"));
-        }
-
-        let concatenated = datafusion::arrow::compute::concat_batches(&self.schema, &all_batches)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-
-        if self.group_by.is_empty() {
-            return self.reaggregate_total(&concatenated);
-        }
-
-        self.reaggregate_grouped(&concatenated)
-    }
-
-    /// Re-aggregate a concatenated batch with no GROUP BY into a single row.
-    fn reaggregate_total(
-        &self,
-        batch: &RecordBatch,
-    ) -> std::result::Result<RecordBatch, DataFusionError> {
-        let num_gb = self.group_by.len();
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.agg_funcs.len());
-
-        for (m_idx, agg) in self.agg_funcs.iter().enumerate() {
-            let col_idx = num_gb + m_idx;
-            let col = batch.column(col_idx);
-            let merged = merge_metric_column(col, agg.function)?;
-            columns.push(merged);
-        }
-
-        let metric_fields: Vec<Field> = self
-            .agg_funcs
-            .iter()
-            .enumerate()
-            .map(|(i, _)| self.schema.field(num_gb + i).clone())
-            .collect();
-        let schema = Arc::new(Schema::new(metric_fields));
-        RecordBatch::try_new(schema, columns)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-    }
-
-    /// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
-    fn reaggregate_grouped(
-        &self,
-        batch: &RecordBatch,
-    ) -> std::result::Result<RecordBatch, DataFusionError> {
-        let num_gb = self.group_by.len();
-        let num_rows = batch.num_rows();
-
-        // Build group key → list of row indices.
-        let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
-        let gb_arrays: Vec<&StringArray> = (0..num_gb)
-            .map(|i| {
-                batch
-                    .column(i)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("group-by column should be StringArray")
-            })
-            .collect();
-
-        for row in 0..num_rows {
-            let key: Vec<String> = gb_arrays.iter().map(|a| a.value(row).to_owned()).collect();
-            groups.entry(key).or_default().push(row);
-        }
-
-        // Sort group keys for deterministic output.
-        let mut sorted_keys: Vec<Vec<String>> = groups.keys().cloned().collect();
-        sorted_keys.sort();
-
-        let out_rows = sorted_keys.len();
-        let mut gb_builders: Vec<Vec<String>> = vec![Vec::with_capacity(out_rows); num_gb];
-
-        // Pre-build per-metric accumulators for each group.
-        let mut metric_values: Vec<Vec<f64>> = vec![Vec::new(); self.agg_funcs.len()];
-        let mut metric_i64_values: Vec<Vec<i64>> = vec![Vec::new(); self.agg_funcs.len()];
-
-        for key in &sorted_keys {
-            let row_indices = &groups[key];
-            for (g, val) in key.iter().enumerate() {
-                gb_builders[g].push(val.clone());
-            }
-
-            for (m_idx, agg) in self.agg_funcs.iter().enumerate() {
-                let col_idx = num_gb + m_idx;
-                let col = batch.column(col_idx);
-                let dt = col.data_type();
-
-                match dt {
-                    DataType::Int64 => {
-                        let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
-                        let merged = merge_i64_values(arr, row_indices, agg.function);
-                        metric_i64_values[m_idx].push(merged);
-                    }
-                    DataType::Float64 => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<Float64Array>()
-                            .expect("Float64");
-                        let merged = merge_f64_values(arr, row_indices, agg.function);
-                        metric_values[m_idx].push(merged);
-                    }
-                    _ => {
-                        return Err(DataFusionError::Execution(format!(
-                            "unexpected metric type: {dt}"
-                        )));
-                    }
-                }
-            }
-        }
-
-        let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + self.agg_funcs.len());
-        for gb_col in &gb_builders {
-            all_columns.push(Arc::new(StringArray::from(gb_col.clone())));
-        }
-        for (m_idx, _agg) in self.agg_funcs.iter().enumerate() {
-            let col_idx = num_gb + m_idx;
-            let dt = batch.column(col_idx).data_type();
-            match dt {
-                DataType::Int64 => {
-                    all_columns.push(Arc::new(Int64Array::from(metric_i64_values[m_idx].clone())));
-                }
-                DataType::Float64 => {
-                    all_columns.push(Arc::new(Float64Array::from(metric_values[m_idx].clone())));
-                }
-                _ => {}
-            }
-        }
-
-        RecordBatch::try_new(Arc::clone(&self.schema), all_columns)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-    }
-}
-
-fn merge_metric_column(
-    col: &dyn datafusion::arrow::array::Array,
-    func: AggregationFunction,
-) -> std::result::Result<ArrayRef, DataFusionError> {
-    match col.data_type() {
-        DataType::Int64 => {
-            let arr = col.as_any().downcast_ref::<Int64Array>().expect("Int64");
-            let indices: Vec<usize> = (0..arr.len()).collect();
-            Ok(Arc::new(Int64Array::from(vec![merge_i64_values(
-                arr, &indices, func,
-            )])))
-        }
-        DataType::Float64 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64");
-            let indices: Vec<usize> = (0..arr.len()).collect();
-            Ok(Arc::new(Float64Array::from(vec![merge_f64_values(
-                arr, &indices, func,
-            )])))
-        }
-        other => Err(DataFusionError::Execution(format!(
-            "unexpected metric type in re-aggregation: {other}"
-        ))),
-    }
-}
-
-fn merge_i64_values(arr: &Int64Array, indices: &[usize], func: AggregationFunction) -> i64 {
-    let mut acc = match func {
-        AggregationFunction::Sum | AggregationFunction::Count => 0i64,
-        AggregationFunction::Min => i64::MAX,
-        AggregationFunction::Max => i64::MIN,
-    };
-    for &i in indices {
-        let v = arr.value(i);
-        match func {
-            AggregationFunction::Sum | AggregationFunction::Count => acc += v,
-            AggregationFunction::Min => {
-                if v < acc {
-                    acc = v;
-                }
-            }
-            AggregationFunction::Max => {
-                if v > acc {
-                    acc = v;
-                }
-            }
-        }
-    }
-    acc
-}
-
-fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggregationFunction) -> f64 {
-    let mut acc = match func {
-        AggregationFunction::Sum | AggregationFunction::Count => 0.0f64,
-        AggregationFunction::Min => f64::INFINITY,
-        AggregationFunction::Max => f64::NEG_INFINITY,
-    };
-    for &i in indices {
-        let v = arr.value(i);
-        match func {
-            AggregationFunction::Sum | AggregationFunction::Count => acc += v,
-            AggregationFunction::Min => {
-                if v < acc {
-                    acc = v;
-                }
-            }
-            AggregationFunction::Max => {
-                if v > acc {
-                    acc = v;
-                }
-            }
-        }
-    }
-    acc
-}
-
-impl DisplayAs for StarTreeExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "StarTreeExec: segments={}, predicates={}, group_by=[{}], agg_funcs={}",
-            self.segment_dirs.len(),
-            self.predicates.len(),
-            self.group_by.join(", "),
-            self.agg_funcs.len(),
-        )
-    }
-}
-
-impl ExecutionPlan for StarTreeExec {
-    fn name(&self) -> &'static str {
-        "StarTreeExec"
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        // Leaf node — no children.
-        vec![]
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        _children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Leaf node — no children to replace.
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        _partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream> {
-        let batch = self.execute_query()?;
-        let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
-        Ok(Box::pin(stream))
-    }
-}
-
-// ─── StarTreePlanner (ExtensionPlanner) ─────────────────────────────────
-
-/// Converts [`StarTreeScanNode`] logical nodes into [`StarTreeExec`]
-/// physical execution plans.
-#[derive(Debug)]
-pub struct StarTreePlanner;
-
-#[async_trait::async_trait]
-impl datafusion::physical_planner::ExtensionPlanner for StarTreePlanner {
-    async fn plan_extension(
-        &self,
-        _planner: &dyn datafusion::physical_planner::PhysicalPlanner,
-        node: &dyn datafusion::logical_expr::UserDefinedLogicalNode,
-        _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
-        _session_state: &datafusion::execution::SessionState,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let Some(scan_node) = node.as_any().downcast_ref::<StarTreeScanNode>() else {
-            return Ok(None); // Not our node — delegate to another planner.
-        };
-
-        let exec = StarTreeExec::from_scan_node(scan_node);
-        Ok(Some(Arc::new(exec)))
-    }
-}
-
 // ─── Query planner wrapper ──────────────────────────────────────────────
 
 /// A [`QueryPlanner`] that delegates to [`DefaultPhysicalPlanner`] with
-/// [`StarTreePlanner`] registered as an extension planner.
+/// custom extension planners (e.g. [`SegmentQueryPlanner`]) registered.
 pub struct StarTreeQueryPlanner {
     pub extension_planners:
         Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>,
@@ -875,6 +397,7 @@ impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Int64Array, StringArray};

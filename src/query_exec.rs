@@ -35,9 +35,8 @@ pub type MutableSegmentsRegistry =
 /// table name. This is the logical representation of a pushed-down
 /// aggregation query that will be executed against one or more segments.
 ///
-/// Unlike `StarTreeScanNode`, this node carries no filesystem paths or
-/// segment directories — the physical planner resolves those from the
-/// catalog at planning time.
+/// This node carries no filesystem paths or segment directories — the
+/// physical planner resolves those from the catalog at planning time.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct SegmentQueryNode {
     table_name: String,
