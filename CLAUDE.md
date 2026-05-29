@@ -39,6 +39,16 @@ This project is **pure Rust** — no C/C++ FFI, no JNI, no bindings to non-Rust 
 
 **Approved exception**: `rdkafka` (wraps librdkafka via C FFI) — approved because the pure-Rust Kafka clients (`rskafka`, `samsa`) are too immature for production use. This is the only approved FFI dependency.
 
+## Index usage is a first-class test requirement
+
+**This is a database. Correct results are table stakes — DataFusion + Parquet already returns correct results without any of our indexes. Every feature we build (star-tree, HLL, future indexes) exists to make queries faster. A feature that produces correct results but doesn't use the index shipped nothing.**
+
+Rules for every agent (implementation, triage, verification):
+- **Every ticket that adds or modifies index behavior MUST include tests that assert the query path**, not just result correctness. Use the query path harness in `tests/query_path_e2e.rs` — it has `assert_uses_index()`, `assert_bypasses_optimizer()`, and `assert_partial_index()`.
+- **Correct results alone do not prove an index feature works.** If the test would pass identically without the index existing, it is not testing the feature.
+- **Verification agents must NEVER revise acceptance criteria.** If the implementation deviates from the spec, flag the deviation — do not rewrite the criterion to match what was built and stamp PASS. Changing the spec is the ticket author's decision, not the verifier's.
+- **Triage agents must include index-path assertions in acceptance criteria** for any ticket that touches optimizer, query planning, or index construction. Example criterion: "Query `X` uses `SegmentQuery` path (verified via `assert_uses_index`)".
+
 ## Build & quality commands
 - **Build**: `cargo build`
 - **Run**: `cargo run`

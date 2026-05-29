@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::builder::StarTreeIndex;
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
+use crate::hll::HyperLogLog;
 use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 
 // ─── Public types ────────────────────────────────────────────────────────
@@ -420,10 +423,35 @@ impl<'a> StarTreeQuerier<'a> {
         }
 
         // ── Metric columns ───────────────────────────────────────────────
+        self.build_metric_columns(collected, resolved_metrics, &mut fields, &mut columns)?;
+
+        let schema = Arc::new(Schema::new(fields));
+        RecordBatch::try_new(schema, columns)
+            .context("failed to construct query output RecordBatch")
+    }
+
+    /// Build the metric output columns from collected aggregated doc IDs.
+    ///
+    /// For Binary (HLL sketch) columns, deserializes and computes cardinality,
+    /// outputting `Int64` instead of `Binary`.
+    fn build_metric_columns(
+        &self,
+        collected: &[CollectedDoc],
+        resolved_metrics: &[ResolvedMetric],
+        fields: &mut Vec<Field>,
+        columns: &mut Vec<ArrayRef>,
+    ) -> Result<()> {
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
             let source_col = self.index.records.column(rm.col_idx);
             let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
-            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
+
+            // Determine the output type up-front: Binary (HLL) becomes Int64.
+            let output_type = if rm.data_type == DataType::Binary {
+                DataType::Int64
+            } else {
+                rm.data_type.clone()
+            };
+            fields.push(Field::new(&field_name, output_type, false));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
@@ -460,14 +488,35 @@ impl<'a> StarTreeQuerier<'a> {
                         .collect();
                     Arc::new(Float64Array::from(values))
                 }
+                DataType::Binary => {
+                    // HLL sketches stored as Binary: deserialize each,
+                    // compute cardinality, and output as Int64.
+                    let src = source_col
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .with_context(|| {
+                            format!("metric column {m_idx} ('{field_name}') expected Binary")
+                        })?;
+                    let values: Vec<i64> = collected
+                        .iter()
+                        .map(|doc| {
+                            #[allow(clippy::cast_sign_loss)]
+                            let row = doc.aggregated_doc_id as usize;
+                            let bytes = src.value(row);
+                            let sketch = HyperLogLog::deserialize(bytes)
+                                .expect("valid HLL sketch in star-tree records");
+                            #[allow(clippy::cast_possible_wrap)]
+                            let count = sketch.count() as i64;
+                            count
+                        })
+                        .collect();
+                    Arc::new(Int64Array::from(values))
+                }
                 ref other => bail!("unexpected metric data type: {other}"),
             };
             columns.push(array);
         }
-
-        let schema = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, columns)
-            .context("failed to construct query output RecordBatch")
+        Ok(())
     }
 }
 

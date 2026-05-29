@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::compute::{
     SortColumn, SortOptions, concat_batches, lexsort_to_indices, take,
@@ -13,6 +13,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 
 use super::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use super::dictionary::{DimensionDictionary, EncodedDimensions, encode_dimensions};
+use crate::hll::{self, HyperLogLog};
 
 /// Result of the sort-and-aggregate phase of star-tree construction.
 ///
@@ -36,6 +37,7 @@ pub struct AggregatedResult {
 const fn output_data_type(func: AggregationFunction, source_type: &DataType) -> DataType {
     match func {
         AggregationFunction::Count => DataType::Int64,
+        AggregationFunction::DistinctCountHll => DataType::Binary,
         AggregationFunction::Sum | AggregationFunction::Min | AggregationFunction::Max => {
             match source_type {
                 DataType::Float32 | DataType::Float64 => DataType::Float64,
@@ -52,6 +54,7 @@ fn metric_column_name(column: &str, func: AggregationFunction) -> String {
         AggregationFunction::Count => "COUNT",
         AggregationFunction::Min => "MIN",
         AggregationFunction::Max => "MAX",
+        AggregationFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
     };
     format!("{column}_{func_name}")
 }
@@ -88,19 +91,26 @@ enum MetricAccumulator {
     },
     /// COUNT — always `Int64`, counts rows.
     Count { value: i64 },
+    /// `DistinctCountHll` — stores a `HyperLogLog` sketch, outputs `Binary`.
+    Hll { sketch: HyperLogLog },
 }
 
 impl MetricAccumulator {
-    const fn new(function: AggregationFunction, output_type: &DataType) -> Self {
+    fn new(function: AggregationFunction, output_type: &DataType) -> Self {
         match function {
             AggregationFunction::Count => Self::Count { value: 0 },
+            AggregationFunction::DistinctCountHll => Self::Hll {
+                sketch: HyperLogLog::new(hll::DEFAULT_LOG2M),
+            },
             _ => match output_type {
                 DataType::Float64 => Self::Float64 {
                     value: match function {
                         AggregationFunction::Sum => 0.0,
                         AggregationFunction::Min => f64::INFINITY,
                         AggregationFunction::Max => f64::NEG_INFINITY,
-                        AggregationFunction::Count => unreachable!(),
+                        AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
+                            unreachable!()
+                        }
                     },
                     function,
                 },
@@ -109,7 +119,9 @@ impl MetricAccumulator {
                         AggregationFunction::Sum => 0,
                         AggregationFunction::Min => i64::MAX,
                         AggregationFunction::Max => i64::MIN,
-                        AggregationFunction::Count => unreachable!(),
+                        AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
+                            unreachable!()
+                        }
                     },
                     function,
                 },
@@ -123,6 +135,14 @@ impl MetricAccumulator {
         match self {
             Self::Count { value } => {
                 *value += 1;
+            }
+            Self::Hll { sketch } => {
+                let arr = source_array.expect("HLL metric must have a source array");
+                if arr.is_null(row_idx) {
+                    return Ok(());
+                }
+                let str_val = hll::value_at_as_string(arr, row_idx);
+                sketch.insert_value(&str_val);
             }
             Self::Int64 { value, function } => {
                 let arr = source_array.expect("non-COUNT metric must have a source array");
@@ -142,7 +162,9 @@ impl MetricAccumulator {
                             *value = raw;
                         }
                     }
-                    AggregationFunction::Count => unreachable!(),
+                    AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
+                        unreachable!()
+                    }
                 }
             }
             Self::Float64 { value, function } => {
@@ -163,7 +185,9 @@ impl MetricAccumulator {
                             *value = raw;
                         }
                     }
-                    AggregationFunction::Count => unreachable!(),
+                    AggregationFunction::Count | AggregationFunction::DistinctCountHll => {
+                        unreachable!()
+                    }
                 }
             }
         }
@@ -504,6 +528,7 @@ fn aggregate_sorted_rows(
                     MetricOutputValue::Int64(value)
                 }
                 MetricAccumulator::Float64 { value, .. } => MetricOutputValue::Float64(value),
+                MetricAccumulator::Hll { sketch } => MetricOutputValue::Binary(sketch.serialize()),
             });
         }
 
@@ -532,7 +557,7 @@ fn aggregate_sorted_rows(
                     .into_iter()
                     .map(|v| match v {
                         MetricOutputValue::Int64(val) => val,
-                        MetricOutputValue::Float64(_) => unreachable!("type mismatch"),
+                        _ => unreachable!("type mismatch: expected Int64"),
                     })
                     .collect();
                 Arc::new(Int64Array::from(int_values))
@@ -542,12 +567,23 @@ fn aggregate_sorted_rows(
                     .into_iter()
                     .map(|v| match v {
                         MetricOutputValue::Float64(val) => val,
-                        MetricOutputValue::Int64(_) => unreachable!("type mismatch"),
+                        _ => unreachable!("type mismatch: expected Float64"),
                     })
                     .collect();
                 Arc::new(Float64Array::from(float_values))
             }
-            _ => unreachable!("output type must be Int64 or Float64"),
+            DataType::Binary => {
+                let binary_values: Vec<Vec<u8>> = values
+                    .into_iter()
+                    .map(|v| match v {
+                        MetricOutputValue::Binary(val) => val,
+                        _ => unreachable!("type mismatch: expected Binary"),
+                    })
+                    .collect();
+                let refs: Vec<&[u8]> = binary_values.iter().map(Vec::as_slice).collect();
+                Arc::new(BinaryArray::from(refs))
+            }
+            _ => unreachable!("output type must be Int64, Float64, or Binary"),
         };
         columns.push(array);
     }
@@ -561,6 +597,7 @@ fn aggregate_sorted_rows(
 enum MetricOutputValue {
     Int64(i64),
     Float64(f64),
+    Binary(Vec<u8>),
 }
 
 #[cfg(test)]

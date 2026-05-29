@@ -15,7 +15,11 @@ use super::dictionary::DimensionDictionary;
 const MAGIC: u64 = 0x5354_4152_5452_4545;
 
 /// Current file format version.
-const VERSION: u32 = 1;
+/// Version 2 adds `DistinctCountHll` aggregation function (byte 4).
+const VERSION: u32 = 2;
+
+/// Minimum supported file format version for backwards compatibility.
+const MIN_SUPPORTED_VERSION: u32 = 1;
 
 /// Fixed header size in bytes:
 ///   `magic`(8) + `version`(4) + `num_dimensions`(4) + `num_nodes`(4) +
@@ -31,6 +35,7 @@ const fn aggregation_function_to_u8(func: AggregationFunction) -> u8 {
         AggregationFunction::Count => 1,
         AggregationFunction::Min => 2,
         AggregationFunction::Max => 3,
+        AggregationFunction::DistinctCountHll => 4,
     }
 }
 
@@ -40,6 +45,7 @@ fn aggregation_function_from_u8(byte: u8) -> Result<AggregationFunction> {
         1 => Ok(AggregationFunction::Count),
         2 => Ok(AggregationFunction::Min),
         3 => Ok(AggregationFunction::Max),
+        4 => Ok(AggregationFunction::DistinctCountHll),
         other => bail!("invalid aggregation function byte: {other}"),
     }
 }
@@ -244,8 +250,10 @@ impl StarTreeIndex {
         }
 
         let version = read_u32(&mut r).context("failed to read version")?;
-        if version != VERSION {
-            bail!("unsupported star-tree format version: expected {VERSION}, got {version}");
+        if !(MIN_SUPPORTED_VERSION..=VERSION).contains(&version) {
+            bail!(
+                "unsupported star-tree format version: expected {MIN_SUPPORTED_VERSION}..={VERSION}, got {version}"
+            );
         }
 
         let num_dimensions = read_u32(&mut r)?;
@@ -717,6 +725,7 @@ mod tests {
             (AggregationFunction::Count, 1u8),
             (AggregationFunction::Min, 2u8),
             (AggregationFunction::Max, 3u8),
+            (AggregationFunction::DistinctCountHll, 4u8),
         ];
 
         for (func, expected_byte) in functions {

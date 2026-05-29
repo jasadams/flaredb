@@ -118,6 +118,8 @@ async fn main() -> Result<()> {
         .build();
     let ctx = SessionContext::new_with_state(state);
 
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
     ctx.catalog("datafusion")
         .context("default catalog not found")?
         .register_schema("public", Arc::new(olap_schema))

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod catalog;
+pub mod hll;
 pub mod indexer;
 pub mod ingestion;
 pub mod parquet_segment;
@@ -14,3 +15,4 @@ pub mod segment;
 pub mod segment_query;
 pub mod star_tree;
 pub mod table_provider;
+pub mod udaf;

@@ -11,6 +11,7 @@ pub enum AggregationFunction {
     Count,
     Min,
     Max,
+    DistinctCountHll,
 }
 
 /// A metric column paired with the aggregation functions to pre-compute.
@@ -152,10 +153,18 @@ impl StarTreeConfig {
                     }
                 }
             } else {
-                // Named column: must exist in schema and be numeric.
+                // Named column: must exist in schema. Numeric type is required
+                // unless all functions on this column are type-agnostic
+                // (Count, DistinctCountHll).
                 match schema.field_with_name(&metric.column) {
                     Ok(field) => {
-                        if !is_numeric_type(field.data_type()) {
+                        let needs_numeric = metric.functions.iter().any(|f| {
+                            !matches!(
+                                f,
+                                AggregationFunction::Count | AggregationFunction::DistinctCountHll
+                            )
+                        });
+                        if needs_numeric && !is_numeric_type(field.data_type()) {
                             errors.push(format!(
                                 "metric column '{}' has non-numeric type {} \
                                  (must be Int8-64, UInt8-64, Float32, or Float64)",
@@ -229,6 +238,7 @@ mod tests {
             AggregationFunction::Count,
             AggregationFunction::Min,
             AggregationFunction::Max,
+            AggregationFunction::DistinctCountHll,
         ];
 
         for func in functions {
@@ -256,6 +266,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&AggregationFunction::Max).unwrap(),
             r#""MAX""#
+        );
+        assert_eq!(
+            serde_json::to_string(&AggregationFunction::DistinctCountHll).unwrap(),
+            r#""DISTINCT_COUNT_HLL""#
         );
     }
 

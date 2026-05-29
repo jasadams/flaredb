@@ -30,6 +30,7 @@ fn map_agg_function(name: &str) -> Option<AggregationFunction> {
         "count" => Some(AggregationFunction::Count),
         "min" => Some(AggregationFunction::Min),
         "max" => Some(AggregationFunction::Max),
+        "distinctcounthll" => Some(AggregationFunction::DistinctCountHll),
         _ => None,
     }
 }
