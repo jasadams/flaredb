@@ -158,6 +158,7 @@ impl Segment for MutableSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        tracing::debug!(rows = self.row_count(), "memory scan");
         let handle = tokio::runtime::Handle::try_current()
             .context("MutableSegment::query requires an active tokio runtime")?;
         tokio::task::block_in_place(|| handle.block_on(self.query_async(request)))

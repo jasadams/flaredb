@@ -218,8 +218,10 @@ impl Segment for ParquetSegment {
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         if self.can_use_index(request) {
+            tracing::debug!(segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(), "star-tree index");
             self.query_star_tree(request)
         } else {
+            tracing::debug!(segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(), "parquet scan");
             self.query_via_scan(request)
         }
     }

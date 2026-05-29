@@ -9,6 +9,7 @@ A single-binary columnar OLAP database written in pure Rust (name TBD — see sh
 ## Product vision
 - **Not wire-compatible with Pinot** — we replicate the capability, not the interface
 - **Single-node first, distributed later** — DataFusion's `TableProvider` trait enables this progression without ripping things out
+- **The ScyllaDB model**: one binary that's trivially easy to run on a single node for indie/small installs, but can scale out to a cluster later by starting the same binary on more nodes. Users get simplicity today and confidence that they won't outgrow it. ScyllaDB proved this works commercially — single binary, no JVM, scales from laptop to fleet.
 - **Leverage Rust's concurrency** (tokio + rayon), zero-cost abstractions, no GC pauses
 - **Build on proven foundations**: DataFusion (SQL engine), Arrow (columnar memory), Parquet (on-disk format)
 - **Build ourselves**: star-tree indexing, segment management (real-time mutable → immutable Parquet), ingestion layer (Kafka/Redpanda consumer), horizontal scaling (later phase)
@@ -17,6 +18,7 @@ A single-binary columnar OLAP database written in pure Rust (name TBD — see sh
 ## Reference codebases
 - **Apache Pinot** (`~/repos/pinot`) — the capability reference. Study for: star-tree construction algorithm, segment format, dual real-time/offline segment model, scatter-gather query fan-out. The Java implementation details don't carry over, but the data structure and algorithm designs do.
 - **InfluxDB 3.0** (`~/repos/influxdb`) — the integration reference. Rust TSDB built on the same DataFusion + Arrow + Parquet stack. Study for: custom `TableProvider` implementations, DataFusion optimizer extensions, workspace crate organization. Went single-node first, distributed later — same path we're taking.
+- **ScyllaDB** — the deployment model reference. C++ rewrite of Cassandra that runs as a single binary on one node, trivially scales to a cluster by starting more nodes. Study for: the "single binary, scales later" product story, how to make distributed capability invisible until needed, and how to market simplicity without sacrificing enterprise confidence. We're not replicating ScyllaDB's architecture (it's a wide-column store, we're OLAP), but we're replicating its deployment philosophy.
 
 ## Storage architecture — split index/data model
 The key architectural idea: **store the star-tree index locally, store raw segment data in object storage (S3/GCS/Azure Blob).**

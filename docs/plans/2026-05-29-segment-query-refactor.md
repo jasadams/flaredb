@@ -12,57 +12,104 @@ The star-tree optimizer reaches into the filesystem to check which segments have
 
 **The segment decides how to answer a query, not the optimizer.**
 
-Introduce a `query()` method on each segment that accepts an aggregation request and returns results. The segment knows whether it has a star-tree index, raw Parquet, or in-memory data. The optimizer's only job is to push the aggregation request down to the table provider — it doesn't know or care how each segment fulfills it.
+Introduce a `query()` method on each segment that accepts an aggregation request and returns results. The segment knows whether it has a star-tree index, raw Parquet, or in-memory data. The optimizer extracts an `AggregationRequest` from the SQL plan and hands it to the table provider via DataFusion's custom plan node mechanism. The table provider calls `segment.query()` on each segment and re-aggregates the results.
 
 ```
 Before (broken):
-  Optimizer → checks filesystem → builds StarTreeScanNode OR falls back
-  SegmentTable.scan() → dumb Parquet read
+  Optimizer → checks filesystem for .startree files per segment
+           → decides per-segment: star-tree or full Parquet fallback
+           → builds StarTreeScanNode with raw segment paths
+  StarTreeExec → reads star-tree indexes directly
+              → does its own re-aggregation
+              → knows about file formats, index internals
 
 After (correct):
-  Optimizer → pushes aggregation context to TableProvider
-  TableProvider → calls segment.query() on each segment
-  Each segment → star-tree if available, Parquet scan + aggregate if not
-  TableProvider → unions per-segment results, re-aggregates across segments
+  Optimizer → detects Aggregate(TableScan) pattern
+           → extracts AggregationRequest (GROUP BY, aggs, predicates)
+           → wraps it in SegmentQueryNode (custom logical node)
+           → knows NOTHING about segments, indexes, or files
+  SegmentQueryExec → gets Vec<Arc<dyn Segment>> from table provider
+                   → calls segment.query(request) on each
+                   → re-aggregates across segments
+                   → knows NOTHING about star-tree, Parquet, or memory
+  Each Segment → chooses best strategy internally:
+    ParquetSegment → star-tree if available, Parquet scan if not
+    MutableSegment → aggregates in-memory data
 ```
+
+## DataFusion Integration: Why Custom Plan Nodes Are Required
+
+**DataFusion 53 does NOT support aggregation pushdown to `TableProvider::scan()`.** The `scan()` signature only accepts `projection`, `filters`, and `limit` — no aggregation parameter. The newer `scan_with_args()` uses `ScanArgs` which also has no aggregation field. There is no `supports_aggregate_pushdown` trait or method.
+
+The `AggregateStatistics` optimization exists but is unrelated — it resolves `COUNT(*)` and `MIN`/`MAX` from partition statistics for queries with no GROUP BY. It does not push arbitrary aggregations to table providers.
+
+This means we **must** use DataFusion's custom plan node extension mechanism:
+
+1. **`OptimizerRule`** — rewrites `Aggregate(TableScan)` → `Extension(SegmentQueryNode)`
+2. **`UserDefinedLogicalNodeCore`** — `SegmentQueryNode` carries the `AggregationRequest`
+3. **`ExtensionPlanner`** — converts `SegmentQueryNode` → `SegmentQueryExec`
+4. **`ExecutionPlan`** — `SegmentQueryExec` calls `segment.query()` and re-aggregates
+
+This is the standard DataFusion extension pattern used by InfluxDB IOx and other projects for custom query execution. The trio (`ScanNode` + `Exec` + `Planner`) is infrastructure plumbing, not a leaky abstraction. The key change is what's *inside* these nodes: they no longer know about star-tree files, Parquet internals, or filesystem layout. They just carry an `AggregationRequest` and call a trait method.
 
 ## Key Design Decisions
 
-### 1. `query()` is the public interface, `scan()` is private
+### 1. `query()` is the public interface
 
-`scan()` becomes an internal method — raw Parquet column reads. `query()` is what the table provider calls. It accepts the aggregation context (GROUP BY, aggregates, predicates) and returns pre-aggregated results. Every segment type implements it:
+Every segment type implements `Segment::query()`. It accepts the aggregation context (GROUP BY, aggregates, predicates) and returns pre-aggregated results:
 
-- **Indexed segment**: loads `startree.idx`, queries the tree → pre-aggregated `RecordBatch`
-- **Unindexed segment**: reads Parquet via `scan()`, runs the aggregate locally → pre-aggregated `RecordBatch`
+- **Indexed Parquet segment**: loads `startree.idx`, queries the tree → pre-aggregated `RecordBatch`
+- **Unindexed Parquet segment**: reads Parquet via DataFusion `scan()`, runs the aggregate locally → pre-aggregated `RecordBatch`
 - **Mutable segment**: reads in-memory batches, runs the aggregate locally → pre-aggregated `RecordBatch`
 
 All three return the same shape: one `RecordBatch` with GROUP BY columns + metric columns, already aggregated within that segment.
 
 ### 2. The table provider handles cross-segment re-aggregation
 
-After calling `query()` on each segment, the table provider concatenates per-segment results and re-aggregates rows that share the same GROUP BY keys. This is where `(US, SUM=100)` from segment A and `(US, SUM=200)` from segment B become `(US, SUM=300)`.
+After calling `query()` on each segment, `SegmentQueryExec` concatenates per-segment results and re-aggregates rows that share the same GROUP BY keys. This is where `(US, SUM=100)` from segment A and `(US, SUM=200)` from segment B become `(US, SUM=300)`.
 
-### 3. The optimizer becomes thin
+### 3. The optimizer becomes thin (but keeps the plan node pattern)
 
-The optimizer rule's only job is to detect `Aggregate(TableScan)` patterns and set a flag or push down aggregation context to the `TableProvider`. It no longer checks for index files, builds custom plan nodes, or manages segment-level routing. All of `StarTreeScanNode`, `StarTreeExec`, `StarTreePlanner`, `StarTreeQueryPlanner` are deleted.
+The optimizer rule's only job is to detect `Aggregate(Filter?(TableScan))` patterns, extract the `AggregationRequest`, and emit a `SegmentQueryNode`. It no longer checks for index files, reads the catalog for segment paths, or knows whether any segment is indexed. ~200-300 lines, down from ~1500.
 
-### 4. Aggregation context passed via DataFusion's `TableProvider::scan()`
+### 4. Aggregation context flows through DataFusion's plan tree
 
-DataFusion's `scan()` already receives `projection`, `filters`, and `limit`. We extend this by passing aggregation context through DataFusion's existing mechanisms:
+```
+SQL: SELECT country, SUM(pop) FROM cities WHERE device='mobile' GROUP BY country
 
-Option A: Use the `filters` + `projection` parameters creatively (hacky — don't do this).
+Logical plan:
+  Aggregate(group_by=[country], aggr=[SUM(pop)])
+    Filter(device = 'mobile')
+      TableScan(cities)
 
-Option B: Store aggregation context on the `SessionContext` or as a table option that `scan()` reads.
+After optimizer rewrite:
+  Extension(SegmentQueryNode {
+    request: AggregationRequest {
+      group_by: ["country"],
+      aggregates: [AggregateExpr { column: "pop", function: Sum }],
+      predicates: [EqualityPredicate { column: "device", value: "mobile" }],
+    },
+    table_name: "cities",
+    schema: <output schema>,
+  })
 
-Option C: Implement aggregation pushdown via DataFusion's `TableProvider::supports_filters_pushdown()` and the newer aggregation pushdown traits (DataFusion 38+ has `TableProvider::scan()` with `aggr` parameter in some configurations).
-
-**Best option**: Check if DataFusion 53 supports aggregation pushdown natively. If yes, implement the trait. If no, use a shared `Arc<RwLock<Option<AggregationRequest>>>` on the table provider that the optimizer sets before the physical plan is built and `scan()` reads.
+Physical plan (via ExtensionPlanner):
+  SegmentQueryExec {
+    segments: [ParquetSeg1, ParquetSeg2, MutableSeg3],
+    request: <same AggregationRequest>,
+  }
+  → calls segment.query() on each
+  → re-aggregates across segments
+  → emits final RecordBatch
+```
 
 ## Architecture
 
-### AggregationRequest
+### AggregationRequest (already implemented)
 
 ```rust
+// src/segment_query.rs
+
 pub struct AggregationRequest {
     pub group_by: Vec<String>,
     pub aggregates: Vec<AggregateExpr>,
@@ -80,167 +127,193 @@ pub struct EqualityPredicate {
 }
 ```
 
-### Segment trait
+### Segment trait (already implemented)
 
 ```rust
-pub trait Segment {
-    /// Answer an aggregation query using the best available strategy.
-    /// Returns a pre-aggregated RecordBatch (GROUP BY keys + metric values).
+// src/segment_query.rs
+
+pub trait Segment: Send + Sync {
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch>;
-
-    /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;
-
-    /// Raw columnar scan (used internally by query() when no index available).
-    fn scan(&self, projection: &[usize], filters: &[Expr]) -> Result<RecordBatch>;
 }
 ```
 
-### Per-segment implementation
+### SegmentQueryNode (replaces StarTreeScanNode)
 
 ```rust
-// Immutable Parquet segment
-impl Segment for ParquetSegment {
-    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        if self.can_use_index(request) {
-            self.query_star_tree(request)
-        } else {
-            self.query_via_scan(request)
-        }
-    }
+// src/star_tree/optimizer.rs (or new src/query_node.rs)
 
-    fn can_use_index(&self, request: &AggregationRequest) -> bool {
-        self.star_tree_index.is_some()
-            && self.star_tree_config_covers(request)
-    }
-}
-
-// Mutable in-memory segment
-impl Segment for MutableSegment {
-    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        // Always scan — mutable segments have no index
-        self.query_via_memory_scan(request)
-    }
-
-    fn can_use_index(&self, _request: &AggregationRequest) -> bool {
-        false
-    }
+pub struct SegmentQueryNode {
+    table_name: String,
+    request: AggregationRequest,
+    schema: DFSchemaRef,
 }
 ```
 
-### Table provider flow
+No `segment_dirs`, no `config`, no filesystem paths. Just the request and output schema.
+
+### SegmentQueryExec (replaces StarTreeExec)
 
 ```rust
-impl TableProvider for OlapTable {
-    async fn scan(&self, ...) -> Result<Arc<dyn ExecutionPlan>> {
-        // If we have an aggregation request pushed down:
-        if let Some(agg_request) = self.pending_aggregation() {
-            let mut segment_results = Vec::new();
-            for segment in &self.segments {
-                segment_results.push(segment.query(&agg_request)?);
-            }
-            return self.reaggregate_and_plan(segment_results, &agg_request);
-        }
+pub struct SegmentQueryExec {
+    segments: Vec<Arc<dyn Segment>>,
+    request: AggregationRequest,
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+}
 
-        // No aggregation pushdown — plain scan (existing behavior)
-        self.scan_all_segments(projection, filters, limit)
+impl ExecutionPlan for SegmentQueryExec {
+    fn execute(&self, ...) -> Result<SendableRecordBatchStream> {
+        let mut per_segment_results = Vec::new();
+        for segment in &self.segments {
+            per_segment_results.push(segment.query(&self.request)?);
+        }
+        let final_batch = reaggregate(per_segment_results, &self.request)?;
+        Ok(MemoryStream::try_new(vec![final_batch], ...))
     }
 }
 ```
+
+No star-tree imports, no Parquet reads, no filesystem access. Just trait calls.
+
+### SegmentQueryPlanner (replaces StarTreePlanner)
+
+```rust
+impl ExtensionPlanner for SegmentQueryPlanner {
+    fn plan_extension(&self, node: &dyn UserDefinedLogicalNode, ...) -> Result<...> {
+        let scan_node = node.as_any().downcast_ref::<SegmentQueryNode>()?;
+        let segments = self.resolve_segments(&scan_node.table_name)?;
+        Ok(Some(Arc::new(SegmentQueryExec::new(
+            segments,
+            scan_node.request.clone(),
+            scan_node.output_schema(),
+        ))))
+    }
+}
+```
+
+The planner resolves `table_name` → `Vec<Arc<dyn Segment>>` via the catalog. This is the only place that reads the catalog during query execution.
 
 ## Task Order
 
-### Task 1: Define the Segment trait and AggregationRequest
+### Task 1: Define the Segment trait and AggregationRequest ✅ DONE
 
-Create `src/segment_query.rs` with the `Segment` trait, `AggregationRequest`, `AggregateExpr`, and `EqualityPredicate` types.
+`src/segment_query.rs` exists with `Segment` trait, `AggregationRequest`, `AggregateExpr`, `EqualityPredicate`, `AggFunction`, and conversion impls.
 
-**Files**: `src/segment_query.rs`, `src/lib.rs`
-**Acceptance**: Types compile, unit tests for `AggregationRequest` construction.
+### Task 2: Implement Segment for Parquet segments ✅ DONE
 
-### Task 2: Implement Segment for Parquet segments
+`src/parquet_segment.rs` exists with `ParquetSegment` implementing `Segment`:
+- `can_use_index()`: checks if `startree.idx` exists AND config covers the request
+- `query()` with index: loads `startree.idx`, queries via `StarTreeQuerier`
+- `query()` without index: reads Parquet via DataFusion, runs local aggregate
 
-Create `src/parquet_segment.rs` — a struct that wraps a segment directory path, schema, and optional star-tree config. Implements the `Segment` trait:
+### Task 3: Implement Segment for mutable segments ✅ DONE
 
-- `can_use_index()`: checks if `startree.idx` exists AND the config covers the request
-- `query()` with index: loads `startree.idx`, queries via `StarTreeQuerier`, returns pre-aggregated batch
-- `query()` without index: reads Parquet via DataFusion, runs a local aggregate (use DataFusion's `DataFrame::aggregate()`), returns pre-aggregated batch
-- `scan()`: raw Parquet read (existing `SegmentTable` logic, extracted)
-
-**Files**: `src/parquet_segment.rs`, `src/lib.rs`
-**Acceptance**: Integration tests: query with index returns correct results, query without index returns correct results via Parquet fallback, both return the same shape.
-
-### Task 3: Implement Segment for mutable segments
-
-Extend `MutableSegment` to implement the `Segment` trait:
-
+`src/ingestion/mutable_segment.rs` implements `Segment` for `MutableSegment`:
 - `can_use_index()`: always `false`
-- `query()`: snapshot the in-memory batches, run a local aggregate, return pre-aggregated batch
-- `scan()`: snapshot and return batches (existing `snapshot()` method)
-
-**Files**: `src/ingestion/mutable_segment.rs`
-**Acceptance**: Unit test: query on mutable segment with GROUP BY returns correct aggregation from in-memory data.
+- `query()`: snapshots in-memory batches, runs local aggregate
 
 ### Task 4: Cross-segment re-aggregation utility
 
-Create a `reaggregate()` function that takes multiple per-segment pre-aggregated batches and merges rows with matching GROUP BY keys:
+Extract the re-aggregation logic from `StarTreeExec::reaggregate_grouped` and `StarTreeExec::reaggregate_total` (currently at `src/star_tree/optimizer.rs` lines 581-670) into a standalone function:
 
 ```rust
+// src/segment_query.rs
+
 pub fn reaggregate(
     batches: Vec<RecordBatch>,
-    group_by_count: usize,
-    agg_funcs: &[AggregateExpr],
+    request: &AggregationRequest,
 ) -> Result<RecordBatch>
 ```
 
-This is the logic currently in `StarTreeExec::reaggregate_grouped` and `reaggregate_total`, extracted and generalized.
+This function:
+- If `request.group_by` is empty: sums/merges all per-segment totals into one row
+- If `request.group_by` is non-empty: groups by key columns, merges metric columns per-function (SUM→sum, COUNT→sum, MIN→min, MAX→max)
 
-**Files**: `src/segment_query.rs` (or `src/reaggregate.rs`)
+**Files**: `src/segment_query.rs`
 **Acceptance**: Unit tests: two batches with overlapping GROUP BY keys → correct merged result. Total aggregation (no GROUP BY) → single row sum.
 
-### Task 5: Update table provider to use Segment::query()
+### Task 5: Build SegmentQueryNode + SegmentQueryExec + SegmentQueryPlanner
 
-Refactor the table provider (either `SegmentTable` or a new `OlapTableProvider` that replaces both `SegmentTable` and `MutableTableProvider`) to:
+Replace the current plan node infrastructure with clean versions:
 
-1. Hold a list of `Arc<dyn Segment>` — both Parquet and mutable segments
-2. On `scan()`, check for a pending aggregation request
-3. If present: call `query()` on each segment, `reaggregate()` the results, return as a `MemoryExec` plan
-4. If not present: delegate to each segment's `scan()` and union as before
+**SegmentQueryNode** (replaces `StarTreeScanNode`):
+- Carries `AggregationRequest` + `table_name` + `schema`
+- No `segment_dirs`, no `PathBuf`, no filesystem awareness
+- Implements `UserDefinedLogicalNodeCore`
 
-**Files**: `src/table_provider.rs` (or new `src/olap_table.rs`), `src/lib.rs`
-**Acceptance**: Integration test: table with 2 Parquet segments (one indexed, one not) + 1 mutable segment → query returns correct re-aggregated results from all three.
+**SegmentQueryExec** (replaces `StarTreeExec`):
+- Holds `Vec<Arc<dyn Segment>>` + `AggregationRequest`
+- `execute()` calls `segment.query()` on each segment, then `reaggregate()`
+- Implements `ExecutionPlan`
+- No star-tree imports, no Parquet logic, no filesystem access
+
+**SegmentQueryPlanner** (replaces `StarTreePlanner`):
+- Implements `ExtensionPlanner`
+- Resolves `table_name` → segments by reading the catalog and constructing `ParquetSegment` / `MutableSegment` instances
+- This is the only place that touches the catalog during query execution
+
+These can live in `src/star_tree/optimizer.rs` initially (replacing the old types) or in a new `src/query_exec.rs`. The `StarTreeQueryPlanner` wrapper struct stays — it's just the container that registers extension planners with DataFusion.
+
+**Files**: `src/star_tree/optimizer.rs` (or new `src/query_exec.rs`), `src/lib.rs`
+**Acceptance**: Integration test: query a table with 2 Parquet segments (one indexed, one not) + correct results from both.
 
 ### Task 6: Simplify the optimizer rule
 
-Replace the current `StarTreeOptimizer` (which builds `StarTreeScanNode` etc.) with a thin rule that:
+Rewrite `StarTreeOptimizer::try_rewrite_aggregate` to:
 
-1. Detects `Aggregate(Filter?(TableScan))` patterns
-2. Extracts the aggregation request (GROUP BY, agg functions, predicates)
-3. Sets it on the table provider (via a shared `Arc<Mutex<Option<AggregationRequest>>>` or similar)
-4. Returns `Transformed::no(plan)` — the plan stays the same, but `scan()` will now use the pushed-down aggregation
+1. Detect `Aggregate(Filter?(TableScan))` patterns (keep existing extraction logic for group_by, agg_funcs, predicates)
+2. Build an `AggregationRequest` from the extracted fields
+3. Check that the table has a `star_tree_config` that covers the request (keep existing coverage checks: `all_aggs_covered`, `all_group_by_covered`, `all_predicates_covered`)
+4. Emit `Extension(SegmentQueryNode { request, table_name, schema })`
 
-Delete: `StarTreeScanNode`, `StarTreeExec`, `StarTreePlanner`, `StarTreeQueryPlanner`. The optimizer no longer produces custom plan nodes.
+Delete from the optimizer:
+- All filesystem access (`self.data_dir`, `idx_path.exists()`, segment directory iteration)
+- The "all segments must have index" bailout (partial coverage now works)
+- `ExtractedPredicate` and `ExtractedAgg` types (replaced by `AggregationRequest` types)
+- `StarTreeScanNode`, `StarTreeExec`, `StarTreePlanner` (replaced by Task 5 types)
 
-**Files**: `src/star_tree/optimizer.rs`, `src/main.rs` (remove custom planner wiring)
-**Acceptance**: All 9 e2e tests pass. The optimizer no longer checks the filesystem or knows about index files.
+The optimizer retains:
+- Pattern matching on `Aggregate`/`Filter`/`TableScan` plan nodes
+- GROUP BY, aggregate, and predicate extraction from DataFusion `Expr` trees
+- Coverage checks against `StarTreeConfig`
+- `OptimizerRule` impl
 
-### Task 7: Clean up and delete dead code
+**Files**: `src/star_tree/optimizer.rs`, `src/main.rs` (update session setup if planner types changed)
+**Acceptance**: All e2e tests pass. The optimizer has zero filesystem imports (`std::path`, `std::fs`).
+
+### Task 7: Wire mutable segments into query path
+
+Update the `SegmentQueryPlanner` (from Task 5) to include mutable segments when resolving a table's segments. When a table has active ingestion, the planner should:
+
+1. Get immutable Parquet segments from the catalog → `ParquetSegment` instances
+2. Get mutable segments from the REPL state or a shared registry → `MutableSegment` instances
+3. Combine both into the `Vec<Arc<dyn Segment>>` passed to `SegmentQueryExec`
+
+This is the key integration that makes real-time data visible to star-tree-optimized queries.
+
+**Files**: `src/star_tree/optimizer.rs` (or `src/query_exec.rs`), possibly `src/main.rs`
+**Acceptance**: Integration test: ingest data (mutable segment), run GROUP BY query, verify mutable data appears in results alongside Parquet segment data.
+
+### Task 8: Clean up dead code
 
 Remove:
-- `StarTreeScanNode`, `StarTreeExec`, `StarTreePlanner`, `StarTreeQueryPlanner`
-- The old `MutableTableProvider` (replaced by the unified table provider)
-- Any filesystem checks in the optimizer
-- Redundant re-aggregation code (now lives in one place)
+- Old `StarTreeScanNode`, `StarTreeExec`, `StarTreePlanner` (replaced by Task 5)
+- `ExtractedPredicate`, `ExtractedAgg` types (replaced by `AggregationRequest` types)
+- Any remaining filesystem logic in the optimizer
+- Duplicate re-aggregation code (now in `segment_query::reaggregate`)
 
-Update:
-- `src/main.rs` — simplified session setup (no custom query planner needed)
-- `CLAUDE.md` — update project structure section
+Verify:
+- Zero dead-code warnings from refactored modules
+- All e2e tests pass
+- `cargo clippy` clean
 
-**Files**: `src/star_tree/optimizer.rs`, `src/main.rs`, `src/ingestion/mutable_table_provider.rs`, `CLAUDE.md`
-**Acceptance**: `cargo test` — all tests pass. No dead code warnings from the refactored modules. The optimizer is under 100 lines.
+**Files**: `src/star_tree/optimizer.rs`, `src/main.rs`
+**Acceptance**: `cargo test` — all tests pass. Optimizer is under 400 lines. No `std::path` or `std::fs` imports in the optimizer module.
 
 ## Migration Strategy
 
-Tasks 1-4 are additive — new types alongside the existing code. Task 5 wires the new abstraction into the table provider. Task 6 swaps the optimizer. Task 7 cleans up. At every step the existing tests must pass — no big-bang rewrite.
+Tasks 1-3 are already done — additive types alongside the existing code. Task 4 extracts existing logic. Task 5 builds new plan node infrastructure alongside the old. Task 6 swaps the optimizer to use the new nodes. Task 7 adds mutable segment support. Task 8 deletes the old code. At every step the existing tests must pass — no big-bang rewrite.
 
 ## What This Enables
 
@@ -249,4 +322,5 @@ Once this refactor lands:
 - **No more "all or nothing"**: background indexing progressively improves performance as each segment gets indexed
 - **Mutable segment queries are aggregated**: real-time data participates in star-tree-optimized queries
 - **Adding new index types is trivial**: implement `Segment::query()` with a new index strategy, everything else is unchanged
-- **The optimizer is simple**: one thin rule that pushes context down, no filesystem access, no custom plan nodes
+- **The optimizer is simple**: one rule that extracts an `AggregationRequest` and emits a plan node — no filesystem access, no per-segment decisions, ~300 lines
+- **Clean abstraction boundary**: the optimizer knows about SQL patterns, the segment knows about storage — neither crosses into the other's domain

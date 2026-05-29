@@ -218,6 +218,12 @@ impl ExecutionPlan for SegmentQueryExec {
         let final_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
             .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
 
+        tracing::debug!(
+            segments = self.segments.len(),
+            result_rows = final_batch.num_rows(),
+            "query complete"
+        );
+
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
     }
