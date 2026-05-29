@@ -160,7 +160,7 @@ impl HarnessBuilder {
                     continue;
                 }
                 let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
-                build_star_tree_for_segment(&seg_dir, config)
+                build_star_tree_for_segment(&seg_dir, config, None)
                     .await
                     .expect("star-tree build should succeed");
             }

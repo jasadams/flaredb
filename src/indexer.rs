@@ -264,9 +264,20 @@ async fn process_build(
     segment_dir: &Path,
     job: &IndexJob,
 ) -> anyhow::Result<()> {
+    // Read transform configs from the catalog so that derived columns are
+    // available as star-tree dimensions even when the Parquet was written
+    // before transforms were configured.
+    let transforms = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(&job.table_name)
+            .and_then(|t| t.transform_configs().map(<[_]>::to_vec))
+    };
+
     // DataFusion's execution engine already uses spawn_blocking internally
     // for CPU-heavy work, so we can call the async function directly here.
-    let index_size = build_star_tree_for_segment(segment_dir, &job.config)
+    let index_size = build_star_tree_for_segment(segment_dir, &job.config, transforms.as_deref())
         .await
         .with_context(|| format!("star-tree build failed for segment '{}'", job.segment_id))?;
 

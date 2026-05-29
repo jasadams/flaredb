@@ -189,6 +189,7 @@ pub async fn write_segment(
 pub async fn build_star_tree_for_segment(
     segment_dir: &Path,
     config: &StarTreeConfig,
+    transforms: Option<&[TransformConfig]>,
 ) -> Result<u64> {
     let parquet_path = segment_dir.join("data.parquet");
     if !parquet_path.exists() {
@@ -215,17 +216,30 @@ pub async fn build_star_tree_for_segment(
             )
         })?;
 
-    let batches = df.collect().await.with_context(|| {
+    let raw_batches = df.collect().await.with_context(|| {
         format!(
             "failed to collect batches for star-tree build: {}",
             parquet_path.display()
         )
     })?;
 
-    if batches.is_empty() {
+    if raw_batches.is_empty() {
         // Empty segment — nothing to index.
         return Ok(0);
     }
+
+    // Apply transforms if provided, so that derived columns (e.g. event_date)
+    // are available as star-tree dimensions even when the Parquet file was
+    // written before transforms were configured.
+    let batches = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
+        raw_batches
+            .iter()
+            .map(|b| apply_transforms(b, transforms))
+            .collect::<Result<Vec<_>>>()
+            .context("failed to apply transforms during star-tree build")?
+    } else {
+        raw_batches
+    };
 
     // Build the star-tree index.
     let index = StarTreeBuilder::build(&batches, config).with_context(|| {
@@ -373,7 +387,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let index_size = build_star_tree_for_segment(&segment_dir, &config)
+        let index_size = build_star_tree_for_segment(&segment_dir, &config, None)
             .await
             .expect("build_star_tree_for_segment should succeed");
 
@@ -419,7 +433,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let index_size = build_star_tree_for_segment(&segment_dir, &config)
+        let index_size = build_star_tree_for_segment(&segment_dir, &config, None)
             .await
             .expect("build_star_tree_for_segment should succeed");
 
@@ -464,7 +478,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result = build_star_tree_for_segment(&fake_dir, &config).await;
+        let result = build_star_tree_for_segment(&fake_dir, &config, None).await;
         assert!(result.is_err(), "should fail when data.parquet is missing");
     }
 }
