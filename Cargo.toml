@@ -5,11 +5,14 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+arrow-flight = { version = "58", features = ["flight-sql-experimental"] }
 async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
 datafusion = "53"
+futures = "0.3"
+prost = "0.14"
 rand = "0.9"
 rdkafka = { version = "0.39", features = ["cmake-build"] }
 roaring = "0.11"
@@ -18,6 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
+tonic = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
@@ -26,6 +30,7 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json"], default-features = false }
 tempfile = "3"
+tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
