@@ -312,6 +312,9 @@ impl IngestionTask {
                                 &batch,
                                 start_row,
                                 &ctx.mutable_segment,
+                                &ctx.catalog,
+                                &ctx.data_dir,
+                                &ctx.config.table_name,
                             )
                         {
                             eprintln!("Upsert processing error: {e:#}");
@@ -352,6 +355,11 @@ impl IngestionTask {
     /// the upsert manager. If the PK already existed, the old row is
     /// invalidated via the segment's validity bitmap.
     ///
+    /// For mutable segments, the in-memory bitmap is updated directly. For
+    /// immutable (Parquet) segments, the on-disk bitmap is loaded, modified,
+    /// and persisted, and the catalog's `invalid_row_count` is updated so
+    /// the background compaction task can identify segments needing rewriting.
+    ///
     /// Collects invalidation targets while holding the manager lock, then
     /// releases the lock before performing invalidations.
     fn process_upsert_batch(
@@ -359,6 +367,9 @@ impl IngestionTask {
         batch: &datafusion::arrow::array::RecordBatch,
         start_row: u32,
         mutable_segment: &Arc<MutableSegment>,
+        catalog: &Arc<std::sync::RwLock<Catalog>>,
+        data_dir: &std::path::Path,
+        table_name: &str,
     ) -> Result<()> {
         // Hold the manager lock for the duration of PK hashing and index
         // updates, collecting any rows that need invalidation.
@@ -398,15 +409,106 @@ impl IngestionTask {
                 SegmentRef::Mutable(old_seg) => {
                     old_seg.invalidate_row(*doc_id)?;
                 }
-                SegmentRef::Immutable { .. } => {
-                    // Immutable segments from previous flushes: the old
-                    // row was already written to Parquet. Full cross-segment
-                    // invalidation for immutable Parquet segments is a future
-                    // enhancement. The current scope handles mutable-segment
-                    // deduplication during streaming ingestion.
+                SegmentRef::Immutable { segment_id } => {
+                    Self::invalidate_immutable_row(
+                        catalog, data_dir, table_name, segment_id, *doc_id,
+                    )?;
                 }
             }
         }
+
+        Ok(())
+    }
+
+    /// Invalidate a single row in an immutable (Parquet) segment's on-disk
+    /// bitmap and update the catalog's `invalid_row_count`.
+    ///
+    /// Steps:
+    /// 1. Load the validity bitmap from `valid_docs.bitmap`
+    /// 2. Clear the bit for the given `doc_id`
+    /// 3. Persist the updated bitmap back to disk (atomic write)
+    /// 4. Compute the new invalid count and update the catalog
+    fn invalidate_immutable_row(
+        catalog: &Arc<std::sync::RwLock<Catalog>>,
+        data_dir: &std::path::Path,
+        table_name: &str,
+        segment_id: &str,
+        doc_id: u32,
+    ) -> Result<()> {
+        use crate::parquet_segment::ParquetSegment;
+
+        let segment_dir = data_dir
+            .join("tables")
+            .join(table_name)
+            .join(segment_id);
+
+        // Load the on-disk bitmap, modify it, and persist atomically.
+        let mut bitmap = ParquetSegment::load_bitmap(&segment_dir)
+            .with_context(|| {
+                format!(
+                    "failed to load bitmap for immutable segment '{segment_id}'"
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "immutable segment '{segment_id}' has no validity bitmap"
+                )
+            })?;
+
+        bitmap.remove(doc_id);
+
+        // Atomic write: write to .tmp then rename.
+        let bitmap_path = segment_dir.join("valid_docs.bitmap");
+        let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
+        {
+            let file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!(
+                    "failed to create temp bitmap file: {}",
+                    tmp_path.display()
+                )
+            })?;
+            let mut writer = std::io::BufWriter::new(file);
+            bitmap
+                .serialize_into(&mut writer)
+                .with_context(|| {
+                    format!(
+                        "failed to serialize bitmap to {}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                bitmap_path.display()
+            )
+        })?;
+
+        // Update the catalog's invalid_row_count. Read the segment's total
+        // row count to compute the number of invalid rows.
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        let total_rows = cat
+            .get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
+            .map(|s| s.row_count)
+            .with_context(|| {
+                format!(
+                    "segment '{segment_id}' not found in table '{table_name}' during invalidation"
+                )
+            })?;
+
+        let valid_rows =
+            usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
+        let invalid_count = total_rows.saturating_sub(valid_rows);
+
+        cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
+        cat.save()
+            .context("failed to save catalog after invalidation")?;
+        drop(cat);
 
         Ok(())
     }

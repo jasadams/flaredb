@@ -1427,6 +1427,7 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
+            invalid_row_count: None,
         };
 
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
