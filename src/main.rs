@@ -1,9 +1,11 @@
 mod catalog;
+mod http_api;
 mod ingestion;
 mod schema_provider;
 mod segment;
 mod table_provider;
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -24,6 +26,10 @@ struct Cli {
     /// Directory for persistent data storage (catalog, segments)
     #[arg(long, default_value = "./data")]
     data_dir: PathBuf,
+
+    /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099)
+    #[arg(long)]
+    http: Option<String>,
 }
 
 #[tokio::main]
@@ -55,6 +61,18 @@ async fn main() -> Result<()> {
         .context("default catalog not found")?
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
+
+    if let Some(ref addr_str) = cli.http {
+        let addr: SocketAddr = addr_str
+            .parse()
+            .with_context(|| format!("invalid HTTP listen address: {addr_str}"))?;
+        let http_ctx = ctx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                eprintln!("HTTP server error: {e:#}");
+            }
+        });
+    }
 
     println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
     println!("Data directory: {}", data_dir.display());
