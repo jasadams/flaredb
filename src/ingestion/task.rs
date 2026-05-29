@@ -128,6 +128,10 @@ impl IngestionTask {
     /// If `upsert_config` is `Some`, a `PartitionUpsertManager` is created
     /// for PK deduplication. Append-only tables pass `None` and incur zero
     /// overhead.
+    ///
+    /// When `existing_segment_dirs` is non-empty and upsert is enabled, the
+    /// PK index is rebuilt from the existing immutable segments before starting
+    /// the ingestion loop. Segments must be provided in oldest-first order.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         config: IngestionConfig,
@@ -140,6 +144,7 @@ impl IngestionTask {
         table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
         transforms: Option<Vec<TransformConfig>>,
         upsert_config: Option<crate::upsert::UpsertConfig>,
+        existing_segment_dirs: &[(String, PathBuf)],
     ) -> Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers)
@@ -166,9 +171,23 @@ impl IngestionTask {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(IngestionStats::new());
 
-        let upsert_manager = upsert_config.map(|uc| {
-            std::sync::Mutex::new(PartitionUpsertManager::new(uc.primary_key_columns))
-        });
+        let upsert_manager = match upsert_config {
+            Some(uc) => {
+                let mut mgr = PartitionUpsertManager::new(uc.primary_key_columns);
+                if !existing_segment_dirs.is_empty() {
+                    mgr.rebuild_from_segments(existing_segment_dirs)
+                        .context("failed to rebuild PK index from existing segments")?;
+                    println!(
+                        "Rebuilt PK index for '{}': {} entries from {} segments",
+                        config.table_name,
+                        mgr.len(),
+                        existing_segment_dirs.len(),
+                    );
+                }
+                Some(std::sync::Mutex::new(mgr))
+            }
+            None => None,
+        };
 
         let ctx = LoopContext {
             shutdown: Arc::clone(&shutdown),

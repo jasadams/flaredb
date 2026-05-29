@@ -569,7 +569,7 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (base_schema, transform_configs, upsert_config, segment_paths) = {
+    let (base_schema, transform_configs, upsert_config, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -579,19 +579,23 @@ fn start_ingestion_pipeline(
         let base = Arc::clone(table_meta.schema());
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
         let upsert = table_meta.upsert_config().cloned();
-        let paths: Vec<PathBuf> = table_meta
+        let dirs: Vec<(String, PathBuf)> = table_meta
             .segments()
             .iter()
             .map(|seg| {
-                cat.data_dir()
-                    .join("tables")
-                    .join(table_name)
-                    .join(&seg.id)
-                    .join("data.parquet")
+                (
+                    seg.id.clone(),
+                    cat.data_dir().join("tables").join(table_name).join(&seg.id),
+                )
             })
             .collect();
-        (base, transforms, upsert, paths)
+        (base, transforms, upsert, dirs)
     };
+
+    let segment_paths: Vec<PathBuf> = segment_dirs
+        .iter()
+        .map(|(_, dir)| dir.join("data.parquet"))
+        .collect();
 
     // When transforms are configured, the mutable segment (and the schema
     // registered with DataFusion) must use the full schema that includes
@@ -655,6 +659,7 @@ fn start_ingestion_pipeline(
         mutable_provider,
         transform_configs,
         upsert_config,
+        &segment_dirs,
     )
     .context("failed to start ingestion task")?;
 
