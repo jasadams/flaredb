@@ -76,8 +76,9 @@ impl IngestionConfigDef {
 /// Serializable representation of a single Arrow field.
 ///
 /// Arrow's `Field` / `DataType` don't implement serde traits, so we use this
-/// intermediate struct for JSON persistence. `data_type` is stored as the
-/// string produced by `DataType::Display` and parsed back via `DataType::FromStr`.
+/// intermediate struct for JSON persistence. `data_type` is stored as a custom
+/// string representation that handles both simple types (via `DataType::Display`)
+/// and compound types like `List(name:inner_type:nullable)`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct FieldDef {
     name: String,
@@ -85,20 +86,61 @@ struct FieldDef {
     nullable: bool,
 }
 
+/// Convert an Arrow `DataType` to a string representation that round-trips.
+///
+/// Simple types use Arrow's `Display` (e.g. `"Int64"`, `"Utf8"`).
+/// `List` types use a custom format: `List(field_name:inner_type:nullable)`
+/// since Arrow's `Display` for List produces a debug-like format that cannot
+/// be parsed back via `FromStr`.
+fn data_type_to_string(dt: &DataType) -> String {
+    match dt {
+        DataType::List(field) => format!(
+            "List({}:{}:{})",
+            field.name(),
+            data_type_to_string(field.data_type()),
+            field.is_nullable()
+        ),
+        _ => dt.to_string(),
+    }
+}
+
+/// Parse a data type string back into an Arrow `DataType`.
+///
+/// Handles the custom `List(name:inner_type:nullable)` format as well as
+/// standard Arrow type names via `DataType::FromStr`.
+fn data_type_from_string(s: &str) -> Result<DataType> {
+    if let Some(inner) = s
+        .strip_prefix("List(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.splitn(3, ':').collect();
+        if parts.len() == 3 {
+            let name = parts[0];
+            let inner_dt = data_type_from_string(parts[1])?;
+            let nullable = parts[2]
+                .parse::<bool>()
+                .map_err(|e| anyhow::anyhow!("failed to parse nullable flag '{s}': {e}"))?;
+            return Ok(DataType::List(Arc::new(Field::new(
+                name, inner_dt, nullable,
+            ))));
+        }
+        bail!("malformed List type string: '{s}' — expected List(name:type:nullable)");
+    }
+    s.parse()
+        .map_err(|e| anyhow::anyhow!("failed to parse data type '{s}': {e}"))
+}
+
 impl FieldDef {
     fn from_arrow_field(field: &Field) -> Self {
         Self {
             name: field.name().clone(),
-            data_type: field.data_type().to_string(),
+            data_type: data_type_to_string(field.data_type()),
             nullable: field.is_nullable(),
         }
     }
 
     fn to_arrow_field(&self) -> Result<Field> {
-        let dt: DataType = self
-            .data_type
-            .parse()
-            .map_err(|e| anyhow::anyhow!("failed to parse data type '{}': {e}", self.data_type))?;
+        let dt = data_type_from_string(&self.data_type)?;
         Ok(Field::new(&self.name, dt, self.nullable))
     }
 }
@@ -931,6 +973,115 @@ mod tests {
             assert_eq!(restored.name(), "test_field");
             assert!(restored.is_nullable());
         }
+    }
+
+    #[test]
+    fn field_def_round_trip_list_utf8() {
+        let inner = Arc::new(Field::new("item", DataType::Utf8, true));
+        let field = Field::new("tags", DataType::List(inner), true);
+        let def = FieldDef::from_arrow_field(&field);
+
+        assert_eq!(
+            def.data_type, "List(item:Utf8:true)",
+            "List type should serialize to custom format"
+        );
+
+        let restored = def.to_arrow_field().expect("should round-trip");
+        assert_eq!(
+            restored.data_type(),
+            field.data_type(),
+            "List(Utf8) data type should round-trip"
+        );
+        assert_eq!(restored.name(), "tags");
+        assert!(restored.is_nullable());
+    }
+
+    #[test]
+    fn field_def_round_trip_list_int64() {
+        let inner = Arc::new(Field::new("item", DataType::Int64, false));
+        let field = Field::new("scores", DataType::List(inner), false);
+        let def = FieldDef::from_arrow_field(&field);
+        let restored = def.to_arrow_field().expect("should round-trip");
+        assert_eq!(
+            restored.data_type(),
+            field.data_type(),
+            "List(Int64) data type should round-trip"
+        );
+        assert_eq!(restored.name(), "scores");
+        assert!(!restored.is_nullable());
+    }
+
+    #[test]
+    fn field_def_round_trip_list_float64() {
+        let inner = Arc::new(Field::new("val", DataType::Float64, true));
+        let field = Field::new("measurements", DataType::List(inner), true);
+        let def = FieldDef::from_arrow_field(&field);
+        let restored = def.to_arrow_field().expect("should round-trip");
+        assert_eq!(
+            restored.data_type(),
+            field.data_type(),
+            "List(Float64) data type should round-trip"
+        );
+    }
+
+    #[test]
+    fn schema_def_round_trip_with_list_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new("amount", DataType::Float64, false),
+        ]));
+
+        let def = SchemaDef::from_arrow_schema(&schema);
+        let restored = def.to_arrow_schema().expect("should round-trip");
+        assert_eq!(
+            schema, restored,
+            "schema with List columns should round-trip through SchemaDef"
+        );
+    }
+
+    #[test]
+    fn catalog_round_trip_with_list_column() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]));
+
+        let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
+        catalog
+            .create_table("events", schema.clone())
+            .expect("should create table");
+        catalog.save().expect("should save catalog");
+
+        // Reload and verify the List column survives.
+        let loaded = Catalog::load(data_dir).expect("should load catalog");
+        let table = loaded.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.schema(),
+            &schema,
+            "schema with List column should survive catalog round-trip"
+        );
+
+        let tags_field = table
+            .schema()
+            .field_with_name("tags")
+            .expect("tags field should exist");
+        assert!(
+            matches!(tags_field.data_type(), DataType::List(_)),
+            "tags field should be List type after round-trip"
+        );
     }
 
     #[test]

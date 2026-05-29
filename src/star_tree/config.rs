@@ -125,12 +125,22 @@ impl StarTreeConfig {
             }
         }
 
-        // Validate dimensions exist in schema.
+        // Validate dimensions exist in schema and are not List types.
         for dim in &self.dimensions_split_order {
-            if schema.field_with_name(dim).is_err() {
-                errors.push(format!(
-                    "dimension column '{dim}' does not exist in table schema"
-                ));
+            match schema.field_with_name(dim) {
+                Ok(field) => {
+                    if matches!(field.data_type(), DataType::List(_)) {
+                        errors.push(format!(
+                            "dimension column '{dim}' cannot be a List type \
+                             — List columns are not supported as star-tree dimensions"
+                        ));
+                    }
+                }
+                Err(_) => {
+                    errors.push(format!(
+                        "dimension column '{dim}' does not exist in table schema"
+                    ));
+                }
             }
         }
 
@@ -492,6 +502,71 @@ mod tests {
                 .contains("dimension 'country' appears more than once"),
             "error should mention duplicate dimension, got: {err}"
         );
+    }
+
+    #[test]
+    fn validate_rejects_list_type_as_dimension() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new("revenue", DataType::Float64, false),
+        ]));
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "tags".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "revenue".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let err = config
+            .validate(&schema)
+            .expect_err("should reject List type as dimension");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("dimension column 'tags' cannot be a List type"),
+            "error should mention List type restriction, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_list_column_as_metric_with_count() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new("revenue", DataType::Float64, false),
+        ]));
+
+        // List columns should be fine as metric columns for type-agnostic
+        // functions (COUNT, DistinctCountHll), but not for SUM/MIN/MAX.
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "revenue".to_owned(),
+                    functions: vec![AggregationFunction::Sum],
+                },
+                MetricAggregation {
+                    column: "tags".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 10_000,
+        };
+
+        config
+            .validate(&schema)
+            .expect("should accept List column with COUNT");
     }
 
     #[test]
