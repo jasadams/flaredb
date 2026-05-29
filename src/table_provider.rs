@@ -11,9 +11,12 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::scalar::ScalarValue;
+
+use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
 
 /// A `DataFusion` [`TableProvider`] backed by one or more Parquet segment files.
 ///
@@ -88,6 +91,26 @@ impl TableProvider for SegmentTable {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
 
+        // Extract equality predicates (column = 'literal') from the filters
+        // for inverted index segment pruning.
+        let equality_predicates = extract_equality_predicates(filters);
+
+        // Determine which segment paths survive inverted-index pruning.
+        let surviving_paths = if equality_predicates.is_empty() {
+            self.segment_paths.clone()
+        } else {
+            prune_segments_with_inverted_index(&self.segment_paths, &equality_predicates)
+        };
+
+        // All segments were pruned — no rows can match.
+        if surviving_paths.is_empty() {
+            let projected_schema = match projection {
+                Some(indices) => Arc::new(self.schema.project(indices)?),
+                None => Arc::clone(&self.schema),
+            };
+            return Ok(Arc::new(EmptyExec::new(projected_schema)));
+        }
+
         // Convert logical filter expressions to a single physical predicate
         // that the Parquet reader can use for row-group and page pruning.
         let predicate = if filters.is_empty() {
@@ -120,7 +143,7 @@ impl TableProvider for SegmentTable {
         let mut builder =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source));
 
-        for path in &self.segment_paths {
+        for path in &surviving_paths {
             let path_str = path.to_str().ok_or_else(|| {
                 datafusion::common::DataFusionError::Execution(format!(
                     "segment path is not valid UTF-8: {}",
@@ -151,6 +174,159 @@ impl TableProvider for SegmentTable {
         let config = builder.build();
         Ok(DataSourceExec::from_data_source(config))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inverted index helpers
+// ---------------------------------------------------------------------------
+
+/// Extract equality predicates (`column = 'literal'`) from `DataFusion` filter
+/// expressions. Only simple `col = scalar_string` patterns are recognized.
+///
+/// Returns a list of `(column_name, literal_value)` pairs.
+fn extract_equality_predicates(filters: &[Expr]) -> Vec<(String, String)> {
+    let mut predicates = Vec::new();
+    for filter in filters {
+        collect_equality_predicates(filter, &mut predicates);
+    }
+    predicates
+}
+
+/// Recursively walk an expression tree collecting `column = literal` pairs.
+///
+/// Handles AND conjunctions (both explicit `BinaryExpr { op: And }` and
+/// `DataFusion`'s `Expr::and()` flattening), so that compound predicates like
+/// `country = 'US' AND city = 'NYC'` produce two entries.
+fn collect_equality_predicates(expr: &Expr, out: &mut Vec<(String, String)>) {
+    match expr {
+        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
+            collect_equality_predicates(&binary.left, out);
+            collect_equality_predicates(&binary.right, out);
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
+            // column = literal
+            if let (Expr::Column(col), Expr::Literal(scalar, _)) =
+                (binary.left.as_ref(), binary.right.as_ref())
+                && let Some(s) = scalar_to_string(scalar)
+            {
+                out.push((col.name().to_owned(), s));
+            }
+            // literal = column (commutative)
+            if let (Expr::Literal(scalar, _), Expr::Column(col)) =
+                (binary.left.as_ref(), binary.right.as_ref())
+                && let Some(s) = scalar_to_string(scalar)
+            {
+                out.push((col.name().to_owned(), s));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Convert a `ScalarValue` to its string representation for inverted index
+/// lookup. Returns `None` for null values or unsupported types.
+fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
+    match scalar {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::Utf8View(Some(s))
+        | ScalarValue::LargeUtf8(Some(s)) => Some(s.clone()),
+        ScalarValue::Int8(Some(v)) => Some(v.to_string()),
+        ScalarValue::Int16(Some(v)) => Some(v.to_string()),
+        ScalarValue::Int32(Some(v)) => Some(v.to_string()),
+        ScalarValue::Int64(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt8(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt16(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt32(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt64(Some(v)) => Some(v.to_string()),
+        ScalarValue::Float32(Some(v)) => Some(v.to_string()),
+        ScalarValue::Float64(Some(v)) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
+/// Prune segment paths using inverted indexes.
+///
+/// For each segment whose directory contains `inverted.idx`, loads the index
+/// and checks if any rows match the given equality predicates. Segments with
+/// zero matching rows are excluded from the returned list.
+///
+/// Segments without an inverted index file are always included (no pruning
+/// possible).
+fn prune_segments_with_inverted_index(
+    segment_paths: &[PathBuf],
+    equality_predicates: &[(String, String)],
+) -> Vec<PathBuf> {
+    let mut surviving = Vec::with_capacity(segment_paths.len());
+
+    for path in segment_paths {
+        // The segment directory is the parent of `data.parquet`.
+        let Some(segment_dir) = path.parent() else {
+            // Cannot determine segment directory — include the segment.
+            surviving.push(path.clone());
+            continue;
+        };
+
+        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
+        if !idx_path.exists() {
+            // No inverted index for this segment — include it.
+            surviving.push(path.clone());
+            continue;
+        }
+
+        // Load the inverted index.
+        let index = match std::fs::File::open(&idx_path) {
+            Ok(mut f) => match InvertedIndex::read_from(&mut f) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to read inverted index at {}: {e:#} — skipping pruning for this segment",
+                        idx_path.display()
+                    );
+                    surviving.push(path.clone());
+                    continue;
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    "failed to open inverted index at {}: {e} — skipping pruning for this segment",
+                    idx_path.display()
+                );
+                surviving.push(path.clone());
+                continue;
+            }
+        };
+
+        // Build predicate refs for the matching_rows call.
+        let pred_refs: Vec<(&str, &str)> = equality_predicates
+            .iter()
+            .map(|(c, v)| (c.as_str(), v.as_str()))
+            .collect();
+
+        match index.matching_rows(&pred_refs) {
+            Some(bitmap) if bitmap.is_empty() => {
+                // No rows match — prune this segment.
+                tracing::debug!(
+                    "inverted index pruned segment {} (zero matching rows)",
+                    segment_dir.display()
+                );
+            }
+            Some(bitmap) => {
+                tracing::debug!(
+                    "inverted index: segment {} has {} matching rows",
+                    segment_dir.display(),
+                    bitmap.len()
+                );
+                surviving.push(path.clone());
+            }
+            None => {
+                // Predicate references a column not in the index — cannot
+                // prune, include the segment.
+                surviving.push(path.clone());
+            }
+        }
+    }
+
+    surviving
 }
 
 // ---------------------------------------------------------------------------
@@ -191,10 +367,10 @@ mod tests {
         );
 
         // Write two segments using the segment writer.
-        let (schema1, meta1) = write_segment(&csv1, "test_table", &data_dir)
+        let (schema1, meta1) = write_segment(&csv1, "test_table", &data_dir, None, None, None)
             .await
             .expect("write_segment for batch1 should succeed");
-        let (schema2, meta2) = write_segment(&csv2, "test_table", &data_dir)
+        let (schema2, meta2) = write_segment(&csv2, "test_table", &data_dir, None, None, None)
             .await
             .expect("write_segment for batch2 should succeed");
 
@@ -256,7 +432,7 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir)
+        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -308,7 +484,7 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\nShanghai,China,24870000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir)
+        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -387,10 +563,10 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\n",
         );
 
-        let (schema, meta1) = write_segment(&csv1, "multi_test", &data_dir)
+        let (schema, meta1) = write_segment(&csv1, "multi_test", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
-        let (_schema2, meta2) = write_segment(&csv2, "multi_test", &data_dir)
+        let (_schema2, meta2) = write_segment(&csv2, "multi_test", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 

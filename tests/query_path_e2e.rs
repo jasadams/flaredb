@@ -1,0 +1,522 @@
+//! Query path optimization tests.
+//!
+//! These tests verify that the optimizer selects the correct execution path
+//! for each query pattern — star-tree index, Parquet scan fallback, or
+//! optimizer bypass. They test path selection, not result correctness.
+//!
+//! The harness inspects the physical plan via `extract_query_path()` without
+//! executing the query. This is fast and decoupled from result verification.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::*;
+use tempfile::TempDir;
+
+use rust_olap::catalog::Catalog;
+use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::segment::{build_star_tree_for_segment, write_segment};
+use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+
+// ---------------------------------------------------------------------------
+// Test harness
+// ---------------------------------------------------------------------------
+
+struct OptimizationTestHarness {
+    ctx: SessionContext,
+    _tmp: TempDir,
+}
+
+impl OptimizationTestHarness {
+    fn builder() -> HarnessBuilder {
+        HarnessBuilder {
+            csv_content: String::new(),
+            table_name: "t".to_owned(),
+            star_tree_config: None,
+            extra_csv: None,
+            index_second_segment: true,
+        }
+    }
+
+    async fn query_path(&self, sql: &str) -> QueryPathInfo {
+        let df = self
+            .ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+        let plan = df
+            .create_physical_plan()
+            .await
+            .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"));
+        extract_query_path(&plan)
+    }
+
+    async fn assert_uses_index(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.scan_segments, 0,
+            "expected all segments indexed for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.indexed_segments > 0,
+            "expected at least one indexed segment for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    async fn assert_bypasses_optimizer(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::DataFusionScan,
+            "expected DataFusionScan (optimizer bypass) for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    async fn assert_partial_index(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.indexed_segments > 0 && info.scan_segments > 0,
+            "expected mixed index/scan for: {sql}\n\
+             indexed={}, scan={}\ngot: {info:?}",
+            info.indexed_segments,
+            info.scan_segments
+        );
+    }
+}
+
+struct HarnessBuilder {
+    csv_content: String,
+    table_name: String,
+    star_tree_config: Option<StarTreeConfig>,
+    extra_csv: Option<String>,
+    index_second_segment: bool,
+}
+
+impl HarnessBuilder {
+    fn table(mut self, name: &str, csv: &str) -> Self {
+        self.table_name = name.to_owned();
+        self.csv_content = csv.to_owned();
+        self
+    }
+
+    fn star_tree_config(mut self, config: StarTreeConfig) -> Self {
+        self.star_tree_config = Some(config);
+        self
+    }
+
+    fn extra_segment(mut self, csv: &str) -> Self {
+        self.extra_csv = Some(csv.to_owned());
+        self
+    }
+
+    fn skip_index_on_second_segment(mut self) -> Self {
+        self.index_second_segment = false;
+        self
+    }
+
+    async fn build(self) -> OptimizationTestHarness {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csv");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+        let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
+        let seg1_id = load_csv_segment(&catalog, &data_dir, &csv_path, &self.table_name).await;
+
+        let mut seg_ids = vec![seg1_id];
+
+        if let Some(extra) = &self.extra_csv {
+            let csv2_path = write_csv(&csv_dir, "data2.csv", extra);
+            let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2_path, &self.table_name).await;
+            seg_ids.push(seg2_id);
+        }
+
+        if let Some(config) = &self.star_tree_config {
+            {
+                let mut cat = catalog.write().unwrap();
+                cat.set_star_tree_config(&self.table_name, config.clone())
+                    .unwrap();
+                cat.save().unwrap();
+            }
+
+            for (i, seg_id) in seg_ids.iter().enumerate() {
+                if i > 0 && !self.index_second_segment {
+                    continue;
+                }
+                let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
+                build_star_tree_for_segment(&seg_dir, config, None)
+                    .await
+                    .expect("star-tree build should succeed");
+            }
+        }
+
+        let ctx = create_session(&catalog, &data_dir);
+
+        OptimizationTestHarness { ctx, _tmp: tmp }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers (same pattern as star_tree_e2e.rs)
+// ---------------------------------------------------------------------------
+
+fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, content).expect("write CSV");
+    path
+}
+
+async fn load_csv_segment(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    csv_path: &Path,
+    table_name: &str,
+) -> String {
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None)
+        .await
+        .expect("write_segment should succeed");
+    let segment_id = metadata.id.clone();
+    let mut cat = catalog.write().expect("catalog lock");
+    if cat.get_table(table_name).is_none() {
+        cat.create_table(table_name, schema).expect("create table");
+    }
+    cat.add_segment(table_name, metadata).expect("add segment");
+    cat.save().expect("save catalog");
+    segment_id
+}
+
+fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
+    let olap_schema = OlapSchema::new(Arc::clone(catalog));
+    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let segment_query_planner =
+        SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf());
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+    ctx
+}
+
+// ---------------------------------------------------------------------------
+// Test data
+// ---------------------------------------------------------------------------
+
+const CLICKSTREAM_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/home,100
+US,desktop,Firefox,/about,200
+US,mobile,Safari,/home,300
+US,tablet,Chrome,/cart,150
+DE,desktop,Chrome,/home,400
+DE,mobile,Firefox,/about,500
+DE,tablet,Safari,/cart,250
+JP,mobile,Chrome,/home,600
+JP,desktop,Edge,/about,700
+BR,mobile,Safari,/cart,800
+";
+
+const CLICKSTREAM_BATCH2: &str = "\
+country,device,browser,page_url,duration_ms
+US,desktop,Chrome,/pricing,350
+DE,mobile,Chrome,/docs,450
+JP,tablet,Firefox,/blog,550
+";
+
+fn clickstream_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "country".to_owned(),
+            "device".to_owned(),
+            "browser".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Count,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 10,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: queries that MUST use the star-tree index
+// ---------------------------------------------------------------------------
+
+async fn build_indexed_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await
+}
+
+#[tokio::test]
+async fn index_group_by_first_dimension() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
+        .await;
+}
+
+#[tokio::test]
+async fn index_group_by_second_dimension() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT device, SUM(duration_ms) FROM t GROUP BY device")
+        .await;
+}
+
+#[tokio::test]
+async fn index_total_sum() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT SUM(duration_ms) FROM t").await;
+}
+
+#[tokio::test]
+async fn index_count_star() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT COUNT(*) FROM t").await;
+}
+
+#[tokio::test]
+async fn index_filtered_total() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT SUM(duration_ms) FROM t WHERE country = 'US'")
+        .await;
+}
+
+#[tokio::test]
+async fn index_filtered_group_by_deeper_dimension() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index(
+        "SELECT device, SUM(duration_ms) FROM t WHERE country = 'US' GROUP BY device",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_filtered_group_by_third_dimension() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT browser, COUNT(*) FROM t WHERE device = 'mobile' GROUP BY browser")
+        .await;
+}
+
+#[tokio::test]
+async fn index_multi_level_group_by() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT country, device, SUM(duration_ms) FROM t GROUP BY country, device")
+        .await;
+}
+
+#[tokio::test]
+async fn index_min_max_functions() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT MIN(duration_ms), MAX(duration_ms) FROM t")
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: queries that MUST bypass the optimizer
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bypass_select_star() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT * FROM t LIMIT 5").await;
+}
+
+#[tokio::test]
+async fn bypass_avg_not_configured() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT AVG(duration_ms) FROM t")
+        .await;
+}
+
+#[tokio::test]
+async fn bypass_group_by_non_dimension() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT page_url, COUNT(*) FROM t GROUP BY page_url")
+        .await;
+}
+
+#[tokio::test]
+async fn bypass_where_on_non_dimension() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT SUM(duration_ms) FROM t WHERE page_url = '/home'")
+        .await;
+}
+
+#[tokio::test]
+async fn bypass_or_predicate() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer(
+        "SELECT SUM(duration_ms) FROM t WHERE country = 'US' OR country = 'DE'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bypass_range_predicate() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT SUM(duration_ms) FROM t WHERE duration_ms > 100")
+        .await;
+}
+
+#[tokio::test]
+async fn bypass_mixed_agg_one_uncovered() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT SUM(duration_ms), AVG(duration_ms) FROM t")
+        .await;
+}
+
+#[tokio::test]
+async fn bypass_non_aggregate_order_by() {
+    let h = build_indexed_harness().await;
+    h.assert_bypasses_optimizer("SELECT country, duration_ms FROM t ORDER BY duration_ms")
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: multiple predicates (AND) — should use index
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn index_multiple_predicates() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM t WHERE country = 'US' AND device = 'mobile'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_predicate_with_group_by() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index(
+        "SELECT browser, SUM(duration_ms) FROM t \
+         WHERE country = 'US' AND device = 'mobile' GROUP BY browser",
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: multiple aggregation functions — should use index
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn index_multiple_agg_functions() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms), COUNT(*), MIN(duration_ms), MAX(duration_ms) FROM t",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_grouped_with_multiple_aggs() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index("SELECT country, SUM(duration_ms), COUNT(*) FROM t GROUP BY country")
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: partial index coverage
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn partial_index_one_of_two_segments() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .star_tree_config(clickstream_star_tree_config())
+        .skip_index_on_second_segment()
+        .build()
+        .await;
+
+    h.assert_partial_index("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: no index configured — optimizer should not match
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn no_config_optimizer_does_not_match() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .build()
+        .await;
+
+    h.assert_bypasses_optimizer("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: config exists but index file missing — optimizer matches, scan path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn config_without_index_file_optimizer_matches_segments_scan() {
+    use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await;
+
+    // The harness built the index — delete it to simulate a missing file.
+    let data_dir = h._tmp.path().join("data");
+    for entry in std::fs::read_dir(data_dir.join("tables").join("t")).unwrap() {
+        let seg_dir = entry.unwrap().path();
+        let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
+        if idx_path.exists() {
+            std::fs::remove_file(&idx_path).unwrap();
+        }
+    }
+
+    let info = h
+        .query_path("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
+        .await;
+
+    assert_eq!(info.path, QueryPath::SegmentQuery);
+    assert_eq!(
+        info.indexed_segments, 0,
+        "no index files → all segments should scan"
+    );
+    assert!(info.scan_segments > 0);
+}

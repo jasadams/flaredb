@@ -1,0 +1,500 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use chrono::Utc;
+use tokio::task::JoinHandle;
+
+use crate::catalog::Catalog;
+
+// ---------------------------------------------------------------------------
+// BackgroundRetentionTask
+// ---------------------------------------------------------------------------
+
+/// Periodically scans all tables for expired segments and deletes them.
+///
+/// For each table with a `retention_period`, segments whose `created_at`
+/// timestamp plus the retention period is before the current time are
+/// considered expired. Expired segments are removed from the catalog and
+/// their on-disk files (Parquet data and star-tree index) are deleted.
+///
+/// Modelled after [`crate::indexer::BackgroundIndexer`]: uses
+/// `Arc<RwLock<Catalog>>`, `AtomicBool` for shutdown, and a `JoinHandle` for
+/// the background loop.
+#[derive(Debug)]
+pub struct BackgroundRetentionTask {
+    catalog: Arc<RwLock<Catalog>>,
+    data_dir: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BackgroundRetentionTask {
+    /// Create a new `BackgroundRetentionTask` that is not yet running.
+    ///
+    /// Call [`start`] to spawn the background scanning loop.
+    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+        Self {
+            catalog,
+            data_dir,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Spawn the background scanning loop if it is not already running.
+    ///
+    /// The loop scans all tables every 60 seconds for expired segments. It
+    /// exits when the shutdown flag is set.
+    pub fn start(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+
+        self.shutdown.store(false, Ordering::SeqCst);
+
+        let catalog = Arc::clone(&self.catalog);
+        let data_dir = self.data_dir.clone();
+        let shutdown = Arc::clone(&self.shutdown);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                {
+                    let catalog_c = Arc::clone(&catalog);
+                    let data_dir_c = data_dir.clone();
+                    if let Err(e) = tokio::task::spawn_blocking(move || {
+                        scan_and_delete_expired(&catalog_c, &data_dir_c);
+                    })
+                    .await
+                    {
+                        tracing::error!("retention: scan task panicked: {e}");
+                    }
+                }
+
+                // Sleep in 1-second increments so we can respond to shutdown
+                // promptly without waiting the full 60 seconds.
+                for _ in 0..60 {
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        });
+
+        self.handle = Some(handle);
+    }
+
+    /// Signal the background loop to stop and wait for it to finish.
+    pub async fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+
+        if let Some(handle) = self.handle.take()
+            && let Err(e) = handle.await
+        {
+            eprintln!("Warning: background retention task panicked during shutdown: {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanning logic
+// ---------------------------------------------------------------------------
+
+/// Collect expired segments (read lock), then delete each one individually
+/// (write lock per deletion).
+fn scan_and_delete_expired(catalog: &Arc<RwLock<Catalog>>, data_dir: &std::path::Path) {
+    // Phase 1: Collect expired segments under a read lock.
+    let expired = match collect_expired_segments(catalog) {
+        Ok(expired) => expired,
+        Err(e) => {
+            tracing::warn!("retention: failed to scan for expired segments: {e:#}");
+            return;
+        }
+    };
+
+    if expired.is_empty() {
+        return;
+    }
+
+    // Phase 2: Process deletions (write lock per deletion).
+    for (table_name, segment_id) in expired {
+        // Remove from catalog and save.
+        {
+            let mut cat = match catalog.write() {
+                Ok(cat) => cat,
+                Err(e) => {
+                    tracing::error!("retention: catalog lock poisoned: {e}");
+                    return;
+                }
+            };
+
+            if let Err(e) = cat.remove_segment(&table_name, &segment_id) {
+                tracing::warn!("retention: failed to remove segment: {e:#}");
+                continue;
+            }
+            if let Err(e) = cat.save() {
+                tracing::error!("retention: failed to save catalog: {e:#}");
+                continue;
+            }
+        }
+
+        // Delete files.
+        let segment_dir = data_dir.join("tables").join(&table_name).join(&segment_id);
+        if segment_dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&segment_dir)
+        {
+            tracing::warn!(
+                "retention: failed to delete segment dir {}: {e:#}",
+                segment_dir.display()
+            );
+        }
+
+        tracing::info!("retention: deleted expired segment {segment_id} from table {table_name}");
+    }
+}
+
+/// Scan all tables for segments that have exceeded their retention period.
+///
+/// Returns a list of `(table_name, segment_id)` pairs for expired segments.
+/// Only acquires a read lock on the catalog.
+fn collect_expired_segments(
+    catalog: &Arc<RwLock<Catalog>>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    let now = Utc::now();
+    let mut expired = Vec::new();
+
+    for table_name in cat.list_tables() {
+        let Some(table) = cat.get_table(table_name) else {
+            continue;
+        };
+        let Some(retention) = table.retention_period() else {
+            continue;
+        };
+
+        for seg in table.segments() {
+            if seg.created_at + *retention < now {
+                expired.push((table_name.to_owned(), seg.id.clone()));
+            }
+        }
+    }
+    drop(cat);
+
+    Ok(expired)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, SegmentMetadata};
+    use chrono::TimeZone;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use tempfile::TempDir;
+
+    /// Helper: create a simple schema for testing.
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+        ]))
+    }
+
+    /// Helper: create a segment with a specific `created_at` timestamp.
+    fn segment_at(id: &str, created_at: chrono::DateTime<Utc>) -> SegmentMetadata {
+        SegmentMetadata {
+            id: id.to_owned(),
+            row_count: 100,
+            size_bytes: 5000,
+            created_at,
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+        }
+    }
+
+    #[test]
+    fn find_expired_segments_identifies_correct_segments() {
+        let tmp = TempDir::new().expect("should create temp dir");
+
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Set retention to 7 days.
+        let retention = chrono::Duration::try_days(7).expect("valid duration");
+        catalog
+            .set_retention_period("events", retention)
+            .expect("should set retention");
+
+        // Add a segment from 10 days ago (expired).
+        let old = Utc::now() - chrono::Duration::try_days(10).expect("valid");
+        catalog
+            .add_segment("events", segment_at("old-seg", old))
+            .expect("should add old segment");
+
+        // Add a segment from 2 days ago (not expired).
+        let recent = Utc::now() - chrono::Duration::try_days(2).expect("valid");
+        catalog
+            .add_segment("events", segment_at("new-seg", recent))
+            .expect("should add new segment");
+
+        // Add a segment from exactly the boundary — 7 days ago + 1 second
+        // (should be expired because created_at + 7d < now).
+        let boundary = Utc::now()
+            - chrono::Duration::try_days(7).expect("valid")
+            - chrono::Duration::try_seconds(1).expect("valid");
+        catalog
+            .add_segment("events", segment_at("boundary-seg", boundary))
+            .expect("should add boundary segment");
+
+        catalog.save().expect("should save");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let expired =
+            collect_expired_segments(&catalog_arc).expect("should collect expired segments");
+
+        // Should find old-seg and boundary-seg, but not new-seg.
+        let expired_ids: Vec<&str> = expired.iter().map(|(_, id)| id.as_str()).collect();
+        assert!(
+            expired_ids.contains(&"old-seg"),
+            "old-seg should be expired"
+        );
+        assert!(
+            expired_ids.contains(&"boundary-seg"),
+            "boundary-seg should be expired"
+        );
+        assert!(
+            !expired_ids.contains(&"new-seg"),
+            "new-seg should NOT be expired"
+        );
+        assert_eq!(expired.len(), 2, "should have exactly 2 expired segments");
+    }
+
+    #[test]
+    fn find_expired_segments_skips_tables_without_retention() {
+        let tmp = TempDir::new().expect("should create temp dir");
+
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // No retention period set — even old segments should not be expired.
+        let old = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        catalog
+            .add_segment("events", segment_at("ancient-seg", old))
+            .expect("should add segment");
+
+        catalog.save().expect("should save");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let expired =
+            collect_expired_segments(&catalog_arc).expect("should collect expired segments");
+
+        assert!(
+            expired.is_empty(),
+            "should have no expired segments when retention is not set"
+        );
+    }
+
+    #[test]
+    fn scan_and_delete_removes_expired_segments_from_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Set retention to 1 day.
+        let retention = chrono::Duration::try_days(1).expect("valid duration");
+        catalog
+            .set_retention_period("events", retention)
+            .expect("should set retention");
+
+        // Add an expired segment (3 days ago).
+        let old = Utc::now() - chrono::Duration::try_days(3).expect("valid");
+        catalog
+            .add_segment("events", segment_at("expired-seg", old))
+            .expect("should add expired segment");
+
+        // Add a fresh segment.
+        let fresh = Utc::now();
+        catalog
+            .add_segment("events", segment_at("fresh-seg", fresh))
+            .expect("should add fresh segment");
+
+        // Create segment directories on disk.
+        let expired_dir = data_dir.join("tables").join("events").join("expired-seg");
+        std::fs::create_dir_all(&expired_dir).expect("create expired segment dir");
+        std::fs::write(expired_dir.join("data.parquet"), b"fake parquet")
+            .expect("write fake parquet");
+
+        let fresh_dir = data_dir.join("tables").join("events").join("fresh-seg");
+        std::fs::create_dir_all(&fresh_dir).expect("create fresh segment dir");
+        std::fs::write(fresh_dir.join("data.parquet"), b"fake parquet")
+            .expect("write fake parquet");
+
+        catalog.save().expect("should save");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        // Run the scan-and-delete.
+        scan_and_delete_expired(&catalog_arc, data_dir);
+
+        // Verify: expired segment removed from catalog.
+        let cat = catalog_arc.read().expect("read lock");
+        let segments = cat.get_table("events").expect("table exists").segments();
+        assert_eq!(segments.len(), 1, "should have 1 segment after expiry");
+        assert_eq!(
+            segments[0].id, "fresh-seg",
+            "remaining segment should be fresh-seg"
+        );
+
+        // Verify: expired segment directory deleted.
+        assert!(
+            !expired_dir.exists(),
+            "expired segment directory should be deleted"
+        );
+
+        // Verify: fresh segment directory still exists.
+        assert!(
+            fresh_dir.exists(),
+            "fresh segment directory should still exist"
+        );
+    }
+
+    #[test]
+    fn scan_and_delete_handles_missing_segment_directory() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let retention = chrono::Duration::try_hours(1).expect("valid duration");
+        catalog
+            .set_retention_period("events", retention)
+            .expect("should set retention");
+
+        // Add an expired segment but do NOT create its directory on disk.
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment("events", segment_at("ghost-seg", old))
+            .expect("should add segment");
+
+        catalog.save().expect("should save");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        // Should not panic even if the directory doesn't exist.
+        scan_and_delete_expired(&catalog_arc, data_dir);
+
+        // Segment should still be removed from catalog.
+        let cat = catalog_arc.read().expect("read lock");
+        let segments = cat.get_table("events").expect("table exists").segments();
+        assert!(
+            segments.is_empty(),
+            "segment should be removed from catalog even if dir is missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_without_start_is_no_op() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut task = BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf());
+
+        // Should not panic or hang.
+        task.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_and_shutdown_completes() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut task = BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf());
+
+        task.start();
+        // Give the loop a moment to start.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        task.shutdown().await;
+
+        assert!(
+            task.handle.is_none(),
+            "handle should be None after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_is_idempotent() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("should load");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut task = BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf());
+
+        task.start();
+        task.start(); // Should be a no-op since handle already exists.
+
+        task.shutdown().await;
+    }
+
+    #[test]
+    fn backward_compatibility_catalog_without_retention_loads_fine() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Write a catalog without retention_period_secs.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": [
+                        {
+                            "id": "seg1",
+                            "row_count": 100,
+                            "size_bytes": 5000,
+                            "created_at": "2020-01-01T00:00:00Z"
+                        }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format catalog");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.retention_period().is_none(),
+            "retention_period should be None for old catalog without the field"
+        );
+        assert_eq!(table.segments().len(), 1);
+    }
+}

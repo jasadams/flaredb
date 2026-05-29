@@ -1,10 +1,8 @@
-mod catalog;
+mod flight_sql;
 mod http_api;
-mod ingestion;
-mod schema_provider;
-mod segment;
-mod table_provider;
 
+use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -12,12 +10,29 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
+use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::compaction::BackgroundCompactionTask;
+use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
+use rust_olap::ingestion::config::IngestionConfig;
+use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+use rust_olap::ingestion::task::IngestionTask;
+use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::retention::BackgroundRetentionTask;
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::segment::write_segment;
+use rust_olap::star_tree::StarTreeConfig;
+use rust_olap::star_tree::optimizer::{
+    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
+};
+use rust_olap::table_config::TableConfig;
+use rust_olap::table_provider::SegmentTable;
+use rust_olap::upsert::UpsertConfig;
 use rustyline::DefaultEditor;
-
-use crate::catalog::Catalog;
-use crate::schema_provider::OlapSchema;
-use crate::segment::write_segment;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -30,10 +45,53 @@ struct Cli {
     /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099)
     #[arg(long)]
     http: Option<String>,
+
+    /// Start Arrow Flight SQL server on the given address (e.g. 0.0.0.0:8815)
+    #[arg(long)]
+    flight: Option<String>,
+}
+
+/// Tracks the state of a single active streaming ingestion pipeline.
+struct ActiveIngestion {
+    task: IngestionTask,
+    mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+    topic: String,
+    partition: i32,
+}
+
+/// Mutable REPL state shared across command handlers.
+struct ReplState {
+    active_ingestions: HashMap<String, ActiveIngestion>,
+    indexer: BackgroundIndexer,
+    retention_task: BackgroundRetentionTask,
+    compaction_task: BackgroundCompactionTask,
+    mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
+}
+
+impl ReplState {
+    fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+        Self {
+            active_ingestions: HashMap::new(),
+            indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
+            retention_task: BackgroundRetentionTask::new(Arc::clone(&catalog), data_dir.clone()),
+            compaction_task: BackgroundCompactionTask::new(catalog, data_dir),
+            mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("rust_olap=info")),
+        )
+        .with_target(false)
+        .without_time()
+        .init();
+
     let cli = Cli::parse();
 
     std::fs::create_dir_all(&cli.data_dir).with_context(|| {
@@ -55,43 +113,183 @@ async fn main() -> Result<()> {
 
     let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
 
-    let ctx = SessionContext::new();
+    let mut repl_state = ReplState::new(Arc::clone(&catalog_arc), data_dir.clone());
+
+    // Build a custom SessionState with the star-tree optimizer rule and
+    // extension planner so aggregation queries can be served from pre-computed
+    // star-tree indexes when available. The planner gets the mutable segments
+    // registry so it can include in-flight streaming data.
+    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+    let segment_query_planner =
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
 
     ctx.catalog("datafusion")
         .context("default catalog not found")?
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
+    repl_state.indexer.start();
+    repl_state.retention_task.start();
+    repl_state.compaction_task.start();
 
-    if let Some(ref addr_str) = cli.http {
-        let addr: SocketAddr = addr_str
-            .parse()
-            .with_context(|| format!("invalid HTTP listen address: {addr_str}"))?;
-        let http_ctx = ctx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
-                eprintln!("HTTP server error: {e:#}");
-            }
-        });
+    recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
+
+    // Recover any ingestions that were active before the last shutdown.
+    recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
+
+    let http_addr: Option<SocketAddr> = cli
+        .http
+        .as_ref()
+        .map(|addr_str| {
+            addr_str
+                .parse()
+                .with_context(|| format!("invalid HTTP listen address: {addr_str}"))
+        })
+        .transpose()?;
+
+    let flight_addr: Option<SocketAddr> = cli
+        .flight
+        .as_ref()
+        .map(|addr_str| {
+            addr_str
+                .parse()
+                .with_context(|| format!("invalid Flight SQL listen address: {addr_str}"))
+        })
+        .transpose()?;
+
+    if std::io::stdin().is_terminal() {
+        // Interactive mode — start HTTP server in the background if requested,
+        // print help text, and run the REPL.
+        if let Some(addr) = http_addr {
+            let http_ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                    eprintln!("HTTP server error: {e:#}");
+                }
+            });
+        }
+
+        if let Some(addr) = flight_addr {
+            let flight_ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = flight_sql::start_flight_sql_server(addr, flight_ctx).await {
+                    eprintln!("Flight SQL server error: {e:#}");
+                }
+            });
+        }
+
+        println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
+        println!("Data directory: {}", data_dir.display());
+        println!("Commands:");
+        println!(
+            "  .table <config.json>                         — create table from config (schema + ingestion + indexes)"
+        );
+        println!(
+            "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
+        );
+        println!(
+            "  .create <table> '<schema_json>'               — create an empty table from schema"
+        );
+        println!("  .tables                                      — list registered tables");
+        println!("  .schema <table_name>                         — show table schema");
+        println!(
+            "  .drop <table_name>                           — drop a table and delete its data"
+        );
+        println!(
+            "  .index <table> set '<json>'                  — set star-tree index config on a table"
+        );
+        println!("  .index <table> drop                          — drop the star-tree index");
+        println!("  .index <table> status                        — show index build status");
+        println!("  .index <table> show                          — show current index config");
+        println!("  .index                                       — list tables with indexes");
+        println!(
+            "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
+        );
+        println!(
+            "  .stop <table_name>                           — stop streaming ingestion and flush"
+        );
+        println!(
+            "  .flush <table_name>                          — force-flush mutable segments to Parquet"
+        );
+        println!("  .transform <table> set '<json>'               — set transform configs");
+        println!("  .transform <table> show                      — show current transforms");
+        println!("  .transform <table> clear                     — clear transforms");
+        println!(
+            "  .retention <table> <duration>                — set retention (e.g. 90d, 24h, 30m)"
+        );
+        println!("  .retention <table> off                       — clear retention period");
+        println!("  .retention <table>                           — show current retention period");
+        println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
+        println!("  .inverted <table> show                       — show inverted index config");
+        println!("  .inverted <table> clear                      — clear inverted index config");
+        println!(
+            "  .bloom <table> set <col1,col2,...>            — enable Parquet bloom filters on columns"
+        );
+        println!("  .bloom <table> show                          — show bloom filter config");
+        println!("  .bloom <table> clear                         — clear bloom filter config");
+        println!("  .status                                      — show active ingestion tasks");
+        println!("  .quit                                        — exit");
+        println!("  <SQL>                                        — run a SQL query");
+        println!();
+
+        repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
+    } else if http_addr.is_some() || flight_addr.is_some() {
+        // Server mode (non-TTY + --http and/or --flight): run the server(s)
+        // in the foreground and block until Ctrl+C.
+        println!("FlareDB server mode");
+        println!("Data directory: {}", data_dir.display());
+        println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
+
+        if let Some(addr) = http_addr {
+            let http_ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                    eprintln!("HTTP server error: {e:#}");
+                }
+            });
+        }
+
+        if let Some(addr) = flight_addr {
+            let flight_ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = flight_sql::start_flight_sql_server(addr, flight_ctx).await {
+                    eprintln!("Flight SQL server error: {e:#}");
+                }
+            });
+        }
+
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed to listen for Ctrl+C")?;
+        println!("Shutting down...");
+    } else {
+        bail!(
+            "stdin is not a terminal and neither --http nor --flight was specified. Nothing to do."
+        );
     }
 
-    println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
-    println!("Data directory: {}", data_dir.display());
-    println!("Commands:");
-    println!("  .load <path> <table_name>  — load a CSV or Parquet file as a table");
-    println!("  .tables                    — list registered tables");
-    println!("  .schema <table_name>       — show table schema");
-    println!("  .drop <table_name>         — drop a table and delete its data");
-    println!("  .quit                      — exit");
-    println!("  <SQL>                      — run a SQL query");
-    println!();
-
-    repl_loop(&ctx, &data_dir, &catalog_arc).await
+    repl_state.indexer.shutdown().await;
+    repl_state.retention_task.shutdown().await;
+    repl_state.compaction_task.shutdown().await;
+    Ok(())
 }
 
 async fn repl_loop(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
 ) -> Result<()> {
     let mut rl = DefaultEditor::new()?;
 
@@ -114,7 +312,7 @@ async fn repl_loop(
 
         let _ = rl.add_history_entry(trimmed);
 
-        match handle_input(ctx, trimmed, data_dir, catalog).await {
+        match handle_input(ctx, trimmed, data_dir, catalog, repl_state).await {
             Ok(should_quit) => {
                 if should_quit {
                     break;
@@ -127,11 +325,13 @@ async fn repl_loop(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_input(
     ctx: &SessionContext,
     input: &str,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
 ) -> Result<bool> {
     if input.eq_ignore_ascii_case(".quit") || input.eq_ignore_ascii_case(".exit") {
         return Ok(true);
@@ -139,6 +339,11 @@ async fn handle_input(
 
     if input.eq_ignore_ascii_case(".tables") {
         handle_tables(catalog)?;
+        return Ok(false);
+    }
+
+    if input.eq_ignore_ascii_case(".status") {
+        handle_status(repl_state);
         return Ok(false);
     }
 
@@ -158,7 +363,50 @@ async fn handle_input(
             println!("Usage: .drop <table_name>");
             return Ok(false);
         }
+        if repl_state.active_ingestions.contains_key(table_name) {
+            handle_stop(ctx, table_name, catalog, repl_state).await?;
+        }
         handle_drop(catalog, data_dir, table_name)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".index") {
+        handle_index(catalog, data_dir, rest.trim(), repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".transform") {
+        handle_transform(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".retention") {
+        handle_retention(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".inverted") {
+        handle_inverted(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".bloom") {
+        handle_bloom(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".table") {
+        let path = rest.trim();
+        if path.is_empty() {
+            println!("Usage: .table <path_to_config.json>");
+            return Ok(false);
+        }
+        apply_table_config(ctx, Path::new(path), data_dir, catalog, repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".create") {
+        handle_create(catalog, rest.trim())?;
         return Ok(false);
     }
 
@@ -170,7 +418,32 @@ async fn handle_input(
         }
         let path = parts[0];
         let table_name = parts[1];
-        handle_load(catalog, data_dir, path, table_name).await?;
+        handle_load(catalog, data_dir, path, table_name, repl_state).await?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".ingest") {
+        handle_ingest(ctx, rest.trim(), data_dir, catalog, repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".stop") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .stop <table_name>");
+            return Ok(false);
+        }
+        handle_stop(ctx, table_name, catalog, repl_state).await?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".flush") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .flush <table_name>");
+            return Ok(false);
+        }
+        handle_flush(table_name, data_dir, catalog, repl_state).await?;
         return Ok(false);
     }
 
@@ -193,6 +466,327 @@ async fn handle_input(
     println!("{row_count} row(s) in {elapsed:.2?}");
 
     Ok(false)
+}
+
+/// Scan the catalog for tables with star-tree configs and verify that every
+/// segment has a valid, up-to-date index file on disk. Segments with missing
+/// or outdated indexes are queued for background (re)building.
+///
+/// Also cleans up orphaned `.startree.idx.tmp` files left behind by incomplete
+/// builds (e.g. from a crash during index construction).
+///
+/// Called once during startup, after the background indexer is started.
+fn recover_indexes(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    repl_state: &ReplState,
+) -> Result<()> {
+    // Collect tables that have star-tree configs (brief read lock).
+    let tables_with_config: Vec<(
+        String,
+        StarTreeConfig,
+        Vec<rust_olap::catalog::SegmentMetadata>,
+    )> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let config = table.star_tree_config()?.clone();
+                let segments = table.segments().to_vec();
+                Some((name.to_owned(), config, segments))
+            })
+            .collect()
+    };
+
+    if tables_with_config.is_empty() {
+        return Ok(());
+    }
+
+    let mut all_jobs: Vec<IndexJob> = Vec::new();
+    let mut tables_needing_indexing = 0;
+
+    for (table_name, config, segments) in &tables_with_config {
+        let config_hash = config.config_hash();
+        let table_dir = data_dir.join("tables").join(table_name);
+        let mut table_jobs: Vec<IndexJob> = Vec::new();
+
+        for seg in segments {
+            let seg_dir = table_dir.join(&seg.id);
+
+            // Clean up orphaned .tmp files from incomplete builds.
+            let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+            if tmp_path.exists()
+                && let Err(e) = std::fs::remove_file(&tmp_path)
+            {
+                eprintln!(
+                    "Warning: failed to clean up orphaned temp file {}: {e}",
+                    tmp_path.display()
+                );
+            }
+
+            // Check if this segment needs (re)building.
+            let needs_build = match &seg.index_config_hash {
+                None => true,
+                Some(existing_hash) if existing_hash != &config_hash => true,
+                Some(_) => {
+                    // Hash matches — verify the file actually exists on disk.
+                    !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists()
+                }
+            };
+
+            if needs_build {
+                table_jobs.push(IndexJob {
+                    table_name: table_name.clone(),
+                    segment_id: seg.id.clone(),
+                    config: config.clone(),
+                    config_hash: config_hash.clone(),
+                    action: IndexAction::Build,
+                });
+            }
+        }
+
+        if !table_jobs.is_empty() {
+            tables_needing_indexing += 1;
+            all_jobs.append(&mut table_jobs);
+        }
+    }
+
+    if all_jobs.is_empty() {
+        return Ok(());
+    }
+
+    let job_count = all_jobs.len();
+    repl_state.indexer.submit(all_jobs);
+
+    println!(
+        "Index recovery: {job_count} segments need indexing for {tables_needing_indexing} tables"
+    );
+
+    Ok(())
+}
+
+/// Scan the catalog for tables with saved ingestion configs and auto-resume
+/// ingestion from the checkpointed offsets.
+///
+/// This is called once during startup, after the catalog and `DataFusion` schema
+/// have been initialized. Each table that has a saved `ingestion_config` is
+/// treated as if the user had typed `.ingest` for it.
+fn recover_ingestions(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    // Collect tables that need recovery while holding the read lock briefly.
+    let tables_to_recover: Vec<(String, IngestionConfig)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let config = table.ingestion_config()?.clone();
+                Some((name.to_owned(), config))
+            })
+            .collect()
+    };
+
+    if tables_to_recover.is_empty() {
+        return Ok(());
+    }
+
+    let total = tables_to_recover.len();
+    println!("Recovering {total} ingestion(s)...");
+
+    let mut failures = 0;
+    for (table_name, config) in tables_to_recover {
+        if let Err(e) = resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, config) {
+            eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
+            failures += 1;
+        }
+    }
+
+    if failures > 0 {
+        eprintln!("{failures} of {total} ingestion(s) failed to recover — run .status for details");
+    }
+
+    Ok(())
+}
+
+/// Resume ingestion for a single table using a saved ingestion config.
+fn resume_ingestion(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: IngestionConfig,
+) -> Result<()> {
+    let topic = config.topic.clone();
+
+    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, config)?;
+
+    // Log recovery with partition and offset details.
+    let active = repl_state
+        .active_ingestions
+        .get(table_name)
+        .context("pipeline just started but not in active map")?;
+    let checkpoint_path = data_dir
+        .join("tables")
+        .join(table_name)
+        .join("offsets.json");
+    if let Ok(checkpoint) = OffsetCheckpoint::load(&checkpoint_path, &topic) {
+        for (&p, &offset) in &checkpoint.partitions {
+            println!(
+                "  Resuming ingestion for '{table_name}' from {topic} partition {p} offset {offset}"
+            );
+        }
+        if checkpoint.partitions.is_empty() {
+            println!("  Resuming ingestion for '{table_name}' from {topic} (no prior offsets)");
+        }
+    } else {
+        println!(
+            "  Resuming ingestion for '{table_name}' from {topic} partition {} (no prior offsets)",
+            active.partition
+        );
+    }
+
+    Ok(())
+}
+
+/// Shared pipeline assembly: load checkpoint, create mutable segment +
+/// table provider, register with `DataFusion`, start `IngestionTask`.
+///
+/// Called by both `handle_ingest` (new ingestion from REPL) and
+/// `resume_ingestion` (auto-recovery on startup).
+#[allow(clippy::significant_drop_tightening)]
+fn start_ingestion_pipeline(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    table_name: &str,
+    config: IngestionConfig,
+) -> Result<()> {
+    let (base_schema, transform_configs, upsert_config, segment_dirs) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found in catalog"))?;
+        let base = Arc::clone(table_meta.schema());
+        let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
+        let upsert = table_meta.upsert_config().cloned();
+        let dirs: Vec<(String, PathBuf)> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                (
+                    seg.id.clone(),
+                    cat.data_dir().join("tables").join(table_name).join(&seg.id),
+                )
+            })
+            .collect();
+        (base, transforms, upsert, dirs)
+    };
+
+    let segment_paths: Vec<PathBuf> = segment_dirs
+        .iter()
+        .map(|(_, dir)| dir.join("data.parquet"))
+        .collect();
+
+    // When transforms are configured, the mutable segment (and the schema
+    // registered with DataFusion) must use the full schema that includes
+    // derived columns.
+    let schema: Arc<datafusion::arrow::datatypes::Schema> =
+        if let Some(ref transforms) = transform_configs {
+            Arc::new(rust_olap::ingestion::transform::compute_full_schema(
+                &base_schema,
+                transforms,
+            ))
+        } else {
+            base_schema
+        };
+
+    let checkpoint_path = data_dir
+        .join("tables")
+        .join(table_name)
+        .join("offsets.json");
+    let checkpoint = OffsetCheckpoint::load(&checkpoint_path, &config.topic)
+        .context("failed to load offset checkpoint")?;
+
+    let partition: i32 = 0;
+    let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
+
+    let mutable_segment = Arc::new(if upsert_config.is_some() {
+        MutableSegment::new_with_upsert(Arc::clone(&schema), partition, start_offset)
+    } else {
+        MutableSegment::new(Arc::clone(&schema), partition, start_offset)
+    });
+    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
+        Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
+
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
+        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths));
+
+    let mutable_provider = Arc::new(MutableTableProvider::new(
+        Arc::clone(&schema),
+        immutable_table,
+        Arc::clone(&mutable_segments),
+    ));
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+    }
+    ctx.register_table(
+        table_ref,
+        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .context("failed to register MutableTableProvider with DataFusion")?;
+
+    let topic = config.topic.clone();
+
+    let task = IngestionTask::start(
+        config,
+        Arc::clone(&schema),
+        Arc::clone(&mutable_segment),
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        &checkpoint,
+        partition,
+        mutable_provider,
+        transform_configs,
+        upsert_config,
+        &segment_dirs,
+    )
+    .context("failed to start ingestion task")?;
+
+    // Register the mutable segments in the shared registry so the
+    // SegmentQueryPlanner can include them in optimized aggregation queries.
+    {
+        let mut registry = repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
+        registry.insert(table_name.to_owned(), Arc::clone(&mutable_segments));
+    }
+
+    repl_state.active_ingestions.insert(
+        table_name.to_owned(),
+        ActiveIngestion {
+            task,
+            mutable_segments,
+            topic,
+            partition,
+        },
+    );
+
+    Ok(())
 }
 
 fn handle_tables(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
@@ -262,18 +856,223 @@ fn handle_drop(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, table_name: &str
     Ok(())
 }
 
+fn apply_table_config(
+    ctx: &SessionContext,
+    config_path: &Path,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let contents = std::fs::read_to_string(config_path)
+        .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
+
+    let config: TableConfig = serde_json::from_str(&contents)
+        .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
+
+    let table_name = &config.table_name;
+    println!(
+        "Creating table '{table_name}' from {}",
+        config_path.display()
+    );
+
+    // 1. Parse schema
+    if config.schema.is_empty() {
+        bail!("table config must have at least one schema field");
+    }
+    let fields: Vec<datafusion::arrow::datatypes::Field> = config
+        .schema
+        .iter()
+        .map(FieldDef::to_arrow_field)
+        .collect::<anyhow::Result<_>>()?;
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+
+    // 2. Extract star-tree config from index config
+    let star_tree_config = config
+        .index_config
+        .as_ref()
+        .and_then(|ic| ic.star_tree_config.clone());
+
+    // 3. Create table
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.create_table_with_config(
+            table_name,
+            schema,
+            star_tree_config,
+            config.upsert_config.clone(),
+        )?;
+
+        // 4. Set transforms
+        if let Some(ref transforms) = config.transform_configs {
+            cat.set_transform_configs(table_name, transforms.clone())
+                .with_context(|| format!("failed to set transforms on '{table_name}'"))?;
+            println!("  Transforms: {} derived columns", transforms.len());
+        }
+
+        // 5. Set inverted indexes
+        if let Some(ref ic) = config.index_config {
+            if let Some(ref cols) = ic.inverted_index_columns {
+                cat.set_inverted_index_columns(table_name, cols.clone())
+                    .with_context(|| format!("failed to set inverted indexes on '{table_name}'"))?;
+                println!("  Inverted indexes: {}", cols.join(", "));
+            }
+            if let Some(bloom_configs) = ic.bloom_filter_column_configs() {
+                let col_names: Vec<String> =
+                    bloom_configs.iter().map(|c| c.column.clone()).collect();
+                cat.set_bloom_filter_columns(table_name, bloom_configs)
+                    .with_context(|| format!("failed to set bloom filters on '{table_name}'"))?;
+                println!("  Bloom filters: {}", col_names.join(", "));
+            }
+            if ic.star_tree_config.is_some() {
+                println!("  Star-tree index: configured");
+            }
+        }
+
+        // 6. Set retention
+        if let Some(ref rc) = config.retention_config {
+            let duration = parse_duration(&rc.period)?;
+            cat.set_retention_period(table_name, duration)
+                .with_context(|| format!("failed to set retention on '{table_name}'"))?;
+            println!("  Retention: {}", rc.period);
+        }
+
+        // 7. Save catalog
+        cat.save().context("failed to save catalog")?;
+    }
+
+    if let Some(ref uc) = config.upsert_config {
+        println!("  Upsert: PK({})", uc.primary_key_columns.join(", "));
+    }
+
+    // 8. Start ingestion if configured
+    if let Some(ref ingestion) = config.ingestion_config {
+        let ic = IngestionConfig::new(
+            ingestion.brokers.clone(),
+            ingestion.topic.clone(),
+            table_name.clone(),
+            format!("rust-olap-{table_name}"),
+        );
+
+        {
+            let mut cat = catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.set_ingestion_config(table_name, ic.clone())?;
+            cat.save()?;
+        }
+
+        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, ic)?;
+        println!("  Ingestion: {} → {table_name}", ingestion.topic);
+    }
+
+    println!("Table '{table_name}' ready.");
+    Ok(())
+}
+
+fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
+    let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
+
+    let field_defs: Vec<FieldDef> =
+        serde_json::from_str(&schema_json).context("failed to parse schema JSON")?;
+
+    if field_defs.is_empty() {
+        bail!("schema must have at least one field");
+    }
+
+    let fields: Vec<datafusion::arrow::datatypes::Field> = field_defs
+        .iter()
+        .map(FieldDef::to_arrow_field)
+        .collect::<anyhow::Result<_>>()?;
+
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+
+    let upsert_config: Option<UpsertConfig> = upsert_json
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .context("failed to parse upsert config JSON")?;
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.create_table_with_config(&table_name, schema, None, upsert_config)?;
+        cat.save().context("failed to save catalog")?;
+    }
+
+    println!("Created table '{table_name}'");
+    Ok(())
+}
+
+fn parse_create_args(args: &str) -> Result<(String, String, Option<String>)> {
+    let args = args.trim();
+    let space_idx = args
+        .find(char::is_whitespace)
+        .context("Usage: .create <table_name> '<schema_json>' [--upsert '<upsert_json>']")?;
+
+    let table_name = args[..space_idx].to_owned();
+    let rest = args[space_idx..].trim();
+
+    let (schema_json, rest) =
+        extract_single_quoted(rest).context("schema JSON must be wrapped in single quotes")?;
+
+    let upsert_json = if let Some(after_flag) = rest.strip_prefix("--upsert") {
+        let (json, _) = extract_single_quoted(after_flag.trim())
+            .context("upsert JSON must be wrapped in single quotes")?;
+        Some(json)
+    } else {
+        None
+    };
+
+    Ok((table_name, schema_json, upsert_json))
+}
+
+fn extract_single_quoted(s: &str) -> Option<(String, &str)> {
+    let s = s.trim();
+    let s = s.strip_prefix('\'')?;
+    let end = s.find('\'')?;
+    let content = s[..end].to_owned();
+    let rest = s[end + 1..].trim();
+    Some((content, rest))
+}
+
 async fn handle_load(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     path: &str,
     table_name: &str,
+    repl_state: &ReplState,
 ) -> Result<()> {
     let source_path = Path::new(path);
     if !source_path.exists() {
         bail!("File not found: {path}");
     }
 
-    let (schema, metadata) = write_segment(source_path, table_name, data_dir).await?;
+    // Look up transform configs, inverted index columns, and bloom filter
+    // columns from the catalog if the table already exists.
+    let (transforms, inverted_index_columns, bloom_filter_columns) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table = cat.get_table(table_name);
+        let t = table.and_then(|t| t.transform_configs().map(<[_]>::to_vec));
+        let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
+        let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
+        drop(cat);
+        (t, inv, bloom)
+    };
+
+    let (schema, metadata) = write_segment(
+        source_path,
+        table_name,
+        data_dir,
+        transforms.as_deref(),
+        inverted_index_columns.as_deref(),
+        bloom_filter_columns.as_deref(),
+    )
+    .await?;
     let row_count = metadata.row_count;
     let segment_id = metadata.id.clone();
 
@@ -315,19 +1114,1238 @@ async fn handle_load(
         return Err(anyhow::anyhow!("{e:#}"));
     }
 
+    // If the table has a star-tree config, submit a background index build
+    // job for the newly loaded segment.
+    let star_tree_config = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.star_tree_config().cloned())
+    };
+
+    if let Some(config) = star_tree_config {
+        let config_hash = config.config_hash();
+        repl_state.indexer.submit(vec![IndexJob {
+            table_name: table_name.to_owned(),
+            segment_id: segment_id.clone(),
+            config,
+            config_hash,
+            action: IndexAction::Build,
+        }]);
+    }
+
     println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
+}
+
+/// Dispatch `.index` subcommands.
+///
+/// Parses the subcommand from the rest of the input after `.index` and
+/// delegates to the appropriate handler.
+fn handle_index(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    rest: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    if rest.is_empty() {
+        handle_index_list(catalog)?;
+        return Ok(());
+    }
+
+    // Extract table name (first token) and subcommand (everything after).
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let json_config = set_args.trim();
+        if json_config.is_empty() {
+            println!("Usage: .index <table> set '<json_config>'");
+            return Ok(());
+        }
+        handle_index_set(catalog, table_name, json_config, repl_state)?;
+    } else if subcmd == "drop" {
+        handle_index_drop(catalog, data_dir, table_name, repl_state)?;
+    } else if subcmd == "status" {
+        handle_index_status(catalog, table_name, repl_state)?;
+    } else if subcmd == "show" {
+        handle_index_show(catalog, table_name)?;
+    } else {
+        println!("Unknown .index subcommand: {subcmd}");
+        println!("Usage: .index <table> set '<json>' | drop | status | show");
+    }
+
+    Ok(())
+}
+
+/// Set or update the star-tree index configuration for a table.
+///
+/// Parses the JSON config, validates it against the table schema, computes
+/// its config hash, persists it in the catalog, and submits background
+/// `IndexJob`s for all segments that need building or rebuilding.
+fn handle_index_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    json_config: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    // Strip optional surrounding single quotes from the JSON config.
+    let json_config = json_config
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(json_config)
+        .trim();
+
+    // Parse the JSON config.
+    let config: StarTreeConfig = serde_json::from_str(json_config)
+        .with_context(|| format!("failed to parse star-tree config JSON: {json_config}"))?;
+
+    let config_hash = config.config_hash();
+
+    // Check if the table already has a star-tree config and whether the new
+    // config actually differs. This avoids unnecessary rebuilds when the user
+    // re-runs the same `.index set` command.
+    let existing_hash = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.star_tree_config())
+            .map(StarTreeConfig::config_hash)
+    };
+
+    let is_unchanged = existing_hash.as_deref() == Some(config_hash.as_str());
+    if is_unchanged {
+        println!("Index config unchanged");
+        return Ok(());
+    }
+
+    let is_rebuild = existing_hash.is_some();
+
+    // If the config changed (not a first-time set), cancel any in-progress
+    // jobs for this table before submitting new ones.
+    if is_rebuild {
+        repl_state.indexer.cancel_jobs_for_table(table_name);
+    }
+
+    // Validate and persist the config in the catalog.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_star_tree_config(table_name, config.clone())?;
+        cat.save()
+            .context("failed to save catalog after setting star-tree config")?;
+    }
+
+    // Scan all segments and create index jobs. When the config has changed
+    // (is_rebuild), ALL segments get Rebuild jobs regardless of their current
+    // index state. For a first-time set, only segments without a matching
+    // hash get Build jobs.
+    let jobs: Vec<IndexJob> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .context("table disappeared after setting config")?;
+
+        let collected: Vec<IndexJob> = table_meta
+            .segments()
+            .iter()
+            .filter_map(|seg| {
+                if is_rebuild {
+                    // Config changed — rebuild ALL segments unconditionally.
+                    Some(IndexJob {
+                        table_name: table_name.to_owned(),
+                        segment_id: seg.id.clone(),
+                        config: config.clone(),
+                        config_hash: config_hash.clone(),
+                        action: IndexAction::Rebuild,
+                    })
+                } else {
+                    // First-time set — only build segments without a matching hash.
+                    let action = match &seg.index_config_hash {
+                        None => IndexAction::Build,
+                        Some(existing) if existing != &config_hash => IndexAction::Rebuild,
+                        Some(_) => return None,
+                    };
+                    Some(IndexJob {
+                        table_name: table_name.to_owned(),
+                        segment_id: seg.id.clone(),
+                        config: config.clone(),
+                        config_hash: config_hash.clone(),
+                        action,
+                    })
+                }
+            })
+            .collect();
+        drop(cat);
+        collected
+    };
+
+    let job_count = jobs.len();
+    repl_state.indexer.submit(jobs);
+
+    if is_rebuild {
+        println!("Index config updated for '{table_name}'. Rebuilding all {job_count} segments.");
+    } else {
+        println!(
+            "Index config saved for '{table_name}'. \
+             Background indexing started for {job_count} segments."
+        );
+    }
+
+    Ok(())
+}
+
+/// Drop the star-tree index for a table.
+///
+/// Clears the `star_tree_config` from the catalog, saves it, and submits
+/// background `Delete` jobs for every segment that has an index.
+#[allow(clippy::significant_drop_tightening)]
+fn handle_index_drop(
+    catalog: &Arc<RwLock<Catalog>>,
+    _data_dir: &Path,
+    table_name: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    // Read phase: collect segment info and config under a read lock.
+    let (config, indexed_segment_ids) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let config = table_meta
+            .star_tree_config()
+            .cloned()
+            .with_context(|| format!("no star-tree index configured for '{table_name}'"))?;
+
+        let ids: Vec<String> = table_meta
+            .segments()
+            .iter()
+            .filter(|seg| seg.index_config_hash.is_some())
+            .map(|seg| seg.id.clone())
+            .collect();
+
+        (config, ids)
+    };
+
+    // Write phase: clear config and save (minimal lock hold time).
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.clear_star_tree_config(table_name)?;
+        cat.save()
+            .context("failed to save catalog after dropping star-tree config")?;
+    }
+
+    // Build jobs from the collected data (no lock held).
+    let config_hash = config.config_hash();
+    let jobs: Vec<IndexJob> = indexed_segment_ids
+        .into_iter()
+        .map(|seg_id| IndexJob {
+            table_name: table_name.to_owned(),
+            segment_id: seg_id,
+            config: config.clone(),
+            config_hash: config_hash.clone(),
+            action: IndexAction::Delete,
+        })
+        .collect();
+
+    // Cancel any pending build/rebuild jobs for this table before submitting
+    // delete jobs, to avoid races.
+    repl_state.indexer.cancel_jobs_for_table(table_name);
+
+    let job_count = jobs.len();
+    repl_state.indexer.submit(jobs);
+
+    println!("Index dropped for '{table_name}'. Cleaning up {job_count} star-tree files.");
+
+    Ok(())
+}
+
+/// Display indexing progress for a table.
+///
+/// Shows the config summary, total/indexed/pending segment counts, and a
+/// progress percentage.
+fn handle_index_status(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    repl_state: &ReplState,
+) -> Result<()> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    let table_meta = cat
+        .get_table(table_name)
+        .with_context(|| format!("table '{table_name}' not found"))?;
+
+    let config = table_meta
+        .star_tree_config()
+        .with_context(|| format!("no star-tree index configured for '{table_name}'"))?;
+
+    let config_hash = config.config_hash();
+    let dim_count = config.dimensions_split_order.len();
+    let metric_count = config.metric_aggregations.len();
+
+    let total_segments = table_meta.segments().len();
+    let indexed_segments = table_meta
+        .segments()
+        .iter()
+        .filter(|seg| seg.index_config_hash.as_deref() == Some(config_hash.as_str()))
+        .count();
+
+    drop(cat);
+
+    let pending = repl_state.indexer.pending_for_table(table_name);
+
+    let progress_pct = (indexed_segments * 100)
+        .checked_div(total_segments)
+        .unwrap_or(0);
+
+    println!("Index status for '{table_name}':");
+    println!("  Config: {dim_count} dimensions, {metric_count} metrics");
+    println!("  Segments: {total_segments} total, {indexed_segments} indexed, {pending} pending");
+    println!("  Progress: {progress_pct}%");
+
+    Ok(())
+}
+
+/// Display the current `StarTreeConfig` as formatted JSON.
+fn handle_index_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let config = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let config = table_meta.star_tree_config().cloned();
+        drop(cat);
+        config
+    };
+
+    let Some(config) = config else {
+        println!("No star-tree index configured for '{table_name}'.");
+        return Ok(());
+    };
+
+    let json = serde_json::to_string_pretty(&config)
+        .context("failed to serialize star-tree config for display")?;
+
+    println!("Star-tree config for '{table_name}':");
+    println!("{json}");
+
+    Ok(())
+}
+
+/// List all tables that have star-tree index configurations.
+fn handle_index_list(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
+    let mut indexed_tables: Vec<(String, usize, usize)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let config = table.star_tree_config()?;
+                Some((
+                    name.to_owned(),
+                    config.dimensions_split_order.len(),
+                    config.metric_aggregations.len(),
+                ))
+            })
+            .collect()
+    };
+
+    if indexed_tables.is_empty() {
+        println!("No tables have star-tree indexes configured.");
+        return Ok(());
+    }
+
+    indexed_tables.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
+
+    println!("Tables with star-tree indexes:");
+    for (name, dim_count, metric_count) in &indexed_tables {
+        println!("  {name}  ({dim_count} dimensions, {metric_count} metrics)");
+    }
+
+    Ok(())
+}
+
+/// Dispatch `.transform` subcommands.
+///
+/// Parses the subcommand from the rest of the input after `.transform` and
+/// delegates to the appropriate handler.
+fn handle_transform(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+        return Ok(());
+    }
+
+    // Extract table name (first token) and subcommand (everything after).
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let json_config = set_args.trim();
+        if json_config.is_empty() {
+            println!("Usage: .transform <table> set '<json_array>'");
+            return Ok(());
+        }
+        handle_transform_set(catalog, table_name, json_config)?;
+    } else if subcmd == "show" {
+        handle_transform_show(catalog, table_name)?;
+    } else if subcmd == "clear" {
+        handle_transform_clear(catalog, table_name)?;
+    } else {
+        println!("Unknown .transform subcommand: {subcmd}");
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+    }
+
+    Ok(())
+}
+
+/// Set transform configs for a table.
+fn handle_transform_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    json_config: &str,
+) -> Result<()> {
+    // Strip optional surrounding single quotes.
+    let json_config = json_config
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(json_config)
+        .trim();
+
+    let configs: Vec<rust_olap::ingestion::transform::TransformConfig> =
+        serde_json::from_str(json_config)
+            .with_context(|| format!("failed to parse transform config JSON: {json_config}"))?;
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_transform_configs(table_name, configs)?;
+        cat.save()
+            .context("failed to save catalog after setting transform configs")?;
+    }
+
+    println!("Transform configs saved for '{table_name}'");
+    Ok(())
+}
+
+/// Show the current transform configs for a table.
+fn handle_transform_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let configs = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let configs = table_meta.transform_configs().map(<[_]>::to_vec);
+        drop(cat);
+        configs
+    };
+
+    let Some(configs) = configs else {
+        println!("No transform configs set for '{table_name}'.");
+        return Ok(());
+    };
+
+    let json = serde_json::to_string_pretty(&configs)
+        .context("failed to serialize transform configs for display")?;
+    println!("Transform configs for '{table_name}':");
+    println!("{json}");
+
+    Ok(())
+}
+
+/// Clear transform configs for a table.
+fn handle_transform_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.clear_transform_configs(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing transform configs")?;
+    }
+
+    println!("Transform configs cleared for '{table_name}'");
+    Ok(())
+}
+
+/// Dispatch `.retention` subcommands.
+///
+/// Parses the table name and optional duration or `off` from the rest of the
+/// input after `.retention` and delegates to the appropriate handler.
+fn handle_retention(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .retention <table> <duration>  (e.g. 90d, 24h, 30m)");
+        println!("       .retention <table> off         (clear retention)");
+        println!("       .retention <table>             (show current)");
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let table_name = parts[0];
+
+    if parts.len() > 2 {
+        bail!("unexpected extra arguments: {}", parts[2..].join(" "));
+    }
+
+    if parts.len() == 1 {
+        // Show current retention period.
+        handle_retention_show(catalog, table_name)?;
+    } else if parts[1].eq_ignore_ascii_case("off") {
+        handle_retention_clear(catalog, table_name)?;
+    } else {
+        handle_retention_set(catalog, table_name, parts[1])?;
+    }
+
+    Ok(())
+}
+
+/// Show the current retention period for a table.
+fn handle_retention_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    let table = cat
+        .get_table(table_name)
+        .with_context(|| format!("table '{table_name}' not found"))?;
+    let retention = table.retention_period().copied();
+    drop(cat);
+
+    match retention {
+        Some(period) => {
+            println!(
+                "Retention period for '{table_name}': {}",
+                format_duration(&period)
+            );
+        }
+        None => {
+            println!("No retention period set for '{table_name}'.");
+        }
+    }
+
+    Ok(())
+}
+
+/// Set the retention period for a table.
+fn handle_retention_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    duration_str: &str,
+) -> Result<()> {
+    let period = parse_duration(duration_str)?;
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.set_retention_period(table_name, period)?;
+        cat.save()
+            .context("failed to save catalog after setting retention period")?;
+    }
+
+    println!(
+        "Retention period set for '{table_name}': {}",
+        format_duration(&period)
+    );
+
+    Ok(())
+}
+
+/// Clear the retention period for a table.
+fn handle_retention_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.clear_retention_period(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing retention period")?;
+    }
+
+    println!("Retention period cleared for '{table_name}'");
+    Ok(())
+}
+
+/// Dispatch `.inverted` subcommands.
+///
+/// Parses the table name and subcommand from the rest of the input after
+/// `.inverted` and delegates to the appropriate handler.
+fn handle_inverted(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .inverted <table> set <col1,col2,...>");
+        println!("       .inverted <table> show");
+        println!("       .inverted <table> clear");
+        return Ok(());
+    }
+
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let columns_str = set_args.trim();
+        if columns_str.is_empty() {
+            println!("Usage: .inverted <table> set <col1,col2,...>");
+            return Ok(());
+        }
+        handle_inverted_set(catalog, table_name, columns_str)?;
+    } else if subcmd == "show" {
+        handle_inverted_show(catalog, table_name)?;
+    } else if subcmd == "clear" {
+        handle_inverted_clear(catalog, table_name)?;
+    } else {
+        println!("Unknown .inverted subcommand: {subcmd}");
+        println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
+    }
+
+    Ok(())
+}
+
+/// Set inverted index columns for a table.
+fn handle_inverted_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    columns_str: &str,
+) -> Result<()> {
+    let columns: Vec<String> = columns_str
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if columns.is_empty() {
+        bail!("no columns specified");
+    }
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_inverted_index_columns(table_name, columns.clone())?;
+        cat.save()
+            .context("failed to save catalog after setting inverted index columns")?;
+    }
+
+    println!(
+        "Inverted index columns set for '{table_name}': {}",
+        columns.join(", ")
+    );
+
+    Ok(())
+}
+
+/// Show the current inverted index columns for a table.
+fn handle_inverted_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let columns = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let cols = table_meta.inverted_index_columns().map(<[_]>::to_vec);
+        drop(cat);
+        cols
+    };
+
+    match columns {
+        Some(cols) if !cols.is_empty() => {
+            println!(
+                "Inverted index columns for '{table_name}': {}",
+                cols.join(", ")
+            );
+        }
+        _ => {
+            println!("No inverted index columns configured for '{table_name}'.");
+        }
+    }
+
+    Ok(())
+}
+
+/// Clear inverted index columns for a table.
+fn handle_inverted_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.clear_inverted_index_columns(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing inverted index columns")?;
+    }
+
+    println!("Inverted index columns cleared for '{table_name}'");
+
+    Ok(())
+}
+
+/// Dispatch `.bloom` subcommands.
+///
+/// Parses the table name and subcommand from the rest of the input after
+/// `.bloom` and delegates to the appropriate handler.
+fn handle_bloom(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .bloom <table> set <col1,col2,...>");
+        println!("       .bloom <table> show");
+        println!("       .bloom <table> clear");
+        return Ok(());
+    }
+
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let columns_str = set_args.trim();
+        if columns_str.is_empty() {
+            println!("Usage: .bloom <table> set <col1,col2,...>");
+            return Ok(());
+        }
+        handle_bloom_set(catalog, table_name, columns_str)?;
+    } else if subcmd == "show" {
+        handle_bloom_show(catalog, table_name)?;
+    } else if subcmd == "clear" {
+        handle_bloom_clear(catalog, table_name)?;
+    } else {
+        println!("Unknown .bloom subcommand: {subcmd}");
+        println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
+    }
+
+    Ok(())
+}
+
+/// Set bloom filter columns for a table (default FPP 0.01).
+fn handle_bloom_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    columns_str: &str,
+) -> Result<()> {
+    let columns: Vec<String> = columns_str
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if columns.is_empty() {
+        bail!("no columns specified");
+    }
+
+    let configs: Vec<rust_olap::catalog::BloomFilterColumnConfig> = columns
+        .iter()
+        .map(|column| rust_olap::catalog::BloomFilterColumnConfig {
+            column: column.clone(),
+            fpp: 0.01,
+            ndv: None,
+        })
+        .collect();
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_bloom_filter_columns(table_name, configs)?;
+        cat.save()
+            .context("failed to save catalog after setting bloom filter columns")?;
+    }
+
+    println!(
+        "Bloom filter columns set for '{table_name}': {}",
+        columns.join(", ")
+    );
+
+    Ok(())
+}
+
+/// Show the current bloom filter config for a table.
+fn handle_bloom_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let configs = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let cfgs = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
+        drop(cat);
+        cfgs
+    };
+
+    match configs {
+        Some(cfgs) if !cfgs.is_empty() => {
+            println!("Bloom filter columns for '{table_name}':");
+            for cfg in &cfgs {
+                if let Some(ndv) = cfg.ndv {
+                    println!("  {} (fpp={}, ndv={})", cfg.column, cfg.fpp, ndv);
+                } else {
+                    println!("  {} (fpp={})", cfg.column, cfg.fpp);
+                }
+            }
+        }
+        _ => {
+            println!("No bloom filter columns configured for '{table_name}'.");
+        }
+    }
+
+    Ok(())
+}
+
+/// Clear bloom filter columns for a table.
+fn handle_bloom_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.clear_bloom_filter_columns(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing bloom filter columns")?;
+    }
+
+    println!("Bloom filter columns cleared for '{table_name}'");
+
+    Ok(())
+}
+
+/// Parse a human-friendly duration string like `90d`, `24h`, or `30m`.
+///
+/// Supported suffixes:
+/// - `d` — days
+/// - `h` — hours
+/// - `m` — minutes
+fn parse_duration(s: &str) -> Result<chrono::Duration> {
+    let s = s.trim();
+    if s.len() < 2 {
+        bail!("invalid duration '{s}': expected a number followed by d, h, or m");
+    }
+
+    let (num_str, suffix) = s.split_at(s.len() - 1);
+    let value: i64 = num_str
+        .parse()
+        .with_context(|| format!("invalid duration number: '{num_str}'"))?;
+
+    if value <= 0 {
+        bail!("duration must be positive, got '{s}'");
+    }
+
+    let duration = match suffix {
+        "d" => chrono::Duration::try_days(value),
+        "h" => chrono::Duration::try_hours(value),
+        "m" => chrono::Duration::try_minutes(value),
+        _ => bail!("unknown duration suffix '{suffix}': expected d, h, or m"),
+    };
+
+    duration.with_context(|| format!("duration overflow for '{s}'"))
+}
+
+/// Format a `chrono::Duration` for display (e.g. "90 days", "24 hours").
+fn format_duration(d: &chrono::Duration) -> String {
+    let total_secs = d.num_seconds();
+    if total_secs % (24 * 3600) == 0 {
+        let days = total_secs / (24 * 3600);
+        if days == 1 {
+            "1 day".to_owned()
+        } else {
+            format!("{days} days")
+        }
+    } else if total_secs % 3600 == 0 {
+        let hours = total_secs / 3600;
+        if hours == 1 {
+            "1 hour".to_owned()
+        } else {
+            format!("{hours} hours")
+        }
+    } else if total_secs % 60 == 0 {
+        let minutes = total_secs / 60;
+        if minutes == 1 {
+            "1 minute".to_owned()
+        } else {
+            format!("{minutes} minutes")
+        }
+    } else {
+        format!("{total_secs} seconds")
+    }
+}
+
+/// Parse the `.ingest` command arguments.
+///
+/// Expects: `<topic> <table_name> [--brokers host:port]`
+/// Returns `(topic, table_name, brokers)`.
+fn parse_ingest_args(args: &str) -> Result<(&str, &str, String)> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+
+    if parts.len() < 2 {
+        bail!("Usage: .ingest <topic> <table_name> [--brokers host:port]");
+    }
+
+    let topic = parts[0];
+    let table_name = parts[1];
+    let mut brokers = "localhost:9092".to_owned();
+
+    // Parse optional --brokers flag.
+    let mut i = 2;
+    while i < parts.len() {
+        if parts[i] == "--brokers" {
+            if i + 1 >= parts.len() {
+                bail!("--brokers requires a value (e.g. --brokers localhost:9092)");
+            }
+            parts[i + 1].clone_into(&mut brokers);
+            i += 2;
+        } else {
+            bail!("Unknown argument: {}", parts[i]);
+        }
+    }
+
+    Ok((topic, table_name, brokers))
+}
+
+/// Start streaming ingestion from a Kafka topic into an existing table.
+fn handle_ingest(
+    ctx: &SessionContext,
+    args: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let (topic, table_name, brokers) = parse_ingest_args(args)?;
+
+    if repl_state.active_ingestions.contains_key(table_name) {
+        bail!("ingestion is already active for table '{table_name}'");
+    }
+
+    // Validate table exists.
+    {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        if cat.get_table(table_name).is_none() {
+            bail!("table '{table_name}' not found in catalog");
+        }
+    }
+
+    let config = IngestionConfig::new(
+        brokers,
+        topic.to_owned(),
+        table_name.to_owned(),
+        format!("rust-olap-{table_name}"),
+    );
+
+    // Persist the ingestion config before starting the task so a crash
+    // between here and task startup doesn't lose recoverability.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.set_ingestion_config(table_name, config.clone())
+            .context("failed to save ingestion config to catalog")?;
+        cat.save()
+            .context("failed to save catalog after setting ingestion config")?;
+    }
+
+    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, config)?;
+
+    println!("Ingestion started: {topic} (partition 0) -> {table_name}");
+
+    Ok(())
+}
+
+/// Stop streaming ingestion for a table, flush remaining data, and restore
+/// the immutable table provider.
+async fn handle_stop(
+    ctx: &SessionContext,
+    table_name: &str,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let mut active = repl_state
+        .active_ingestions
+        .remove(table_name)
+        .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
+
+    // Shutdown the task first (this flushes remaining data to Parquet and
+    // updates the catalog). Only then remove from the registry — this
+    // ensures queries never see a gap where data is neither in the mutable
+    // segment registry nor in the catalog.
+    active
+        .task
+        .shutdown()
+        .await
+        .context("failed to shut down ingestion task")?;
+
+    {
+        let mut registry = repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
+        registry.remove(table_name);
+    }
+
+    // Clear the ingestion config so it won't auto-resume on next startup.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.clear_ingestion_config(table_name)
+            .context("failed to clear ingestion config from catalog")?;
+        cat.save()
+            .context("failed to save catalog after clearing ingestion config")?;
+    }
+
+    // Re-register the table with a fresh SegmentTable built from the updated
+    // catalog (which now includes any segments flushed during ingestion).
+    let (table_schema, segment_paths) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found in catalog after stop"))?;
+        let segment_paths: Vec<PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                cat.data_dir()
+                    .join("tables")
+                    .join(table_name)
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        let s = Arc::clone(table_meta.schema());
+        drop(cat);
+        (s, segment_paths)
+    };
+
+    // Deregister the MutableTableProvider and register a fresh SegmentTable.
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister table '{table_name}' during stop: {e:#}");
+    }
+    let segment_table = SegmentTable::new(table_schema, segment_paths);
+    ctx.register_table(table_ref, Arc::new(segment_table))
+        .context("failed to re-register SegmentTable after ingestion stop")?;
+
+    println!("Ingestion stopped for '{table_name}'");
+
+    Ok(())
+}
+
+/// Force-flush mutable segments to Parquet without stopping ingestion.
+///
+/// Freezes each mutable segment (which atomically drains the internal buffer),
+/// writes the frozen data to disk, and updates the catalog and checkpoint.
+/// The existing `MutableSegment` objects remain valid — `freeze()` resets their
+/// internal buffer so the `IngestionTask` naturally continues writing new data
+/// into the same segment reference.
+async fn handle_flush(
+    table_name: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &ReplState,
+) -> Result<()> {
+    let active = repl_state
+        .active_ingestions
+        .get(table_name)
+        .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
+
+    let segments_snapshot: Vec<Arc<MutableSegment>> = {
+        let guard = active
+            .mutable_segments
+            .read()
+            .map_err(|e| anyhow::anyhow!("mutable segments lock poisoned: {e}"))?;
+        guard.clone()
+    };
+
+    let (schema, star_tree_config, inverted_index_columns, bloom_filter_columns) = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .context("table disappeared from catalog during flush")?;
+        let s = Arc::clone(table_meta.schema());
+        let stc = table_meta.star_tree_config().cloned();
+        let inv = table_meta.inverted_index_columns().map(<[_]>::to_vec);
+        let bloom = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
+        drop(cat);
+        (s, stc, inv, bloom)
+    };
+
+    let mut total_flushed: usize = 0;
+
+    for seg in &segments_snapshot {
+        let (frozen, latest_offset) = seg
+            .freeze()
+            .context("failed to freeze mutable segment during manual flush")?;
+
+        if frozen.is_empty() {
+            continue;
+        }
+
+        let row_count: usize = frozen
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
+        total_flushed += row_count;
+
+        let segment_meta = flush_batches(
+            frozen,
+            table_name,
+            data_dir,
+            Arc::clone(&schema),
+            star_tree_config.as_ref(),
+            inverted_index_columns.as_deref(),
+            bloom_filter_columns.as_deref(),
+        )
+        .await
+        .context("failed to flush batches to Parquet during manual flush")?;
+
+        if let Some(meta) = segment_meta {
+            let mut cat = catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.add_segment(table_name, meta)
+                .context("failed to add flushed segment to catalog")?;
+            cat.save()
+                .context("failed to save catalog after manual flush")?;
+        }
+
+        // Update the offset checkpoint.
+        let checkpoint_path = data_dir
+            .join("tables")
+            .join(table_name)
+            .join("offsets.json");
+        let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &active.topic)
+            .context("failed to load offset checkpoint during manual flush")?;
+        checkpoint.update(seg.partition(), latest_offset);
+        checkpoint
+            .save(&checkpoint_path)
+            .context("failed to save offset checkpoint during manual flush")?;
+    }
+
+    println!("Flushed {total_flushed} rows for '{table_name}'");
+
+    Ok(())
+}
+
+/// Display the status of all active ingestion tasks.
+fn handle_status(repl_state: &ReplState) {
+    if repl_state.active_ingestions.is_empty() {
+        println!("No active ingestion tasks.");
+        return;
+    }
+
+    for (table_name, active) in &repl_state.active_ingestions {
+        let stats = active.task.stats();
+        let rows = stats.rows_ingested();
+        let errors = stats.errors();
+        let flushes = stats.flushes();
+
+        // Summarize mutable segment state.
+        let (seg_rows, seg_age_secs) = {
+            let guard = active.mutable_segments.read();
+            match guard {
+                Ok(segs) => {
+                    let r: usize = segs.iter().map(|s| s.row_count()).sum();
+                    let age = segs
+                        .first()
+                        .map_or(0.0, |s| s.created_at().elapsed().as_secs_f64());
+                    (r, age)
+                }
+                Err(e) => {
+                    eprintln!("Warning: mutable segments lock poisoned for '{table_name}': {e}");
+                    (0, 0.0)
+                }
+            }
+        };
+
+        println!(
+            "  {table_name}: ingesting from {} (partition {})",
+            active.topic, active.partition
+        );
+        println!("    rows: {rows}  errors: {errors}  flushes: {flushes}");
+        println!("    mutable segment: {seg_rows} rows ({seg_age_secs:.1}s old)");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{Int64Array, StringArray};
     use tempfile::TempDir;
 
     fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, content).expect("failed to write CSV file");
         path
+    }
+
+    /// Create a `ReplState` for testing, with a background indexer that is
+    /// started and ready to process jobs.
+    fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
+        let mut state = ReplState::new(Arc::clone(catalog), data_dir.to_path_buf());
+        state.indexer.start();
+        state
     }
 
     #[tokio::test]
@@ -351,10 +2369,17 @@ mod tests {
 
         let catalog = Catalog::load(&data_dir).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
 
-        handle_load(&catalog_arc, &data_dir, csv_a.to_str().unwrap(), "cities")
-            .await
-            .expect("first load should succeed");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("first load should succeed");
 
         {
             let cat = catalog_arc.read().unwrap();
@@ -366,7 +2391,14 @@ mod tests {
             );
         }
 
-        let result = handle_load(&catalog_arc, &data_dir, csv_b.to_str().unwrap(), "cities").await;
+        let result = handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await;
         assert!(
             result.is_err(),
             "second load should fail due to schema mismatch"
@@ -399,5 +2431,552 @@ mod tests {
             1,
             "should have exactly 1 segment directory — rejected segment should be cleaned up"
         );
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// Helper: set up a session context with the star-tree optimizer and
+    /// planner. Does not wire mutable segments (tests here use Parquet only).
+    fn create_star_tree_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
+        let olap_schema = OlapSchema::new(Arc::clone(catalog));
+
+        let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+        let segment_query_planner =
+            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf());
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(segment_query_planner)],
+        };
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+
+        ctx.catalog("datafusion")
+            .expect("default catalog should exist")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("should register OLAP schema");
+
+        ctx
+    }
+
+    /// End-to-end test: load CSV data, configure star-tree, load more data
+    /// (which triggers background star-tree build), run aggregation query,
+    /// verify results come from the star-tree.
+    #[tokio::test]
+    async fn end_to_end_star_tree_integration() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        // Step 1: Load initial CSV data (no star-tree config yet).
+        let csv_a = write_csv(
+            &csv_dir,
+            "cities1.csv",
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        );
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("first load should succeed");
+
+        // Verify: no star-tree index exists yet.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert!(
+                table.star_tree_config().is_none(),
+                "star-tree config should be None before .index set command"
+            );
+            let seg_dir = data_dir
+                .join("tables")
+                .join("cities")
+                .join(&table.segments()[0].id);
+            assert!(
+                !seg_dir.join("startree.idx").exists(),
+                "startree.idx should not exist before config is set"
+            );
+        }
+
+        // Step 2: Set star-tree config (triggers background build for existing
+        // segment). Shut down and restart indexer to ensure jobs complete.
+        let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM"]},{"column":"*","functions":["COUNT"]}],"max_leaf_records":1}"#;
+        handle_index_set(&catalog_arc, "cities", json_config, &repl_state)
+            .expect("handle_index_set should succeed");
+
+        // Drain background indexer to ensure index files are written.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
+
+        // Verify: config is persisted and star-tree index was built for
+        // the existing segment.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert!(
+                table.star_tree_config().is_some(),
+                "star-tree config should be persisted after .index set command"
+            );
+            let seg_dir = data_dir
+                .join("tables")
+                .join("cities")
+                .join(&table.segments()[0].id);
+            assert!(
+                seg_dir.join("startree.idx").exists(),
+                "startree.idx should exist after config is set"
+            );
+        }
+
+        // Verify: config survives catalog round-trip.
+        {
+            let reloaded = Catalog::load(&data_dir).expect("reload catalog");
+            let table = reloaded.get_table("cities").expect("table should exist");
+            assert!(
+                table.star_tree_config().is_some(),
+                "star-tree config should survive catalog round-trip"
+            );
+        }
+
+        // Step 3: Load more data (triggers background star-tree build for the
+        // new segment).
+        let csv_b = write_csv(
+            &csv_dir,
+            "cities2.csv",
+            "city,country,population\nTokyo,JP,14000000\nMunich,DE,1500000\nChicago,US,2700000\n",
+        );
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("second load should succeed");
+
+        // Drain background indexer to ensure index files are written.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
+
+        // Verify: second segment also has a star-tree index.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table should exist");
+            assert_eq!(table.segments().len(), 2, "should have 2 segments");
+            for seg in table.segments() {
+                let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
+                assert!(
+                    seg_dir.join("startree.idx").exists(),
+                    "segment {} should have startree.idx",
+                    seg.id
+                );
+            }
+        }
+
+        // Step 4: Run aggregation query.
+        let ctx = create_star_tree_session(&catalog_arc, &data_dir);
+
+        // SUM(population) GROUP BY country — with 2 segments, the star-tree
+        // returns per-segment aggregations. We verify all rows are present and
+        // the per-segment sums are correct by collecting all (country, pop) pairs.
+        let df = ctx
+            .sql("SELECT country, SUM(population) AS total_pop FROM cities GROUP BY country")
+            .await
+            .expect("SQL should parse");
+
+        let results = df.collect().await.expect("collect should succeed");
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &results {
+            let country_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .expect("country column should be StringArray");
+            let pop_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("population column should be Int64Array");
+
+            for i in 0..batch.num_rows() {
+                rows.push((country_col.value(i).to_owned(), pop_col.value(i)));
+            }
+        }
+
+        // Aggregate rows by country to verify total correctness across segments
+        // (the star-tree currently returns per-segment results which are
+        // concatenated; this may include duplicate country keys).
+        let mut country_totals: HashMap<String, i64> = HashMap::new();
+        for (country, pop) in &rows {
+            *country_totals.entry(country.clone()).or_insert(0) += pop;
+        }
+        let mut totals: Vec<(String, i64)> = country_totals.into_iter().collect();
+        totals.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            totals,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "cross-segment country totals should be correct"
+        );
+
+        // Step 5: Verify non-matching query still falls back to Parquet.
+        let df = ctx
+            .sql("SELECT city, population FROM cities ORDER BY population DESC LIMIT 1")
+            .await
+            .expect("SQL should parse");
+        let results = df.collect().await.expect("collect should succeed");
+        let batch = &results[0];
+        let city_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("city column should be StringArray");
+        assert_eq!(
+            city_col.value(0),
+            "Tokyo",
+            "highest population city should be Tokyo via Parquet fallback"
+        );
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// Test that `.index set` rejects invalid JSON config.
+    #[tokio::test]
+    async fn handle_index_set_rejects_invalid_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv = write_csv(
+            &csv_dir,
+            "t.csv",
+            "city,country,population\nNYC,US,8000000\n",
+        );
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv.to_str().unwrap(),
+            "t",
+            &repl_state,
+        )
+        .await
+        .expect("load should succeed");
+
+        // Invalid JSON.
+        let result = handle_index_set(&catalog_arc, "t", "not json", &repl_state);
+        assert!(result.is_err(), "should reject invalid JSON");
+
+        // Valid JSON but invalid config (nonexistent dimension).
+        let bad_config = r#"{"dimensions_split_order":["nope"],"metric_aggregations":[{"column":"population","functions":["SUM"]}]}"#;
+        let result = handle_index_set(&catalog_arc, "t", bad_config, &repl_state);
+        assert!(result.is_err(), "should reject invalid star-tree config");
+
+        // Config should NOT be set.
+        let cat = catalog_arc.read().unwrap();
+        let table = cat.get_table("t").expect("table should exist");
+        assert!(
+            table.star_tree_config().is_none(),
+            "star-tree config should not be set after failed command"
+        );
+
+        drop(cat);
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// Test that `.index set` on a nonexistent table fails gracefully.
+    #[tokio::test]
+    async fn handle_index_set_rejects_missing_table() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+
+        let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
+        let result = handle_index_set(&catalog_arc, "nonexistent", json_config, &repl_state);
+        assert!(result.is_err(), "should fail for nonexistent table");
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    /// Multi-segment test: two segments with overlapping dimension values must
+    /// produce correctly re-aggregated results (not duplicate rows).
+    #[tokio::test]
+    async fn multi_segment_star_tree_reaggregates_group_by() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_a = write_csv(
+            &csv_dir,
+            "seg1.csv",
+            "country,city,population\nUS,NYC,8000000\nUS,LA,4000000\nDE,Berlin,3700000\n",
+        );
+        let csv_b = write_csv(
+            &csv_dir,
+            "seg2.csv",
+            "country,city,population\nUS,Chicago,2700000\nDE,Munich,1500000\nJP,Tokyo,14000000\n",
+        );
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+
+        // Load first segment.
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_a.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("load seg1");
+
+        // Configure star-tree.
+        let json_config = r#"{"dimensions_split_order":["country","city"],"metric_aggregations":[{"column":"population","functions":["SUM","COUNT"]}]}"#;
+        handle_index_set(&catalog_arc, "cities", json_config, &repl_state)
+            .expect("set star-tree config");
+
+        // Drain indexer to ensure first segment's index is built.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
+
+        // Load second segment (triggers background star-tree build).
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            csv_b.to_str().unwrap(),
+            "cities",
+            &repl_state,
+        )
+        .await
+        .expect("load seg2");
+
+        // Drain indexer to ensure second segment's index is built.
+        repl_state.indexer.shutdown().await;
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer.start();
+
+        // Verify both segments have star-tree indexes.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("cities").expect("table");
+            assert_eq!(table.segments().len(), 2, "should have 2 segments");
+            for seg in table.segments() {
+                let idx_path = data_dir
+                    .join("tables")
+                    .join("cities")
+                    .join(&seg.id)
+                    .join("startree.idx");
+                assert!(
+                    idx_path.exists(),
+                    "segment {} should have startree.idx",
+                    seg.id
+                );
+            }
+        }
+
+        // Set up DataFusion session with star-tree optimizer.
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let segment_query_planner =
+            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone());
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(segment_query_planner)],
+        };
+        let state = datafusion::execution::SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+
+        let cat = catalog_arc.read().unwrap();
+        let table_meta = cat.get_table("cities").expect("table");
+        let seg_paths: Vec<std::path::PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                data_dir
+                    .join("tables")
+                    .join("cities")
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        let schema = Arc::clone(table_meta.schema());
+        drop(cat);
+
+        let table = rust_olap::table_provider::SegmentTable::new(schema, seg_paths);
+        ctx.register_table("cities", Arc::new(table))
+            .expect("register");
+
+        // GROUP BY country — US appears in both segments, must be merged.
+        let df = ctx
+            .sql("SELECT country, SUM(population) AS total_pop FROM cities GROUP BY country ORDER BY country")
+            .await
+            .expect("SQL should parse");
+        let results = df.collect().await.expect("collect");
+
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for batch in &results {
+            let country_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("StringArray");
+            let pop_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array");
+            for i in 0..batch.num_rows() {
+                rows.push((country_col.value(i).to_owned(), pop_col.value(i)));
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(rows.len(), 3, "should have 3 countries: DE, JP, US");
+        assert_eq!(
+            rows[0],
+            ("DE".to_owned(), 5_200_000),
+            "DE: 3700000 + 1500000"
+        );
+        assert_eq!(rows[1], ("JP".to_owned(), 14_000_000), "JP: 14000000");
+        assert_eq!(
+            rows[2],
+            ("US".to_owned(), 14_700_000),
+            "US: 8000000 + 4000000 + 2700000"
+        );
+
+        repl_state.indexer.shutdown().await;
+    }
+
+    // -- parse_duration tests --
+
+    #[test]
+    fn parse_duration_days() {
+        let d = parse_duration("90d").expect("should parse 90d");
+        assert_eq!(
+            d.num_seconds(),
+            90 * 86400,
+            "90d should be 90*86400 seconds"
+        );
+    }
+
+    #[test]
+    fn parse_duration_hours() {
+        let d = parse_duration("24h").expect("should parse 24h");
+        assert_eq!(d.num_seconds(), 24 * 3600, "24h should be 24*3600 seconds");
+    }
+
+    #[test]
+    fn parse_duration_minutes() {
+        let d = parse_duration("30m").expect("should parse 30m");
+        assert_eq!(d.num_seconds(), 1800, "30m should be 1800 seconds");
+    }
+
+    #[test]
+    fn parse_duration_rejects_zero() {
+        let result = parse_duration("0d");
+        assert!(result.is_err(), "0d should be rejected");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("positive"),
+            "error should mention 'positive', got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_duration_rejects_unknown_suffix() {
+        let result = parse_duration("10s");
+        assert!(result.is_err(), "10s should be rejected (unknown suffix)");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("unknown duration suffix"),
+            "error should mention unknown suffix, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_duration_rejects_too_short() {
+        let result = parse_duration("d");
+        assert!(result.is_err(), "'d' alone should be rejected");
+    }
+
+    // -- format_duration tests --
+
+    #[test]
+    fn format_duration_days() {
+        let d = chrono::Duration::try_days(2).expect("valid duration");
+        assert_eq!(format_duration(&d), "2 days");
+    }
+
+    #[test]
+    fn format_duration_singular() {
+        let d = chrono::Duration::try_days(1).expect("valid duration");
+        assert_eq!(format_duration(&d), "1 day");
+    }
+
+    #[tokio::test]
+    async fn http_server_stays_alive_and_serves_queries() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind to ephemeral port");
+        let addr = listener.local_addr().expect("should have local addr");
+        let ctx = SessionContext::new();
+        let router = http_api::create_router(ctx);
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("server should run");
+        });
+        tokio::task::yield_now().await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({ "sql": "SELECT 42 AS answer" }))
+            .send()
+            .await
+            .expect("request should succeed");
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.expect("should parse JSON");
+        let rows = body["result_table"]["rows"]
+            .as_array()
+            .expect("should have rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], serde_json::json!(42));
+        server_handle.abort();
     }
 }

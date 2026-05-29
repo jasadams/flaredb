@@ -1,0 +1,1667 @@
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array,
+};
+use datafusion::arrow::compute::{SortColumn, SortOptions, lexsort_to_indices};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
+
+use super::aggregate::{AggregatedResult, sort_and_aggregate};
+use super::config::{AggregationFunction, StarTreeConfig};
+use super::dictionary::DimensionDictionary;
+use super::dictionary::STAR_VALUE;
+use crate::hll::HyperLogLog;
+
+// ─── Public types ────────────────────────────────────────────────────────
+
+/// A single node in the star-tree.
+///
+/// Each node represents a split point in the tree at a given dimension level,
+/// for a specific dimension value (or the star/wildcard aggregation). Nodes
+/// store ranges into the aggregated record batch and references to their
+/// children (by index into the `Vec<StarTreeNode>`).
+///
+/// The 7 × `i32` layout matches Pinot's on-disk format (28 bytes per node).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StarTreeNode {
+    /// Which dimension level this node represents. `-1` for the root node.
+    pub dimension_id: i32,
+
+    /// Dictionary-encoded value at this node. [`STAR_VALUE`] (-1) means this
+    /// is a star node (aggregate of all values for this dimension).
+    pub dimension_value: i32,
+
+    /// Start index (inclusive) of this node's records in the aggregated
+    /// `RecordBatch`.
+    pub start_doc_id: i32,
+
+    /// End index (exclusive) of this node's records in the aggregated
+    /// `RecordBatch`.
+    pub end_doc_id: i32,
+
+    /// Index of the single pre-computed aggregate row for this node's entire
+    /// subtree. `-1` until Phase 3 assigns it.
+    pub aggregated_doc_id: i32,
+
+    /// Index of the first child node in `StarTreeIndex::nodes`. `-1` if this
+    /// node is a leaf.
+    pub first_child_id: i32,
+
+    /// Index one-past-the-last child node (exclusive). `-1` if this node is
+    /// a leaf.
+    pub last_child_id: i32,
+}
+
+/// The complete in-memory star-tree index, ready for querying or
+/// serialization.
+#[derive(Debug)]
+pub struct StarTreeIndex {
+    /// All tree nodes in order. Index 0 is always the root.
+    pub nodes: Vec<StarTreeNode>,
+
+    /// The aggregated record batch. Contains the initial aggregated rows
+    /// plus star-node rows and per-node aggregated documents appended during
+    /// construction.
+    pub records: RecordBatch,
+
+    /// One dictionary per dimension column, in split order.
+    pub dictionaries: Vec<DimensionDictionary>,
+
+    /// The `(column_name, function)` pairs that describe each metric column
+    /// in `records`, in the order they appear after the dimension columns.
+    pub metric_specs: Vec<(String, AggregationFunction)>,
+}
+
+// ─── Builder ─────────────────────────────────────────────────────────────
+
+/// Builds a [`StarTreeIndex`] from raw `RecordBatch`es and a
+/// [`StarTreeConfig`].
+///
+/// Construction proceeds in three phases:
+///
+/// 1. **Sort and aggregate** — calls [`sort_and_aggregate`] to produce the
+///    initial aggregated batch (one row per unique dimension combination).
+/// 2. **Build tree structure** — recursively splits by dimension, creating
+///    star nodes where multiple children exist.
+/// 3. **Create aggregated docs** — bottom-up pass assigning a single
+///    pre-computed aggregate row to each node.
+#[derive(Debug)]
+pub struct StarTreeBuilder {
+    config: StarTreeConfig,
+
+    /// The growing "document table": rows are appended as star nodes and
+    /// aggregated docs are created. Each inner `Vec` corresponds to one
+    /// column (dimensions first, then metrics).
+    dim_columns: Vec<Vec<i32>>,
+    metric_columns: Vec<Vec<MetricValue>>,
+
+    /// Schema of the aggregated output (dimensions + metrics).
+    schema: SchemaRef,
+
+    /// Number of dimension columns.
+    num_dimensions: usize,
+
+    /// The tree nodes built during Phase 2 & 3.
+    nodes: Vec<StarTreeNode>,
+
+    /// Dictionaries from Phase 1.
+    dictionaries: Vec<DimensionDictionary>,
+
+    /// `(column_name, function)` pairs for each metric column.
+    metric_specs: Vec<(String, AggregationFunction)>,
+}
+
+/// Dimension + metric column buffers returned by aggregation helpers.
+type AggregatedColumns = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
+
+/// Tagged value for metric columns. After the initial `sort_and_aggregate`,
+/// all integer metrics are widened to `Int64` and all float metrics to `Float64`.
+#[derive(Debug, Clone)]
+enum MetricValue {
+    Int64(i64),
+    Float64(f64),
+    Binary(Vec<u8>),
+}
+
+impl StarTreeBuilder {
+    /// Build a complete [`StarTreeIndex`] from raw data.
+    ///
+    /// This is the main entry point. It runs all three construction phases
+    /// and returns the finished index.
+    pub fn build(batches: &[RecordBatch], config: &StarTreeConfig) -> Result<StarTreeIndex> {
+        if batches.is_empty() {
+            bail!("batches must not be empty");
+        }
+
+        // Phase 1: Sort and aggregate raw records.
+        let AggregatedResult {
+            batch,
+            dictionaries,
+        } = sort_and_aggregate(batches, config)?;
+
+        let schema = batch.schema();
+        let num_dimensions = config.dimensions_split_order.len();
+
+        // Derive metric specs from the schema (columns after dimensions).
+        let metric_specs = derive_metric_specs(&schema, num_dimensions, config)?;
+
+        // Decompose the initial batch into column-oriented Vecs for efficient
+        // row-level access and appending.
+        let (dim_columns, metric_columns) = decompose_batch(&batch, num_dimensions)?;
+
+        let mut builder = Self {
+            config: config.clone(),
+            dim_columns,
+            metric_columns,
+            schema,
+            num_dimensions,
+            nodes: Vec::new(),
+            dictionaries,
+            metric_specs,
+        };
+
+        let total_rows = batch.num_rows();
+
+        if total_rows > i32::MAX as usize {
+            bail!(
+                "aggregated batch has {total_rows} rows, exceeding i32::MAX ({}) — \
+                 star-tree node format cannot address this many documents",
+                i32::MAX
+            );
+        }
+
+        // Phase 2: Build tree structure.
+        // Create root node spanning all initial records.
+        let root = StarTreeNode {
+            dimension_id: -1,
+            dimension_value: -1,
+            start_doc_id: 0,
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            end_doc_id: total_rows as i32,
+            aggregated_doc_id: -1,
+            first_child_id: -1,
+            last_child_id: -1,
+        };
+        builder.nodes.push(root);
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let end = total_rows as i32;
+        builder.build_tree(0, 0, end, 0)?;
+
+        // Phase 3: Create aggregated docs (bottom-up).
+        builder.create_aggregated_docs(0)?;
+
+        // Assemble the final RecordBatch from the column Vecs.
+        let records = builder.assemble_batch()?;
+
+        Ok(StarTreeIndex {
+            nodes: builder.nodes,
+            records,
+            dictionaries: builder.dictionaries,
+            metric_specs: builder.metric_specs,
+        })
+    }
+
+    /// Phase 2: Recursively build the tree by splitting on dimensions.
+    #[allow(clippy::cast_sign_loss)]
+    fn build_tree(
+        &mut self,
+        node_idx: usize,
+        start_doc: i32,
+        end_doc: i32,
+        dimension_level: usize,
+    ) -> Result<()> {
+        if dimension_level >= self.num_dimensions {
+            return Ok(()); // Leaf level reached.
+        }
+
+        // Group records by the current dimension value.
+        let groups = self.group_by_dimension(start_doc, end_doc, dimension_level);
+
+        if groups.is_empty() {
+            return Ok(());
+        }
+
+        // Create one child node per distinct dimension value.
+        let first_child_idx = self.nodes.len();
+
+        for &(dim_value, group_start, group_end) in &groups {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let child = StarTreeNode {
+                dimension_id: dimension_level as i32,
+                dimension_value: dim_value,
+                start_doc_id: group_start,
+                end_doc_id: group_end,
+                aggregated_doc_id: -1,
+                first_child_id: -1,
+                last_child_id: -1,
+            };
+            self.nodes.push(child);
+        }
+
+        // Create star node if there are multiple children.
+        if groups.len() > 1 {
+            let star_range = self.create_star_node(start_doc, end_doc, dimension_level)?;
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let star_child = StarTreeNode {
+                dimension_id: dimension_level as i32,
+                dimension_value: STAR_VALUE,
+                start_doc_id: star_range.0,
+                end_doc_id: star_range.1,
+                aggregated_doc_id: -1,
+                first_child_id: -1,
+                last_child_id: -1,
+            };
+            self.nodes.push(star_child);
+        }
+
+        let last_child_idx = self.nodes.len();
+
+        // Update parent node's child pointers.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        {
+            self.nodes[node_idx].first_child_id = first_child_idx as i32;
+            self.nodes[node_idx].last_child_id = last_child_idx as i32;
+        }
+
+        // Recurse into children that exceed max_leaf_records.
+        // We iterate by index because we need the node indices, and new nodes
+        // may be appended during recursion (for grandchildren/star nodes).
+        for child_idx in first_child_idx..last_child_idx {
+            let child_start = self.nodes[child_idx].start_doc_id;
+            let child_end = self.nodes[child_idx].end_doc_id;
+            let record_count = (child_end - child_start) as usize;
+
+            if record_count > self.config.max_leaf_records {
+                self.build_tree(child_idx, child_start, child_end, dimension_level + 1)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Group records in `[start_doc..end_doc)` by the value at the given
+    /// dimension level. Returns `(dim_value, group_start, group_end)` tuples.
+    ///
+    /// The records are already sorted by all dimensions, so groups are
+    /// contiguous.
+    #[allow(clippy::cast_sign_loss, clippy::needless_range_loop)]
+    fn group_by_dimension(
+        &self,
+        start_doc: i32,
+        end_doc: i32,
+        dimension_level: usize,
+    ) -> Vec<(i32, i32, i32)> {
+        let dim_col = &self.dim_columns[dimension_level];
+        let mut groups = Vec::new();
+
+        let start = start_doc as usize;
+        let end = end_doc as usize;
+
+        if start >= end {
+            return groups;
+        }
+
+        let mut group_start = start;
+        let mut current_value = dim_col[group_start];
+
+        for row in (start + 1)..end {
+            if dim_col[row] != current_value {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                {
+                    groups.push((current_value, group_start as i32, row as i32));
+                }
+                group_start = row;
+                current_value = dim_col[row];
+            }
+        }
+
+        // Push the last group.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        {
+            groups.push((current_value, group_start as i32, end as i32));
+        }
+
+        groups
+    }
+
+    /// Create a star node by copying records `[start_doc..end_doc)`, setting
+    /// the current dimension to `STAR_VALUE`, re-sorting by remaining
+    /// dimensions, re-aggregating identical rows, and appending to the
+    /// document table.
+    ///
+    /// Returns `(new_start_doc, new_end_doc)` for the appended star records.
+    #[allow(clippy::cast_sign_loss)]
+    fn create_star_node(
+        &mut self,
+        start_doc: i32,
+        end_doc: i32,
+        dimension_level: usize,
+    ) -> Result<(i32, i32)> {
+        let start = start_doc as usize;
+        let end = end_doc as usize;
+
+        // Copy the range of rows.
+        let num_rows = end - start;
+        let mut copied_dims: Vec<Vec<i32>> = self
+            .dim_columns
+            .iter()
+            .map(|col| col[start..end].to_vec())
+            .collect();
+        let mut copied_metrics: Vec<Vec<MetricValue>> = self
+            .metric_columns
+            .iter()
+            .map(|col| col[start..end].to_vec())
+            .collect();
+
+        // Set the current dimension to STAR_VALUE in all copied rows.
+        for val in &mut copied_dims[dimension_level] {
+            *val = STAR_VALUE;
+        }
+
+        // Sort by remaining dimensions (all dimensions after the current one).
+        // The current dimension is now all STAR_VALUE so it won't differentiate,
+        // but we sort by all dimensions for correctness.
+        let sort_indices = sort_rows_by_dimensions(&copied_dims, num_rows)?;
+        apply_sort_order_dims(&mut copied_dims, &sort_indices);
+        apply_sort_order_metrics(&mut copied_metrics, &sort_indices);
+
+        // Re-aggregate consecutive identical rows.
+        let (agg_dims, agg_metrics) = aggregate_consecutive_rows(
+            &copied_dims,
+            &copied_metrics,
+            &self.metric_specs,
+            self.num_dimensions,
+        )?;
+
+        // Append the aggregated rows to the document table.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let new_start = self.dim_columns[0].len() as i32;
+
+        for (d, agg_dim) in self.dim_columns.iter_mut().zip(&agg_dims) {
+            d.extend_from_slice(agg_dim);
+        }
+        for (m, agg_met) in self.metric_columns.iter_mut().zip(&agg_metrics) {
+            m.extend_from_slice(agg_met);
+        }
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let new_end = self.dim_columns[0].len() as i32;
+
+        Ok((new_start, new_end))
+    }
+
+    /// Phase 3: Create aggregated documents for each node (bottom-up).
+    ///
+    /// Returns the `aggregated_doc_id` assigned to the given node.
+    #[allow(clippy::cast_sign_loss)]
+    fn create_aggregated_docs(&mut self, node_idx: usize) -> Result<i32> {
+        let first_child = self.nodes[node_idx].first_child_id;
+        let last_child = self.nodes[node_idx].last_child_id;
+
+        let is_leaf = first_child == -1;
+
+        if is_leaf {
+            // Leaf node: aggregate all records in [start_doc..end_doc).
+            let start = self.nodes[node_idx].start_doc_id;
+            let end = self.nodes[node_idx].end_doc_id;
+            let agg_doc_id = self.create_single_aggregate(start, end)?;
+            self.nodes[node_idx].aggregated_doc_id = agg_doc_id;
+            return Ok(agg_doc_id);
+        }
+
+        // Internal node: first recurse into all children.
+        let child_range = first_child as usize..last_child as usize;
+        let child_indices: Vec<usize> = child_range.collect();
+
+        for &child_idx in &child_indices {
+            self.create_aggregated_docs(child_idx)?;
+        }
+
+        // Find the star child (if any).
+        let star_child_idx = child_indices
+            .iter()
+            .copied()
+            .find(|&idx| self.nodes[idx].dimension_value == STAR_VALUE);
+
+        if let Some(star_idx) = star_child_idx {
+            // Use the star child's aggregated doc as this node's aggregated doc.
+            let agg_doc_id = self.nodes[star_idx].aggregated_doc_id;
+            self.nodes[node_idx].aggregated_doc_id = agg_doc_id;
+            Ok(agg_doc_id)
+        } else {
+            // No star child — aggregate all children's aggregated docs.
+            let child_agg_doc_ids: Vec<i32> = child_indices
+                .iter()
+                .map(|&idx| self.nodes[idx].aggregated_doc_id)
+                .collect();
+
+            let agg_doc_id = self.create_aggregate_from_docs(&child_agg_doc_ids)?;
+            self.nodes[node_idx].aggregated_doc_id = agg_doc_id;
+            Ok(agg_doc_id)
+        }
+    }
+
+    /// Aggregate all records in `[start_doc..end_doc)` into a single row
+    /// and append it to the document table. Returns the new doc ID.
+    #[allow(clippy::cast_sign_loss)]
+    fn create_single_aggregate(&mut self, start_doc: i32, end_doc: i32) -> Result<i32> {
+        let start = start_doc as usize;
+        let end = end_doc as usize;
+
+        if start >= end {
+            bail!("cannot aggregate empty range [{start_doc}..{end_doc})");
+        }
+
+        // Dimension values: use STAR_VALUE for dimensions that vary, or the
+        // single value if all rows agree. For the aggregated doc, we use the
+        // values from the first row (they represent the most-specific dimension
+        // combination at this node level).
+        let mut dim_values: Vec<i32> = Vec::with_capacity(self.num_dimensions);
+        for d in 0..self.num_dimensions {
+            dim_values.push(self.dim_columns[d][start]);
+        }
+
+        // Aggregate metrics across the range.
+        let mut metric_values: Vec<MetricValue> = Vec::with_capacity(self.metric_specs.len());
+
+        for (m_idx, (_col_name, func)) in self.metric_specs.iter().enumerate() {
+            let agg = aggregate_metric_range(&self.metric_columns[m_idx], start, end, *func)?;
+            metric_values.push(agg);
+        }
+
+        // Append the single aggregated row.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let new_doc_id = self.dim_columns[0].len() as i32;
+
+        for (d, &val) in self.dim_columns.iter_mut().zip(&dim_values) {
+            d.push(val);
+        }
+        for (m, val) in self.metric_columns.iter_mut().zip(metric_values) {
+            m.push(val);
+        }
+
+        Ok(new_doc_id)
+    }
+
+    /// Aggregate specific document IDs (not a contiguous range) into a single
+    /// row. Used to combine children's aggregated docs when there is no star
+    /// child.
+    #[allow(clippy::cast_sign_loss)]
+    fn create_aggregate_from_docs(&mut self, doc_ids: &[i32]) -> Result<i32> {
+        if doc_ids.is_empty() {
+            bail!("cannot aggregate empty doc list");
+        }
+
+        // Dimension values from the first doc.
+        let first = doc_ids[0] as usize;
+        let mut dim_values: Vec<i32> = Vec::with_capacity(self.num_dimensions);
+        for d in 0..self.num_dimensions {
+            dim_values.push(self.dim_columns[d][first]);
+        }
+
+        // Aggregate metrics across the listed docs.
+        let mut metric_values: Vec<MetricValue> = Vec::with_capacity(self.metric_specs.len());
+
+        for (m_idx, (_col_name, func)) in self.metric_specs.iter().enumerate() {
+            let agg = aggregate_metric_docs(&self.metric_columns[m_idx], doc_ids, *func)?;
+            metric_values.push(agg);
+        }
+
+        // Append.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let new_doc_id = self.dim_columns[0].len() as i32;
+
+        for (d, &val) in self.dim_columns.iter_mut().zip(&dim_values) {
+            d.push(val);
+        }
+        for (m, val) in self.metric_columns.iter_mut().zip(metric_values) {
+            m.push(val);
+        }
+
+        Ok(new_doc_id)
+    }
+
+    /// Assemble the final `RecordBatch` from the column-oriented Vecs.
+    fn assemble_batch(&self) -> Result<RecordBatch> {
+        let mut fields: Vec<Field> =
+            Vec::with_capacity(self.num_dimensions + self.metric_specs.len());
+        let mut columns: Vec<ArrayRef> =
+            Vec::with_capacity(self.num_dimensions + self.metric_specs.len());
+
+        // Dimension columns.
+        for d in 0..self.num_dimensions {
+            let field = self.schema.field(d);
+            fields.push(field.as_ref().clone());
+            columns.push(Arc::new(Int32Array::from(self.dim_columns[d].clone())));
+        }
+
+        // Metric columns.
+        for (m_idx, _spec) in self.metric_specs.iter().enumerate() {
+            let field_idx = self.num_dimensions + m_idx;
+            let field = self.schema.field(field_idx);
+            fields.push(field.as_ref().clone());
+
+            let col = &self.metric_columns[m_idx];
+            let array: ArrayRef = match field.data_type() {
+                DataType::Int64 => {
+                    let values: Vec<i64> = col
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            MetricValue::Int64(val) => Ok(*val),
+                            _ => {
+                                bail!("type mismatch at row {i}: expected Int64 metric value")
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                    Arc::new(Int64Array::from(values))
+                }
+                DataType::Float64 => {
+                    let values: Vec<f64> = col
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            MetricValue::Float64(val) => Ok(*val),
+                            _ => {
+                                bail!("type mismatch at row {i}: expected Float64 metric value")
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                    Arc::new(Float64Array::from(values))
+                }
+                DataType::Binary => {
+                    let values: Vec<Vec<u8>> = col
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            MetricValue::Binary(val) => Ok(val.clone()),
+                            _ => {
+                                bail!("type mismatch at row {i}: expected Binary metric value")
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+                    Arc::new(BinaryArray::from(refs))
+                }
+                other => bail!("unexpected metric data type: {other}"),
+            };
+            columns.push(array);
+        }
+
+        let output_schema = Arc::new(Schema::new(fields));
+        RecordBatch::try_new(output_schema, columns)
+            .context("failed to assemble final star-tree RecordBatch")
+    }
+}
+
+// ─── Helper functions ────────────────────────────────────────────────────
+
+/// Derive `(column_name, function)` pairs from the schema's metric columns.
+///
+/// Metric column names follow the `{column}_{FUNCTION}` convention from
+/// `sort_and_aggregate` (e.g. `revenue_SUM`, `*_COUNT`).
+fn derive_metric_specs(
+    schema: &SchemaRef,
+    num_dimensions: usize,
+    config: &StarTreeConfig,
+) -> Result<Vec<(String, AggregationFunction)>> {
+    let mut specs = Vec::new();
+
+    for metric_agg in &config.metric_aggregations {
+        for &func in &metric_agg.functions {
+            let func_str = match func {
+                AggregationFunction::Sum => "SUM",
+                AggregationFunction::Count => "COUNT",
+                AggregationFunction::Min => "MIN",
+                AggregationFunction::Max => "MAX",
+                AggregationFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
+            };
+            let expected_name = format!("{}_{func_str}", metric_agg.column);
+
+            // Verify this column exists in the schema.
+            let found = (num_dimensions..schema.fields().len())
+                .any(|i| schema.field(i).name() == &expected_name);
+            if !found {
+                bail!("expected metric column '{expected_name}' not found in aggregated schema");
+            }
+
+            specs.push((metric_agg.column.clone(), func));
+        }
+    }
+
+    Ok(specs)
+}
+
+/// Column-oriented storage for dimensions (`Int32`) and metrics.
+type ColumnStore = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
+
+/// Decompose a `RecordBatch` into column-oriented `Vec`s for efficient
+/// row-level access and mutation.
+fn decompose_batch(batch: &RecordBatch, num_dimensions: usize) -> Result<ColumnStore> {
+    let num_rows = batch.num_rows();
+    let num_metrics = batch.num_columns() - num_dimensions;
+
+    let mut dim_columns: Vec<Vec<i32>> = Vec::with_capacity(num_dimensions);
+    for d in 0..num_dimensions {
+        let col = batch
+            .column(d)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .with_context(|| {
+                format!(
+                    "dimension column {} should be Int32 after sort_and_aggregate",
+                    batch.schema().field(d).name()
+                )
+            })?;
+
+        let mut values = Vec::with_capacity(num_rows);
+        for i in 0..num_rows {
+            values.push(col.value(i));
+        }
+        dim_columns.push(values);
+    }
+
+    let schema = batch.schema();
+    let mut metric_columns: Vec<Vec<MetricValue>> = Vec::with_capacity(num_metrics);
+    for m in 0..num_metrics {
+        let col_idx = num_dimensions + m;
+        let field = schema.field(col_idx);
+        let array = batch.column(col_idx);
+
+        let mut values = Vec::with_capacity(num_rows);
+        match field.data_type() {
+            DataType::Int64 => {
+                let col = array
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .with_context(|| format!("metric column '{}' should be Int64", field.name()))?;
+                for i in 0..num_rows {
+                    values.push(MetricValue::Int64(col.value(i)));
+                }
+            }
+            DataType::Float64 => {
+                let col = array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .with_context(|| {
+                        format!("metric column '{}' should be Float64", field.name())
+                    })?;
+                for i in 0..num_rows {
+                    values.push(MetricValue::Float64(col.value(i)));
+                }
+            }
+            DataType::Binary => {
+                let col = array
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .with_context(|| {
+                        format!("metric column '{}' should be Binary", field.name())
+                    })?;
+                for i in 0..num_rows {
+                    values.push(MetricValue::Binary(col.value(i).to_vec()));
+                }
+            }
+            other => {
+                bail!(
+                    "metric column '{}' has unexpected type {other} \
+                     (expected Int64, Float64, or Binary)",
+                    field.name()
+                );
+            }
+        }
+        metric_columns.push(values);
+    }
+
+    Ok((dim_columns, metric_columns))
+}
+
+/// Sort rows by all dimension columns (ascending). Returns the sort indices.
+fn sort_rows_by_dimensions(dim_columns: &[Vec<i32>], num_rows: usize) -> Result<Vec<usize>> {
+    if num_rows <= 1 {
+        return Ok((0..num_rows).collect());
+    }
+
+    // Build Arrow arrays for lexsort.
+    let sort_columns: Vec<SortColumn> = dim_columns
+        .iter()
+        .map(|col| {
+            let array: ArrayRef = Arc::new(Int32Array::from(col.clone()));
+            SortColumn {
+                values: array,
+                options: Some(SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                }),
+            }
+        })
+        .collect();
+
+    let indices = lexsort_to_indices(&sort_columns, None)
+        .context("lexsort_to_indices failed during star node creation")?;
+
+    let mut result = Vec::with_capacity(num_rows);
+    for i in 0..indices.len() {
+        result.push(indices.value(i) as usize);
+    }
+    Ok(result)
+}
+
+/// Apply a sort permutation to dimension columns (in-place).
+fn apply_sort_order_dims(dim_columns: &mut [Vec<i32>], indices: &[usize]) {
+    for col in dim_columns.iter_mut() {
+        let sorted: Vec<i32> = indices.iter().map(|&i| col[i]).collect();
+        *col = sorted;
+    }
+}
+
+/// Apply a sort permutation to metric columns (in-place).
+fn apply_sort_order_metrics(metric_columns: &mut [Vec<MetricValue>], indices: &[usize]) {
+    for col in metric_columns.iter_mut() {
+        let sorted: Vec<MetricValue> = indices.iter().map(|&i| col[i].clone()).collect();
+        *col = sorted;
+    }
+}
+
+/// Aggregate consecutive rows with identical dimension values.
+///
+/// Returns new `(dim_columns, metric_columns)` with merged rows.
+fn aggregate_consecutive_rows(
+    dim_columns: &[Vec<i32>],
+    metric_columns: &[Vec<MetricValue>],
+    metric_specs: &[(String, AggregationFunction)],
+    num_dimensions: usize,
+) -> Result<AggregatedColumns> {
+    let num_rows = dim_columns[0].len();
+    let num_metrics = metric_columns.len();
+
+    let mut out_dims: Vec<Vec<i32>> = (0..num_dimensions).map(|_| Vec::new()).collect();
+    let mut out_metrics: Vec<Vec<MetricValue>> = (0..num_metrics).map(|_| Vec::new()).collect();
+
+    if num_rows == 0 {
+        return Ok((out_dims, out_metrics));
+    }
+
+    let mut group_start = 0;
+    while group_start < num_rows {
+        // Find end of group (consecutive rows with same dimension values).
+        let mut group_end = group_start + 1;
+        while group_end < num_rows && dims_equal(dim_columns, group_start, group_end) {
+            group_end += 1;
+        }
+
+        // Record dimension values from the first row.
+        for (d, out_dim) in out_dims.iter_mut().enumerate() {
+            out_dim.push(dim_columns[d][group_start]);
+        }
+
+        // Aggregate metrics across the group.
+        for (m_idx, (_col_name, func)) in metric_specs.iter().enumerate() {
+            let agg =
+                aggregate_metric_range(&metric_columns[m_idx], group_start, group_end, *func)?;
+            out_metrics[m_idx].push(agg);
+        }
+
+        group_start = group_end;
+    }
+
+    Ok((out_dims, out_metrics))
+}
+
+/// Check if two rows have identical dimension values across all columns.
+fn dims_equal(dim_columns: &[Vec<i32>], row_a: usize, row_b: usize) -> bool {
+    dim_columns.iter().all(|col| col[row_a] == col[row_b])
+}
+
+/// Aggregate a contiguous range of metric values `[start..end)`.
+/// Accumulate metric values at given indices with the specified function.
+fn accumulate_metric_values(
+    values: &[MetricValue],
+    indices: impl Iterator<Item = usize>,
+    func: AggregationFunction,
+) -> Result<MetricValue> {
+    match values.first().context("empty metric values slice")? {
+        MetricValue::Int64(_) => {
+            let mut acc = match func {
+                AggregationFunction::Sum | AggregationFunction::Count => 0i64,
+                AggregationFunction::Min => i64::MAX,
+                AggregationFunction::Max => i64::MIN,
+                AggregationFunction::DistinctCountHll => {
+                    unreachable!("HLL metrics are always Binary")
+                }
+            };
+            for idx in indices {
+                let MetricValue::Int64(v) = values[idx] else {
+                    bail!("type mismatch: expected Int64 metric value at index {idx}");
+                };
+                match func {
+                    AggregationFunction::Sum | AggregationFunction::Count => acc += v,
+                    AggregationFunction::Min => {
+                        if v < acc {
+                            acc = v;
+                        }
+                    }
+                    AggregationFunction::Max => {
+                        if v > acc {
+                            acc = v;
+                        }
+                    }
+                    AggregationFunction::DistinctCountHll => {
+                        unreachable!("HLL metrics are always Binary")
+                    }
+                }
+            }
+            Ok(MetricValue::Int64(acc))
+        }
+        MetricValue::Float64(_) => {
+            let mut acc = match func {
+                AggregationFunction::Sum | AggregationFunction::Count => 0.0f64,
+                AggregationFunction::Min => f64::INFINITY,
+                AggregationFunction::Max => f64::NEG_INFINITY,
+                AggregationFunction::DistinctCountHll => {
+                    unreachable!("HLL metrics are always Binary")
+                }
+            };
+            for idx in indices {
+                let MetricValue::Float64(v) = values[idx] else {
+                    bail!("type mismatch: expected Float64 metric value at index {idx}");
+                };
+                match func {
+                    AggregationFunction::Sum | AggregationFunction::Count => acc += v,
+                    AggregationFunction::Min => {
+                        if v < acc {
+                            acc = v;
+                        }
+                    }
+                    AggregationFunction::Max => {
+                        if v > acc {
+                            acc = v;
+                        }
+                    }
+                    AggregationFunction::DistinctCountHll => {
+                        unreachable!("HLL metrics are always Binary")
+                    }
+                }
+            }
+            Ok(MetricValue::Float64(acc))
+        }
+        MetricValue::Binary(_) => {
+            // Binary metric values are HLL sketches — merge them.
+            let mut merged: Option<HyperLogLog> = None;
+            for idx in indices {
+                let MetricValue::Binary(ref bytes) = values[idx] else {
+                    bail!("type mismatch: expected Binary metric value at index {idx}");
+                };
+                let sketch = HyperLogLog::deserialize(bytes)
+                    .context("failed to deserialize HLL sketch during accumulation")?;
+                match &mut merged {
+                    None => merged = Some(sketch),
+                    Some(m) => m
+                        .merge(&sketch)
+                        .context("failed to merge HLL sketches during accumulation")?,
+                }
+            }
+            let result = merged.context("no values to merge for Binary metric")?;
+            Ok(MetricValue::Binary(result.serialize()))
+        }
+    }
+}
+
+/// Aggregate a contiguous range of metric values `[start..end)`.
+fn aggregate_metric_range(
+    values: &[MetricValue],
+    start: usize,
+    end: usize,
+    func: AggregationFunction,
+) -> Result<MetricValue> {
+    accumulate_metric_values(values, start..end, func)
+}
+
+/// Aggregate metric values at specific document IDs (non-contiguous).
+#[allow(clippy::cast_sign_loss)]
+fn aggregate_metric_docs(
+    values: &[MetricValue],
+    doc_ids: &[i32],
+    func: AggregationFunction,
+) -> Result<MetricValue> {
+    accumulate_metric_values(values, doc_ids.iter().map(|&id| id as usize), func)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{AsArray, Float64Array, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{
+        DataType, Field, Float64Type, Int32Type, Int64Type, Schema,
+    };
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    use super::*;
+    use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    use crate::star_tree::dictionary::STAR_VALUE;
+
+    // ─── Test helpers ────────────────────────────────────────────────────
+
+    fn test_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("population", DataType::Int64, false),
+        ]))
+    }
+
+    fn make_batch(countries: &[&str], cities: &[&str], populations: &[i64]) -> RecordBatch {
+        RecordBatch::try_new(
+            test_schema(),
+            vec![
+                Arc::new(StringArray::from(countries.to_vec())),
+                Arc::new(StringArray::from(cities.to_vec())),
+                Arc::new(Int64Array::from(populations.to_vec())),
+            ],
+        )
+        .expect("test batch should be valid")
+    }
+
+    fn simple_config() -> StarTreeConfig {
+        StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        }
+    }
+
+    /// Helper: find a child node by its dimension_value.
+    fn find_child<'a>(
+        nodes: &'a [StarTreeNode],
+        parent_idx: usize,
+        dim_value: i32,
+    ) -> Option<(usize, &'a StarTreeNode)> {
+        let parent = &nodes[parent_idx];
+        if parent.first_child_id == -1 {
+            return None;
+        }
+        let first = parent.first_child_id as usize;
+        let last = parent.last_child_id as usize;
+        for idx in first..last {
+            if nodes[idx].dimension_value == dim_value {
+                return Some((idx, &nodes[idx]));
+            }
+        }
+        None
+    }
+
+    /// Helper: get a metric value (Int64) from a specific row in the records batch.
+    fn get_i64_metric(index: &StarTreeIndex, row: usize, col_offset: usize) -> i64 {
+        let col_idx = index.dictionaries.len() + col_offset;
+        index
+            .records
+            .column(col_idx)
+            .as_primitive::<Int64Type>()
+            .value(row)
+    }
+
+    // ─── Acceptance test: cities with country/city dimensions ─────────
+
+    #[test]
+    fn builds_tree_from_city_data() {
+        // Data: 3 countries, multiple cities per country.
+        //   US: NYC (8_000_000), LA (4_000_000), Chicago (2_700_000)
+        //   DE: Berlin (3_700_000), Munich (1_500_000)
+        //   JP: Tokyo (14_000_000)
+        let batch = make_batch(
+            &["US", "US", "US", "DE", "DE", "JP"],
+            &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo"],
+            &[
+                8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000,
+            ],
+        );
+
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        // Root node should be node 0.
+        let root = &index.nodes[0];
+        assert_eq!(root.dimension_id, -1, "root dimension_id should be -1");
+        assert_eq!(
+            root.dimension_value, -1,
+            "root dimension_value should be -1"
+        );
+        assert_ne!(root.first_child_id, -1, "root should have children");
+
+        // Root should have children: one per country + star node.
+        let num_children = (root.last_child_id - root.first_child_id) as usize;
+        // 3 countries + 1 star = 4 children
+        assert_eq!(
+            num_children, 4,
+            "root should have 4 children (3 countries + star), got {num_children}"
+        );
+
+        // Verify country children exist.
+        let de_dict_id = index.dictionaries[0]
+            .encode("DE")
+            .expect("DE should be in dictionary");
+        let jp_dict_id = index.dictionaries[0]
+            .encode("JP")
+            .expect("JP should be in dictionary");
+        let us_dict_id = index.dictionaries[0]
+            .encode("US")
+            .expect("US should be in dictionary");
+
+        let (_, de_node) = find_child(&index.nodes, 0, de_dict_id).expect("DE child should exist");
+        let (_, jp_node) = find_child(&index.nodes, 0, jp_dict_id).expect("JP child should exist");
+        let (_, us_node) = find_child(&index.nodes, 0, us_dict_id).expect("US child should exist");
+        let (_, star_node) =
+            find_child(&index.nodes, 0, STAR_VALUE).expect("star child should exist");
+
+        // Verify dimension_id is 0 (country level) for all root children.
+        assert_eq!(de_node.dimension_id, 0);
+        assert_eq!(jp_node.dimension_id, 0);
+        assert_eq!(us_node.dimension_id, 0);
+        assert_eq!(star_node.dimension_id, 0);
+
+        // Verify record counts per country:
+        // DE: 2 cities (Berlin, Munich)
+        assert_eq!(
+            de_node.end_doc_id - de_node.start_doc_id,
+            2,
+            "DE should have 2 records"
+        );
+        // JP: 1 city (Tokyo)
+        assert_eq!(
+            jp_node.end_doc_id - jp_node.start_doc_id,
+            1,
+            "JP should have 1 record"
+        );
+        // US: 3 cities (Chicago, LA, NYC)
+        assert_eq!(
+            us_node.end_doc_id - us_node.start_doc_id,
+            3,
+            "US should have 3 records"
+        );
+
+        // Verify aggregated docs have correct pre-computed values.
+        // Total population = 8M + 4M + 2.7M + 3.7M + 1.5M + 14M = 33,900,000
+        let root_agg_id = root.aggregated_doc_id;
+        assert_ne!(root_agg_id, -1, "root should have an aggregated doc");
+        let root_pop = get_i64_metric(&index, root_agg_id as usize, 0);
+        assert_eq!(
+            root_pop, 33_900_000,
+            "root aggregated population should be 33,900,000, got {root_pop}"
+        );
+
+        // DE aggregated: 3,700,000 + 1,500,000 = 5,200,000
+        let de_agg_id = de_node.aggregated_doc_id;
+        assert_ne!(de_agg_id, -1, "DE should have an aggregated doc");
+        let de_pop = get_i64_metric(&index, de_agg_id as usize, 0);
+        assert_eq!(
+            de_pop, 5_200_000,
+            "DE aggregated population should be 5,200,000, got {de_pop}"
+        );
+
+        // JP aggregated: 14,000,000
+        let jp_agg_id = jp_node.aggregated_doc_id;
+        let jp_pop = get_i64_metric(&index, jp_agg_id as usize, 0);
+        assert_eq!(
+            jp_pop, 14_000_000,
+            "JP aggregated population should be 14,000,000"
+        );
+
+        // US aggregated: 8M + 4M + 2.7M = 14,700,000
+        let us_agg_id = us_node.aggregated_doc_id;
+        let us_pop = get_i64_metric(&index, us_agg_id as usize, 0);
+        assert_eq!(
+            us_pop, 14_700_000,
+            "US aggregated population should be 14,700,000, got {us_pop}"
+        );
+    }
+
+    // ─── Star node structure verification ────────────────────────────
+
+    #[test]
+    fn star_node_has_correct_aggregation() {
+        let batch = make_batch(
+            &["US", "US", "DE"],
+            &["NYC", "LA", "Berlin"],
+            &[100, 200, 300],
+        );
+
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        // Find the star node under root.
+        let (_star_idx, star_node) =
+            find_child(&index.nodes, 0, STAR_VALUE).expect("star child should exist");
+
+        // Star node should aggregate all rows at this dimension level.
+        // The star records should have STAR_VALUE for the country dimension.
+        let country_col = index.records.column(0).as_primitive::<Int32Type>();
+        for row in star_node.start_doc_id..star_node.end_doc_id {
+            assert_eq!(
+                country_col.value(row as usize),
+                STAR_VALUE,
+                "star node records should have STAR_VALUE for country dimension"
+            );
+        }
+
+        // Star node's aggregated doc should have population = 100 + 200 + 300 = 600.
+        let star_agg_id = star_node.aggregated_doc_id;
+        assert_ne!(star_agg_id, -1, "star node should have an aggregated doc");
+        let star_pop = get_i64_metric(&index, star_agg_id as usize, 0);
+        assert_eq!(
+            star_pop, 600,
+            "star node aggregated population should be 600, got {star_pop}"
+        );
+    }
+
+    // ─── max_leaf_records controls tree depth ────────────────────────
+
+    #[test]
+    fn max_leaf_records_controls_tree_depth() {
+        // With max_leaf_records=1, every node with >1 record should be split
+        // further. With max_leaf_records=10000, no splitting beyond country.
+        let batch = make_batch(
+            &["US", "US", "DE", "DE"],
+            &["NYC", "LA", "Berlin", "Munich"],
+            &[100, 200, 300, 400],
+        );
+
+        // Large threshold: US child has 2 records but 2 <= 10000, so no further split.
+        let config_large = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+        let index_large =
+            StarTreeBuilder::build(&[batch.clone()], &config_large).expect("build should succeed");
+
+        // The US and DE nodes should be leaves (no further children).
+        let us_dict_id = index_large.dictionaries[0]
+            .encode("US")
+            .expect("US in dict");
+        let (_, us_node_large) =
+            find_child(&index_large.nodes, 0, us_dict_id).expect("US child exists");
+        assert_eq!(
+            us_node_large.first_child_id, -1,
+            "US should be a leaf with large max_leaf_records"
+        );
+
+        // Small threshold: US child has 2 records and 2 > 1, so it should split.
+        let config_small = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+        let index_small =
+            StarTreeBuilder::build(&[batch], &config_small).expect("build should succeed");
+
+        // The US node should have children (split into city level).
+        let us_dict_id_s = index_small.dictionaries[0]
+            .encode("US")
+            .expect("US in dict");
+        let (_us_idx, us_node_small) =
+            find_child(&index_small.nodes, 0, us_dict_id_s).expect("US child exists");
+        assert_ne!(
+            us_node_small.first_child_id, -1,
+            "US should have children with max_leaf_records=1"
+        );
+
+        // US should have city-level children: LA, NYC, + star node (since 2 cities).
+        let us_first = us_node_small.first_child_id as usize;
+        let us_last = us_node_small.last_child_id as usize;
+        let us_num_children = us_last - us_first;
+        assert_eq!(
+            us_num_children, 3,
+            "US should have 3 children (LA, NYC, star) with max_leaf_records=1, got {us_num_children}"
+        );
+
+        // Verify city-level children have dimension_id = 1.
+        for idx in us_first..us_last {
+            assert_eq!(
+                index_small.nodes[idx].dimension_id, 1,
+                "city-level children should have dimension_id=1"
+            );
+        }
+    }
+
+    // ─── Single dimension ────────────────────────────────────────────
+
+    #[test]
+    fn single_dimension_tree() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["US", "DE", "JP"])),
+                Arc::new(Int64Array::from(vec![100, 200, 300])),
+            ],
+        )
+        .expect("batch should be valid");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        // Root should have 3 country children + 1 star = 4.
+        let root = &index.nodes[0];
+        let num_children = (root.last_child_id - root.first_child_id) as usize;
+        assert_eq!(num_children, 4, "root should have 4 children");
+
+        // All children should be leaves (only 1 dimension, so no further splits).
+        for idx in root.first_child_id as usize..root.last_child_id as usize {
+            assert_eq!(
+                index.nodes[idx].first_child_id, -1,
+                "children of single-dimension tree should be leaves"
+            );
+        }
+
+        // Root aggregated doc should have total value = 600.
+        let root_agg = get_i64_metric(&index, root.aggregated_doc_id as usize, 0);
+        assert_eq!(root_agg, 600, "root total should be 600");
+    }
+
+    // ─── Multiple aggregation functions ──────────────────────────────
+
+    #[test]
+    fn multiple_aggregation_functions() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("revenue", DataType::Float64, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["US", "US", "DE"])),
+                Arc::new(Float64Array::from(vec![100.0, 300.0, 200.0])),
+            ],
+        )
+        .expect("batch should be valid");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "revenue".to_owned(),
+                    functions: vec![
+                        AggregationFunction::Sum,
+                        AggregationFunction::Min,
+                        AggregationFunction::Max,
+                        AggregationFunction::Count,
+                    ],
+                },
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 10_000,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        // Check metric_specs.
+        assert_eq!(index.metric_specs.len(), 5);
+        assert_eq!(
+            index.metric_specs[0],
+            ("revenue".to_owned(), AggregationFunction::Sum)
+        );
+        assert_eq!(
+            index.metric_specs[1],
+            ("revenue".to_owned(), AggregationFunction::Min)
+        );
+        assert_eq!(
+            index.metric_specs[2],
+            ("revenue".to_owned(), AggregationFunction::Max)
+        );
+        assert_eq!(
+            index.metric_specs[3],
+            ("revenue".to_owned(), AggregationFunction::Count)
+        );
+        assert_eq!(
+            index.metric_specs[4],
+            ("*".to_owned(), AggregationFunction::Count)
+        );
+
+        // Root aggregated doc:
+        // revenue_SUM = 100+300+200 = 600, MIN = 100, MAX = 300, COUNT = 3 (sum of counts)
+        // *_COUNT = 3 (sum of counts)
+        let root = &index.nodes[0];
+        let agg_row = root.aggregated_doc_id as usize;
+
+        // revenue_SUM (Float64)
+        let rev_sum = index
+            .records
+            .column(1)
+            .as_primitive::<Float64Type>()
+            .value(agg_row);
+        assert!(
+            (rev_sum - 600.0).abs() < f64::EPSILON,
+            "root revenue_SUM should be 600.0, got {rev_sum}"
+        );
+
+        // revenue_MIN (Float64)
+        let rev_min = index
+            .records
+            .column(2)
+            .as_primitive::<Float64Type>()
+            .value(agg_row);
+        assert!(
+            (rev_min - 100.0).abs() < f64::EPSILON,
+            "root revenue_MIN should be 100.0, got {rev_min}"
+        );
+
+        // revenue_MAX (Float64)
+        let rev_max = index
+            .records
+            .column(3)
+            .as_primitive::<Float64Type>()
+            .value(agg_row);
+        assert!(
+            (rev_max - 300.0).abs() < f64::EPSILON,
+            "root revenue_MAX should be 300.0, got {rev_max}"
+        );
+
+        // revenue_COUNT (Int64)
+        let rev_count = index
+            .records
+            .column(4)
+            .as_primitive::<Int64Type>()
+            .value(agg_row);
+        // After sort_and_aggregate, US has count=2, DE has count=1, so star agg = 2+1 = 3
+        assert_eq!(
+            rev_count, 3,
+            "root revenue_COUNT should be 3, got {rev_count}"
+        );
+
+        // *_COUNT (Int64)
+        let star_count = index
+            .records
+            .column(5)
+            .as_primitive::<Int64Type>()
+            .value(agg_row);
+        assert_eq!(star_count, 3, "root *_COUNT should be 3, got {star_count}");
+    }
+
+    // ─── Node structure invariants ───────────────────────────────────
+
+    #[test]
+    fn all_nodes_have_valid_aggregated_doc_id() {
+        let batch = make_batch(
+            &["US", "US", "DE", "DE", "JP"],
+            &["NYC", "LA", "Berlin", "Munich", "Tokyo"],
+            &[100, 200, 300, 400, 500],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        let total_records = index.records.num_rows();
+
+        for (i, node) in index.nodes.iter().enumerate() {
+            assert_ne!(
+                node.aggregated_doc_id, -1,
+                "node {i} should have an aggregated_doc_id"
+            );
+            assert!(
+                (node.aggregated_doc_id as usize) < total_records,
+                "node {i} aggregated_doc_id {} should be < total records {total_records}",
+                node.aggregated_doc_id
+            );
+        }
+    }
+
+    #[test]
+    fn root_is_always_node_zero() {
+        let batch = make_batch(&["US"], &["NYC"], &[100]);
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        assert_eq!(index.nodes[0].dimension_id, -1, "node 0 should be root");
+        assert_eq!(
+            index.nodes[0].dimension_value, -1,
+            "root dimension_value should be -1"
+        );
+    }
+
+    // ─── No star node when single child ──────────────────────────────
+
+    #[test]
+    fn no_star_node_when_single_child_at_level() {
+        // Only one country = US. No star node needed at country level.
+        let batch = make_batch(&["US", "US"], &["NYC", "LA"], &[100, 200]);
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        let root = &index.nodes[0];
+        let first = root.first_child_id as usize;
+        let last = root.last_child_id as usize;
+        let num_children = last - first;
+
+        // Only 1 country, so no star node: just 1 child.
+        assert_eq!(
+            num_children, 1,
+            "single country should produce 1 child (no star), got {num_children}"
+        );
+        assert_ne!(
+            index.nodes[first].dimension_value, STAR_VALUE,
+            "the single child should not be a star node"
+        );
+    }
+
+    // ─── Star node re-aggregation across cities ──────────────────────
+
+    #[test]
+    fn star_node_re_aggregates_across_dimension_values() {
+        // US has NYC and LA; DE has Berlin and Munich.
+        // The star node at country level should aggregate across countries,
+        // keeping city grouping. So star records should have:
+        //   (*, Berlin) pop=300, (*, LA) pop=200, (*, Munich) pop=400, (*, NYC) pop=100
+        let batch = make_batch(
+            &["US", "US", "DE", "DE"],
+            &["NYC", "LA", "Berlin", "Munich"],
+            &[100, 200, 300, 400],
+        );
+
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        let (_, star_node) =
+            find_child(&index.nodes, 0, STAR_VALUE).expect("star child should exist");
+
+        // Star node records should have STAR_VALUE for country dimension.
+        let country_col = index.records.column(0).as_primitive::<Int32Type>();
+        let city_col = index.records.column(1).as_primitive::<Int32Type>();
+        let pop_col = index.records.column(2).as_primitive::<Int64Type>();
+
+        let star_start = star_node.start_doc_id as usize;
+        let star_end = star_node.end_doc_id as usize;
+        let star_count = star_end - star_start;
+
+        // 4 unique cities, so 4 star records.
+        assert_eq!(
+            star_count, 4,
+            "star node should have 4 records (one per city), got {star_count}"
+        );
+
+        for row in star_start..star_end {
+            assert_eq!(
+                country_col.value(row),
+                STAR_VALUE,
+                "star record country should be STAR_VALUE"
+            );
+        }
+
+        // Verify star records are sorted by city and have correct populations.
+        // City dict: Berlin=0, LA=1, Munich=2, NYC=3
+        let mut star_rows: Vec<(i32, i64)> = (star_start..star_end)
+            .map(|r| (city_col.value(r), pop_col.value(r)))
+            .collect();
+        star_rows.sort_by_key(|(city, _)| *city);
+
+        // Berlin=0: pop=300 (only DE,Berlin contributes)
+        assert_eq!(star_rows[0], (0, 300), "Berlin star pop should be 300");
+        // LA=1: pop=200 (only US,LA contributes)
+        assert_eq!(star_rows[1], (1, 200), "LA star pop should be 200");
+        // Munich=2: pop=400 (only DE,Munich contributes)
+        assert_eq!(star_rows[2], (2, 400), "Munich star pop should be 400");
+        // NYC=3: pop=100 (only US,NYC contributes)
+        assert_eq!(star_rows[3], (3, 100), "NYC star pop should be 100");
+    }
+
+    // ─── Deeply nested tree with max_leaf_records=1 ──────────────────
+
+    #[test]
+    fn deep_tree_with_small_threshold() {
+        let batch = make_batch(
+            &["US", "US", "DE", "DE"],
+            &["NYC", "LA", "Berlin", "Munich"],
+            &[1, 2, 3, 4],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        // Root aggregated population should be 1+2+3+4 = 10.
+        let root = &index.nodes[0];
+        let root_pop = get_i64_metric(&index, root.aggregated_doc_id as usize, 0);
+        assert_eq!(root_pop, 10, "root total should be 10");
+
+        // Verify all nodes have valid structure.
+        for (i, node) in index.nodes.iter().enumerate() {
+            assert_ne!(
+                node.aggregated_doc_id, -1,
+                "node {i} should have aggregated_doc_id"
+            );
+
+            // If internal, children should be contiguous.
+            if node.first_child_id != -1 {
+                assert!(
+                    node.last_child_id > node.first_child_id,
+                    "node {i}: last_child_id should be > first_child_id"
+                );
+            }
+        }
+    }
+
+    // ─── Error handling ──────────────────────────────────────────────
+
+    #[test]
+    fn rejects_empty_batches() {
+        let config = simple_config();
+        let err = StarTreeBuilder::build(&[], &config).expect_err("should reject empty batches");
+        assert!(
+            err.to_string().contains("batches must not be empty"),
+            "error should mention empty batches, got: {err}"
+        );
+    }
+
+    // ─── Dictionaries are preserved ──────────────────────────────────
+
+    #[test]
+    fn dictionaries_are_preserved_in_index() {
+        let batch = make_batch(
+            &["US", "DE", "JP"],
+            &["NYC", "Berlin", "Tokyo"],
+            &[100, 200, 300],
+        );
+
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        assert_eq!(index.dictionaries.len(), 2);
+        assert_eq!(index.dictionaries[0].column_name(), "country");
+        assert_eq!(index.dictionaries[1].column_name(), "city");
+        assert_eq!(index.dictionaries[0].values(), &["DE", "JP", "US"]);
+        assert_eq!(index.dictionaries[1].values(), &["Berlin", "NYC", "Tokyo"]);
+    }
+
+    // ─── Records batch schema is correct ─────────────────────────────
+
+    #[test]
+    fn records_batch_has_correct_schema() {
+        let batch = make_batch(&["US", "DE"], &["NYC", "Berlin"], &[100, 200]);
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        let schema = index.records.schema();
+        assert_eq!(schema.field(0).name(), "country");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int32);
+        assert_eq!(schema.field(1).name(), "city");
+        assert_eq!(schema.field(1).data_type(), &DataType::Int32);
+        assert_eq!(schema.field(2).name(), "population_SUM");
+        assert_eq!(schema.field(2).data_type(), &DataType::Int64);
+    }
+
+    // ─── Aggregated doc for star child matches parent ────────────────
+
+    #[test]
+    fn parent_aggregated_doc_matches_star_child() {
+        let batch = make_batch(
+            &["US", "US", "DE"],
+            &["NYC", "LA", "Berlin"],
+            &[100, 200, 300],
+        );
+
+        let config = simple_config();
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+
+        let root = &index.nodes[0];
+        let (_, star_node) =
+            find_child(&index.nodes, 0, STAR_VALUE).expect("star child should exist");
+
+        // Per the algorithm: parent's aggregated_doc_id = star child's aggregated_doc_id
+        assert_eq!(
+            root.aggregated_doc_id, star_node.aggregated_doc_id,
+            "root's aggregated_doc_id should equal star child's"
+        );
+    }
+}

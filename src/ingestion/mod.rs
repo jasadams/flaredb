@@ -1,2 +1,10 @@
 // Streaming ingestion layer — Kafka consumer and real-time segment writer.
-// Sub-modules will be added in subsequent tasks.
+
+pub mod checkpoint;
+pub mod config;
+pub mod deserialize;
+pub mod flush;
+pub mod mutable_segment;
+pub mod mutable_table_provider;
+pub mod task;
+pub mod transform;

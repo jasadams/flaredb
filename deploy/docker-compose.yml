@@ -1,0 +1,171 @@
+services:
+
+  # ── Kafka (Redpanda) ───────────────────────────────────────────────
+
+  redpanda:
+    image: redpandadata/redpanda:v24.3.7
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr=0.0.0.0:8082
+      - --advertise-pandaproxy-addr=localhost:8082
+    ports:
+      - "19092:19092"
+      - "8082:8082"
+      - "9644:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9644/v1/status/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  # ── Flink cluster ──────────────────────────────────────────────────
+
+  flink-jobmanager:
+    build:
+      context: ./flink
+      dockerfile: Dockerfile
+    entrypoint: ["/docker-entrypoint.sh"]
+    command: ["jobmanager"]
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.rpc.port: 6123
+        jobmanager.memory.process.size: 1024m
+        taskmanager.memory.process.size: 2048m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 1
+        rest.port: 8081
+        rest.address: 0.0.0.0
+        blob.server.port: 6124
+        taskmanager.rpc.port: 6122
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///tmp/flink-checkpoints/checkpoints
+        state.savepoints.dir: file:///tmp/flink-checkpoints/savepoints
+        execution.checkpointing.interval: 60000
+        execution.checkpointing.min-pause: 30000
+      FLINK_ENV_JAVA_OPTS: "--add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/overview"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  flink-taskmanager:
+    build:
+      context: ./flink
+      dockerfile: Dockerfile
+    entrypoint: ["/docker-entrypoint.sh"]
+    command: ["taskmanager"]
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.rpc.port: 6123
+        jobmanager.memory.process.size: 1024m
+        taskmanager.memory.process.size: 2048m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 1
+        rest.port: 8081
+        rest.address: 0.0.0.0
+        blob.server.port: 6124
+        taskmanager.rpc.port: 6122
+        state.backend: rocksdb
+        state.checkpoints.dir: file:///tmp/flink-checkpoints/checkpoints
+        state.savepoints.dir: file:///tmp/flink-checkpoints/savepoints
+        execution.checkpointing.interval: 60000
+        execution.checkpointing.min-pause: 30000
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+
+  # ── Flink job submission (one-shot) ────────────────────────────────
+
+  init-flink-jobs:
+    build:
+      context: ./flink
+      dockerfile: Dockerfile
+    restart: "no"
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      FLINK_ENV_JAVA_OPTS: "--add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED"
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+      flink-taskmanager:
+        condition: service_started
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        mkdir -p /opt/flink/plugins/s3-fs-hadoop
+        cp /opt/flink/opt/flink-s3-fs-hadoop-1.20.1.jar /opt/flink/plugins/s3-fs-hadoop/ 2>/dev/null || true
+
+        cat > /opt/flink/conf/flink-conf.yaml << 'FCONF'
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.rpc.port: 6123
+        rest.address: flink-jobmanager
+        rest.port: 8081
+        s3.endpoint: http://localhost:9000
+        s3.path-style-access: true
+        fs.allowed-fallback-filesystems: s3a
+        classloader.parent-first-patterns.additional: org.apache.kafka
+        FCONF
+        sed -i 's/^        //' /opt/flink/conf/flink-conf.yaml
+
+        echo "Waiting for Flink task slots..."
+        for i in $$(seq 1 60); do
+          slots=$$(curl -s http://flink-jobmanager:8081/overview 2>/dev/null | grep -o '"slots-available":[0-9]*' | cut -d: -f2)
+          if [ -n "$$slots" ] && [ "$$slots" -gt 0 ]; then
+            echo "Flink has $$slots available slots"
+            break
+          fi
+          sleep 5
+        done
+
+        echo "Submitting Identity Resolution job..."
+        /opt/flink/bin/flink run -d \
+          -c com.pipeline.identity.IdentityResolutionJob \
+          /opt/flink/jobs/identity-resolution.jar
+
+        # Profile Updater skipped: arcstream image requires ScyllaDB in open().
+        # TODO: rebuild with stripped ProfileFunction to enable this job.
+        echo "Skipping Profile Updater (requires ScyllaDB-free build)..."
+
+        echo "Submitting Sessionization job..."
+        /opt/flink/bin/flink run -d \
+          -c com.pipeline.session.SessionizationJob \
+          /opt/flink/jobs/identity-resolution.jar
+
+        echo "All Flink jobs submitted"
+
+  # ── Event producer ─────────────────────────────────────────────────
+
+  event-producer:
+    image: ghcr.io/jasadams/arcstream/event-producer:latest
+    command: >
+      --broker=redpanda:9092
+      --topic=raw-events
+      --tenants=2
+      --target-daily-events=100000
+      --daily-variance=2.0
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redpanda-data:

@@ -1,11 +1,15 @@
 # CLAUDE.md - rust-olap
 
 ## What is this project?
-A single-binary columnar OLAP database written in pure Rust (name TBD). The positioning: **Redpanda is to Kafka as rust-olap is to Apache Pinot.** Deliver Pinot's capabilities (low-latency OLAP, star-tree pre-aggregation indexing, real-time + historical segment queries, user-facing analytics dashboards) without the operational complexity (ZooKeeper, Helix, multiple JVM services). Single binary, pure Rust, built on Apache Arrow and DataFusion.
+A single-binary columnar OLAP database written in pure Rust (name TBD — see shortlist below). The positioning: **Redpanda is to Kafka as rust-olap is to Apache Pinot.** Deliver Pinot's capabilities (low-latency OLAP, star-tree pre-aggregation indexing, real-time + historical segment queries, user-facing analytics dashboards) without the operational complexity (ZooKeeper, Helix, multiple JVM services). Single binary, pure Rust, built on Apache Arrow and DataFusion.
+
+## Name shortlist
+- **FlareDB** — solar flare = sudden burst of energy/light; fast analytical queries lighting up data. `flaredb` available on crates.io. No conflicts in the database space.
 
 ## Product vision
 - **Not wire-compatible with Pinot** — we replicate the capability, not the interface
 - **Single-node first, distributed later** — DataFusion's `TableProvider` trait enables this progression without ripping things out
+- **The ScyllaDB model**: one binary that's trivially easy to run on a single node for indie/small installs, but can scale out to a cluster later by starting the same binary on more nodes. Users get simplicity today and confidence that they won't outgrow it. ScyllaDB proved this works commercially — single binary, no JVM, scales from laptop to fleet.
 - **Leverage Rust's concurrency** (tokio + rayon), zero-cost abstractions, no GC pauses
 - **Build on proven foundations**: DataFusion (SQL engine), Arrow (columnar memory), Parquet (on-disk format)
 - **Build ourselves**: star-tree indexing, segment management (real-time mutable → immutable Parquet), ingestion layer (Kafka/Redpanda consumer), horizontal scaling (later phase)
@@ -14,6 +18,7 @@ A single-binary columnar OLAP database written in pure Rust (name TBD). The posi
 ## Reference codebases
 - **Apache Pinot** (`~/repos/pinot`) — the capability reference. Study for: star-tree construction algorithm, segment format, dual real-time/offline segment model, scatter-gather query fan-out. The Java implementation details don't carry over, but the data structure and algorithm designs do.
 - **InfluxDB 3.0** (`~/repos/influxdb`) — the integration reference. Rust TSDB built on the same DataFusion + Arrow + Parquet stack. Study for: custom `TableProvider` implementations, DataFusion optimizer extensions, workspace crate organization. Went single-node first, distributed later — same path we're taking.
+- **ScyllaDB** — the deployment model reference. C++ rewrite of Cassandra that runs as a single binary on one node, trivially scales to a cluster by starting more nodes. Study for: the "single binary, scales later" product story, how to make distributed capability invisible until needed, and how to market simplicity without sacrificing enterprise confidence. We're not replicating ScyllaDB's architecture (it's a wide-column store, we're OLAP), but we're replicating its deployment philosophy.
 
 ## Storage architecture — split index/data model
 The key architectural idea: **store the star-tree index locally, store raw segment data in object storage (S3/GCS/Azure Blob).**
@@ -33,6 +38,16 @@ Design principle: support local-only storage first, add object storage backend l
 This project is **pure Rust** — no C/C++ FFI, no JNI, no bindings to non-Rust libraries. All dependencies must be native Rust crates. If a task requires adding a dependency that uses FFI or non-Rust code (e.g., C libraries via `-sys` crates), **stop and ask the user before proceeding**.
 
 **Approved exception**: `rdkafka` (wraps librdkafka via C FFI) — approved because the pure-Rust Kafka clients (`rskafka`, `samsa`) are too immature for production use. This is the only approved FFI dependency.
+
+## Index usage is a first-class test requirement
+
+**This is a database. Correct results are table stakes — DataFusion + Parquet already returns correct results without any of our indexes. Every feature we build (star-tree, HLL, future indexes) exists to make queries faster. A feature that produces correct results but doesn't use the index shipped nothing.**
+
+Rules for every agent (implementation, triage, verification):
+- **Every ticket that adds or modifies index behavior MUST include tests that assert the query path**, not just result correctness. Use the query path harness in `tests/query_path_e2e.rs` — it has `assert_uses_index()`, `assert_bypasses_optimizer()`, and `assert_partial_index()`.
+- **Correct results alone do not prove an index feature works.** If the test would pass identically without the index existing, it is not testing the feature.
+- **Verification agents must NEVER revise acceptance criteria.** If the implementation deviates from the spec, flag the deviation — do not rewrite the criterion to match what was built and stamp PASS. Changing the spec is the ticket author's decision, not the verifier's.
+- **Triage agents must include index-path assertions in acceptance criteria** for any ticket that touches optimizer, query planning, or index construction. Example criterion: "Query `X` uses `SegmentQuery` path (verified via `assert_uses_index`)".
 
 ## Build & quality commands
 - **Build**: `cargo build`

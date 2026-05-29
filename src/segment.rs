@@ -1,31 +1,90 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::config::TableParquetOptions;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties};
 use datafusion::prelude::*;
 
-use crate::catalog::SegmentMetadata;
+fn parquet_row_group_size() -> usize {
+    std::env::var("FLAREDB_ROW_GROUP_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_ROW_GROUP_ROW_COUNT)
+}
 
-/// Write a new segment from a source file (CSV or Parquet) into the data directory.
+use crate::catalog::{BloomFilterColumnConfig, SegmentMetadata};
+use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
+use crate::inverted_index;
+use crate::star_tree::StarTreeConfig;
+use crate::star_tree::builder::StarTreeBuilder;
+use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+
+/// Build `WriterProperties` with bloom filter settings for the given columns.
 ///
-/// Creates `{data_dir}/tables/{table_name}/{segment_id}/data.parquet` and returns
-/// the inferred Arrow schema together with the segment's metadata.
-pub async fn write_segment(
-    source_path: &Path,
-    table_name: &str,
-    data_dir: &Path,
-) -> Result<(SchemaRef, SegmentMetadata)> {
-    // Determine source file type by extension.
+/// Merges the bloom filter configs into the base writer properties (row group
+/// size). Each configured column gets SBBF enabled with its FPP and optional
+/// NDV hint.
+pub(crate) fn build_writer_properties(
+    bloom_configs: Option<&[BloomFilterColumnConfig]>,
+) -> WriterProperties {
+    let mut builder =
+        WriterProperties::builder().set_max_row_group_row_count(Some(parquet_row_group_size()));
+
+    if let Some(configs) = bloom_configs {
+        for config in configs {
+            let col_path =
+                datafusion::parquet::schema::types::ColumnPath::from(config.column.as_str());
+            builder = builder
+                .set_column_bloom_filter_enabled(col_path.clone(), true)
+                .set_column_bloom_filter_fpp(col_path.clone(), config.fpp);
+            if let Some(ndv) = config.ndv {
+                builder = builder.set_column_bloom_filter_ndv(col_path, ndv);
+            }
+        }
+    }
+
+    builder.build()
+}
+
+/// Write a slice of `RecordBatch`es to a Parquet file with the configured
+/// row group size and optional bloom filter settings.
+fn write_batches_to_parquet(
+    parquet_path: &Path,
+    schema: &SchemaRef,
+    batches: &[datafusion::arrow::array::RecordBatch],
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+) -> Result<()> {
+    let file = std::fs::File::create(parquet_path)
+        .with_context(|| format!("failed to create Parquet file: {}", parquet_path.display()))?;
+    let props = build_writer_properties(bloom_filter_columns);
+    let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
+        .context("failed to create ArrowWriter")?;
+
+    for batch in batches {
+        writer
+            .write(batch)
+            .context("failed to write batch to Parquet")?;
+    }
+
+    writer.close().context("failed to close ArrowWriter")?;
+    Ok(())
+}
+
+/// Read a source file (CSV or Parquet) into a `DataFrame`.
+async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
     let ext = source_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    // Read the source file into a DataFrame via a temporary SessionContext.
     let ctx = SessionContext::new();
-    let df = match ext {
+    match ext {
         "csv" => ctx
             .read_csv(
                 source_path
@@ -34,7 +93,7 @@ pub async fn write_segment(
                 CsvReadOptions::new(),
             )
             .await
-            .with_context(|| format!("failed to read CSV file: {}", source_path.display()))?,
+            .with_context(|| format!("failed to read CSV file: {}", source_path.display())),
         "parquet" => ctx
             .read_parquet(
                 source_path
@@ -43,21 +102,33 @@ pub async fn write_segment(
                 ParquetReadOptions::default(),
             )
             .await
-            .with_context(|| format!("failed to read Parquet file: {}", source_path.display()))?,
+            .with_context(|| format!("failed to read Parquet file: {}", source_path.display())),
         _ => {
             bail!("Unsupported file type: .{ext} (use .csv or .parquet)");
         }
-    };
+    }
+}
 
-    // Capture the Arrow schema before consuming the DataFrame.
-    let schema: SchemaRef = std::sync::Arc::clone(df.schema().inner());
+/// Write a new segment from a source file (CSV or Parquet) into the data directory.
+///
+/// Creates `{data_dir}/tables/{table_name}/{segment_id}/data.parquet` and returns
+/// the inferred Arrow schema together with the segment's metadata.
+///
+/// If `transforms` is provided, derived columns are computed and appended to
+/// each batch before writing to Parquet. The returned schema includes the
+/// derived columns.
+pub async fn write_segment(
+    source_path: &Path,
+    table_name: &str,
+    data_dir: &Path,
+    transforms: Option<&[TransformConfig]>,
+    inverted_index_columns: Option<&[String]>,
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+) -> Result<(SchemaRef, SegmentMetadata)> {
+    let df = read_source_file(source_path).await?;
 
-    // Count rows. We clone the DataFrame because `count()` consumes it.
-    let row_count = df
-        .clone()
-        .count()
-        .await
-        .context("failed to count rows in source file")?;
+    // Capture the base Arrow schema before consuming the DataFrame.
+    let base_schema: SchemaRef = Arc::clone(df.schema().inner());
 
     // Generate a ULID segment ID.
     let segment_id = ulid::Ulid::new().to_string();
@@ -71,22 +142,98 @@ pub async fn write_segment(
         )
     })?;
 
-    // Write data.parquet into the segment directory.
     let parquet_path = segment_dir.join("data.parquet");
-    df.write_parquet(
-        parquet_path
-            .to_str()
-            .context("segment path is not valid UTF-8")?,
-        DataFrameWriteOptions::new().with_single_file_output(true),
-        None,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "failed to write Parquet segment: {}",
-            parquet_path.display()
-        )
-    })?;
+
+    // When transforms are configured, we need to collect, transform, and write
+    // manually (DataFrame::write_parquet consumes the DataFrame without letting
+    // us modify batches in between).
+    //
+    // When inverted index columns are configured without transforms, we also
+    // need to collect batches so we can build the index from them.
+    let needs_collect = transforms.is_some_and(|t| !t.is_empty())
+        || inverted_index_columns.is_some_and(|c| !c.is_empty())
+        || bloom_filter_columns.is_some_and(|c| !c.is_empty());
+
+    let (schema, row_count, collected_batches) =
+        if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
+            let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));
+
+            let batches = df
+                .collect()
+                .await
+                .context("failed to collect DataFrame for transform")?;
+
+            let transformed_batches: Vec<_> = batches
+                .iter()
+                .map(|b| apply_transforms(b, transforms))
+                .collect::<Result<_>>()
+                .context("failed to apply transforms during segment write")?;
+
+            let total_rows: usize = transformed_batches
+                .iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum();
+
+            write_batches_to_parquet(
+                &parquet_path,
+                &full_schema,
+                &transformed_batches,
+                bloom_filter_columns,
+            )?;
+
+            (full_schema, total_rows, Some(transformed_batches))
+        } else if needs_collect {
+            // No transforms but we need batches for the inverted index.
+            let batches = df
+                .collect()
+                .await
+                .context("failed to collect DataFrame for inverted index")?;
+
+            let total_rows: usize = batches
+                .iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum();
+
+            write_batches_to_parquet(&parquet_path, &base_schema, &batches, bloom_filter_columns)?;
+
+            (base_schema, total_rows, Some(batches))
+        } else {
+            // No transforms, no inverted index — use the original DataFrame write path.
+            let row_count = df
+                .clone()
+                .count()
+                .await
+                .context("failed to count rows in source file")?;
+
+            let mut parquet_opts = TableParquetOptions::default();
+            parquet_opts.global.max_row_group_size = parquet_row_group_size();
+
+            df.write_parquet(
+                parquet_path
+                    .to_str()
+                    .context("segment path is not valid UTF-8")?,
+                DataFrameWriteOptions::new().with_single_file_output(true),
+                Some(parquet_opts),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to write Parquet segment: {}",
+                    parquet_path.display()
+                )
+            })?;
+
+            (base_schema, row_count, None)
+        };
+
+    // Build inverted index if columns are configured and we have batches.
+    if let (Some(inv_columns), Some(batches)) = (
+        inverted_index_columns.filter(|c| !c.is_empty()),
+        &collected_batches,
+    ) {
+        inverted_index::build_and_write(&segment_dir, batches, inv_columns)
+            .context("failed to build inverted index during segment write")?;
+    }
 
     // Read back the file size from the written Parquet file.
     let size_bytes = std::fs::metadata(&parquet_path)
@@ -103,9 +250,115 @@ pub async fn write_segment(
         row_count,
         size_bytes,
         created_at: Utc::now(),
+        index_config_hash: None,
+        index_size_bytes: None,
+        indexed_at: None,
+        invalid_row_count: None,
     };
 
     Ok((schema, metadata))
+}
+
+/// Build (or rebuild) a star-tree index for an existing segment.
+///
+/// Reads the segment's `data.parquet`, builds a star-tree index using the
+/// provided config, and writes `startree.idx` next to the Parquet file.
+/// Returns the index file size in bytes (0 if the segment was empty).
+///
+/// The write is atomic: data is first written to `startree.idx.tmp`, then
+/// renamed to `startree.idx`. This prevents corrupt index files if the
+/// process crashes mid-write.
+///
+/// `segment_dir` must point to a directory containing `data.parquet`.
+pub async fn build_star_tree_for_segment(
+    segment_dir: &Path,
+    config: &StarTreeConfig,
+    transforms: Option<&[TransformConfig]>,
+) -> Result<u64> {
+    let parquet_path = segment_dir.join("data.parquet");
+    if !parquet_path.exists() {
+        bail!(
+            "data.parquet not found in segment directory: {}",
+            segment_dir.display()
+        );
+    }
+
+    // Read the Parquet data into RecordBatches.
+    let ctx = SessionContext::new();
+    let df = ctx
+        .read_parquet(
+            parquet_path
+                .to_str()
+                .context("segment path is not valid UTF-8")?,
+            ParquetReadOptions::default(),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to read Parquet file for star-tree build: {}",
+                parquet_path.display()
+            )
+        })?;
+
+    let raw_batches = df.collect().await.with_context(|| {
+        format!(
+            "failed to collect batches for star-tree build: {}",
+            parquet_path.display()
+        )
+    })?;
+
+    if raw_batches.is_empty() {
+        // Empty segment — nothing to index.
+        return Ok(0);
+    }
+
+    // Apply transforms if provided, so that derived columns (e.g. event_date)
+    // are available as star-tree dimensions even when the Parquet file was
+    // written before transforms were configured.
+    let batches = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
+        raw_batches
+            .iter()
+            .map(|b| apply_transforms(b, transforms))
+            .collect::<Result<Vec<_>>>()
+            .context("failed to apply transforms during star-tree build")?
+    } else {
+        raw_batches
+    };
+
+    // Build the star-tree index.
+    let index = StarTreeBuilder::build(&batches, config).with_context(|| {
+        format!(
+            "failed to build star-tree index for segment: {}",
+            segment_dir.display()
+        )
+    })?;
+
+    // Write atomically: write to a temporary file, then rename to the final path.
+    let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+    let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+
+    index
+        .write_to(&tmp_path)
+        .with_context(|| format!("failed to write star-tree index: {}", tmp_path.display()))?;
+
+    std::fs::rename(&tmp_path, &idx_path).with_context(|| {
+        format!(
+            "failed to rename temporary index {} → {}",
+            tmp_path.display(),
+            idx_path.display()
+        )
+    })?;
+
+    let size_bytes = std::fs::metadata(&idx_path)
+        .with_context(|| {
+            format!(
+                "failed to read metadata for star-tree index: {}",
+                idx_path.display()
+            )
+        })?
+        .len();
+
+    Ok(size_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -115,6 +368,7 @@ pub async fn write_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::parquet::file::reader::FileReader;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -125,7 +379,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -179,5 +433,392 @@ mod tests {
             .expect("should read back Parquet file");
         let verify_count = verify_df.count().await.expect("should count rows");
         assert_eq!(verify_count, 15, "re-read Parquet should contain 15 rows");
+    }
+
+    #[tokio::test]
+    async fn build_star_tree_for_segment_creates_index() {
+        use crate::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
+
+        // Before: no star-tree index.
+        assert!(
+            !segment_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
+            "startree.idx should not exist before build"
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let index_size = build_star_tree_for_segment(&segment_dir, &config, None)
+            .await
+            .expect("build_star_tree_for_segment should succeed");
+
+        // After: star-tree index exists and is non-empty.
+        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        assert!(idx_path.exists(), "startree.idx should exist after build");
+        assert!(index_size > 0, "returned index size should be non-zero");
+        assert_eq!(
+            std::fs::metadata(&idx_path).unwrap().len(),
+            index_size,
+            "returned size should match actual file size on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_star_tree_atomic_write_no_tmp_file_remains() {
+        use crate::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let index_size = build_star_tree_for_segment(&segment_dir, &config, None)
+            .await
+            .expect("build_star_tree_for_segment should succeed");
+
+        // The temporary file must not remain after a successful build.
+        let tmp_path = segment_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+        assert!(
+            !tmp_path.exists(),
+            "startree.idx.tmp should not remain after successful build"
+        );
+
+        // The final index file must exist.
+        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        assert!(idx_path.exists(), "startree.idx should exist after build");
+
+        // The returned size must match the actual file size on disk.
+        let actual_size = std::fs::metadata(&idx_path)
+            .expect("should read index metadata")
+            .len();
+        assert_eq!(
+            index_size, actual_size,
+            "returned size ({index_size}) should match actual file size ({actual_size})"
+        );
+
+        // Sanity: size must be non-zero for a non-empty segment.
+        assert!(index_size > 0, "index size should be non-zero");
+    }
+
+    #[tokio::test]
+    async fn build_star_tree_fails_for_missing_parquet() {
+        use crate::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let fake_dir = tmp.path().join("no_such_segment");
+        std::fs::create_dir_all(&fake_dir).expect("create dir");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let result = build_star_tree_for_segment(&fake_dir, &config, None).await;
+        assert!(result.is_err(), "should fail when data.parquet is missing");
+    }
+
+    #[tokio::test]
+    async fn write_segment_with_bloom_filter_produces_bloom_metadata() {
+        use crate::catalog::BloomFilterColumnConfig;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let bloom_configs = vec![
+            BloomFilterColumnConfig {
+                column: "city".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            },
+            BloomFilterColumnConfig {
+                column: "country".to_owned(),
+                fpp: 0.05,
+                ndv: Some(200),
+            },
+        ];
+
+        let (_schema, metadata) = write_segment(
+            &csv_path,
+            "cities",
+            data_dir,
+            None,
+            None,
+            Some(&bloom_configs),
+        )
+        .await
+        .expect("write_segment with bloom filters should succeed");
+
+        // Verify the Parquet file exists and has bloom filter metadata.
+        let parquet_path = data_dir
+            .join("tables")
+            .join("cities")
+            .join(&metadata.id)
+            .join("data.parquet");
+        assert!(parquet_path.exists(), "data.parquet should exist");
+
+        // Open the Parquet file and check bloom filter offsets in row group
+        // metadata.
+        let file =
+            std::fs::File::open(&parquet_path).expect("should open Parquet file for inspection");
+        let reader = datafusion::parquet::file::reader::SerializedFileReader::new(file)
+            .expect("should create Parquet reader");
+        let file_metadata = reader.metadata().file_metadata();
+        assert!(
+            file_metadata.num_rows() > 0,
+            "Parquet file should have rows"
+        );
+
+        let row_group = reader.metadata().row_group(0);
+
+        // Find the bloom filter offsets for the configured columns. Parquet
+        // stores them as optional i64 in column chunk metadata.
+        let mut found_city_bloom = false;
+        let mut found_country_bloom = false;
+
+        for col_idx in 0..row_group.num_columns() {
+            let col_meta = row_group.column(col_idx);
+            let col_name = col_meta.column_descr().name();
+            if col_name == "city" && col_meta.bloom_filter_offset().is_some() {
+                found_city_bloom = true;
+            }
+            if col_name == "country" && col_meta.bloom_filter_offset().is_some() {
+                found_country_bloom = true;
+            }
+        }
+
+        assert!(
+            found_city_bloom,
+            "bloom filter offset should exist for 'city' column"
+        );
+        assert!(
+            found_country_bloom,
+            "bloom filter offset should exist for 'country' column"
+        );
+
+        // Verify that non-configured columns do NOT have bloom filters.
+        for col_idx in 0..row_group.num_columns() {
+            let col_meta = row_group.column(col_idx);
+            let col_name = col_meta.column_descr().name();
+            if col_name == "population" {
+                assert!(
+                    col_meta.bloom_filter_offset().is_none(),
+                    "population column should NOT have a bloom filter"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bloom_filter_pruning_verified_via_metrics() {
+        use crate::catalog::BloomFilterColumnConfig;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        // Create a CSV with a high-cardinality `id` column (100 unique values)
+        // so the bloom filter has meaningful content to test against.
+        let mut csv_content = String::from("id,value\n");
+        for i in 1..=100 {
+            csv_content.push_str(&format!("id_{i:03},{i}\n"));
+        }
+        let csv_path = csv_dir.join("bloom_pruning.csv");
+        std::fs::write(&csv_path, &csv_content).expect("write CSV");
+
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "id".to_owned(),
+            fpp: 0.01,
+            ndv: Some(100),
+        }];
+
+        let (_schema, metadata) = write_segment(
+            &csv_path,
+            "bloom_test",
+            data_dir,
+            None,
+            None,
+            Some(&bloom_configs),
+        )
+        .await
+        .expect("write_segment with bloom filters should succeed");
+
+        let parquet_path = data_dir
+            .join("tables")
+            .join("bloom_test")
+            .join(&metadata.id)
+            .join("data.parquet");
+        assert!(parquet_path.exists(), "data.parquet should exist");
+
+        // Register the Parquet file in DataFusion and query for a value that
+        // does NOT exist.  The bloom filter should prune the row group.
+        let ctx = SessionContext::new();
+        ctx.register_parquet(
+            "segment",
+            parquet_path.to_str().expect("path should be valid UTF-8"),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .expect("should register Parquet file");
+
+        // Query for a value that falls within the column's min/max range
+        // (so statistics-based pruning does NOT eliminate the row group) but
+        // is not actually present in the data.  The bloom filter should prune
+        // it.  Data range: id_001..id_100.  "id_050_absent" is lexicographically
+        // between id_001 and id_100 but absent from the dataset.
+        let df = ctx
+            .sql("SELECT * FROM segment WHERE id = 'id_050_absent'")
+            .await
+            .expect("SQL query should parse");
+
+        // Build the physical plan, then execute while retaining the plan Arc
+        // so we can inspect its metrics after execution completes.
+        let task_ctx = Arc::new(df.task_ctx());
+        let plan = df
+            .create_physical_plan()
+            .await
+            .expect("should create physical plan");
+
+        let results = collect(Arc::clone(&plan), task_ctx)
+            .await
+            .expect("query execution should succeed");
+
+        // The non-existent value must return zero rows.
+        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows, 0,
+            "query for non-existent id should return 0 rows"
+        );
+
+        fn find_bloom_pruned(plan: &dyn ExecutionPlan) -> Option<usize> {
+            if let Some(metrics) = plan.metrics() {
+                if let Some(value) = metrics.sum_by_name("row_groups_pruned_bloom_filter") {
+                    let pruned = match value {
+                        MetricValue::PruningMetrics {
+                            pruning_metrics, ..
+                        } => pruning_metrics.pruned(),
+                        _ => value.as_usize(),
+                    };
+                    if pruned > 0 {
+                        return Some(pruned);
+                    }
+                }
+            }
+            for child in plan.children() {
+                if let Some(pruned) = find_bloom_pruned(child.as_ref()) {
+                    return Some(pruned);
+                }
+            }
+            None
+        }
+
+        let bloom_pruned = find_bloom_pruned(plan.as_ref())
+            .expect("should find row_groups_pruned_bloom_filter metric in execution plan");
+        assert!(
+            bloom_pruned > 0,
+            "at least one row group should be pruned by bloom filter, got {bloom_pruned}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_segment_without_bloom_filter_has_no_bloom_metadata() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let parquet_path = data_dir
+            .join("tables")
+            .join("cities")
+            .join(&metadata.id)
+            .join("data.parquet");
+
+        let file =
+            std::fs::File::open(&parquet_path).expect("should open Parquet file for inspection");
+        let reader = datafusion::parquet::file::reader::SerializedFileReader::new(file)
+            .expect("should create Parquet reader");
+        let row_group = reader.metadata().row_group(0);
+
+        // No columns should have bloom filter offsets.
+        for col_idx in 0..row_group.num_columns() {
+            let col_meta = row_group.column(col_idx);
+            assert!(
+                col_meta.bloom_filter_offset().is_none(),
+                "column '{}' should NOT have a bloom filter when unconfigured",
+                col_meta.column_descr().name()
+            );
+        }
     }
 }

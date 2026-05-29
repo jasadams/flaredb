@@ -1,0 +1,699 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Streaming ingestion task — Kafka consumer loop that writes into a
+//! [`MutableSegment`] and periodically flushes to Parquet.
+//!
+//! Each `IngestionTask` owns a single Kafka partition consumer. It runs as a
+//! `tokio::spawn`-ed task that:
+//!
+//! 1. Polls messages from Kafka via `StreamConsumer::recv()`
+//! 2. Deserializes JSON payloads into Arrow `RecordBatch`es
+//! 3. Appends batches to the shared [`MutableSegment`]
+//! 4. Checks flush triggers (row count threshold, time elapsed)
+//! 5. On trigger: freezes the segment, flushes to Parquet, updates the
+//!    catalog, and writes the offset checkpoint
+//!
+//! Shutdown is cooperative: an `AtomicBool` flag is set, the loop exits, and
+//! any remaining data is flushed before the task completes.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use datafusion::arrow::datatypes::SchemaRef;
+use rdkafka::Message;
+use rdkafka::TopicPartitionList;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::error::KafkaError;
+use rdkafka::topic_partition_list::Offset;
+use tokio::task::JoinHandle;
+
+use super::checkpoint::OffsetCheckpoint;
+use super::config::IngestionConfig;
+use super::deserialize::deserialize_json_batch;
+use super::flush::flush_batches;
+use super::mutable_segment::MutableSegment;
+use super::transform::{TransformConfig, apply_transforms};
+use crate::catalog::Catalog;
+use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
+
+/// Tracks ingestion statistics for monitoring and diagnostics.
+#[derive(Debug)]
+pub struct IngestionStats {
+    /// Total rows successfully ingested.
+    rows_ingested: AtomicU64,
+    /// Total rows that failed deserialization.
+    errors: AtomicU64,
+    /// Number of flushes completed.
+    flushes: AtomicU64,
+}
+
+impl IngestionStats {
+    const fn new() -> Self {
+        Self {
+            rows_ingested: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+        }
+    }
+
+    /// Total rows successfully ingested (relaxed read).
+    pub fn rows_ingested(&self) -> u64 {
+        self.rows_ingested.load(Ordering::Relaxed)
+    }
+
+    /// Total rows that failed deserialization (relaxed read).
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    /// Number of segment flushes completed (relaxed read).
+    pub fn flushes(&self) -> u64 {
+        self.flushes.load(Ordering::Relaxed)
+    }
+}
+
+/// Shared state for the ingestion loop, bundled to keep function signatures
+/// clean (avoids `clippy::too_many_arguments`).
+struct LoopContext {
+    shutdown: Arc<AtomicBool>,
+    stats: Arc<IngestionStats>,
+    config: IngestionConfig,
+    schema: SchemaRef,
+    mutable_segment: Arc<MutableSegment>,
+    catalog: Arc<std::sync::RwLock<Catalog>>,
+    data_dir: PathBuf,
+    partition: i32,
+    table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
+    /// Optional transform configs for deriving columns during ingestion.
+    transforms: Option<Vec<TransformConfig>>,
+    /// Optional upsert manager for primary-key deduplication. `None` for
+    /// append-only tables. Wrapped in a `Mutex` because the ingestion loop
+    /// mutates it on each batch and `flush_segment` remaps entries.
+    upsert_manager: Option<std::sync::Mutex<PartitionUpsertManager>>,
+}
+
+/// A streaming ingestion task for a single Kafka partition.
+///
+/// Created via [`IngestionTask::start`], which spawns a tokio task that
+/// continuously polls Kafka, deserializes messages, and writes to an in-memory
+/// mutable segment. The task shuts down cooperatively when
+/// [`IngestionTask::shutdown`] is called.
+#[derive(Debug)]
+#[allow(dead_code)] // Fields intentionally retained: task owns these Arcs to keep them alive.
+pub struct IngestionTask {
+    config: IngestionConfig,
+    schema: SchemaRef,
+    mutable_segment: Arc<MutableSegment>,
+    catalog: Arc<std::sync::RwLock<Catalog>>,
+    data_dir: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    stats: Arc<IngestionStats>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl IngestionTask {
+    /// Create and start an ingestion task for a single Kafka partition.
+    ///
+    /// Builds a `StreamConsumer`, assigns it to `partition`, seeks to the
+    /// checkpoint offset (or earliest if no checkpoint exists), and spawns
+    /// the ingestion loop as a background tokio task.
+    ///
+    /// If `upsert_config` is `Some`, a `PartitionUpsertManager` is created
+    /// for PK deduplication. Append-only tables pass `None` and incur zero
+    /// overhead.
+    ///
+    /// When `existing_segment_dirs` is non-empty and upsert is enabled, the
+    /// PK index is rebuilt from the existing immutable segments before starting
+    /// the ingestion loop. Segments must be provided in oldest-first order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        config: IngestionConfig,
+        schema: SchemaRef,
+        mutable_segment: Arc<MutableSegment>,
+        catalog: Arc<std::sync::RwLock<Catalog>>,
+        data_dir: PathBuf,
+        checkpoint: &OffsetCheckpoint,
+        partition: i32,
+        table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
+        transforms: Option<Vec<TransformConfig>>,
+        upsert_config: Option<crate::upsert::UpsertConfig>,
+        existing_segment_dirs: &[(String, PathBuf)],
+    ) -> Result<Self> {
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &config.kafka_brokers)
+            .set("group.id", &config.group_id)
+            .set("enable.auto.commit", "false")
+            .set("auto.offset.reset", "earliest")
+            .create()
+            .context("failed to create Kafka StreamConsumer")?;
+
+        // Assign the specific partition with the starting offset baked in.
+        // This avoids the race between assign() and seek() — rdkafka will
+        // start consuming from the specified offset immediately.
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition(&config.topic, partition);
+        let start_offset = checkpoint
+            .get(partition)
+            .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
+        tpl.set_partition_offset(&config.topic, partition, start_offset)
+            .with_context(|| format!("failed to set start offset for partition {partition}"))?;
+        consumer
+            .assign(&tpl)
+            .context("failed to assign Kafka partition")?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(IngestionStats::new());
+
+        let upsert_manager = match upsert_config {
+            Some(uc) => {
+                let mut mgr = PartitionUpsertManager::new(uc.primary_key_columns);
+                if !existing_segment_dirs.is_empty() {
+                    mgr.rebuild_from_segments(existing_segment_dirs)
+                        .context("failed to rebuild PK index from existing segments")?;
+                    println!(
+                        "Rebuilt PK index for '{}': {} entries from {} segments",
+                        config.table_name,
+                        mgr.len(),
+                        existing_segment_dirs.len(),
+                    );
+                }
+                Some(std::sync::Mutex::new(mgr))
+            }
+            None => None,
+        };
+
+        let ctx = LoopContext {
+            shutdown: Arc::clone(&shutdown),
+            stats: Arc::clone(&stats),
+            config: config.clone(),
+            schema: Arc::clone(&schema),
+            mutable_segment: Arc::clone(&mutable_segment),
+            catalog: Arc::clone(&catalog),
+            data_dir: data_dir.clone(),
+            partition,
+            table_provider,
+            transforms,
+            upsert_manager,
+        };
+
+        let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
+
+        Ok(Self {
+            config,
+            schema,
+            mutable_segment,
+            catalog,
+            data_dir,
+            shutdown,
+            stats,
+            handle: Some(handle),
+        })
+    }
+
+    /// Signal the ingestion loop to stop, flush remaining data, and wait for
+    /// the task to complete.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.shutdown.store(true, Ordering::Relaxed);
+
+        if let Some(handle) = self.handle.take() {
+            handle.await.context("ingestion task panicked")?;
+        }
+
+        Ok(())
+    }
+
+    /// Read-only access to ingestion statistics.
+    pub fn stats(&self) -> &IngestionStats {
+        &self.stats
+    }
+
+    /// Whether the shutdown flag has been set.
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// The ingestion loop that runs inside `tokio::spawn`.
+    ///
+    /// Continuously polls Kafka, deserializes messages, appends to the mutable
+    /// segment, and flushes when thresholds are exceeded. On shutdown, performs
+    /// a final flush of any remaining data.
+    async fn ingestion_loop(ctx: LoopContext, consumer: StreamConsumer) {
+        loop {
+            if ctx.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Poll with a timeout so we can check the shutdown flag periodically.
+            // tokio::time::timeout wraps the async recv() so we don't block
+            // indefinitely.
+            let recv_result =
+                tokio::time::timeout(Duration::from_millis(100), consumer.recv()).await;
+
+            let msg = match recv_result {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(KafkaError::PartitionEOF(_))) | Err(_) => {
+                    // PartitionEOF is normal (no more messages), timeout means
+                    // nothing available — loop back to check shutdown.
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("Kafka error: {e}");
+                    continue;
+                }
+            };
+
+            let payload = msg.payload().unwrap_or_default();
+            let messages = &[payload];
+
+            match deserialize_json_batch(messages, &ctx.schema) {
+                Ok((batch, error_count)) => {
+                    if error_count > 0 {
+                        // error_count is at most messages.len() which fits in u64.
+                        ctx.stats
+                            .errors
+                            .fetch_add(error_count as u64, Ordering::Relaxed);
+                    }
+                    let row_count = batch.num_rows();
+                    if row_count > 0 {
+                        // Apply transforms to derive columns before appending.
+                        let batch = if let Some(ref transforms) = ctx.transforms {
+                            match apply_transforms(&batch, transforms) {
+                                Ok(transformed) => transformed,
+                                Err(e) => {
+                                    eprintln!("Transform error: {e:#}");
+                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            batch
+                        };
+                        // Append the entire batch first, then process upserts.
+                        let start_row =
+                            match ctx.mutable_segment.append(batch.clone(), msg.offset()) {
+                                Ok(row) => row,
+                                Err(e) => {
+                                    eprintln!("Failed to append batch to mutable segment: {e:#}");
+                                    continue;
+                                }
+                            };
+                        // For upsert tables: iterate each row, hash its PK,
+                        // and invalidate any old row with the same key.
+                        if let Some(ref upsert_mutex) = ctx.upsert_manager
+                            && let Err(e) = Self::process_upsert_batch(
+                                upsert_mutex,
+                                &batch,
+                                start_row,
+                                &ctx.mutable_segment,
+                                &ctx.catalog,
+                                &ctx.data_dir,
+                                &ctx.config.table_name,
+                            )
+                        {
+                            eprintln!("Upsert processing error: {e:#}");
+                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ctx.stats
+                            .rows_ingested
+                            .fetch_add(row_count as u64, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Deserialization error: {e:#}");
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+
+            // Check flush triggers.
+            let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
+                || ctx.mutable_segment.created_at().elapsed() >= ctx.config.max_segment_duration;
+
+            if should_flush && let Err(e) = Self::flush_segment(&ctx).await {
+                eprintln!("Flush error: {e:#}");
+            }
+        }
+
+        // Final flush on shutdown: persist any remaining buffered data.
+        if ctx.mutable_segment.row_count() > 0
+            && let Err(e) = Self::flush_segment(&ctx).await
+        {
+            eprintln!("Final flush error on shutdown: {e:#}");
+        }
+    }
+
+    /// Process a freshly-appended batch for upsert deduplication.
+    ///
+    /// For each row in the batch, hashes its primary key and registers it in
+    /// the upsert manager. If the PK already existed, the old row is
+    /// invalidated via the segment's validity bitmap.
+    ///
+    /// For mutable segments, the in-memory bitmap is updated directly. For
+    /// immutable (Parquet) segments, the on-disk bitmap is loaded, modified,
+    /// and persisted, and the catalog's `invalid_row_count` is updated so
+    /// the background compaction task can identify segments needing rewriting.
+    ///
+    /// Collects invalidation targets while holding the manager lock, then
+    /// releases the lock before performing invalidations.
+    fn process_upsert_batch(
+        upsert_mutex: &std::sync::Mutex<PartitionUpsertManager>,
+        batch: &datafusion::arrow::array::RecordBatch,
+        start_row: u32,
+        mutable_segment: &Arc<MutableSegment>,
+        catalog: &Arc<std::sync::RwLock<Catalog>>,
+        data_dir: &std::path::Path,
+        table_name: &str,
+    ) -> Result<()> {
+        // Hold the manager lock for the duration of PK hashing and index
+        // updates, collecting any rows that need invalidation.
+        let invalidations: Vec<(SegmentRef, u32)> = {
+            let mut mgr = upsert_mutex
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
+
+            let mut to_invalidate = Vec::new();
+
+            for row_offset in 0..batch.num_rows() {
+                let pk_hash = mgr
+                    .hash_primary_key(batch, row_offset)
+                    .with_context(|| format!("failed to hash PK for row {row_offset}"))?;
+
+                let doc_id =
+                    start_row + u32::try_from(row_offset).context("row offset overflow")?;
+
+                let old = mgr.add_record(
+                    pk_hash,
+                    SegmentRef::Mutable(Arc::clone(mutable_segment)),
+                    doc_id,
+                );
+
+                if let Some(old_location) = old {
+                    to_invalidate.push((old_location.segment_ref, old_location.doc_id));
+                }
+            }
+
+            drop(mgr);
+            to_invalidate
+        };
+
+        // Apply invalidations outside the manager lock.
+        for (segment_ref, doc_id) in &invalidations {
+            match segment_ref {
+                SegmentRef::Mutable(old_seg) => {
+                    old_seg.invalidate_row(*doc_id)?;
+                }
+                SegmentRef::Immutable { segment_id } => {
+                    Self::invalidate_immutable_row(
+                        catalog, data_dir, table_name, segment_id, *doc_id,
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Invalidate a single row in an immutable (Parquet) segment's on-disk
+    /// bitmap and update the catalog's `invalid_row_count`.
+    ///
+    /// Steps:
+    /// 1. Load the validity bitmap from `valid_docs.bitmap`
+    /// 2. Clear the bit for the given `doc_id`
+    /// 3. Persist the updated bitmap back to disk (atomic write)
+    /// 4. Compute the new invalid count and update the catalog
+    fn invalidate_immutable_row(
+        catalog: &Arc<std::sync::RwLock<Catalog>>,
+        data_dir: &std::path::Path,
+        table_name: &str,
+        segment_id: &str,
+        doc_id: u32,
+    ) -> Result<()> {
+        use crate::parquet_segment::ParquetSegment;
+
+        let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
+
+        // Load the on-disk bitmap, modify it, and persist atomically.
+        let mut bitmap = ParquetSegment::load_bitmap(&segment_dir)
+            .with_context(|| format!("failed to load bitmap for immutable segment '{segment_id}'"))?
+            .with_context(|| format!("immutable segment '{segment_id}' has no validity bitmap"))?;
+
+        bitmap.remove(doc_id);
+
+        // Atomic write: write to .tmp then rename.
+        let bitmap_path = segment_dir.join("valid_docs.bitmap");
+        let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
+        {
+            let file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp bitmap file: {}", tmp_path.display())
+            })?;
+            let mut writer = std::io::BufWriter::new(file);
+            bitmap
+                .serialize_into(&mut writer)
+                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                bitmap_path.display()
+            )
+        })?;
+
+        // Update the catalog's invalid_row_count. Read the segment's total
+        // row count to compute the number of invalid rows.
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        let total_rows = cat
+            .get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
+            .map(|s| s.row_count)
+            .with_context(|| {
+                format!(
+                    "segment '{segment_id}' not found in table '{table_name}' during invalidation"
+                )
+            })?;
+
+        let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
+        let invalid_count = total_rows.saturating_sub(valid_rows);
+
+        cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
+        cat.save()
+            .context("failed to save catalog after invalidation")?;
+        drop(cat);
+
+        Ok(())
+    }
+
+    /// Freeze the mutable segment, flush to Parquet, update the catalog, and
+    /// write the offset checkpoint.
+    async fn flush_segment(ctx: &LoopContext) -> Result<()> {
+        let (frozen, latest_offset) = ctx
+            .mutable_segment
+            .freeze()
+            .context("failed to freeze mutable segment")?;
+
+        if frozen.is_empty() {
+            return Ok(());
+        }
+
+        // Look up the table's star-tree config, inverted index columns, and
+        // bloom filter columns from the catalog so we can build indexes inline
+        // during the flush.
+        let (star_tree_config, inverted_index_columns, bloom_filter_columns) = {
+            let cat = ctx
+                .catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            let table = cat.get_table(&ctx.config.table_name);
+            let stc = table.and_then(|t| t.star_tree_config().cloned());
+            let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
+            let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
+            drop(cat);
+            (stc, inv, bloom)
+        };
+
+        let segment_meta = flush_batches(
+            frozen,
+            &ctx.config.table_name,
+            &ctx.data_dir,
+            Arc::clone(&ctx.schema),
+            star_tree_config.as_ref(),
+            inverted_index_columns.as_deref(),
+            bloom_filter_columns.as_deref(),
+        )
+        .await
+        .context("failed to flush batches to Parquet")?;
+
+        if let Some(meta) = segment_meta {
+            let new_segment_id = meta.id.clone();
+
+            // Update catalog under a write lock.
+            {
+                let mut cat = ctx
+                    .catalog
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+                cat.add_segment(&ctx.config.table_name, meta)
+                    .context("failed to add segment to catalog")?;
+                cat.save().context("failed to save catalog")?;
+            }
+
+            // For upsert tables: remap all PK index entries that pointed at the
+            // mutable segment to the newly-created immutable segment.
+            if let Some(ref upsert_mutex) = ctx.upsert_manager {
+                let mut mgr = upsert_mutex
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
+                mgr.remap_mutable_to_immutable(&new_segment_id);
+            }
+
+            // Write offset checkpoint.
+            let checkpoint_path = ctx
+                .data_dir
+                .join("tables")
+                .join(&ctx.config.table_name)
+                .join("offsets.json");
+            let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &ctx.config.topic)
+                .context("failed to load offset checkpoint during flush")?;
+            checkpoint.update(ctx.partition, latest_offset);
+            checkpoint
+                .save(&checkpoint_path)
+                .context("failed to save offset checkpoint")?;
+
+            // Rebuild the immutable SegmentTable from the updated catalog so
+            // queries see the newly flushed segment.
+            {
+                let cat = ctx
+                    .catalog
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+                if let Some(table_meta) = cat.get_table(&ctx.config.table_name) {
+                    let segment_paths: Vec<std::path::PathBuf> = table_meta
+                        .segments()
+                        .iter()
+                        .map(|seg| {
+                            cat.data_dir()
+                                .join("tables")
+                                .join(&ctx.config.table_name)
+                                .join(&seg.id)
+                                .join("data.parquet")
+                        })
+                        .collect();
+                    let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+                        Arc::clone(&ctx.schema),
+                        segment_paths,
+                    ));
+                    ctx.table_provider.swap_immutable(new_immutable);
+                }
+            }
+
+            ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
+        }
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_flag_default_is_false() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        assert!(
+            !shutdown.load(Ordering::Relaxed),
+            "shutdown flag should default to false"
+        );
+    }
+
+    #[test]
+    fn shutdown_flag_can_be_set_and_read() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        assert!(!shutdown.load(Ordering::Relaxed), "should start as false");
+
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            shutdown.load(Ordering::Relaxed),
+            "should be true after setting"
+        );
+    }
+
+    #[test]
+    fn shutdown_flag_visible_across_clones() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            shutdown_clone.load(Ordering::Relaxed),
+            "clone should see the updated value"
+        );
+    }
+
+    #[test]
+    fn ingestion_stats_start_at_zero() {
+        let stats = IngestionStats::new();
+
+        assert_eq!(stats.rows_ingested(), 0, "rows_ingested should start at 0");
+        assert_eq!(stats.errors(), 0, "errors should start at 0");
+        assert_eq!(stats.flushes(), 0, "flushes should start at 0");
+    }
+
+    #[test]
+    fn ingestion_stats_track_increments() {
+        let stats = IngestionStats::new();
+
+        stats.rows_ingested.fetch_add(100, Ordering::Relaxed);
+        stats.errors.fetch_add(3, Ordering::Relaxed);
+        stats.flushes.fetch_add(1, Ordering::Relaxed);
+
+        assert_eq!(stats.rows_ingested(), 100);
+        assert_eq!(stats.errors(), 3);
+        assert_eq!(stats.flushes(), 1);
+
+        stats.rows_ingested.fetch_add(50, Ordering::Relaxed);
+        assert_eq!(stats.rows_ingested(), 150);
+    }
+
+    #[test]
+    fn ingestion_stats_are_thread_safe() {
+        use std::thread;
+
+        let stats = Arc::new(IngestionStats::new());
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let s = Arc::clone(&stats);
+                thread::spawn(move || {
+                    for _ in 0..100 {
+                        s.rows_ingested.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("thread should complete");
+        }
+
+        assert_eq!(
+            stats.rows_ingested(),
+            400,
+            "4 threads x 100 increments = 400"
+        );
+    }
+}

@@ -1,0 +1,979 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, StringArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
+use datafusion::prelude::*;
+
+use crate::hll::HyperLogLog;
+use crate::star_tree::config::AggregationFunction;
+use crate::udaf::distinctcounthll_udaf;
+
+// ─── Public types ────────────────────────────────────────────────────────
+
+/// Which aggregation function to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggFunction {
+    Sum,
+    Count,
+    Min,
+    Max,
+    DistinctCountHll,
+}
+
+/// A single aggregation expression: apply `function` to `column`.
+/// For `COUNT(*)`, `column` is `"*"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AggregateExpr {
+    pub column: String,
+    pub function: AggFunction,
+}
+
+/// An equality predicate: `column = value`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EqualityPredicate {
+    pub column: String,
+    pub value: String,
+}
+
+/// A pushed-down aggregation request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AggregationRequest {
+    pub group_by: Vec<String>,
+    pub aggregates: Vec<AggregateExpr>,
+    pub predicates: Vec<EqualityPredicate>,
+}
+
+// ─── Segment trait ───────────────────────────────────────────────────────
+
+/// A queryable segment — the segment decides how to answer a query.
+pub trait Segment: Send + Sync {
+    /// Answer an aggregation query using the best available strategy.
+    /// Returns a pre-aggregated `RecordBatch` (GROUP BY keys + metric values).
+    fn query(&self, request: &AggregationRequest) -> anyhow::Result<RecordBatch>;
+
+    /// Whether this segment can fully answer the request from its index.
+    fn can_use_index(&self, request: &AggregationRequest) -> bool;
+}
+
+// ─── Shared helpers ─────────────────────────────────────────────────────
+
+/// Build a `DataFusion` aggregate expression from our [`AggregateExpr`].
+pub(crate) fn build_datafusion_agg_expr(agg: &AggregateExpr) -> Expr {
+    match agg.function {
+        AggFunction::Sum => sum(col(&agg.column)),
+        AggFunction::Count => {
+            if agg.column == "*" {
+                count(lit(1))
+            } else {
+                count(col(&agg.column))
+            }
+        }
+        AggFunction::Min => min(col(&agg.column)),
+        AggFunction::Max => max(col(&agg.column)),
+        AggFunction::DistinctCountHll => {
+            Expr::AggregateFunction(datafusion::logical_expr::expr::AggregateFunction {
+                func: distinctcounthll_udaf(),
+                params: datafusion::logical_expr::expr::AggregateFunctionParams {
+                    args: vec![col(&agg.column)],
+                    distinct: false,
+                    filter: None,
+                    order_by: vec![],
+                    null_treatment: None,
+                },
+            })
+        }
+    }
+}
+
+/// Build the expected result schema for an empty aggregation result.
+///
+/// Used when a segment has no data or `DataFusion` returns zero batches, so
+/// callers can return a properly typed empty [`RecordBatch`].
+pub(crate) fn build_empty_result_schema(
+    request: &AggregationRequest,
+    table_schema: &SchemaRef,
+) -> Result<SchemaRef> {
+    let mut fields: Vec<Field> =
+        Vec::with_capacity(request.group_by.len() + request.aggregates.len());
+
+    for gb_col in &request.group_by {
+        let source_field = table_schema
+            .field_with_name(gb_col)
+            .with_context(|| format!("group-by column '{gb_col}' not found in schema"))?;
+        fields.push(source_field.clone());
+    }
+
+    for agg in &request.aggregates {
+        let (name, data_type) = match agg.function {
+            AggFunction::Count => {
+                let name = if agg.column == "*" {
+                    "count(Int64(1))".to_owned()
+                } else {
+                    format!("count({})", agg.column)
+                };
+                (name, DataType::Int64)
+            }
+            AggFunction::Sum => {
+                let source_type = if agg.column == "*" {
+                    DataType::Int64
+                } else {
+                    table_schema
+                        .field_with_name(&agg.column)
+                        .with_context(|| {
+                            format!("metric column '{}' not found in schema", agg.column)
+                        })?
+                        .data_type()
+                        .clone()
+                };
+                (format!("sum({})", agg.column), source_type)
+            }
+            AggFunction::Min => {
+                let source_type = table_schema
+                    .field_with_name(&agg.column)
+                    .with_context(|| format!("metric column '{}' not found in schema", agg.column))?
+                    .data_type()
+                    .clone();
+                (format!("min({})", agg.column), source_type)
+            }
+            AggFunction::Max => {
+                let source_type = table_schema
+                    .field_with_name(&agg.column)
+                    .with_context(|| format!("metric column '{}' not found in schema", agg.column))?
+                    .data_type()
+                    .clone();
+                (format!("max({})", agg.column), source_type)
+            }
+            AggFunction::DistinctCountHll => {
+                (format!("distinctcounthll({})", agg.column), DataType::Int64)
+            }
+        };
+        fields.push(Field::new(name, data_type, true));
+    }
+
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+// ─── Re-aggregation ────────────────────────────────────────────────────
+
+/// Re-aggregate pre-aggregated batches from multiple segments into a single
+/// result batch.
+///
+/// Each input batch is already partially aggregated (e.g., from a per-segment
+/// star-tree query or a per-segment `DataFusion` aggregate). This function
+/// merges them by applying the correct merge function per aggregate column:
+/// - `Sum`/`Count` → sum all values
+/// - `Min` → minimum of all values
+/// - `Max` → maximum of all values
+///
+/// For grouped aggregations, rows with matching GROUP BY keys are merged.
+pub(crate) fn reaggregate(
+    batches: &[RecordBatch],
+    request: &AggregationRequest,
+) -> Result<RecordBatch> {
+    // Filter out empty batches.
+    let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
+
+    if non_empty.is_empty() {
+        let schema = build_reaggregate_schema(request);
+        return Ok(RecordBatch::new_empty(schema));
+    }
+
+    if non_empty.len() == 1 {
+        let batch = non_empty[0];
+        if request.group_by.is_empty() {
+            if batch.num_rows() <= 1 {
+                return Ok(batch.clone());
+            }
+            return reaggregate_total(batch, request);
+        }
+        // For grouped results, still run through reaggregate_grouped to
+        // normalize Utf8View → Utf8 in GROUP BY columns.
+        return reaggregate_grouped(batch, request);
+    }
+
+    // Concatenate all non-empty batches.
+    let schema = non_empty[0].schema();
+    let concatenated =
+        datafusion::arrow::compute::concat_batches(&schema, non_empty.iter().copied())
+            .context("failed to concatenate batches for re-aggregation")?;
+
+    if request.group_by.is_empty() {
+        reaggregate_total(&concatenated, request)
+    } else {
+        reaggregate_grouped(&concatenated, request)
+    }
+}
+
+/// Build the expected result schema for re-aggregation when there are no
+/// non-empty batches. Uses the request to determine column names and
+/// reasonable default types (Int64 for Count, Float64 for Sum/Min/Max).
+fn build_reaggregate_schema(request: &AggregationRequest) -> SchemaRef {
+    let mut fields: Vec<Field> =
+        Vec::with_capacity(request.group_by.len() + request.aggregates.len());
+
+    for gb_col in &request.group_by {
+        fields.push(Field::new(gb_col, DataType::Utf8, true));
+    }
+
+    for agg in &request.aggregates {
+        let (name, data_type) = match agg.function {
+            AggFunction::Count => {
+                let name = if agg.column == "*" {
+                    "count(Int64(1))".to_owned()
+                } else {
+                    format!("count({})", agg.column)
+                };
+                (name, DataType::Int64)
+            }
+            AggFunction::Sum => (format!("sum({})", agg.column), DataType::Float64),
+            AggFunction::Min => (format!("min({})", agg.column), DataType::Float64),
+            AggFunction::Max => (format!("max({})", agg.column), DataType::Float64),
+            AggFunction::DistinctCountHll => {
+                (format!("distinctcounthll({})", agg.column), DataType::Int64)
+            }
+        };
+        fields.push(Field::new(name, data_type, true));
+    }
+
+    Arc::new(Schema::new(fields))
+}
+
+/// Re-aggregate a concatenated batch with no GROUP BY into a single row.
+fn reaggregate_total(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(request.aggregates.len());
+    let mut fields: Vec<Field> = Vec::with_capacity(request.aggregates.len());
+
+    for (m_idx, agg) in request.aggregates.iter().enumerate() {
+        let col_idx = num_gb + m_idx;
+        let col = batch.column(col_idx);
+        let merged = merge_metric_column(col.as_ref(), agg.function)?;
+        // HLL Binary columns become Int64 in the output.
+        if col.data_type() == &DataType::Binary && agg.function == AggFunction::DistinctCountHll {
+            let batch_schema = batch.schema();
+            let source = batch_schema.field(col_idx);
+            fields.push(Field::new(
+                source.name(),
+                DataType::Int64,
+                source.is_nullable(),
+            ));
+        } else {
+            fields.push(batch.schema().field(col_idx).clone());
+        }
+        columns.push(merged);
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    RecordBatch::try_new(schema, columns).context("failed to build reaggregate_total result")
+}
+
+/// Accumulated metric values for grouped re-aggregation.
+struct GroupedMetricAccumulators {
+    int_accumulators: Vec<Vec<i64>>,
+    float_accumulators: Vec<Vec<f64>>,
+    is_hll_metric: Vec<bool>,
+}
+
+impl GroupedMetricAccumulators {
+    fn new(num_metrics: usize) -> Self {
+        Self {
+            int_accumulators: vec![Vec::new(); num_metrics],
+            float_accumulators: vec![Vec::new(); num_metrics],
+            is_hll_metric: vec![false; num_metrics],
+        }
+    }
+
+    /// Accumulate metric values for one group's row indices.
+    fn accumulate_group(
+        &mut self,
+        batch: &RecordBatch,
+        num_gb: usize,
+        aggregates: &[AggregateExpr],
+        row_indices: &[usize],
+    ) -> Result<()> {
+        for (m_idx, agg) in aggregates.iter().enumerate() {
+            let col_idx = num_gb + m_idx;
+            let col = batch.column(col_idx);
+            let dt = col.data_type();
+
+            match dt {
+                DataType::Int64 => {
+                    let arr = col
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .context("expected Int64Array for metric column")?;
+                    let merged = merge_i64_values(arr, row_indices, agg.function);
+                    self.int_accumulators[m_idx].push(merged);
+                }
+                DataType::Float64 => {
+                    let arr = col
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .context("expected Float64Array for metric column")?;
+                    let merged = merge_f64_values(arr, row_indices, agg.function);
+                    self.float_accumulators[m_idx].push(merged);
+                }
+                DataType::Binary if agg.function == AggFunction::DistinctCountHll => {
+                    let arr = col
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .context("expected BinaryArray for DistinctCountHll metric")?;
+                    let merged = merge_hll_values(arr, row_indices)?;
+                    self.int_accumulators[m_idx].push(merged);
+                    self.is_hll_metric[m_idx] = true;
+                }
+                other => {
+                    bail!("unexpected metric type in re-aggregation: {other}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the output metric columns and schema fields.
+    fn into_columns_and_fields(
+        self,
+        batch: &RecordBatch,
+        num_gb: usize,
+        num_metrics: usize,
+    ) -> Result<(Vec<ArrayRef>, Vec<Field>)> {
+        let batch_schema = batch.schema();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(num_metrics);
+        let mut fields: Vec<Field> = Vec::with_capacity(num_metrics);
+
+        for (m_idx, &is_hll) in self.is_hll_metric.iter().enumerate().take(num_metrics) {
+            let source_field = batch_schema.field(num_gb + m_idx);
+            if is_hll {
+                fields.push(Field::new(
+                    source_field.name(),
+                    DataType::Int64,
+                    source_field.is_nullable(),
+                ));
+                columns.push(Arc::new(Int64Array::from(
+                    self.int_accumulators[m_idx].clone(),
+                )));
+            } else {
+                let col_idx = num_gb + m_idx;
+                let dt = batch.column(col_idx).data_type();
+                fields.push(source_field.clone());
+                match dt {
+                    DataType::Int64 => {
+                        columns.push(Arc::new(Int64Array::from(
+                            self.int_accumulators[m_idx].clone(),
+                        )));
+                    }
+                    DataType::Float64 => {
+                        columns.push(Arc::new(Float64Array::from(
+                            self.float_accumulators[m_idx].clone(),
+                        )));
+                    }
+                    other => {
+                        bail!("unexpected metric type building output: {other}");
+                    }
+                }
+            }
+        }
+
+        Ok((columns, fields))
+    }
+}
+
+/// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
+fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+    let num_rows = batch.num_rows();
+
+    // Build group key → list of row indices.
+    let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+    let gb_columns: Vec<&dyn Array> = (0..num_gb).map(|i| batch.column(i).as_ref()).collect();
+
+    for row in 0..num_rows {
+        let key: Vec<String> = gb_columns
+            .iter()
+            .map(|col| extract_string_value(*col, row))
+            .collect::<Result<Vec<_>>>()?;
+        groups.entry(key).or_default().push(row);
+    }
+
+    // Sort group keys for deterministic output.
+    let mut sorted_keys: Vec<Vec<String>> = groups.keys().cloned().collect();
+    sorted_keys.sort();
+
+    let out_rows = sorted_keys.len();
+    let num_metrics = request.aggregates.len();
+    let mut gb_builders: Vec<Vec<String>> = vec![Vec::with_capacity(out_rows); num_gb];
+    let mut accumulators = GroupedMetricAccumulators::new(num_metrics);
+
+    for key in &sorted_keys {
+        let row_indices = &groups[key];
+        for (g, val) in key.iter().enumerate() {
+            gb_builders[g].push(val.clone());
+        }
+        accumulators.accumulate_group(batch, num_gb, &request.aggregates, row_indices)?;
+    }
+
+    // Build output columns.
+    let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + num_metrics);
+    for gb_col in &gb_builders {
+        all_columns.push(Arc::new(StringArray::from(gb_col.clone())));
+    }
+
+    let (metric_columns, metric_fields) =
+        accumulators.into_columns_and_fields(batch, num_gb, num_metrics)?;
+    all_columns.extend(metric_columns);
+
+    // Build output schema: Utf8 for group-by, then metric fields.
+    let batch_schema = batch.schema();
+    let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + num_metrics);
+    for i in 0..num_gb {
+        let source = batch_schema.field(i);
+        out_fields.push(Field::new(
+            source.name(),
+            DataType::Utf8,
+            source.is_nullable(),
+        ));
+    }
+    out_fields.extend(metric_fields);
+
+    let out_schema = Arc::new(Schema::new(out_fields));
+    RecordBatch::try_new(out_schema, all_columns)
+        .context("failed to build reaggregate_grouped result")
+}
+
+/// Extract a string value from a column that may be `Utf8` or `Utf8View`.
+fn extract_string_value(col: &dyn Array, row: usize) -> Result<String> {
+    match col.data_type() {
+        DataType::Utf8 => {
+            let arr = col.as_string::<i32>();
+            Ok(arr.value(row).to_owned())
+        }
+        DataType::Utf8View => {
+            let arr = col.as_string_view();
+            Ok(arr.value(row).to_owned())
+        }
+        other => bail!("expected Utf8 or Utf8View for group-by column, got {other}"),
+    }
+}
+
+/// Merge an entire metric column into a single scalar by applying the
+/// aggregate function across all values.
+fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
+    match col.data_type() {
+        DataType::Int64 => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .context("expected Int64Array for metric column")?;
+            let indices: Vec<usize> = (0..arr.len()).collect();
+            Ok(Arc::new(Int64Array::from(vec![merge_i64_values(
+                arr, &indices, func,
+            )])))
+        }
+        DataType::Float64 => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .context("expected Float64Array for metric column")?;
+            let indices: Vec<usize> = (0..arr.len()).collect();
+            Ok(Arc::new(Float64Array::from(vec![merge_f64_values(
+                arr, &indices, func,
+            )])))
+        }
+        DataType::Binary if func == AggFunction::DistinctCountHll => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .context("expected BinaryArray for DistinctCountHll metric column")?;
+            let indices: Vec<usize> = (0..arr.len()).collect();
+            let merged = merge_hll_values(arr, &indices)?;
+            Ok(Arc::new(Int64Array::from(vec![merged])))
+        }
+        other => bail!("unexpected metric type in re-aggregation: {other}"),
+    }
+}
+
+/// Merge selected i64 values from an array using the given aggregate function.
+fn merge_i64_values(arr: &Int64Array, indices: &[usize], func: AggFunction) -> i64 {
+    let mut acc = match func {
+        AggFunction::Sum | AggFunction::Count => 0i64,
+        AggFunction::Min => i64::MAX,
+        AggFunction::Max => i64::MIN,
+        AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
+    };
+    for &i in indices {
+        let v = arr.value(i);
+        match func {
+            AggFunction::Sum | AggFunction::Count => acc += v,
+            AggFunction::Min => {
+                if v < acc {
+                    acc = v;
+                }
+            }
+            AggFunction::Max => {
+                if v > acc {
+                    acc = v;
+                }
+            }
+            AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
+        }
+    }
+    acc
+}
+
+/// Merge selected f64 values from an array using the given aggregate function.
+fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggFunction) -> f64 {
+    let mut acc = match func {
+        AggFunction::Sum | AggFunction::Count => 0.0f64,
+        AggFunction::Min => f64::INFINITY,
+        AggFunction::Max => f64::NEG_INFINITY,
+        AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
+    };
+    for &i in indices {
+        let v = arr.value(i);
+        match func {
+            AggFunction::Sum | AggFunction::Count => acc += v,
+            AggFunction::Min => {
+                if v < acc {
+                    acc = v;
+                }
+            }
+            AggFunction::Max => {
+                if v > acc {
+                    acc = v;
+                }
+            }
+            AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
+        }
+    }
+    acc
+}
+
+/// Merge selected HLL sketches from a `BinaryArray` by deserializing,
+/// merging, and returning the cardinality estimate as `i64`.
+fn merge_hll_values(arr: &BinaryArray, indices: &[usize]) -> Result<i64> {
+    let first_idx = *indices
+        .first()
+        .context("cannot merge HLL with empty index list")?;
+    let first_bytes = arr.value(first_idx);
+    let mut merged =
+        HyperLogLog::deserialize(first_bytes).context("failed to deserialize HLL sketch")?;
+
+    for &i in &indices[1..] {
+        let bytes = arr.value(i);
+        let sketch = HyperLogLog::deserialize(bytes).context("failed to deserialize HLL sketch")?;
+        merged
+            .merge(&sketch)
+            .context("failed to merge HLL sketches")?;
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    Ok(merged.count() as i64)
+}
+
+// ─── Conversions ─────────────────────────────────────────────────────────
+
+impl From<AggFunction> for AggregationFunction {
+    fn from(value: AggFunction) -> Self {
+        match value {
+            AggFunction::Sum => Self::Sum,
+            AggFunction::Count => Self::Count,
+            AggFunction::Min => Self::Min,
+            AggFunction::Max => Self::Max,
+            AggFunction::DistinctCountHll => Self::DistinctCountHll,
+        }
+    }
+}
+
+impl From<AggregationFunction> for AggFunction {
+    fn from(value: AggregationFunction) -> Self {
+        match value {
+            AggregationFunction::Sum => Self::Sum,
+            AggregationFunction::Count => Self::Count,
+            AggregationFunction::Min => Self::Min,
+            AggregationFunction::Max => Self::Max,
+            AggregationFunction::DistinctCountHll => Self::DistinctCountHll,
+        }
+    }
+}
+
+// ─── Bitmap filtering ────────────────────────────────────────────────────
+
+/// Filter a list of `RecordBatch`es using a validity bitmap.
+///
+/// Each bit in the bitmap corresponds to a global row index across all
+/// batches (batch 0 rows 0..N, batch 1 rows N..N+M, etc.). Only rows
+/// whose bit is set are retained. Empty batches are dropped.
+///
+/// Shared by both `MutableSegment` and `ParquetSegment` for upsert
+/// validity filtering.
+pub fn filter_batches_by_bitmap(
+    batches: &[RecordBatch],
+    bitmap: &roaring::RoaringBitmap,
+) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::array::BooleanArray;
+    use datafusion::arrow::compute;
+
+    let mut result = Vec::with_capacity(batches.len());
+    let mut global_offset: u32 = 0;
+
+    for batch in batches {
+        let num_rows =
+            u32::try_from(batch.num_rows()).context("batch row count exceeds u32::MAX")?;
+
+        let mut keep = vec![false; batch.num_rows()];
+        let mut any_valid = false;
+        for i in 0..num_rows {
+            if bitmap.contains(global_offset + i) {
+                keep[i as usize] = true;
+                any_valid = true;
+            }
+        }
+
+        if any_valid {
+            let bool_array = BooleanArray::from(keep);
+            let filtered = compute::filter_record_batch(batch, &bool_array)
+                .context("failed to filter batch by validity bitmap")?;
+            if filtered.num_rows() > 0 {
+                result.push(filtered);
+            }
+        }
+
+        global_offset += num_rows;
+    }
+
+    Ok(result)
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregation_request_construction() {
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned(), "city".to_owned()],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "revenue".to_owned(),
+                    function: AggFunction::Sum,
+                },
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+            ],
+            predicates: vec![EqualityPredicate {
+                column: "device".to_owned(),
+                value: "mobile".to_owned(),
+            }],
+        };
+
+        assert_eq!(
+            request.group_by.len(),
+            2,
+            "should have two group-by columns"
+        );
+        assert_eq!(
+            request.group_by[0], "country",
+            "first group-by should be country"
+        );
+        assert_eq!(
+            request.group_by[1], "city",
+            "second group-by should be city"
+        );
+
+        assert_eq!(
+            request.aggregates.len(),
+            2,
+            "should have two aggregate expressions"
+        );
+        assert_eq!(
+            request.aggregates[0].column, "revenue",
+            "first aggregate column should be revenue"
+        );
+        assert_eq!(
+            request.aggregates[0].function,
+            AggFunction::Sum,
+            "first aggregate function should be Sum"
+        );
+        assert_eq!(
+            request.aggregates[1].column, "*",
+            "second aggregate column should be wildcard"
+        );
+        assert_eq!(
+            request.aggregates[1].function,
+            AggFunction::Count,
+            "second aggregate function should be Count"
+        );
+
+        assert_eq!(request.predicates.len(), 1, "should have one predicate");
+        assert_eq!(
+            request.predicates[0].column, "device",
+            "predicate column should be device"
+        );
+        assert_eq!(
+            request.predicates[0].value, "mobile",
+            "predicate value should be mobile"
+        );
+    }
+
+    #[test]
+    fn agg_function_round_trip_to_star_tree_config() {
+        let variants = [
+            AggFunction::Sum,
+            AggFunction::Count,
+            AggFunction::Min,
+            AggFunction::Max,
+            AggFunction::DistinctCountHll,
+        ];
+
+        for original in variants {
+            let config_func: AggregationFunction = original.into();
+            let round_tripped: AggFunction = config_func.into();
+            assert_eq!(
+                original, round_tripped,
+                "AggFunction::{original:?} should survive round-trip through AggregationFunction"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregation_function_round_trip_to_agg_function() {
+        let variants = [
+            AggregationFunction::Sum,
+            AggregationFunction::Count,
+            AggregationFunction::Min,
+            AggregationFunction::Max,
+            AggregationFunction::DistinctCountHll,
+        ];
+
+        for original in variants {
+            let agg_func: AggFunction = original.into();
+            let round_tripped: AggregationFunction = agg_func.into();
+            assert_eq!(
+                original, round_tripped,
+                "AggregationFunction::{original:?} should survive round-trip through AggFunction"
+            );
+        }
+    }
+
+    #[test]
+    fn agg_function_mapping_correctness() {
+        // Verify each variant maps to the expected counterpart.
+        assert_eq!(
+            AggregationFunction::from(AggFunction::Sum),
+            AggregationFunction::Sum
+        );
+        assert_eq!(
+            AggregationFunction::from(AggFunction::Count),
+            AggregationFunction::Count
+        );
+        assert_eq!(
+            AggregationFunction::from(AggFunction::Min),
+            AggregationFunction::Min
+        );
+        assert_eq!(
+            AggregationFunction::from(AggFunction::Max),
+            AggregationFunction::Max
+        );
+    }
+
+    // ─── reaggregate tests ─────────────────────────────────────────────
+
+    /// Helper to build a simple metric-only batch (no GROUP BY columns).
+    fn make_metric_batch(sum_vals: &[i64], count_vals: &[i64]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sum(revenue)", DataType::Int64, true),
+            Field::new("count(Int64(1))", DataType::Int64, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(sum_vals.to_vec())),
+                Arc::new(Int64Array::from(count_vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Helper to build a grouped batch (GROUP BY country + metric columns).
+    fn make_grouped_batch(countries: &[&str], sum_vals: &[i64], count_vals: &[i64]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("sum(revenue)", DataType::Int64, true),
+            Field::new("count(Int64(1))", DataType::Int64, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(
+                    countries.iter().copied().collect::<Vec<&str>>(),
+                )),
+                Arc::new(Int64Array::from(sum_vals.to_vec())),
+                Arc::new(Int64Array::from(count_vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn total_request() -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "revenue".to_owned(),
+                    function: AggFunction::Sum,
+                },
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+            ],
+            predicates: vec![],
+        }
+    }
+
+    fn grouped_request() -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "revenue".to_owned(),
+                    function: AggFunction::Sum,
+                },
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+            ],
+            predicates: vec![],
+        }
+    }
+
+    #[test]
+    fn reaggregate_total_sums_across_batches() {
+        // Batch 1: sum(revenue)=100, count(*)=5
+        // Batch 2: sum(revenue)=250, count(*)=10
+        // Expected: sum(revenue)=350, count(*)=15
+        let b1 = make_metric_batch(&[100], &[5]);
+        let b2 = make_metric_batch(&[250], &[10]);
+
+        let result = reaggregate(&[b1, b2], &total_request()).unwrap();
+
+        assert_eq!(
+            result.num_rows(),
+            1,
+            "total aggregation should produce one row"
+        );
+        assert_eq!(result.num_columns(), 2, "should have two metric columns");
+
+        let sum_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum column should be Int64");
+        assert_eq!(
+            sum_col.value(0),
+            350,
+            "sum(revenue) should be 100 + 250 = 350"
+        );
+
+        let count_col = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column should be Int64");
+        assert_eq!(count_col.value(0), 15, "count(*) should be 5 + 10 = 15");
+    }
+
+    #[test]
+    fn reaggregate_grouped_merges_matching_keys() {
+        // Batch 1: US→(100, 5), UK→(50, 3)
+        // Batch 2: US→(200, 10), DE→(80, 4)
+        // Expected after merge: DE→(80, 4), UK→(50, 3), US→(300, 15)  (sorted)
+        let b1 = make_grouped_batch(&["US", "UK"], &[100, 50], &[5, 3]);
+        let b2 = make_grouped_batch(&["US", "DE"], &[200, 80], &[10, 4]);
+
+        let result = reaggregate(&[b1, b2], &grouped_request()).unwrap();
+
+        assert_eq!(result.num_rows(), 3, "should have 3 distinct groups");
+        assert_eq!(
+            result.num_columns(),
+            3,
+            "should have 1 group-by + 2 metrics"
+        );
+
+        let country_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country column should be StringArray");
+        assert_eq!(country_col.value(0), "DE", "first group should be DE");
+        assert_eq!(country_col.value(1), "UK", "second group should be UK");
+        assert_eq!(country_col.value(2), "US", "third group should be US");
+
+        let sum_col = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum column should be Int64");
+        assert_eq!(sum_col.value(0), 80, "DE sum(revenue) should be 80");
+        assert_eq!(sum_col.value(1), 50, "UK sum(revenue) should be 50");
+        assert_eq!(
+            sum_col.value(2),
+            300,
+            "US sum(revenue) should be 100 + 200 = 300"
+        );
+
+        let count_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column should be Int64");
+        assert_eq!(count_col.value(0), 4, "DE count(*) should be 4");
+        assert_eq!(count_col.value(1), 3, "UK count(*) should be 3");
+        assert_eq!(count_col.value(2), 15, "US count(*) should be 5 + 10 = 15");
+    }
+
+    #[test]
+    fn reaggregate_single_batch_returns_unchanged() {
+        let batch = make_metric_batch(&[42], &[7]);
+        let result = reaggregate(&[batch], &total_request()).unwrap();
+
+        assert_eq!(result.num_rows(), 1, "single batch should return as-is");
+        assert_eq!(result.num_columns(), 2, "column count should match");
+
+        let sum_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum column should be Int64");
+        assert_eq!(sum_col.value(0), 42, "value should be unchanged");
+
+        let count_col = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column should be Int64");
+        assert_eq!(count_col.value(0), 7, "value should be unchanged");
+    }
+
+    #[test]
+    fn reaggregate_empty_batches_returns_empty() {
+        let result = reaggregate(&[], &total_request()).unwrap();
+        assert_eq!(result.num_rows(), 0, "empty input should produce zero rows");
+        assert_eq!(
+            result.num_columns(),
+            2,
+            "empty result should still have the correct number of columns"
+        );
+    }
+}
