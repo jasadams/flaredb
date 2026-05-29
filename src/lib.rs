@@ -16,6 +16,7 @@ pub mod schema_provider;
 pub mod segment;
 pub mod segment_query;
 pub mod star_tree;
+pub mod table_config;
 pub mod table_provider;
 pub mod udaf;
 pub mod upsert;
