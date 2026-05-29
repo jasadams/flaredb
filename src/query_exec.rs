@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -16,8 +17,17 @@ use datafusion::physical_plan::{
 };
 
 use crate::catalog::Catalog;
+use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
+
+/// Shared registry mapping table names to their active mutable segments.
+///
+/// Used by the [`SegmentQueryPlanner`] to include in-flight streaming data
+/// in star-tree-optimized aggregation queries, and by `main.rs` to register
+/// and unregister mutable segments as ingestion starts and stops.
+pub type MutableSegmentsRegistry =
+    Arc<RwLock<HashMap<String, Arc<RwLock<Vec<Arc<MutableSegment>>>>>>>;
 
 // ─── SegmentQueryNode (custom logical plan node) ───────────────────────
 
@@ -223,18 +233,35 @@ impl ExecutionPlan for SegmentQueryExec {
 /// physical execution plans.
 ///
 /// The planner resolves the table name from the catalog to build the list
-/// of concrete segment implementations (`ParquetSegment` for now, with
-/// `MutableSegment` added later).
+/// of concrete segment implementations. When mutable segments are registered
+/// (via [`Self::with_mutable_segments`]), the planner includes them alongside
+/// Parquet segments so real-time ingested data participates in optimized
+/// aggregation queries.
 #[derive(Debug)]
 pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
+    mutable_segments: Option<MutableSegmentsRegistry>,
 }
 
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner`.
     pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
-        Self { catalog, data_dir }
+        Self {
+            catalog,
+            data_dir,
+            mutable_segments: None,
+        }
+    }
+
+    /// Attach a mutable segments registry so the planner can include
+    /// in-flight streaming data in query results.
+    ///
+    /// The registry maps table names to their active mutable segments.
+    #[must_use]
+    pub fn with_mutable_segments(mut self, mutable_segments: MutableSegmentsRegistry) -> Self {
+        self.mutable_segments = Some(mutable_segments);
+        self
     }
 }
 
@@ -269,7 +296,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             )
         };
 
-        let segments: Vec<Arc<dyn Segment>> = segment_metas
+        let mut segments: Vec<Arc<dyn Segment>> = segment_metas
             .iter()
             .map(|seg| {
                 let seg_dir = self
@@ -284,6 +311,17 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                 )) as Arc<dyn Segment>
             })
             .collect();
+
+        // Also add mutable segments if available for this table.
+        if let Some(ms_registry) = &self.mutable_segments
+            && let Ok(registry) = ms_registry.read()
+            && let Some(table_segments) = registry.get(query_node.table_name())
+            && let Ok(segs) = table_segments.read()
+        {
+            for seg in segs.iter() {
+                segments.push(Arc::clone(seg) as Arc<dyn Segment>);
+            }
+        }
 
         let exec = SegmentQueryExec::new(
             segments,
@@ -507,6 +545,98 @@ mod tests {
             batches[0].num_rows(),
             0,
             "empty segments should produce zero rows"
+        );
+    }
+
+    // ─── MutableSegment + FixedSegment integration tests ──────────────
+
+    /// Schema used by the mutable segment integration test. Must have
+    /// the raw column names (not aggregated names like "sum(population)")
+    /// because the `MutableSegment` runs a full DataFusion aggregate
+    /// internally.
+    fn raw_table_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("population", DataType::Int64, false),
+        ]))
+    }
+
+    fn make_raw_batch(countries: &[&str], pops: &[i64]) -> RecordBatch {
+        let schema = raw_table_schema();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(
+                    countries.iter().copied().collect::<Vec<&str>>(),
+                )),
+                Arc::new(Int64Array::from(pops.to_vec())),
+            ],
+        )
+        .expect("should create raw test batch")
+    }
+
+    /// Verifies that a `SegmentQueryExec` containing both a FixedSegment
+    /// (simulating a Parquet segment) and a `MutableSegment` (real-time
+    /// data) re-aggregates results from both segment types correctly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn segment_query_exec_includes_mutable_segment_data() {
+        // FixedSegment: pre-aggregated result from a Parquet segment.
+        // US=100, DE=50
+        let fixed_seg = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US", "DE"], &[100, 50]),
+        }) as Arc<dyn Segment>;
+
+        // MutableSegment: raw rows that will be aggregated on the fly.
+        let mutable_seg = Arc::new(MutableSegment::new(raw_table_schema(), 0, 0));
+        mutable_seg
+            .append(make_raw_batch(&["US", "JP", "US"], &[200, 80, 50]), 10)
+            .expect("append should succeed");
+
+        let segments: Vec<Arc<dyn Segment>> =
+            vec![fixed_seg, Arc::clone(&mutable_seg) as Arc<dyn Segment>];
+
+        let exec = SegmentQueryExec::new(segments, test_request(), test_schema());
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
+            .await
+            .expect("collect should succeed");
+
+        assert_eq!(batches.len(), 1, "should produce one output batch");
+        let result = &batches[0];
+
+        let countries: Vec<String> = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country column should be StringArray")
+            .iter()
+            .map(|v| v.expect("non-null").to_owned())
+            .collect();
+
+        let pops: Vec<i64> = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("pop column should be Int64Array")
+            .iter()
+            .map(|v| v.expect("non-null"))
+            .collect();
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // FixedSegment: US=100, DE=50
+        // MutableSegment (aggregated): US=250, JP=80
+        // Re-aggregated: DE=50, JP=80, US=350
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 50),
+                ("JP".to_owned(), 80),
+                ("US".to_owned(), 350),
+            ],
+            "re-aggregated results should include data from both fixed and mutable segments"
         );
     }
 }

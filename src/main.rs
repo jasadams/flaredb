@@ -46,6 +46,7 @@ struct ActiveIngestion {
 struct ReplState {
     active_ingestions: HashMap<String, ActiveIngestion>,
     indexer: BackgroundIndexer,
+    mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
 }
 
 impl ReplState {
@@ -53,6 +54,7 @@ impl ReplState {
         Self {
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(catalog, data_dir),
+            mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -80,12 +82,16 @@ async fn main() -> Result<()> {
 
     let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
 
+    let mut repl_state = ReplState::new(Arc::clone(&catalog_arc), data_dir.clone());
+
     // Build a custom SessionState with the star-tree optimizer rule and
     // extension planner so aggregation queries can be served from pre-computed
-    // star-tree indexes when available.
+    // star-tree indexes when available. The planner gets the mutable segments
+    // registry so it can include in-flight streaming data.
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
     let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone());
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -100,8 +106,6 @@ async fn main() -> Result<()> {
         .context("default catalog not found")?
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
-
-    let mut repl_state = ReplState::new(Arc::clone(&catalog_arc), data_dir.clone());
     repl_state.indexer.start();
 
     recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
@@ -570,6 +574,16 @@ fn start_ingestion_pipeline(
         mutable_provider,
     )
     .context("failed to start ingestion task")?;
+
+    // Register the mutable segments in the shared registry so the
+    // SegmentQueryPlanner can include them in optimized aggregation queries.
+    {
+        let mut registry = repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
+        registry.insert(table_name.to_owned(), Arc::clone(&mutable_segments));
+    }
 
     repl_state.active_ingestions.insert(
         table_name.to_owned(),
@@ -1182,12 +1196,23 @@ async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
-    // Shutdown the task (this flushes remaining data internally).
+    // Shutdown the task first (this flushes remaining data to Parquet and
+    // updates the catalog). Only then remove from the registry — this
+    // ensures queries never see a gap where data is neither in the mutable
+    // segment registry nor in the catalog.
     active
         .task
         .shutdown()
         .await
         .context("failed to shut down ingestion task")?;
+
+    {
+        let mut registry = repl_state
+            .mutable_segments_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable segments registry lock poisoned: {e}"))?;
+        registry.remove(table_name);
+    }
 
     // Clear the ingestion config so it won't auto-resume on next startup.
     {
@@ -1481,7 +1506,7 @@ mod tests {
     }
 
     /// Helper: set up a session context with the star-tree optimizer and
-    /// planner, matching the production `main()` setup.
+    /// planner. Does not wire mutable segments (tests here use Parquet only).
     fn create_star_tree_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
         let olap_schema = OlapSchema::new(Arc::clone(catalog));
 
