@@ -2,13 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::prelude::*;
 
+use crate::hll::HyperLogLog;
 use crate::star_tree::config::AggregationFunction;
+use crate::udaf::distinctcounthll_udaf;
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -19,6 +23,7 @@ pub enum AggFunction {
     Count,
     Min,
     Max,
+    DistinctCountHll,
 }
 
 /// A single aggregation expression: apply `function` to `column`.
@@ -71,6 +76,18 @@ pub(crate) fn build_datafusion_agg_expr(agg: &AggregateExpr) -> Expr {
         }
         AggFunction::Min => min(col(&agg.column)),
         AggFunction::Max => max(col(&agg.column)),
+        AggFunction::DistinctCountHll => {
+            Expr::AggregateFunction(datafusion::logical_expr::expr::AggregateFunction {
+                func: distinctcounthll_udaf(),
+                params: datafusion::logical_expr::expr::AggregateFunctionParams {
+                    args: vec![col(&agg.column)],
+                    distinct: false,
+                    filter: None,
+                    order_by: vec![],
+                    null_treatment: None,
+                },
+            })
+        }
     }
 }
 
@@ -131,6 +148,9 @@ pub(crate) fn build_empty_result_schema(
                     .data_type()
                     .clone();
                 (format!("max({})", agg.column), source_type)
+            }
+            AggFunction::DistinctCountHll => {
+                (format!("distinctcounthll({})", agg.column), DataType::Int64)
             }
         };
         fields.push(Field::new(name, data_type, true));
@@ -214,6 +234,9 @@ fn build_reaggregate_schema(request: &AggregationRequest) -> SchemaRef {
             AggFunction::Sum => (format!("sum({})", agg.column), DataType::Float64),
             AggFunction::Min => (format!("min({})", agg.column), DataType::Float64),
             AggFunction::Max => (format!("max({})", agg.column), DataType::Float64),
+            AggFunction::DistinctCountHll => {
+                (format!("distinctcounthll({})", agg.column), DataType::Int64)
+            }
         };
         fields.push(Field::new(name, data_type, true));
     }
@@ -225,22 +248,140 @@ fn build_reaggregate_schema(request: &AggregationRequest) -> SchemaRef {
 fn reaggregate_total(batch: &RecordBatch, request: &AggregationRequest) -> Result<RecordBatch> {
     let num_gb = request.group_by.len();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(request.aggregates.len());
+    let mut fields: Vec<Field> = Vec::with_capacity(request.aggregates.len());
 
     for (m_idx, agg) in request.aggregates.iter().enumerate() {
         let col_idx = num_gb + m_idx;
         let col = batch.column(col_idx);
         let merged = merge_metric_column(col.as_ref(), agg.function)?;
+        // HLL Binary columns become Int64 in the output.
+        if col.data_type() == &DataType::Binary && agg.function == AggFunction::DistinctCountHll {
+            let batch_schema = batch.schema();
+            let source = batch_schema.field(col_idx);
+            fields.push(Field::new(
+                source.name(),
+                DataType::Int64,
+                source.is_nullable(),
+            ));
+        } else {
+            fields.push(batch.schema().field(col_idx).clone());
+        }
         columns.push(merged);
     }
 
-    let metric_fields: Vec<Field> = request
-        .aggregates
-        .iter()
-        .enumerate()
-        .map(|(i, _)| batch.schema().field(num_gb + i).clone())
-        .collect();
-    let schema = Arc::new(Schema::new(metric_fields));
+    let schema = Arc::new(Schema::new(fields));
     RecordBatch::try_new(schema, columns).context("failed to build reaggregate_total result")
+}
+
+/// Accumulated metric values for grouped re-aggregation.
+struct GroupedMetricAccumulators {
+    int_accumulators: Vec<Vec<i64>>,
+    float_accumulators: Vec<Vec<f64>>,
+    is_hll_metric: Vec<bool>,
+}
+
+impl GroupedMetricAccumulators {
+    fn new(num_metrics: usize) -> Self {
+        Self {
+            int_accumulators: vec![Vec::new(); num_metrics],
+            float_accumulators: vec![Vec::new(); num_metrics],
+            is_hll_metric: vec![false; num_metrics],
+        }
+    }
+
+    /// Accumulate metric values for one group's row indices.
+    fn accumulate_group(
+        &mut self,
+        batch: &RecordBatch,
+        num_gb: usize,
+        aggregates: &[AggregateExpr],
+        row_indices: &[usize],
+    ) -> Result<()> {
+        for (m_idx, agg) in aggregates.iter().enumerate() {
+            let col_idx = num_gb + m_idx;
+            let col = batch.column(col_idx);
+            let dt = col.data_type();
+
+            match dt {
+                DataType::Int64 => {
+                    let arr = col
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .context("expected Int64Array for metric column")?;
+                    let merged = merge_i64_values(arr, row_indices, agg.function);
+                    self.int_accumulators[m_idx].push(merged);
+                }
+                DataType::Float64 => {
+                    let arr = col
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .context("expected Float64Array for metric column")?;
+                    let merged = merge_f64_values(arr, row_indices, agg.function);
+                    self.float_accumulators[m_idx].push(merged);
+                }
+                DataType::Binary if agg.function == AggFunction::DistinctCountHll => {
+                    let arr = col
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .context("expected BinaryArray for DistinctCountHll metric")?;
+                    let merged = merge_hll_values(arr, row_indices)?;
+                    self.int_accumulators[m_idx].push(merged);
+                    self.is_hll_metric[m_idx] = true;
+                }
+                other => {
+                    bail!("unexpected metric type in re-aggregation: {other}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the output metric columns and schema fields.
+    fn into_columns_and_fields(
+        self,
+        batch: &RecordBatch,
+        num_gb: usize,
+        num_metrics: usize,
+    ) -> Result<(Vec<ArrayRef>, Vec<Field>)> {
+        let batch_schema = batch.schema();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(num_metrics);
+        let mut fields: Vec<Field> = Vec::with_capacity(num_metrics);
+
+        for (m_idx, &is_hll) in self.is_hll_metric.iter().enumerate().take(num_metrics) {
+            let source_field = batch_schema.field(num_gb + m_idx);
+            if is_hll {
+                fields.push(Field::new(
+                    source_field.name(),
+                    DataType::Int64,
+                    source_field.is_nullable(),
+                ));
+                columns.push(Arc::new(Int64Array::from(
+                    self.int_accumulators[m_idx].clone(),
+                )));
+            } else {
+                let col_idx = num_gb + m_idx;
+                let dt = batch.column(col_idx).data_type();
+                fields.push(source_field.clone());
+                match dt {
+                    DataType::Int64 => {
+                        columns.push(Arc::new(Int64Array::from(
+                            self.int_accumulators[m_idx].clone(),
+                        )));
+                    }
+                    DataType::Float64 => {
+                        columns.push(Arc::new(Float64Array::from(
+                            self.float_accumulators[m_idx].clone(),
+                        )));
+                    }
+                    other => {
+                        bail!("unexpected metric type building output: {other}");
+                    }
+                }
+            }
+        }
+
+        Ok((columns, fields))
+    }
 }
 
 /// Re-aggregate a concatenated batch, merging rows with matching GROUP BY keys.
@@ -265,75 +406,29 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
     sorted_keys.sort();
 
     let out_rows = sorted_keys.len();
-    let mut gb_builders: Vec<Vec<String>> = vec![Vec::with_capacity(out_rows); num_gb];
-
-    // Pre-build per-metric accumulators for each group.
     let num_metrics = request.aggregates.len();
-    let mut int_accumulators: Vec<Vec<i64>> = vec![Vec::new(); num_metrics];
-    let mut float_accumulators: Vec<Vec<f64>> = vec![Vec::new(); num_metrics];
+    let mut gb_builders: Vec<Vec<String>> = vec![Vec::with_capacity(out_rows); num_gb];
+    let mut accumulators = GroupedMetricAccumulators::new(num_metrics);
 
     for key in &sorted_keys {
         let row_indices = &groups[key];
         for (g, val) in key.iter().enumerate() {
             gb_builders[g].push(val.clone());
         }
-
-        for (m_idx, agg) in request.aggregates.iter().enumerate() {
-            let col_idx = num_gb + m_idx;
-            let col = batch.column(col_idx);
-            let dt = col.data_type();
-
-            match dt {
-                DataType::Int64 => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .context("expected Int64Array for metric column")?;
-                    let merged = merge_i64_values(arr, row_indices, agg.function);
-                    int_accumulators[m_idx].push(merged);
-                }
-                DataType::Float64 => {
-                    let arr = col
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .context("expected Float64Array for metric column")?;
-                    let merged = merge_f64_values(arr, row_indices, agg.function);
-                    float_accumulators[m_idx].push(merged);
-                }
-                other => {
-                    bail!("unexpected metric type in re-aggregation: {other}");
-                }
-            }
-        }
+        accumulators.accumulate_group(batch, num_gb, &request.aggregates, row_indices)?;
     }
 
+    // Build output columns.
     let mut all_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + num_metrics);
-
-    // Output GROUP BY columns as Utf8 (StringArray).
     for gb_col in &gb_builders {
         all_columns.push(Arc::new(StringArray::from(gb_col.clone())));
     }
 
-    // Output metric columns with their original types.
-    for (m_idx, _agg) in request.aggregates.iter().enumerate() {
-        let col_idx = num_gb + m_idx;
-        let dt = batch.column(col_idx).data_type();
-        match dt {
-            DataType::Int64 => {
-                all_columns.push(Arc::new(Int64Array::from(int_accumulators[m_idx].clone())));
-            }
-            DataType::Float64 => {
-                all_columns.push(Arc::new(Float64Array::from(
-                    float_accumulators[m_idx].clone(),
-                )));
-            }
-            other => {
-                bail!("unexpected metric type building output: {other}");
-            }
-        }
-    }
+    let (metric_columns, metric_fields) =
+        accumulators.into_columns_and_fields(batch, num_gb, num_metrics)?;
+    all_columns.extend(metric_columns);
 
-    // Build output schema: Utf8 for group-by, original type for metrics.
+    // Build output schema: Utf8 for group-by, then metric fields.
     let batch_schema = batch.schema();
     let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + num_metrics);
     for i in 0..num_gb {
@@ -344,11 +439,9 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
             source.is_nullable(),
         ));
     }
-    for i in 0..num_metrics {
-        out_fields.push(batch_schema.field(num_gb + i).clone());
-    }
-    let out_schema = Arc::new(Schema::new(out_fields));
+    out_fields.extend(metric_fields);
 
+    let out_schema = Arc::new(Schema::new(out_fields));
     RecordBatch::try_new(out_schema, all_columns)
         .context("failed to build reaggregate_grouped result")
 }
@@ -392,6 +485,15 @@ fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
                 arr, &indices, func,
             )])))
         }
+        DataType::Binary if func == AggFunction::DistinctCountHll => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .context("expected BinaryArray for DistinctCountHll metric column")?;
+            let indices: Vec<usize> = (0..arr.len()).collect();
+            let merged = merge_hll_values(arr, &indices)?;
+            Ok(Arc::new(Int64Array::from(vec![merged])))
+        }
         other => bail!("unexpected metric type in re-aggregation: {other}"),
     }
 }
@@ -402,6 +504,7 @@ fn merge_i64_values(arr: &Int64Array, indices: &[usize], func: AggFunction) -> i
         AggFunction::Sum | AggFunction::Count => 0i64,
         AggFunction::Min => i64::MAX,
         AggFunction::Max => i64::MIN,
+        AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
     };
     for &i in indices {
         let v = arr.value(i);
@@ -417,6 +520,7 @@ fn merge_i64_values(arr: &Int64Array, indices: &[usize], func: AggFunction) -> i
                     acc = v;
                 }
             }
+            AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
         }
     }
     acc
@@ -428,6 +532,7 @@ fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggFunction) ->
         AggFunction::Sum | AggFunction::Count => 0.0f64,
         AggFunction::Min => f64::INFINITY,
         AggFunction::Max => f64::NEG_INFINITY,
+        AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
     };
     for &i in indices {
         let v = arr.value(i);
@@ -443,9 +548,32 @@ fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggFunction) ->
                     acc = v;
                 }
             }
+            AggFunction::DistinctCountHll => unreachable!("HLL metrics are always Binary"),
         }
     }
     acc
+}
+
+/// Merge selected HLL sketches from a `BinaryArray` by deserializing,
+/// merging, and returning the cardinality estimate as `i64`.
+fn merge_hll_values(arr: &BinaryArray, indices: &[usize]) -> Result<i64> {
+    let first_idx = *indices
+        .first()
+        .context("cannot merge HLL with empty index list")?;
+    let first_bytes = arr.value(first_idx);
+    let mut merged =
+        HyperLogLog::deserialize(first_bytes).context("failed to deserialize HLL sketch")?;
+
+    for &i in &indices[1..] {
+        let bytes = arr.value(i);
+        let sketch = HyperLogLog::deserialize(bytes).context("failed to deserialize HLL sketch")?;
+        merged
+            .merge(&sketch)
+            .context("failed to merge HLL sketches")?;
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    Ok(merged.count() as i64)
 }
 
 // ─── Conversions ─────────────────────────────────────────────────────────
@@ -457,6 +585,7 @@ impl From<AggFunction> for AggregationFunction {
             AggFunction::Count => Self::Count,
             AggFunction::Min => Self::Min,
             AggFunction::Max => Self::Max,
+            AggFunction::DistinctCountHll => Self::DistinctCountHll,
         }
     }
 }
@@ -468,6 +597,7 @@ impl From<AggregationFunction> for AggFunction {
             AggregationFunction::Count => Self::Count,
             AggregationFunction::Min => Self::Min,
             AggregationFunction::Max => Self::Max,
+            AggregationFunction::DistinctCountHll => Self::DistinctCountHll,
         }
     }
 }
@@ -554,6 +684,7 @@ mod tests {
             AggFunction::Count,
             AggFunction::Min,
             AggFunction::Max,
+            AggFunction::DistinctCountHll,
         ];
 
         for original in variants {
@@ -573,6 +704,7 @@ mod tests {
             AggregationFunction::Count,
             AggregationFunction::Min,
             AggregationFunction::Max,
+            AggregationFunction::DistinctCountHll,
         ];
 
         for original in variants {

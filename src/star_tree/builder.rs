@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{Array, ArrayRef, Float64Array, Int32Array, Int64Array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array,
+};
 use datafusion::arrow::compute::{SortColumn, SortOptions, lexsort_to_indices};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -10,6 +12,7 @@ use super::aggregate::{AggregatedResult, sort_and_aggregate};
 use super::config::{AggregationFunction, StarTreeConfig};
 use super::dictionary::DimensionDictionary;
 use super::dictionary::STAR_VALUE;
+use crate::hll::HyperLogLog;
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -115,10 +118,11 @@ type AggregatedColumns = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
 
 /// Tagged value for metric columns. After the initial `sort_and_aggregate`,
 /// all integer metrics are widened to `Int64` and all float metrics to `Float64`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum MetricValue {
     Int64(i64),
     Float64(f64),
+    Binary(Vec<u8>),
 }
 
 impl StarTreeBuilder {
@@ -476,7 +480,7 @@ impl StarTreeBuilder {
         for (d, &val) in self.dim_columns.iter_mut().zip(&dim_values) {
             d.push(val);
         }
-        for (m, &val) in self.metric_columns.iter_mut().zip(&metric_values) {
+        for (m, val) in self.metric_columns.iter_mut().zip(metric_values) {
             m.push(val);
         }
 
@@ -514,7 +518,7 @@ impl StarTreeBuilder {
         for (d, &val) in self.dim_columns.iter_mut().zip(&dim_values) {
             d.push(val);
         }
-        for (m, &val) in self.metric_columns.iter_mut().zip(&metric_values) {
+        for (m, val) in self.metric_columns.iter_mut().zip(metric_values) {
             m.push(val);
         }
 
@@ -549,7 +553,7 @@ impl StarTreeBuilder {
                         .enumerate()
                         .map(|(i, v)| match v {
                             MetricValue::Int64(val) => Ok(*val),
-                            MetricValue::Float64(_) => {
+                            _ => {
                                 bail!("type mismatch at row {i}: expected Int64 metric value")
                             }
                         })
@@ -562,12 +566,26 @@ impl StarTreeBuilder {
                         .enumerate()
                         .map(|(i, v)| match v {
                             MetricValue::Float64(val) => Ok(*val),
-                            MetricValue::Int64(_) => {
+                            _ => {
                                 bail!("type mismatch at row {i}: expected Float64 metric value")
                             }
                         })
                         .collect::<Result<_>>()?;
                     Arc::new(Float64Array::from(values))
+                }
+                DataType::Binary => {
+                    let values: Vec<Vec<u8>> = col
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            MetricValue::Binary(val) => Ok(val.clone()),
+                            _ => {
+                                bail!("type mismatch at row {i}: expected Binary metric value")
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+                    Arc::new(BinaryArray::from(refs))
                 }
                 other => bail!("unexpected metric data type: {other}"),
             };
@@ -600,6 +618,7 @@ fn derive_metric_specs(
                 AggregationFunction::Count => "COUNT",
                 AggregationFunction::Min => "MIN",
                 AggregationFunction::Max => "MAX",
+                AggregationFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
             };
             let expected_name = format!("{}_{func_str}", metric_agg.column);
 
@@ -675,9 +694,21 @@ fn decompose_batch(batch: &RecordBatch, num_dimensions: usize) -> Result<ColumnS
                     values.push(MetricValue::Float64(col.value(i)));
                 }
             }
+            DataType::Binary => {
+                let col = array
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .with_context(|| {
+                        format!("metric column '{}' should be Binary", field.name())
+                    })?;
+                for i in 0..num_rows {
+                    values.push(MetricValue::Binary(col.value(i).to_vec()));
+                }
+            }
             other => {
                 bail!(
-                    "metric column '{}' has unexpected type {other} (expected Int64 or Float64)",
+                    "metric column '{}' has unexpected type {other} \
+                     (expected Int64, Float64, or Binary)",
                     field.name()
                 );
             }
@@ -730,7 +761,7 @@ fn apply_sort_order_dims(dim_columns: &mut [Vec<i32>], indices: &[usize]) {
 /// Apply a sort permutation to metric columns (in-place).
 fn apply_sort_order_metrics(metric_columns: &mut [Vec<MetricValue>], indices: &[usize]) {
     for col in metric_columns.iter_mut() {
-        let sorted: Vec<MetricValue> = indices.iter().map(|&i| col[i]).collect();
+        let sorted: Vec<MetricValue> = indices.iter().map(|&i| col[i].clone()).collect();
         *col = sorted;
     }
 }
@@ -798,6 +829,9 @@ fn accumulate_metric_values(
                 AggregationFunction::Sum | AggregationFunction::Count => 0i64,
                 AggregationFunction::Min => i64::MAX,
                 AggregationFunction::Max => i64::MIN,
+                AggregationFunction::DistinctCountHll => {
+                    unreachable!("HLL metrics are always Binary")
+                }
             };
             for idx in indices {
                 let MetricValue::Int64(v) = values[idx] else {
@@ -815,6 +849,9 @@ fn accumulate_metric_values(
                             acc = v;
                         }
                     }
+                    AggregationFunction::DistinctCountHll => {
+                        unreachable!("HLL metrics are always Binary")
+                    }
                 }
             }
             Ok(MetricValue::Int64(acc))
@@ -824,6 +861,9 @@ fn accumulate_metric_values(
                 AggregationFunction::Sum | AggregationFunction::Count => 0.0f64,
                 AggregationFunction::Min => f64::INFINITY,
                 AggregationFunction::Max => f64::NEG_INFINITY,
+                AggregationFunction::DistinctCountHll => {
+                    unreachable!("HLL metrics are always Binary")
+                }
             };
             for idx in indices {
                 let MetricValue::Float64(v) = values[idx] else {
@@ -841,9 +881,31 @@ fn accumulate_metric_values(
                             acc = v;
                         }
                     }
+                    AggregationFunction::DistinctCountHll => {
+                        unreachable!("HLL metrics are always Binary")
+                    }
                 }
             }
             Ok(MetricValue::Float64(acc))
+        }
+        MetricValue::Binary(_) => {
+            // Binary metric values are HLL sketches — merge them.
+            let mut merged: Option<HyperLogLog> = None;
+            for idx in indices {
+                let MetricValue::Binary(ref bytes) = values[idx] else {
+                    bail!("type mismatch: expected Binary metric value at index {idx}");
+                };
+                let sketch = HyperLogLog::deserialize(bytes)
+                    .context("failed to deserialize HLL sketch during accumulation")?;
+                match &mut merged {
+                    None => merged = Some(sketch),
+                    Some(m) => m
+                        .merge(&sketch)
+                        .context("failed to merge HLL sketches during accumulation")?,
+                }
+            }
+            let result = merged.context("no values to merge for Binary metric")?;
+            Ok(MetricValue::Binary(result.serialize()))
         }
     }
 }
