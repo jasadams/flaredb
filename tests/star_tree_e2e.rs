@@ -22,14 +22,13 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
+use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::segment::{build_star_tree_for_segment, write_segment};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{
-    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner,
+    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
 };
-use rust_olap::table_provider::SegmentTable;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -60,14 +59,13 @@ fn test_star_tree_config() -> StarTreeConfig {
 
 /// Set up a DataFusion SessionContext with the star-tree optimizer wired in,
 /// backed by a real catalog and real Parquet segments on disk.
-fn create_session(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-) -> SessionContext {
+fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
     let olap_schema = OlapSchema::new(Arc::clone(catalog));
-    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog), data_dir.to_path_buf());
+    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let segment_query_planner =
+        SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf());
     let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(StarTreePlanner)],
+        extension_planners: vec![Arc::new(segment_query_planner)],
     };
     let state = SessionStateBuilder::new()
         .with_default_features()
@@ -105,7 +103,9 @@ async fn load_csv_segment(
 }
 
 /// Collect query results as sorted (String, i64) tuples for GROUP BY queries.
-fn collect_grouped_results(results: &[datafusion::arrow::array::RecordBatch]) -> Vec<(String, i64)> {
+fn collect_grouped_results(
+    results: &[datafusion::arrow::array::RecordBatch],
+) -> Vec<(String, i64)> {
     let mut rows = Vec::new();
     for batch in results {
         let key_col = batch
@@ -169,9 +169,7 @@ async fn baseline_query_without_star_tree() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -210,9 +208,7 @@ async fn query_uses_star_tree_after_index_build() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -279,16 +275,14 @@ async fn query_uses_star_tree_after_index_build() {
 /// Load two segments, build star-tree on only ONE. The query should still
 /// return correct results — the indexed segment uses star-tree, the
 /// unindexed segment falls back to Parquet scan, and the results are unioned.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn partial_index_coverage_returns_correct_results() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -331,16 +325,14 @@ async fn partial_index_coverage_returns_correct_results() {
 
 /// Build an index, then delete the .startree file manually. The query
 /// should fall back to Parquet scan and still return correct results.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn missing_index_file_falls_back_to_parquet() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -353,7 +345,9 @@ async fn missing_index_file_falls_back_to_parquet() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config).await.unwrap();
+    build_star_tree_for_segment(&seg1_dir, &config)
+        .await
+        .unwrap();
 
     // Delete the index file — simulating corruption or manual deletion.
     std::fs::remove_file(seg1_dir.join(STAR_TREE_INDEX_FILENAME)).unwrap();
@@ -386,9 +380,7 @@ async fn config_change_rebuilds_index_correctly() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -397,12 +389,15 @@ async fn config_change_rebuilds_index_correctly() {
     let config_a = test_star_tree_config();
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_a.clone()).unwrap();
+        cat.set_star_tree_config("cities", config_a.clone())
+            .unwrap();
         cat.save().unwrap();
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config_a).await.unwrap();
+    build_star_tree_for_segment(&seg1_dir, &config_a)
+        .await
+        .unwrap();
 
     let ctx_a = create_session(&catalog, &data_dir);
     let results_a = ctx_a
@@ -426,12 +421,15 @@ async fn config_change_rebuilds_index_correctly() {
     };
     {
         let mut cat = catalog.write().unwrap();
-        cat.set_star_tree_config("cities", config_b.clone()).unwrap();
+        cat.set_star_tree_config("cities", config_b.clone())
+            .unwrap();
         cat.save().unwrap();
     }
 
     // Rebuild with config B.
-    build_star_tree_for_segment(&seg1_dir, &config_b).await.unwrap();
+    build_star_tree_for_segment(&seg1_dir, &config_b)
+        .await
+        .unwrap();
 
     // Config B doesn't cover GROUP BY country — should fall back to Parquet.
     let ctx_b = create_session(&catalog, &data_dir);
@@ -478,9 +476,7 @@ async fn drop_config_falls_back_to_parquet_scan() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
@@ -493,7 +489,9 @@ async fn drop_config_falls_back_to_parquet_scan() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config).await.unwrap();
+    build_star_tree_for_segment(&seg1_dir, &config)
+        .await
+        .unwrap();
 
     // Drop the star-tree config — but leave the index file on disk.
     {
@@ -533,9 +531,7 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     // Both segments have US cities — the star-tree per-segment results must
     // be re-aggregated to produce one row for US.
@@ -553,7 +549,9 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config).await.unwrap();
+        build_star_tree_for_segment(&seg_dir, &config)
+            .await
+            .unwrap();
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -590,9 +588,7 @@ async fn multi_segment_total_aggregation() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
@@ -608,7 +604,9 @@ async fn multi_segment_total_aggregation() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config).await.unwrap();
+        build_star_tree_for_segment(&seg_dir, &config)
+            .await
+            .unwrap();
     }
 
     let ctx = create_session(&catalog, &data_dir);
@@ -636,16 +634,15 @@ async fn star_tree_results_match_parquet_scan_results() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let catalog = Arc::new(RwLock::new(
-        Catalog::load(&data_dir).expect("load catalog"),
-    ));
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
     let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
     let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
     let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
 
-    let query = "SELECT country, SUM(population) AS total FROM cities GROUP BY country ORDER BY country";
+    let query =
+        "SELECT country, SUM(population) AS total FROM cities GROUP BY country ORDER BY country";
 
     // Query WITHOUT star-tree (no config set).
     let ctx_no_index = create_session(&catalog, &data_dir);
@@ -667,7 +664,9 @@ async fn star_tree_results_match_parquet_scan_results() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config).await.unwrap();
+        build_star_tree_for_segment(&seg_dir, &config)
+            .await
+            .unwrap();
     }
 
     // Query WITH star-tree.

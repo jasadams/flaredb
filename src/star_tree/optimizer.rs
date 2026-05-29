@@ -24,6 +24,8 @@ use datafusion::physical_plan::{
 };
 
 use crate::catalog::Catalog;
+use crate::query_exec::SegmentQueryNode;
+use crate::segment_query::{AggregateExpr, AggregationRequest, EqualityPredicate};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::query::{DimensionPredicate, StarTreeQuerier};
@@ -315,22 +317,21 @@ impl UserDefinedLogicalNodeCore for StarTreeScanNode {
 ///
 /// If the table has a star-tree config and all aggregate functions, GROUP
 /// BY columns, and filter predicates are covered by the config, the
-/// optimizer rewrites the plan to a [`StarTreeScanNode`] extension node.
+/// optimizer rewrites the plan to a [`SegmentQueryNode`] extension node.
+/// The physical planner resolves actual segments at planning time.
 #[derive(Debug)]
 pub struct StarTreeOptimizer {
     catalog: Arc<RwLock<Catalog>>,
-    data_dir: PathBuf,
 }
 
 impl StarTreeOptimizer {
-    /// Create a new `StarTreeOptimizer` with access to the catalog and
-    /// data directory.
-    pub const fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
-        Self { catalog, data_dir }
+    /// Create a new `StarTreeOptimizer` with access to the catalog.
+    pub const fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
+        Self { catalog }
     }
 
-    /// Attempt to rewrite an `Aggregate` plan node into a `StarTreeScan`
-    /// if the query is fully covered by the star-tree index.
+    /// Attempt to rewrite an `Aggregate` plan node into a `SegmentQuery`
+    /// if the query is fully covered by the star-tree config.
     fn try_rewrite_aggregate(&self, aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         // ── Step 1: Extract aggregate functions ─────────────────────
         let agg_funcs: Vec<ExtractedAgg> = aggregate
@@ -369,9 +370,7 @@ impl StarTreeOptimizer {
         // ── Step 4: Look up the table's star-tree config ────────────
         let table_name = table_scan.table_name.table();
 
-        // Extract star-tree config and segment IDs from the catalog, then
-        // drop the read lock before doing filesystem checks.
-        let (star_tree_config, segment_ids) = {
+        let star_tree_config = {
             let catalog = self.catalog.read().map_err(|_| {
                 DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
             })?;
@@ -380,38 +379,11 @@ impl StarTreeOptimizer {
                 return Ok(None);
             };
 
-            let config = match &table_meta.star_tree_config {
+            match &table_meta.star_tree_config {
                 Some(c) => c.clone(),
                 None => return Ok(None), // No star-tree config for this table.
-            };
-
-            let ids: Vec<String> = table_meta
-                .segments()
-                .iter()
-                .map(|seg| seg.id.clone())
-                .collect();
-
-            (config, ids)
-        };
-
-        // Check that ALL segments have a startree.idx file. If any segment
-        // is unindexed, fall back to the normal Parquet scan for the entire
-        // query — we can't mix star-tree and Parquet results without a union
-        // plan that the optimizer doesn't currently produce.
-        let mut segment_dirs: Vec<PathBuf> = Vec::with_capacity(segment_ids.len());
-        for seg_id in &segment_ids {
-            let seg_dir = self.data_dir.join("tables").join(table_name).join(seg_id);
-            let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
-            if idx_path.exists() {
-                segment_dirs.push(seg_dir);
-            } else {
-                return Ok(None);
             }
-        }
-
-        if segment_dirs.is_empty() {
-            return Ok(None);
-        }
+        };
 
         // ── Step 5: Check that the query is fully covered ───────────
         if !all_aggs_covered(&agg_funcs, &star_tree_config) {
@@ -424,15 +396,30 @@ impl StarTreeOptimizer {
             return Ok(None);
         }
 
-        // ── Step 6: Build the StarTreeScan logical node ─────────────
-        let scan_node = StarTreeScanNode {
-            table_name: table_name.to_owned(),
-            segment_dirs,
-            predicates,
+        // ── Step 6: Build the SegmentQuery logical node ─────────────
+        let request = AggregationRequest {
             group_by,
-            agg_funcs,
-            schema: Arc::clone(&aggregate.schema),
+            aggregates: agg_funcs
+                .iter()
+                .map(|a| AggregateExpr {
+                    column: a.column.clone(),
+                    function: a.function.into(),
+                })
+                .collect(),
+            predicates: predicates
+                .iter()
+                .map(|p| EqualityPredicate {
+                    column: p.column.clone(),
+                    value: p.value.clone(),
+                })
+                .collect(),
         };
+
+        let scan_node = SegmentQueryNode::new(
+            table_name.to_owned(),
+            request,
+            Arc::clone(&aggregate.schema),
+        );
 
         Ok(Some(LogicalPlan::Extension(Extension {
             node: Arc::new(scan_node),
@@ -890,12 +877,9 @@ impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
 mod tests {
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::execution::context::QueryPlanner;
-    use datafusion::execution::{SessionState, SessionStateBuilder};
+    use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::test::function_stub::{count, max, min, sum};
-    use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion::prelude::*;
     use tempfile::TempDir;
 
@@ -1161,36 +1145,6 @@ mod tests {
         }
     }
 
-    /// A `QueryPlanner` wrapper that delegates to `DefaultPhysicalPlanner`
-    /// with our custom extension planner for `StarTreeScanNode` nodes.
-    struct StarTreeQueryPlanner {
-        extension_planners:
-            Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>,
-    }
-
-    impl fmt::Debug for StarTreeQueryPlanner {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("StarTreeQueryPlanner")
-                .field("extension_planners_count", &self.extension_planners.len())
-                .finish()
-        }
-    }
-
-    #[async_trait]
-    impl QueryPlanner for StarTreeQueryPlanner {
-        async fn create_physical_plan(
-            &self,
-            logical_plan: &LogicalPlan,
-            session_state: &SessionState,
-        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-            let planner =
-                DefaultPhysicalPlanner::with_extension_planners(self.extension_planners.clone());
-            planner
-                .create_physical_plan(logical_plan, session_state)
-                .await
-        }
-    }
-
     /// Set up a test environment with:
     /// 1. A catalog with a table that has star-tree config
     /// 2. A segment with Parquet data and a startree.idx file
@@ -1247,12 +1201,13 @@ mod tests {
 
         let catalog = Arc::new(RwLock::new(catalog));
 
-        // Build a SessionContext with our optimizer and planner.
-        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog), data_dir.clone());
-        let planner = StarTreePlanner;
+        // Build a SessionContext with our optimizer and SegmentQueryPlanner.
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+        let segment_query_planner =
+            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog), data_dir.clone());
 
         let query_planner = StarTreeQueryPlanner {
-            extension_planners: vec![Arc::new(planner)],
+            extension_planners: vec![Arc::new(segment_query_planner)],
         };
 
         let state = SessionStateBuilder::new()

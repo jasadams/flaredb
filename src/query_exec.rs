@@ -226,14 +226,14 @@ impl ExecutionPlan for SegmentQueryExec {
 /// of concrete segment implementations (`ParquetSegment` for now, with
 /// `MutableSegment` added later).
 #[derive(Debug)]
-pub(crate) struct SegmentQueryPlanner {
+pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
 }
 
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner`.
-    pub(crate) fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
         Self { catalog, data_dir }
     }
 }

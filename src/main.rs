@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
-use rustyline::DefaultEditor;
 use rust_olap::catalog::Catalog;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
@@ -19,10 +18,12 @@ use rust_olap::ingestion::task::IngestionTask;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::segment::write_segment;
 use rust_olap::star_tree::StarTreeConfig;
+use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::star_tree::optimizer::{
-    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreePlanner, StarTreeQueryPlanner,
+    STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
 };
 use rust_olap::table_provider::SegmentTable;
+use rustyline::DefaultEditor;
 
 /// rust-olap — a single-binary columnar OLAP database
 #[derive(Debug, Parser)]
@@ -82,9 +83,11 @@ async fn main() -> Result<()> {
     // Build a custom SessionState with the star-tree optimizer rule and
     // extension planner so aggregation queries can be served from pre-computed
     // star-tree indexes when available.
-    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc), data_dir.clone());
+    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+    let segment_query_planner =
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone());
     let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(StarTreePlanner)],
+        extension_planners: vec![Arc::new(segment_query_planner)],
     };
     let state = SessionStateBuilder::new()
         .with_default_features()
@@ -301,7 +304,11 @@ fn recover_indexes(
     repl_state: &ReplState,
 ) -> Result<()> {
     // Collect tables that have star-tree configs (brief read lock).
-    let tables_with_config: Vec<(String, StarTreeConfig, Vec<rust_olap::catalog::SegmentMetadata>)> = {
+    let tables_with_config: Vec<(
+        String,
+        StarTreeConfig,
+        Vec<rust_olap::catalog::SegmentMetadata>,
+    )> = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -883,9 +890,7 @@ fn handle_index_set(
     repl_state.indexer.submit(jobs);
 
     if is_rebuild {
-        println!(
-            "Index config updated for '{table_name}'. Rebuilding all {job_count} segments."
-        );
+        println!("Index config updated for '{table_name}'. Rebuilding all {job_count} segments.");
     } else {
         println!(
             "Index config saved for '{table_name}'. \
@@ -1010,9 +1015,7 @@ fn handle_index_status(
 
     println!("Index status for '{table_name}':");
     println!("  Config: {dim_count} dimensions, {metric_count} metrics");
-    println!(
-        "  Segments: {total_segments} total, {indexed_segments} indexed, {pending} pending"
-    );
+    println!("  Segments: {total_segments} total, {indexed_segments} indexed, {pending} pending");
     println!("  Progress: {progress_pct}%");
 
     Ok(())
@@ -1482,9 +1485,11 @@ mod tests {
     fn create_star_tree_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
         let olap_schema = OlapSchema::new(Arc::clone(catalog));
 
-        let optimizer = StarTreeOptimizer::new(Arc::clone(catalog), data_dir.to_path_buf());
+        let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+        let segment_query_planner =
+            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf());
         let query_planner = StarTreeQueryPlanner {
-            extension_planners: vec![Arc::new(StarTreePlanner)],
+            extension_planners: vec![Arc::new(segment_query_planner)],
         };
         let state = SessionStateBuilder::new()
             .with_default_features()
@@ -1849,10 +1854,11 @@ mod tests {
         }
 
         // Set up DataFusion session with star-tree optimizer.
-        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc), data_dir.clone());
-        let planner = StarTreePlanner;
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let segment_query_planner =
+            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone());
         let query_planner = StarTreeQueryPlanner {
-            extension_planners: vec![Arc::new(planner)],
+            extension_planners: vec![Arc::new(segment_query_planner)],
         };
         let state = datafusion::execution::SessionStateBuilder::new()
             .with_default_features()
