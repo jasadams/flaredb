@@ -149,7 +149,6 @@ impl MutableSegment {
     }
 }
 
-
 // ─── Segment trait implementation ──────────────────────────────────────
 
 impl Segment for MutableSegment {
@@ -237,7 +236,6 @@ impl MutableSegment {
             .context("failed to concatenate result batches")
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -400,7 +398,9 @@ mod tests {
 
     use datafusion::arrow::array::{Array, AsArray, StringArray};
 
-    use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment};
+    use crate::segment_query::{
+        AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
+    };
 
     fn segment_test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -419,8 +419,12 @@ mod tests {
         RecordBatch::try_new(
             Arc::clone(schema),
             vec![
-                Arc::new(StringArray::from(cities.iter().copied().collect::<Vec<_>>())),
-                Arc::new(StringArray::from(countries.iter().copied().collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    cities.iter().copied().collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    countries.iter().copied().collect::<Vec<_>>(),
+                )),
                 Arc::new(Int64Array::from(populations.to_vec())),
             ],
         )
@@ -457,12 +461,22 @@ mod tests {
         let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
 
         seg.append(
-            make_city_batch(&schema, &["NYC", "LA", "Chicago"], &["US", "US", "US"], &[8_000_000, 4_000_000, 2_700_000]),
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
             10,
         )
         .expect("append should succeed");
         seg.append(
-            make_city_batch(&schema, &["Berlin", "Munich"], &["DE", "DE"], &[3_700_000, 1_500_000]),
+            make_city_batch(
+                &schema,
+                &["Berlin", "Munich"],
+                &["DE", "DE"],
+                &[3_700_000, 1_500_000],
+            ),
             20,
         )
         .expect("append should succeed");
@@ -478,8 +492,16 @@ mod tests {
 
         let result = seg.query(&request).expect("query should succeed");
 
-        assert_eq!(result.num_rows(), 2, "GROUP BY country should return 2 rows");
-        assert_eq!(result.num_columns(), 2, "should have 2 columns (country, sum)");
+        assert_eq!(
+            result.num_rows(),
+            2,
+            "GROUP BY country should return 2 rows"
+        );
+        assert_eq!(
+            result.num_columns(),
+            2,
+            "should have 2 columns (country, sum)"
+        );
 
         let countries = extract_string_values(result.column(0).as_ref());
         let pops = extract_i64_values(result.column(1).as_ref());
@@ -489,10 +511,7 @@ mod tests {
 
         assert_eq!(
             rows,
-            vec![
-                ("DE".to_owned(), 5_200_000),
-                ("US".to_owned(), 14_700_000),
-            ],
+            vec![("DE".to_owned(), 5_200_000), ("US".to_owned(), 14_700_000),],
             "per-country population sums should be correct"
         );
     }
@@ -533,7 +552,10 @@ mod tests {
         let pops = extract_i64_values(result.column(1).as_ref());
 
         assert_eq!(countries[0], "US", "filtered result should be US");
-        assert_eq!(pops[0], 12_000_000, "US population sum should be 12,000,000");
+        assert_eq!(
+            pops[0], 12_000_000,
+            "US population sum should be 12,000,000"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -546,7 +568,9 @@ mod tests {
                 &schema,
                 &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo"],
                 &["US", "US", "US", "DE", "DE", "JP"],
-                &[8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000],
+                &[
+                    8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000,
+                ],
             ),
             10,
         )
@@ -563,7 +587,11 @@ mod tests {
 
         let result = seg.query(&request).expect("query should succeed");
 
-        assert_eq!(result.num_rows(), 3, "COUNT(*) GROUP BY country should return 3 rows");
+        assert_eq!(
+            result.num_rows(),
+            3,
+            "COUNT(*) GROUP BY country should return 3 rows"
+        );
 
         let countries = extract_string_values(result.column(0).as_ref());
         let counts = extract_i64_values(result.column(1).as_ref());
@@ -587,11 +615,8 @@ mod tests {
         let schema = segment_test_schema();
         let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
 
-        seg.append(
-            make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]),
-            1,
-        )
-        .expect("append should succeed");
+        seg.append(make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]), 1)
+            .expect("append should succeed");
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],

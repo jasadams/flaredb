@@ -153,7 +153,6 @@ impl ParquetSegment {
     }
 }
 
-
 // ─── Coverage checking ──────────────────────────────────────────────────
 
 /// Check whether all aggregations in the request are covered by the config.

@@ -15,10 +15,10 @@ use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::task::IngestionTask;
+use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::segment::write_segment;
 use rust_olap::star_tree::StarTreeConfig;
-use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::star_tree::optimizer::{
     STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
 };

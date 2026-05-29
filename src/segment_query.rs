@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -175,8 +175,9 @@ pub(crate) fn reaggregate(
 
     // Concatenate all non-empty batches.
     let schema = non_empty[0].schema();
-    let concatenated = datafusion::arrow::compute::concat_batches(&schema, non_empty.iter().copied())
-        .context("failed to concatenate batches for re-aggregation")?;
+    let concatenated =
+        datafusion::arrow::compute::concat_batches(&schema, non_empty.iter().copied())
+            .context("failed to concatenate batches for re-aggregation")?;
 
     if request.group_by.is_empty() {
         reaggregate_total(&concatenated, request)
@@ -333,7 +334,11 @@ fn reaggregate_grouped(batch: &RecordBatch, request: &AggregationRequest) -> Res
     let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + num_metrics);
     for i in 0..num_gb {
         let source = batch_schema.field(i);
-        out_fields.push(Field::new(source.name(), DataType::Utf8, source.is_nullable()));
+        out_fields.push(Field::new(
+            source.name(),
+            DataType::Utf8,
+            source.is_nullable(),
+        ));
     }
     for i in 0..num_metrics {
         out_fields.push(batch_schema.field(num_gb + i).clone());
@@ -616,11 +621,7 @@ mod tests {
     }
 
     /// Helper to build a grouped batch (GROUP BY country + metric columns).
-    fn make_grouped_batch(
-        countries: &[&str],
-        sum_vals: &[i64],
-        count_vals: &[i64],
-    ) -> RecordBatch {
+    fn make_grouped_batch(countries: &[&str], sum_vals: &[i64], count_vals: &[i64]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("country", DataType::Utf8, true),
             Field::new("sum(revenue)", DataType::Int64, true),
@@ -683,7 +684,11 @@ mod tests {
 
         let result = reaggregate(&[b1, b2], &total_request()).unwrap();
 
-        assert_eq!(result.num_rows(), 1, "total aggregation should produce one row");
+        assert_eq!(
+            result.num_rows(),
+            1,
+            "total aggregation should produce one row"
+        );
         assert_eq!(result.num_columns(), 2, "should have two metric columns");
 
         let sum_col = result
@@ -691,7 +696,11 @@ mod tests {
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("sum column should be Int64");
-        assert_eq!(sum_col.value(0), 350, "sum(revenue) should be 100 + 250 = 350");
+        assert_eq!(
+            sum_col.value(0),
+            350,
+            "sum(revenue) should be 100 + 250 = 350"
+        );
 
         let count_col = result
             .column(1)
@@ -712,7 +721,11 @@ mod tests {
         let result = reaggregate(&[b1, b2], &grouped_request()).unwrap();
 
         assert_eq!(result.num_rows(), 3, "should have 3 distinct groups");
-        assert_eq!(result.num_columns(), 3, "should have 1 group-by + 2 metrics");
+        assert_eq!(
+            result.num_columns(),
+            3,
+            "should have 1 group-by + 2 metrics"
+        );
 
         let country_col = result
             .column(0)
@@ -730,7 +743,11 @@ mod tests {
             .expect("sum column should be Int64");
         assert_eq!(sum_col.value(0), 80, "DE sum(revenue) should be 80");
         assert_eq!(sum_col.value(1), 50, "UK sum(revenue) should be 50");
-        assert_eq!(sum_col.value(2), 300, "US sum(revenue) should be 100 + 200 = 300");
+        assert_eq!(
+            sum_col.value(2),
+            300,
+            "US sum(revenue) should be 100 + 200 = 300"
+        );
 
         let count_col = result
             .column(2)

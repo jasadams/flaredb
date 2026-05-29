@@ -215,11 +215,8 @@ impl ExecutionPlan for SegmentQueryExec {
             per_segment_batches.push(batch);
         }
 
-        let final_batch =
-            crate::segment_query::reaggregate(&per_segment_batches, &self.request)
-                .map_err(|e| {
-                    DataFusionError::Execution(format!("re-aggregation failed: {e}"))
-                })?;
+        let final_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
+            .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
 
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
@@ -283,10 +280,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                 DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
             })?;
             let table = cat.get_table(query_node.table_name()).ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "table '{}' not found",
-                    query_node.table_name()
-                ))
+                DataFusionError::Plan(format!("table '{}' not found", query_node.table_name()))
             })?;
             (
                 Arc::clone(table.schema()),
@@ -375,8 +369,7 @@ mod tests {
 
     #[test]
     fn segment_query_node_accessors() {
-        let node =
-            SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
+        let node = SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
 
         assert_eq!(node.table_name(), "cities", "table_name should match");
         assert_eq!(
@@ -393,8 +386,7 @@ mod tests {
 
     #[test]
     fn segment_query_node_is_leaf() {
-        let node =
-            SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
+        let node = SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
 
         assert!(
             <SegmentQueryNode as UserDefinedLogicalNodeCore>::inputs(&node).is_empty(),
@@ -408,10 +400,8 @@ mod tests {
 
     #[test]
     fn segment_query_node_partial_ord_by_table_name() {
-        let node_a =
-            SegmentQueryNode::new("alpha".to_owned(), test_request(), test_df_schema());
-        let node_b =
-            SegmentQueryNode::new("beta".to_owned(), test_request(), test_df_schema());
+        let node_a = SegmentQueryNode::new("alpha".to_owned(), test_request(), test_df_schema());
+        let node_b = SegmentQueryNode::new("beta".to_owned(), test_request(), test_df_schema());
 
         assert!(node_a < node_b, "alpha should be ordered before beta");
     }
