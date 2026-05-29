@@ -176,6 +176,9 @@ async fn main() -> Result<()> {
     println!("  .retention <table> <duration>                — set retention (e.g. 90d, 24h, 30m)");
     println!("  .retention <table> off                       — clear retention period");
     println!("  .retention <table>                           — show current retention period");
+    println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
+    println!("  .inverted <table> show                       — show inverted index config");
+    println!("  .inverted <table> clear                      — clear inverted index config");
     println!("  .status                                      — show active ingestion tasks");
     println!("  .quit                                        — exit");
     println!("  <SQL>                                        — run a SQL query");
@@ -284,6 +287,11 @@ async fn handle_input(
 
     if let Some(rest) = input.strip_prefix(".retention") {
         handle_retention(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".inverted") {
+        handle_inverted(catalog, rest.trim())?;
         return Ok(false);
     }
 
@@ -746,17 +754,30 @@ async fn handle_load(
         bail!("File not found: {path}");
     }
 
-    // Look up transform configs from the catalog if the table already exists.
-    let transforms: Option<Vec<rust_olap::ingestion::transform::TransformConfig>> = {
+    // Look up transform configs and inverted index columns from the catalog
+    // if the table already exists.
+    let (transforms, inverted_index_columns): (
+        Option<Vec<rust_olap::ingestion::transform::TransformConfig>>,
+        Option<Vec<String>>,
+    ) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(table_name)
-            .and_then(|t| t.transform_configs().map(<[_]>::to_vec))
+        let table = cat.get_table(table_name);
+        let t = table.and_then(|t| t.transform_configs().map(<[_]>::to_vec));
+        let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
+        drop(cat);
+        (t, inv)
     };
 
-    let (schema, metadata) =
-        write_segment(source_path, table_name, data_dir, transforms.as_deref()).await?;
+    let (schema, metadata) = write_segment(
+        source_path,
+        table_name,
+        data_dir,
+        transforms.as_deref(),
+        inverted_index_columns.as_deref(),
+    )
+    .await?;
     let row_count = metadata.row_count;
     let segment_id = metadata.id.clone();
 
@@ -1392,6 +1413,129 @@ fn handle_retention_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> R
     Ok(())
 }
 
+/// Dispatch `.inverted` subcommands.
+///
+/// Parses the table name and subcommand from the rest of the input after
+/// `.inverted` and delegates to the appropriate handler.
+fn handle_inverted(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .inverted <table> set <col1,col2,...>");
+        println!("       .inverted <table> show");
+        println!("       .inverted <table> clear");
+        return Ok(());
+    }
+
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let columns_str = set_args.trim();
+        if columns_str.is_empty() {
+            println!("Usage: .inverted <table> set <col1,col2,...>");
+            return Ok(());
+        }
+        handle_inverted_set(catalog, table_name, columns_str)?;
+    } else if subcmd == "show" {
+        handle_inverted_show(catalog, table_name)?;
+    } else if subcmd == "clear" {
+        handle_inverted_clear(catalog, table_name)?;
+    } else {
+        println!("Unknown .inverted subcommand: {subcmd}");
+        println!("Usage: .inverted <table> set <col1,col2,...> | show | clear");
+    }
+
+    Ok(())
+}
+
+/// Set inverted index columns for a table.
+fn handle_inverted_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    columns_str: &str,
+) -> Result<()> {
+    let columns: Vec<String> = columns_str
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if columns.is_empty() {
+        bail!("no columns specified");
+    }
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_inverted_index_columns(table_name, columns.clone())?;
+        cat.save()
+            .context("failed to save catalog after setting inverted index columns")?;
+    }
+
+    println!(
+        "Inverted index columns set for '{table_name}': {}",
+        columns.join(", ")
+    );
+
+    Ok(())
+}
+
+/// Show the current inverted index columns for a table.
+fn handle_inverted_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let columns = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let cols = table_meta.inverted_index_columns().map(<[_]>::to_vec);
+        drop(cat);
+        cols
+    };
+
+    match columns {
+        Some(cols) if !cols.is_empty() => {
+            println!(
+                "Inverted index columns for '{table_name}': {}",
+                cols.join(", ")
+            );
+        }
+        _ => {
+            println!("No inverted index columns configured for '{table_name}'.");
+        }
+    }
+
+    Ok(())
+}
+
+/// Clear inverted index columns for a table.
+fn handle_inverted_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.clear_inverted_index_columns(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing inverted index columns")?;
+    }
+
+    println!("Inverted index columns cleared for '{table_name}'");
+
+    Ok(())
+}
+
 /// Parse a human-friendly duration string like `90d`, `24h`, or `30m`.
 ///
 /// Supported suffixes:
@@ -1641,7 +1785,7 @@ async fn handle_flush(
         guard.clone()
     };
 
-    let (schema, star_tree_config) = {
+    let (schema, star_tree_config, inverted_index_columns) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -1650,8 +1794,9 @@ async fn handle_flush(
             .context("table disappeared from catalog during flush")?;
         let s = Arc::clone(table_meta.schema());
         let stc = table_meta.star_tree_config().cloned();
+        let inv = table_meta.inverted_index_columns().map(<[_]>::to_vec);
         drop(cat);
-        (s, stc)
+        (s, stc, inv)
     };
 
     let mut total_flushed: usize = 0;
@@ -1677,6 +1822,7 @@ async fn handle_flush(
             data_dir,
             Arc::clone(&schema),
             star_tree_config.as_ref(),
+            inverted_index_columns.as_deref(),
         )
         .await
         .context("failed to flush batches to Parquet during manual flush")?;

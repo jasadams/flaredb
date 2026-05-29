@@ -20,9 +20,35 @@ fn parquet_row_group_size() -> usize {
 
 use crate::catalog::SegmentMetadata;
 use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
+use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+
+/// Write a slice of `RecordBatch`es to a Parquet file with the configured
+/// row group size.
+fn write_batches_to_parquet(
+    parquet_path: &Path,
+    schema: &SchemaRef,
+    batches: &[datafusion::arrow::array::RecordBatch],
+) -> Result<()> {
+    let file = std::fs::File::create(parquet_path)
+        .with_context(|| format!("failed to create Parquet file: {}", parquet_path.display()))?;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(parquet_row_group_size()))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
+        .context("failed to create ArrowWriter")?;
+
+    for batch in batches {
+        writer
+            .write(batch)
+            .context("failed to write batch to Parquet")?;
+    }
+
+    writer.close().context("failed to close ArrowWriter")?;
+    Ok(())
+}
 
 /// Read a source file (CSV or Parquet) into a `DataFrame`.
 async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
@@ -70,6 +96,7 @@ pub async fn write_segment(
     table_name: &str,
     data_dir: &Path,
     transforms: Option<&[TransformConfig]>,
+    inverted_index_columns: Option<&[String]>,
 ) -> Result<(SchemaRef, SegmentMetadata)> {
     let df = read_source_file(source_path).await?;
 
@@ -93,64 +120,87 @@ pub async fn write_segment(
     // When transforms are configured, we need to collect, transform, and write
     // manually (DataFrame::write_parquet consumes the DataFrame without letting
     // us modify batches in between).
-    let (schema, row_count) = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
-        let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));
+    //
+    // When inverted index columns are configured without transforms, we also
+    // need to collect batches so we can build the index from them.
+    let needs_collect = transforms.is_some_and(|t| !t.is_empty())
+        || inverted_index_columns.is_some_and(|c| !c.is_empty());
 
-        let batches = df
-            .collect()
-            .await
-            .context("failed to collect DataFrame for transform")?;
+    let (schema, row_count, collected_batches) =
+        if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
+            let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));
 
-        let mut total_rows: usize = 0;
-        let file = std::fs::File::create(&parquet_path).with_context(|| {
-            format!("failed to create Parquet file: {}", parquet_path.display())
-        })?;
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(parquet_row_group_size()))
-            .build();
-        let mut writer = ArrowWriter::try_new(file, Arc::clone(&full_schema), Some(props))
-            .context("failed to create ArrowWriter")?;
+            let batches = df
+                .collect()
+                .await
+                .context("failed to collect DataFrame for transform")?;
 
-        for batch in &batches {
-            let transformed = apply_transforms(batch, transforms)
+            let transformed_batches: Vec<_> = batches
+                .iter()
+                .map(|b| apply_transforms(b, transforms))
+                .collect::<Result<_>>()
                 .context("failed to apply transforms during segment write")?;
-            total_rows += transformed.num_rows();
-            writer
-                .write(&transformed)
-                .context("failed to write transformed batch to Parquet")?;
-        }
 
-        writer.close().context("failed to close ArrowWriter")?;
+            let total_rows: usize = transformed_batches
+                .iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum();
 
-        (full_schema, total_rows)
-    } else {
-        // No transforms — use the original DataFrame write path.
-        let row_count = df
-            .clone()
-            .count()
-            .await
-            .context("failed to count rows in source file")?;
+            write_batches_to_parquet(&parquet_path, &full_schema, &transformed_batches)?;
 
-        let mut parquet_opts = TableParquetOptions::default();
-        parquet_opts.global.max_row_group_size = parquet_row_group_size();
+            (full_schema, total_rows, Some(transformed_batches))
+        } else if needs_collect {
+            // No transforms but we need batches for the inverted index.
+            let batches = df
+                .collect()
+                .await
+                .context("failed to collect DataFrame for inverted index")?;
 
-        df.write_parquet(
-            parquet_path
-                .to_str()
-                .context("segment path is not valid UTF-8")?,
-            DataFrameWriteOptions::new().with_single_file_output(true),
-            Some(parquet_opts),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to write Parquet segment: {}",
-                parquet_path.display()
+            let total_rows: usize = batches
+                .iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum();
+
+            write_batches_to_parquet(&parquet_path, &base_schema, &batches)?;
+
+            (base_schema, total_rows, Some(batches))
+        } else {
+            // No transforms, no inverted index — use the original DataFrame write path.
+            let row_count = df
+                .clone()
+                .count()
+                .await
+                .context("failed to count rows in source file")?;
+
+            let mut parquet_opts = TableParquetOptions::default();
+            parquet_opts.global.max_row_group_size = parquet_row_group_size();
+
+            df.write_parquet(
+                parquet_path
+                    .to_str()
+                    .context("segment path is not valid UTF-8")?,
+                DataFrameWriteOptions::new().with_single_file_output(true),
+                Some(parquet_opts),
             )
-        })?;
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to write Parquet segment: {}",
+                    parquet_path.display()
+                )
+            })?;
 
-        (base_schema, row_count)
-    };
+            (base_schema, row_count, None)
+        };
+
+    // Build inverted index if columns are configured and we have batches.
+    if let (Some(inv_columns), Some(batches)) = (
+        inverted_index_columns.filter(|c| !c.is_empty()),
+        &collected_batches,
+    ) {
+        inverted_index::build_and_write(&segment_dir, batches, inv_columns)
+            .context("failed to build inverted index during segment write")?;
+    }
 
     // Read back the file size from the written Parquet file.
     let size_bytes = std::fs::metadata(&parquet_path)
@@ -294,7 +344,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir, None)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -366,7 +416,7 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None)
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -418,7 +468,7 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None)
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None)
             .await
             .expect("write_segment should succeed");
 

@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod hll;
 pub mod indexer;
 pub mod ingestion;
+pub mod inverted_index;
 pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;

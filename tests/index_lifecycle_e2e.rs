@@ -19,17 +19,19 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
-use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use tempfile::TempDir;
 
-use rust_olap::catalog::{Catalog, SegmentMetadata};
+use rust_olap::catalog::Catalog;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
 use rust_olap::segment::write_segment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+use rust_olap::table_provider::SegmentTable;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -75,7 +77,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
@@ -618,6 +620,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
         data_dir,
         Arc::clone(&schema),
         Some(&config),
+        None,
     )
     .await
     .expect("flush should succeed")
@@ -677,10 +680,17 @@ async fn flush_without_star_tree_config_skips_index() {
     )
     .unwrap();
 
-    let metadata = flush_batches(vec![batch], "cities", data_dir, Arc::clone(&schema), None)
-        .await
-        .expect("flush should succeed")
-        .expect("should return Some");
+    let metadata = flush_batches(
+        vec![batch],
+        "cities",
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+    )
+    .await
+    .expect("flush should succeed")
+    .expect("should return Some");
 
     let seg_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -852,4 +862,311 @@ fn old_catalog_without_index_fields_loads_cleanly() {
     assert!(seg.index_size_bytes.is_none());
     assert!(seg.indexed_at.is_none());
     assert!(table.star_tree_config().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Inverted index — query path integration
+// ---------------------------------------------------------------------------
+
+/// Write two segments with inverted indexes on the `country` column.
+/// Query with `WHERE country = 'JP'` — the inverted index should prune the
+/// segment that contains no JP rows, and the results should be correct.
+#[tokio::test]
+async fn inverted_index_prunes_segments_during_query() {
+    use datafusion::prelude::SessionContext;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    // Segment 1: JP and US cities.
+    let csv1 = write_csv(
+        &csv_dir,
+        "seg1.csv",
+        "city,country,population\nTokyo,JP,14000000\nNew York,US,8400000\n",
+    );
+    // Segment 2: only DE and FR cities (no JP).
+    let csv2 = write_csv(
+        &csv_dir,
+        "seg2.csv",
+        "city,country,population\nBerlin,DE,3600000\nParis,FR,2200000\n",
+    );
+
+    let inv_cols = vec!["country".to_owned()];
+
+    // Write both segments with inverted index on `country`.
+    let (schema1, meta1) = write_segment(&csv1, "cities", &data_dir, None, Some(&inv_cols))
+        .await
+        .expect("write_segment seg1 should succeed");
+    let (_schema2, meta2) = write_segment(&csv2, "cities", &data_dir, None, Some(&inv_cols))
+        .await
+        .expect("write_segment seg2 should succeed");
+
+    // Verify that inverted.idx files were created for both segments.
+    let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
+    let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
+    assert!(
+        seg1_dir.join(INVERTED_INDEX_FILENAME).exists(),
+        "inverted.idx should exist for segment 1"
+    );
+    assert!(
+        seg2_dir.join(INVERTED_INDEX_FILENAME).exists(),
+        "inverted.idx should exist for segment 2"
+    );
+
+    // Build the SegmentTable with both segment Parquet paths.
+    let seg1_path = seg1_dir.join("data.parquet");
+    let seg2_path = seg2_dir.join("data.parquet");
+
+    let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path]);
+    let ctx = SessionContext::new();
+    ctx.register_table("cities", Arc::new(segment_table))
+        .expect("register_table should succeed");
+
+    // Query: WHERE country = 'JP' — should return only Tokyo.
+    let df = ctx
+        .sql("SELECT city, country, population FROM cities WHERE country = 'JP'")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+
+    let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        row_count, 1,
+        "only Tokyo should match country = 'JP', got {row_count} rows"
+    );
+
+    // Verify it's Tokyo.
+    let city_col = results[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("city column should be StringArray");
+    assert_eq!(city_col.value(0), "Tokyo", "matched city should be Tokyo");
+
+    // Query: WHERE country = 'NONEXISTENT' — inverted index should prune both
+    // segments, returning zero rows.
+    let df = ctx
+        .sql("SELECT city FROM cities WHERE country = 'NONEXISTENT'")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+
+    let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(row_count, 0, "no rows should match country = 'NONEXISTENT'");
+}
+
+/// Write segments with inverted indexes and query with compound equality
+/// predicates (`country = 'US' AND city = 'NYC'`).
+#[tokio::test]
+async fn inverted_index_handles_compound_equality_predicates() {
+    use datafusion::prelude::SessionContext;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let csv = write_csv(
+        &csv_dir,
+        "cities.csv",
+        "city,country,population\nNYC,US,8400000\nLA,US,4000000\nBerlin,DE,3600000\nChicago,US,2700000\n",
+    );
+
+    let inv_cols = vec!["city".to_owned(), "country".to_owned()];
+
+    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, Some(&inv_cols))
+        .await
+        .expect("write_segment should succeed");
+
+    let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
+    assert!(
+        seg_dir.join(INVERTED_INDEX_FILENAME).exists(),
+        "inverted.idx should exist"
+    );
+
+    let seg_path = seg_dir.join("data.parquet");
+    let segment_table = SegmentTable::new(schema, vec![seg_path]);
+    let ctx = SessionContext::new();
+    ctx.register_table("cities", Arc::new(segment_table))
+        .expect("register_table should succeed");
+
+    // Compound predicate: country = 'US' AND city = 'NYC'
+    let df = ctx
+        .sql("SELECT population FROM cities WHERE country = 'US' AND city = 'NYC'")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+
+    let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(row_count, 1, "only NYC/US should match compound predicate");
+
+    let pop_col = results[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("population should be Int64");
+    assert_eq!(
+        pop_col.value(0),
+        8_400_000,
+        "NYC population should be 8400000"
+    );
+}
+
+/// Verify that segments without inverted index files still work correctly
+/// (no pruning, full Parquet scan).
+#[tokio::test]
+async fn query_works_without_inverted_index() {
+    use datafusion::prelude::SessionContext;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    // Write segment WITHOUT inverted index columns.
+    let csv = write_csv(
+        &csv_dir,
+        "cities.csv",
+        "city,country,population\nTokyo,JP,14000000\nBerlin,DE,3600000\n",
+    );
+    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None)
+        .await
+        .expect("write_segment should succeed");
+
+    let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
+    assert!(
+        !seg_dir.join(INVERTED_INDEX_FILENAME).exists(),
+        "inverted.idx should NOT exist when no columns configured"
+    );
+
+    let seg_path = seg_dir.join("data.parquet");
+    let segment_table = SegmentTable::new(schema, vec![seg_path]);
+    let ctx = SessionContext::new();
+    ctx.register_table("cities", Arc::new(segment_table))
+        .expect("register_table should succeed");
+
+    // Query still works via standard Parquet scan.
+    let df = ctx
+        .sql("SELECT city FROM cities WHERE country = 'JP'")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+
+    let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(row_count, 1, "only Tokyo should match");
+}
+
+/// Flush ingestion batches with inverted index columns and verify the query
+/// path reads the index correctly.
+#[tokio::test]
+async fn flush_with_inverted_index_then_query() {
+    use datafusion::prelude::SessionContext;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path();
+
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("city", DataType::Utf8, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("population", DataType::Int64, false),
+    ]));
+
+    let batch1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec!["Tokyo", "Osaka"])),
+            Arc::new(StringArray::from(vec!["JP", "JP"])),
+            Arc::new(Int64Array::from(vec![14_000_000, 2_700_000])),
+        ],
+    )
+    .unwrap();
+
+    let batch2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec!["Berlin", "Munich"])),
+            Arc::new(StringArray::from(vec!["DE", "DE"])),
+            Arc::new(Int64Array::from(vec![3_600_000, 1_500_000])),
+        ],
+    )
+    .unwrap();
+
+    let inv_cols = vec!["country".to_owned()];
+
+    // Flush segment 1 (JP cities).
+    let meta1 = flush_batches(
+        vec![batch1],
+        "cities",
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        Some(&inv_cols),
+    )
+    .await
+    .expect("flush should succeed")
+    .expect("should return Some for non-empty batch");
+
+    // Flush segment 2 (DE cities).
+    let meta2 = flush_batches(
+        vec![batch2],
+        "cities",
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        Some(&inv_cols),
+    )
+    .await
+    .expect("flush should succeed")
+    .expect("should return Some for non-empty batch");
+
+    // Verify inverted.idx exists for both segments.
+    let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
+    let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
+    assert!(seg1_dir.join(INVERTED_INDEX_FILENAME).exists());
+    assert!(seg2_dir.join(INVERTED_INDEX_FILENAME).exists());
+
+    // Register with DataFusion and query.
+    let seg1_path = seg1_dir.join("data.parquet");
+    let seg2_path = seg2_dir.join("data.parquet");
+    let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path]);
+    let ctx = SessionContext::new();
+    ctx.register_table("cities", Arc::new(segment_table))
+        .expect("register_table should succeed");
+
+    // WHERE country = 'JP' should return 2 rows (Tokyo + Osaka), segment 2
+    // (DE only) should be pruned by the inverted index.
+    let df = ctx
+        .sql("SELECT city FROM cities WHERE country = 'JP' ORDER BY city")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+
+    let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(row_count, 2, "should find Tokyo and Osaka");
+
+    // WHERE country = 'DE' should return 2 rows (Berlin + Munich), segment 1
+    // (JP only) should be pruned.
+    let df = ctx
+        .sql("SELECT city FROM cities WHERE country = 'DE' ORDER BY city")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+
+    let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(row_count, 2, "should find Berlin and Munich");
+
+    // COUNT(*) without filters should return all 4 rows (no pruning).
+    let df = ctx
+        .sql("SELECT COUNT(*) AS cnt FROM cities")
+        .await
+        .expect("SQL query should succeed");
+    let results = df.collect().await.expect("collect should succeed");
+    let count_col = results[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count should be Int64");
+    assert_eq!(count_col.value(0), 4, "total should be 4 rows");
 }
