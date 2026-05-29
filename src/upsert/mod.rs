@@ -1,3 +1,5 @@
+pub(crate) mod manager;
+
 use anyhow::{Result, bail};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use serde::{Deserialize, Serialize};
