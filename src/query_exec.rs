@@ -348,6 +348,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                     seg_dir,
                     Arc::clone(&table_schema),
                     star_tree_config.clone(),
+                    None,
                 )) as Arc<dyn Segment>
             })
             .collect();

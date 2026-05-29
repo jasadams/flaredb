@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
-use rust_olap::catalog::Catalog;
+use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::upsert::UpsertConfig;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
@@ -164,6 +165,9 @@ async fn main() -> Result<()> {
         println!("Commands:");
         println!(
             "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
+        );
+        println!(
+            "  .create <table> '<schema_json>'               — create an empty table from schema"
         );
         println!("  .tables                                      — list registered tables");
         println!("  .schema <table_name>                         — show table schema");
@@ -341,6 +345,11 @@ async fn handle_input(
 
     if let Some(rest) = input.strip_prefix(".bloom") {
         handle_bloom(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".create") {
+        handle_create(catalog, rest.trim())?;
         return Ok(false);
     }
 
@@ -606,8 +615,7 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    // Read the base schema and optional transform configs from the catalog.
-    let (base_schema, transform_configs) = {
+    let (base_schema, transform_configs, upsert_config, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -616,8 +624,24 @@ fn start_ingestion_pipeline(
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
         let base = Arc::clone(table_meta.schema());
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
-        (base, transforms)
+        let upsert = table_meta.upsert_config().cloned();
+        let dirs: Vec<(String, PathBuf)> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                (
+                    seg.id.clone(),
+                    cat.data_dir().join("tables").join(table_name).join(&seg.id),
+                )
+            })
+            .collect();
+        (base, transforms, upsert, dirs)
     };
+
+    let segment_paths: Vec<PathBuf> = segment_dirs
+        .iter()
+        .map(|(_, dir)| dir.join("data.parquet"))
+        .collect();
 
     // When transforms are configured, the mutable segment (and the schema
     // registered with DataFusion) must use the full schema that includes
@@ -642,34 +666,16 @@ fn start_ingestion_pipeline(
     let partition: i32 = 0;
     let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
 
-    let mutable_segment = Arc::new(MutableSegment::new(
-        Arc::clone(&schema),
-        partition,
-        start_offset,
-    ));
+    let mutable_segment = Arc::new(if upsert_config.is_some() {
+        MutableSegment::new_with_upsert(Arc::clone(&schema), partition, start_offset)
+    } else {
+        MutableSegment::new(Arc::clone(&schema), partition, start_offset)
+    });
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
-    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .context("table disappeared from catalog")?;
-        let segment_paths: Vec<PathBuf> = table_meta
-            .segments()
-            .iter()
-            .map(|seg| {
-                cat.data_dir()
-                    .join("tables")
-                    .join(table_name)
-                    .join(&seg.id)
-                    .join("data.parquet")
-            })
-            .collect();
-        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths))
-    };
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
+        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
@@ -698,6 +704,8 @@ fn start_ingestion_pipeline(
         partition,
         mutable_provider,
         transform_configs,
+        upsert_config,
+        &segment_dirs,
     )
     .context("failed to start ingestion task")?;
 
@@ -789,6 +797,72 @@ fn handle_drop(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, table_name: &str
 
     println!("Dropped table '{table_name}'");
     Ok(())
+}
+
+fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
+    let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
+
+    let field_defs: Vec<FieldDef> = serde_json::from_str(&schema_json)
+        .context("failed to parse schema JSON")?;
+
+    if field_defs.is_empty() {
+        bail!("schema must have at least one field");
+    }
+
+    let fields: Vec<datafusion::arrow::datatypes::Field> = field_defs
+        .iter()
+        .map(FieldDef::to_arrow_field)
+        .collect::<anyhow::Result<_>>()?;
+
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+
+    let upsert_config: Option<UpsertConfig> = upsert_json
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .context("failed to parse upsert config JSON")?;
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.create_table_with_config(&table_name, schema, None, upsert_config)?;
+        cat.save().context("failed to save catalog")?;
+    }
+
+    println!("Created table '{table_name}'");
+    Ok(())
+}
+
+fn parse_create_args(args: &str) -> Result<(String, String, Option<String>)> {
+    let args = args.trim();
+    let space_idx = args
+        .find(char::is_whitespace)
+        .context("Usage: .create <table_name> '<schema_json>' [--upsert '<upsert_json>']")?;
+
+    let table_name = args[..space_idx].to_owned();
+    let rest = args[space_idx..].trim();
+
+    let (schema_json, rest) = extract_single_quoted(rest)
+        .context("schema JSON must be wrapped in single quotes")?;
+
+    let upsert_json = if let Some(after_flag) = rest.strip_prefix("--upsert") {
+        let (json, _) = extract_single_quoted(after_flag.trim())
+            .context("upsert JSON must be wrapped in single quotes")?;
+        Some(json)
+    } else {
+        None
+    };
+
+    Ok((table_name, schema_json, upsert_json))
+}
+
+fn extract_single_quoted(s: &str) -> Option<(String, &str)> {
+    let s = s.trim();
+    let s = s.strip_prefix('\'')?;
+    let end = s.find('\'')?;
+    let content = s[..end].to_owned();
+    let rest = s[end + 1..].trim();
+    Some((content, rest))
 }
 
 async fn handle_load(

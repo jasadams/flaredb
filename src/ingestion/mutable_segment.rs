@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::compute;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
@@ -24,6 +23,7 @@ use roaring::RoaringBitmap;
 
 use crate::segment_query::{
     AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
+    filter_batches_by_bitmap,
 };
 
 /// An in-memory write buffer for a single Kafka partition's real-time data.
@@ -40,6 +40,10 @@ use crate::segment_query::{
 ///
 /// Callers share a `MutableSegment` via `Arc<MutableSegment>` — the struct
 /// itself is not `Arc`-wrapped internally.
+///
+/// **Lock ordering invariant:** When both `batches` and `valid_doc_ids` locks
+/// are needed, always acquire `batches` first, then `valid_doc_ids`. This
+/// prevents deadlocks between `append()`, `freeze()`, and `snapshot()`.
 #[derive(Debug)]
 pub struct MutableSegment {
     schema: SchemaRef,
@@ -98,41 +102,51 @@ impl MutableSegment {
     ///
     /// Returns the global row index of the first row in this batch (useful
     /// for the upsert PK manager to track row locations).
+    #[allow(clippy::significant_drop_tightening)]
     pub fn append(&self, batch: RecordBatch, offset: i64) -> Result<u32> {
         let row_count = batch.num_rows();
-        let start_row = self.num_rows.load(Ordering::Relaxed);
-        {
+
+        // Hold the batches lock for the entire operation so that freeze()
+        // cannot clear the bitmap between our push and our bitmap insert.
+        // Lock ordering: batches before bitmap (see struct doc).
+        let start_row = {
             let mut guard = self
                 .batches
                 .write()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on append: {e}"))?;
+            let start = u32::try_from(self.num_rows.load(Ordering::Relaxed))
+                .context("row index overflow")?;
             guard.push(batch);
-        }
+            self.num_rows.fetch_add(row_count, Ordering::Relaxed);
 
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let mut bitmap = bitmap_lock
-                .write()
-                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on append: {e}"))?;
-            for i in 0..row_count {
-                bitmap.insert(u32::try_from(start_row + i).context("row index overflow")?);
+            if let Some(ref bitmap_lock) = self.valid_doc_ids {
+                let mut bitmap = bitmap_lock
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on append: {e}"))?;
+                for i in 0..row_count {
+                    bitmap.insert(start + u32::try_from(i).context("row index overflow")?);
+                }
             }
-        }
 
-        self.num_rows.fetch_add(row_count, Ordering::Relaxed);
+            start
+        };
+
         self.latest_offset.store(offset, Ordering::Relaxed);
-        u32::try_from(start_row).context("row index overflow")
+        Ok(start_row)
     }
 
     /// Invalidate a row by clearing its bit in the validity bitmap.
     ///
     /// Called by the partition upsert manager when a newer record supersedes
     /// this row. No-op if the segment is append-only (no bitmap).
-    pub fn invalidate_row(&self, row_index: u32) {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids
-            && let Ok(mut bitmap) = bitmap_lock.write()
-        {
+    pub fn invalidate_row(&self, row_index: u32) -> Result<()> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let mut bitmap = bitmap_lock
+                .write()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}"))?;
             bitmap.remove(row_index);
         }
+        Ok(())
     }
 
     /// Mark a specific row as valid in the bitmap.
@@ -140,12 +154,14 @@ impl MutableSegment {
     /// Used during upsert to explicitly set a single row's bit (e.g. when
     /// appending a single record that was already added to the batch buffer).
     /// No-op if the segment is append-only (no bitmap).
-    pub fn mark_row_valid(&self, row_index: u32) {
-        if let Some(ref bitmap_lock) = self.valid_doc_ids
-            && let Ok(mut bitmap) = bitmap_lock.write()
-        {
+    pub fn mark_row_valid(&self, row_index: u32) -> Result<()> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let mut bitmap = bitmap_lock
+                .write()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on mark_valid: {e}"))?;
             bitmap.insert(row_index);
         }
+        Ok(())
     }
 
     /// Return a snapshot of the current batches for query-time read access.
@@ -182,34 +198,39 @@ impl MutableSegment {
     /// For upsert segments, only valid (non-superseded) rows are returned.
     /// The bitmap is also reset so the segment starts fresh for new data.
     ///
-    /// The offset is read under the same write lock as the batch swap to
-    /// ensure the checkpoint accurately reflects the data that was frozen.
+    /// Both the batches lock and bitmap lock are held simultaneously to
+    /// prevent concurrent `append()` from inserting rows whose bitmap bits
+    /// would then be cleared. Lock ordering: batches before bitmap.
+    #[allow(clippy::significant_drop_tightening)]
     pub fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
         let (frozen, offset, bitmap_snapshot) = {
             let mut guard = self
                 .batches
                 .write()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on freeze: {e}"))?;
-            let batches = std::mem::take(&mut *guard);
-            drop(guard);
-            let offset = self.latest_offset.load(Ordering::Relaxed);
 
+            // Acquire bitmap lock while still holding the batches lock so no
+            // concurrent append() can slip in between.
             let bitmap = if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let mut bm = bitmap_lock
                     .write()
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on freeze: {e}"))?;
                 let snapshot = bm.clone();
                 bm.clear();
-                drop(bm);
                 Some(snapshot)
             } else {
                 None
             };
 
+            let batches = std::mem::take(&mut *guard);
+            let offset = self.latest_offset.load(Ordering::Relaxed);
+
             (batches, offset, bitmap)
         };
 
         self.num_rows.store(0, Ordering::Relaxed);
+        // created_at is non-critical diagnostic metadata — silent recovery
+        // on lock poison is intentional (unlike batches/bitmap locks above).
         if let Ok(mut ts) = self.created_at.lock() {
             *ts = Instant::now();
         }
@@ -255,46 +276,6 @@ impl MutableSegment {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
-
-/// Filter a list of `RecordBatch`es using a validity bitmap.
-///
-/// Each bit in the bitmap corresponds to a global row index across all
-/// batches (batch 0 rows 0..N, batch 1 rows N..N+M, etc.). Only rows
-/// whose bit is set are retained. Empty batches are dropped.
-fn filter_batches_by_bitmap(
-    batches: &[RecordBatch],
-    bitmap: &RoaringBitmap,
-) -> Result<Vec<RecordBatch>> {
-    let mut result = Vec::with_capacity(batches.len());
-    let mut global_offset: u32 = 0;
-
-    for batch in batches {
-        let num_rows =
-            u32::try_from(batch.num_rows()).context("batch row count exceeds u32::MAX")?;
-
-        let mut keep = vec![false; batch.num_rows()];
-        let mut any_valid = false;
-        for i in 0..num_rows {
-            if bitmap.contains(global_offset + i) {
-                keep[i as usize] = true;
-                any_valid = true;
-            }
-        }
-
-        if any_valid {
-            let bool_array = datafusion::arrow::array::BooleanArray::from(keep);
-            let filtered = compute::filter_record_batch(batch, &bool_array)
-                .context("failed to filter batch by validity bitmap")?;
-            if filtered.num_rows() > 0 {
-                result.push(filtered);
-            }
-        }
-
-        global_offset += num_rows;
-    }
-
-    Ok(result)
 }
 
 // ─── Segment trait implementation ──────────────────────────────────────
@@ -791,6 +772,195 @@ mod tests {
         assert!(
             !seg.can_use_index(&empty_request),
             "mutable segments should never report index availability, even for empty requests"
+        );
+    }
+
+    // ─── Upsert bitmap tests ──────────────────────────────────────────
+
+    #[test]
+    fn new_with_upsert_enables_bitmap() {
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        assert!(seg.is_upsert(), "upsert segment should report is_upsert");
+
+        let plain = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        assert!(
+            !plain.is_upsert(),
+            "plain segment should not report is_upsert"
+        );
+    }
+
+    #[test]
+    fn append_returns_correct_start_row_index() {
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        let start0 = seg
+            .append(make_batch(&schema, &[10, 20, 30]), 1)
+            .expect("append should succeed");
+        assert_eq!(start0, 0, "first batch starts at row 0");
+
+        let start1 = seg
+            .append(make_batch(&schema, &[40, 50]), 2)
+            .expect("append should succeed");
+        assert_eq!(start1, 3, "second batch starts at row 3");
+
+        let start2 = seg
+            .append(make_batch(&schema, &[60]), 3)
+            .expect("append should succeed");
+        assert_eq!(start2, 5, "third batch starts at row 5");
+    }
+
+    #[test]
+    fn snapshot_filters_invalidated_rows() {
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        seg.append(make_batch(&schema, &[10, 20, 30]), 1)
+            .expect("append should succeed");
+        seg.append(make_batch(&schema, &[40, 50]), 2)
+            .expect("append should succeed");
+
+        assert_eq!(seg.row_count(), 5);
+
+        // Invalidate rows 1 (value=20) and 3 (value=40).
+        seg.invalidate_row(1).expect("invalidate should succeed");
+        seg.invalidate_row(3).expect("invalidate should succeed");
+
+        let snap = seg.snapshot().expect("snapshot should succeed");
+        let total_rows: usize = snap.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 3, "snapshot should contain only 3 valid rows");
+
+        // Verify the values are [10, 30, 50] — the non-invalidated rows.
+        let mut values: Vec<i64> = Vec::new();
+        for batch in &snap {
+            let arr = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("should be Int64Array");
+            for i in 0..arr.len() {
+                values.push(arr.value(i));
+            }
+        }
+        assert_eq!(
+            values,
+            vec![10, 30, 50],
+            "only non-invalidated values should remain"
+        );
+    }
+
+    #[test]
+    fn freeze_returns_only_valid_rows_and_resets_bitmap() {
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        seg.append(make_batch(&schema, &[1, 2, 3, 4, 5]), 10)
+            .expect("append should succeed");
+
+        // Invalidate rows 0 and 2.
+        seg.invalidate_row(0).expect("invalidate should succeed");
+        seg.invalidate_row(2).expect("invalidate should succeed");
+
+        let (frozen, offset) = seg.freeze().expect("freeze should succeed");
+        assert_eq!(offset, 10);
+
+        let total_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 3, "freeze should return only 3 valid rows");
+
+        let mut values: Vec<i64> = Vec::new();
+        for batch in &frozen {
+            let arr = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("should be Int64Array");
+            for i in 0..arr.len() {
+                values.push(arr.value(i));
+            }
+        }
+        assert_eq!(
+            values,
+            vec![2, 4, 5],
+            "only non-invalidated values should be frozen"
+        );
+
+        // After freeze, segment should be empty and bitmap should be reset.
+        assert_eq!(seg.row_count(), 0, "row count should be 0 after freeze");
+        let snap = seg.snapshot().expect("snapshot should succeed");
+        assert!(snap.is_empty(), "snapshot after freeze should be empty");
+    }
+
+    #[test]
+    fn mark_row_valid_restores_invalidated_row() {
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        seg.append(make_batch(&schema, &[10, 20, 30]), 1)
+            .expect("append should succeed");
+
+        seg.invalidate_row(1).expect("invalidate should succeed");
+
+        let snap = seg.snapshot().expect("snapshot should succeed");
+        let total: usize = snap.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 2, "should have 2 rows after invalidation");
+
+        seg.mark_row_valid(1).expect("mark_valid should succeed");
+
+        let snap = seg.snapshot().expect("snapshot should succeed");
+        let total: usize = snap.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 3, "should have 3 rows after restoring");
+    }
+
+    #[test]
+    fn append_only_segment_snapshot_and_freeze_unaffected() {
+        let schema = test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(make_batch(&schema, &[1, 2, 3]), 5)
+            .expect("append should succeed");
+
+        let snap = seg.snapshot().expect("snapshot should succeed");
+        let total: usize = snap.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 3, "append-only snapshot should return all rows");
+
+        let (frozen, _offset) = seg.freeze().expect("freeze should succeed");
+        let total: usize = frozen.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, 3, "append-only freeze should return all rows");
+    }
+
+    #[test]
+    fn filter_batches_by_bitmap_multi_batch() {
+        let schema = test_schema();
+        let b1 = make_batch(&schema, &[10, 20]);
+        let b2 = make_batch(&schema, &[30, 40, 50]);
+        let b3 = make_batch(&schema, &[60]);
+
+        let mut bitmap = RoaringBitmap::new();
+        // Mark rows 0 (10), 2 (30), 4 (50), 5 (60) as valid.
+        bitmap.insert(0);
+        bitmap.insert(2);
+        bitmap.insert(4);
+        bitmap.insert(5);
+
+        let filtered =
+            filter_batches_by_bitmap(&[b1, b2, b3], &bitmap).expect("filter should succeed");
+
+        let mut values: Vec<i64> = Vec::new();
+        for batch in &filtered {
+            let arr = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("should be Int64Array");
+            for i in 0..arr.len() {
+                values.push(arr.value(i));
+            }
+        }
+        assert_eq!(
+            values,
+            vec![10, 30, 50, 60],
+            "only bitmap-valid rows should remain"
         );
     }
 }

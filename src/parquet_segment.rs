@@ -1,50 +1,189 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
+use roaring::RoaringBitmap;
 
 use crate::segment_query::{
     AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
+    filter_batches_by_bitmap,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use crate::star_tree::query::{DimensionPredicate, StarTreeQuerier};
 
+// ─── Constants ──────────────────────────────────────────────────────────
+
+/// Filename for the validity bitmap persisted alongside `data.parquet`.
+const VALID_DOCS_FILENAME: &str = "valid_docs.bitmap";
+
 // ─── ParquetSegment ─────────────────────────────────────────────────────
 
 /// A queryable segment backed by a Parquet file on disk, with an optional
-/// star-tree pre-aggregation index.
+/// star-tree pre-aggregation index and optional validity bitmap for upsert
+/// support.
 ///
 /// When the star-tree index exists and covers the query, the segment answers
 /// from pre-computed aggregations. Otherwise, it falls back to scanning the
 /// raw Parquet data via `DataFusion`.
-#[derive(Debug)]
+///
+/// The `valid_doc_ids` field tracks which rows are still live. When `None`,
+/// the segment is append-only with zero overhead. When `Some`, each bit
+/// corresponds to a row in the Parquet file — bit set means the row is
+/// valid, bit cleared means the row was superseded by a newer record.
 pub(crate) struct ParquetSegment {
     segment_dir: PathBuf,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
+    /// Validity bitmap for upsert tables. Protected by `RwLock` for
+    /// concurrent reader access during queries and writer access during
+    /// row invalidation from the PK manager.
+    valid_doc_ids: Option<RwLock<RoaringBitmap>>,
+}
+
+impl std::fmt::Debug for ParquetSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetSegment")
+            .field("segment_dir", &self.segment_dir)
+            .field("schema", &self.schema)
+            .field("star_tree_config", &self.star_tree_config)
+            .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
+            .finish()
+    }
 }
 
 impl ParquetSegment {
     /// Create a new `ParquetSegment` wrapping the given segment directory.
     ///
     /// The directory is expected to contain `data.parquet` and optionally
-    /// `startree.idx`.
+    /// `startree.idx`. Pass `valid_doc_ids` for upsert-enabled segments;
+    /// `None` for append-only segments (zero overhead).
     #[must_use]
-    pub(crate) const fn new(
+    pub(crate) fn new(
         segment_dir: PathBuf,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
+        valid_doc_ids: Option<RoaringBitmap>,
     ) -> Self {
         Self {
             segment_dir,
             schema,
             star_tree_config,
+            valid_doc_ids: valid_doc_ids.map(RwLock::new),
         }
+    }
+
+    /// Invalidate a row by clearing its bit in the validity bitmap.
+    ///
+    /// Called by the PK manager when a newer record supersedes this row.
+    /// Returns an error if the segment has no validity bitmap (append-only).
+    pub(crate) fn invalidate_row(&self, row_index: u32) -> Result<()> {
+        let bitmap_lock = self
+            .valid_doc_ids
+            .as_ref()
+            .context("cannot invalidate rows on an append-only segment (no validity bitmap)")?;
+        bitmap_lock
+            .write()
+            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}"))?
+            .remove(row_index);
+        Ok(())
+    }
+
+    /// Whether the segment has any invalidated rows (bitmap exists and has
+    /// cleared bits compared to the full range).
+    ///
+    /// Uses a fast check: if the bitmap's cardinality is less than the total
+    /// row count in the Parquet file, some rows have been invalidated.
+    fn has_invalidated_rows(&self) -> bool {
+        let Some(ref bitmap_lock) = self.valid_doc_ids else {
+            return false;
+        };
+        let Ok(bitmap) = bitmap_lock.read() else {
+            // If the lock is poisoned, treat as having invalidated rows
+            // to force the safe (scan) path.
+            return true;
+        };
+        // The bitmap contains only the valid row IDs. If any row was
+        // removed, the bitmap length (max key + 1) exceeds its cardinality.
+        // An empty bitmap with no rows removed is also fine (no data).
+        if bitmap.is_empty() {
+            // If the bitmap lock exists (upsert enabled) but the bitmap is
+            // empty, all rows were invalidated. Return true so star-tree is
+            // bypassed — pre-aggregated values include the now-dead rows.
+            return true;
+        }
+        let max_id = bitmap.max().unwrap_or(0);
+        let expected_len = u64::from(max_id) + 1;
+        bitmap.len() < expected_len
+    }
+
+    /// Persist the validity bitmap to disk as `valid_docs.bitmap` in the
+    /// segment directory.
+    ///
+    /// Uses atomic write: writes to a `.tmp` file first, then renames to
+    /// the final path. This ensures readers never see a partial bitmap.
+    pub(crate) fn save_bitmap(&self) -> Result<()> {
+        let bitmap_lock = self
+            .valid_doc_ids
+            .as_ref()
+            .context("cannot save bitmap for an append-only segment")?;
+
+        let final_path = self.segment_dir.join(VALID_DOCS_FILENAME);
+        let tmp_path = self.segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
+
+        {
+            let bitmap = bitmap_lock
+                .read()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on save: {e}"))?;
+            let file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp bitmap file: {}", tmp_path.display())
+            })?;
+            let mut writer = BufWriter::new(file);
+            bitmap
+                .serialize_into(&mut writer)
+                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
+            // `bitmap` read lock and `writer` (file handle) are dropped here,
+            // releasing the lock and flushing the file before the rename.
+        }
+
+        std::fs::rename(&tmp_path, &final_path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                final_path.display()
+            )
+        })?;
+
+        Ok(())
+    }
+
+    /// Load a validity bitmap from `valid_docs.bitmap` in the given segment
+    /// directory. Returns `None` if the file does not exist (append-only
+    /// segment).
+    pub(crate) fn load_bitmap(segment_dir: &Path) -> Result<Option<RoaringBitmap>> {
+        let bitmap_path = segment_dir.join(VALID_DOCS_FILENAME);
+        if !bitmap_path.exists() {
+            return Ok(None);
+        }
+
+        let file = std::fs::File::open(&bitmap_path)
+            .with_context(|| format!("failed to open bitmap file: {}", bitmap_path.display()))?;
+        let reader = std::io::BufReader::new(file);
+        let bitmap = RoaringBitmap::deserialize_from(reader).with_context(|| {
+            format!(
+                "failed to deserialize bitmap from {}",
+                bitmap_path.display()
+            )
+        })?;
+
+        Ok(Some(bitmap))
     }
 
     /// Query via the star-tree pre-aggregation index.
@@ -89,6 +228,9 @@ impl ParquetSegment {
     }
 
     /// Async implementation of the Parquet scan query.
+    ///
+    /// When a validity bitmap is present, the raw Parquet data is first
+    /// filtered to exclude invalidated rows before aggregation.
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let parquet_path = self.segment_dir.join("data.parquet");
         let parquet_str = parquet_path
@@ -96,10 +238,43 @@ impl ParquetSegment {
             .context("segment parquet path is not valid UTF-8")?;
 
         let ctx = SessionContext::new();
-        let mut df = ctx
+
+        // Read the raw Parquet data.
+        let raw_batches = ctx
             .read_parquet(parquet_str, ParquetReadOptions::default())
             .await
-            .with_context(|| format!("failed to read Parquet file: {}", parquet_path.display()))?;
+            .with_context(|| format!("failed to read Parquet file: {}", parquet_path.display()))?
+            .collect()
+            .await
+            .context("failed to collect raw Parquet batches")?;
+
+        // Apply validity bitmap filtering if present.
+        let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let bitmap = bitmap_lock
+                .read()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?;
+            filter_batches_by_bitmap(&raw_batches, &bitmap)?
+        } else {
+            raw_batches
+        };
+
+        if filtered_batches.is_empty() {
+            let schema = build_empty_result_schema(request, &self.schema)?;
+            return Ok(RecordBatch::new_empty(schema));
+        }
+
+        // Register filtered data as a MemTable for DataFusion aggregation.
+        let batch_schema = filtered_batches[0].schema();
+        let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
+            .context("failed to create MemTable from filtered Parquet data")?;
+
+        ctx.register_table("segment_data", std::sync::Arc::new(mem_table))
+            .context("failed to register MemTable in session context")?;
+
+        let mut df = ctx
+            .table("segment_data")
+            .await
+            .context("failed to read MemTable as DataFrame")?;
 
         // Apply equality predicates as filters.
         for predicate in &request.predicates {
@@ -152,6 +327,8 @@ impl ParquetSegment {
     }
 }
 
+// ─── Bitmap filtering ───────────────────────────────────────────────────
+
 // ─── Coverage checking ──────────────────────────────────────────────────
 
 /// Check whether all aggregations in the request are covered by the config.
@@ -198,6 +375,13 @@ fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig)
 
 impl Segment for ParquetSegment {
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
+        // Star-tree pre-aggregations are invalid when any rows have been
+        // invalidated — the pre-computed aggregates include the deleted
+        // rows and cannot be corrected without a full rebuild.
+        if self.has_invalidated_rows() {
+            return false;
+        }
+
         // Must have a star-tree config.
         let Some(config) = &self.star_tree_config else {
             return false;
@@ -342,7 +526,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_when_index_exists_and_covers_request() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -363,7 +547,7 @@ mod tests {
     async fn can_use_index_returns_false_without_config() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(true).await;
         // Create segment without star-tree config.
-        let segment = ParquetSegment::new(segment_dir, schema, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -385,7 +569,7 @@ mod tests {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
         // Has config but no actual index file.
         let config = Some(test_star_tree_config());
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -405,7 +589,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_agg() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -425,7 +609,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_group_by() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec!["population".to_owned()], // Not a dimension.
@@ -445,7 +629,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -470,7 +654,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_star_tree_returns_correct_group_by_country() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -520,7 +704,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_star_tree_with_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -550,7 +734,7 @@ mod tests {
     async fn query_via_scan_returns_correct_group_by_country() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
         // No star-tree config — forces scan path.
-        let segment = ParquetSegment::new(segment_dir, schema, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -594,7 +778,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_with_predicate() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -621,7 +805,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_count_star() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -671,8 +855,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -727,8 +911,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec!["city".to_owned()],
@@ -771,8 +955,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -821,5 +1005,391 @@ mod tests {
             "total count should match between star-tree and scan"
         );
         assert_eq!(star_count[0], 6, "total count should be 6");
+    }
+
+    // ─── Validity bitmap tests ─────────────────────────────────────────
+
+    #[test]
+    fn bitmap_persistence_round_trip() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let segment_dir = tmp.path().join("seg_001");
+        std::fs::create_dir_all(&segment_dir).expect("create segment dir");
+
+        // Create a bitmap with rows 0..6, then invalidate rows 1 and 4.
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(1);
+        bitmap.remove(4);
+
+        let segment = ParquetSegment::new(
+            segment_dir.clone(),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some(bitmap.clone()),
+        );
+
+        segment.save_bitmap().expect("save_bitmap should succeed");
+
+        // Verify the file exists.
+        let bitmap_path = segment_dir.join(VALID_DOCS_FILENAME);
+        assert!(bitmap_path.exists(), "bitmap file should exist after save");
+
+        // Verify .tmp file was cleaned up (atomic rename).
+        let tmp_path = segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
+        assert!(
+            !tmp_path.exists(),
+            "temp file should not exist after rename"
+        );
+
+        // Load bitmap back and verify it matches.
+        let loaded = ParquetSegment::load_bitmap(&segment_dir)
+            .expect("load_bitmap should succeed")
+            .expect("bitmap file should exist");
+
+        assert_eq!(
+            loaded, bitmap,
+            "loaded bitmap should match the saved bitmap"
+        );
+        assert!(loaded.contains(0), "row 0 should be valid");
+        assert!(!loaded.contains(1), "row 1 should be invalidated");
+        assert!(loaded.contains(2), "row 2 should be valid");
+        assert!(loaded.contains(3), "row 3 should be valid");
+        assert!(!loaded.contains(4), "row 4 should be invalidated");
+        assert!(loaded.contains(5), "row 5 should be valid");
+    }
+
+    #[test]
+    fn load_bitmap_returns_none_when_file_absent() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let segment_dir = tmp.path().join("seg_002");
+        std::fs::create_dir_all(&segment_dir).expect("create segment dir");
+
+        let loaded = ParquetSegment::load_bitmap(&segment_dir).expect("load_bitmap should succeed");
+        assert!(
+            loaded.is_none(),
+            "load_bitmap should return None when no bitmap file exists"
+        );
+    }
+
+    #[test]
+    fn invalidate_row_clears_bit_in_bitmap() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let segment_dir = tmp.path().to_path_buf();
+
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..5 {
+            bitmap.insert(i);
+        }
+
+        let segment = ParquetSegment::new(
+            segment_dir,
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some(bitmap),
+        );
+
+        segment
+            .invalidate_row(2)
+            .expect("invalidate should succeed");
+        segment
+            .invalidate_row(4)
+            .expect("invalidate should succeed");
+
+        // Verify via has_invalidated_rows.
+        assert!(
+            segment.has_invalidated_rows(),
+            "segment should report invalidated rows after invalidation"
+        );
+
+        // Save and reload to verify the bits are actually cleared.
+        std::fs::create_dir_all(&segment.segment_dir).ok();
+        segment.save_bitmap().expect("save_bitmap should succeed");
+        let loaded = ParquetSegment::load_bitmap(&segment.segment_dir)
+            .expect("load_bitmap should succeed")
+            .expect("bitmap should exist");
+
+        assert!(loaded.contains(0), "row 0 should remain valid");
+        assert!(loaded.contains(1), "row 1 should remain valid");
+        assert!(!loaded.contains(2), "row 2 should be invalidated");
+        assert!(loaded.contains(3), "row 3 should remain valid");
+        assert!(!loaded.contains(4), "row 4 should be invalidated");
+    }
+
+    #[test]
+    fn has_invalidated_rows_returns_false_for_append_only() {
+        let segment = ParquetSegment::new(
+            PathBuf::from("/tmp/fake"),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            None,
+        );
+        assert!(
+            !segment.has_invalidated_rows(),
+            "append-only segment should not report invalidated rows"
+        );
+    }
+
+    #[test]
+    fn has_invalidated_rows_returns_false_for_full_bitmap() {
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..10 {
+            bitmap.insert(i);
+        }
+
+        let segment = ParquetSegment::new(
+            PathBuf::from("/tmp/fake"),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some(bitmap),
+        );
+        assert!(
+            !segment.has_invalidated_rows(),
+            "segment with all rows valid should not report invalidated rows"
+        );
+    }
+
+    #[test]
+    fn has_invalidated_rows_returns_true_when_row_removed() {
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..10 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(5);
+
+        let segment = ParquetSegment::new(
+            PathBuf::from("/tmp/fake"),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some(bitmap),
+        );
+        assert!(
+            segment.has_invalidated_rows(),
+            "segment with removed row should report invalidated rows"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_returns_false_when_bitmap_has_invalidated_rows() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        // Create a bitmap with all 6 rows valid, then invalidate one.
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(2); // Invalidate row 2 (Chicago).
+
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap));
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        assert!(
+            !segment.can_use_index(&request),
+            "can_use_index should return false when bitmap has invalidated rows, \
+             because star-tree pre-aggregations include the deleted rows"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_returns_true_when_bitmap_is_full() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        // All 6 rows valid — no invalidations.
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap));
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        assert!(
+            segment.can_use_index(&request),
+            "can_use_index should return true when bitmap has no invalidated rows"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_filters_invalidated_rows_via_bitmap() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+
+        // CSV data (6 rows):
+        //   0: NYC,US,8000000
+        //   1: LA,US,4000000
+        //   2: Chicago,US,2700000
+        //   3: Berlin,DE,3700000
+        //   4: Munich,DE,1500000
+        //   5: Tokyo,JP,14000000
+        //
+        // Invalidate rows 1 (LA) and 4 (Munich).
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(1); // LA, US, 4000000
+        bitmap.remove(4); // Munich, DE, 1500000
+
+        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap));
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        let result = segment.query(&request).expect("query should succeed");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let pops = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // DE: only Berlin (3,700,000) — Munich was invalidated
+        // JP: Tokyo (14,000,000) — untouched
+        // US: NYC (8,000,000) + Chicago (2,700,000) = 10,700,000 — LA was invalidated
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 3_700_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 10_700_000),
+            ],
+            "query results should exclude invalidated rows (LA and Munich)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_with_bitmap_count_star_excludes_invalidated() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+
+        // Invalidate rows 0 (NYC) and 5 (Tokyo).
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(0); // NYC
+        bitmap.remove(5); // Tokyo
+
+        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap));
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        let result = segment.query(&request).expect("query should succeed");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let counts = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(counts).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // DE: Berlin + Munich = 2 (untouched)
+        // US: LA + Chicago = 2 (NYC was invalidated)
+        // JP: 0 (Tokyo was invalidated, so JP group may not appear)
+        assert_eq!(
+            rows,
+            vec![("DE".to_owned(), 2), ("US".to_owned(), 2),],
+            "COUNT(*) should exclude invalidated rows and drop empty groups"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_with_no_bitmap_returns_all_rows() {
+        // Verify append-only (no bitmap) path is unaffected by bitmap changes.
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+
+        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        let result = segment.query(&request).expect("query should succeed");
+        let counts = extract_i64_values(result.column(0).as_ref());
+
+        assert_eq!(counts[0], 6, "append-only segment should return all 6 rows");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_with_bitmap_and_invalidation_falls_back_to_scan() {
+        // When bitmap has invalidated rows, even with star-tree, it should
+        // fall back to scan and produce correct filtered results.
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(3); // Invalidate Berlin (DE, 3700000).
+
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap));
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        // Should NOT use index because bitmap has invalidated rows.
+        assert!(
+            !segment.can_use_index(&request),
+            "should fall back to scan when bitmap has invalidated rows"
+        );
+
+        let result = segment.query(&request).expect("query should succeed");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let pops = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // DE: only Munich (1,500,000) — Berlin was invalidated
+        // JP: Tokyo (14,000,000) — untouched
+        // US: NYC + LA + Chicago = 14,700,000 — untouched
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 1_500_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "scan with invalidated bitmap should exclude Berlin"
+        );
     }
 }
