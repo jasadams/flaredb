@@ -1,0 +1,43 @@
+{
+  "tableName": "events",
+  "schema": [
+    {"name": "event_id", "type": "Utf8", "nullable": false},
+    {"name": "event_type", "type": "Utf8", "nullable": false},
+    {"name": "tenant_id", "type": "Utf8", "nullable": false},
+    {"name": "event_time", "type": "Utf8", "nullable": false},
+    {"name": "canonical_id", "type": "Utf8", "nullable": false},
+    {"name": "anonymous_id", "type": "Utf8", "nullable": true},
+    {"name": "session_id", "type": "Utf8", "nullable": true},
+    {"name": "user_id", "type": "Utf8", "nullable": true},
+    {"name": "page_url", "type": "Utf8", "nullable": true},
+    {"name": "device_type", "type": "Utf8", "nullable": true},
+    {"name": "browser", "type": "Utf8", "nullable": true},
+    {"name": "country", "type": "Utf8", "nullable": true},
+    {"name": "referrer", "type": "Utf8", "nullable": true},
+    {"name": "element_id", "type": "Utf8", "nullable": true},
+    {"name": "feature_name", "type": "Utf8", "nullable": true},
+    {"name": "os", "type": "Utf8", "nullable": true},
+    {"name": "properties", "type": "Utf8", "nullable": true}
+  ],
+  "ingestionConfig": {
+    "topic": "unified-events",
+    "brokers": "localhost:19092"
+  },
+  "transformConfigs": [
+    {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"},
+    {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_STRING"}
+  ],
+  "indexConfig": {
+    "invertedIndexColumns": ["tenant_id", "event_type", "device_type", "country"],
+    "bloomFilterColumns": ["canonical_id"],
+    "starTreeConfig": {
+      "dimensions_split_order": ["tenant_id", "event_date", "country", "event_type", "device_type"],
+      "metric_aggregations": [
+        {"column": "*", "functions": ["COUNT"]},
+        {"column": "session_id", "functions": ["DISTINCT_COUNT_HLL"]},
+        {"column": "canonical_id", "functions": ["DISTINCT_COUNT_HLL"]}
+      ],
+      "max_leaf_records": 10000
+    }
+  }
+}

@@ -13,6 +13,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
 use rust_olap::compaction::BackgroundCompactionTask;
+use rust_olap::table_config::TableConfig;
 use rust_olap::upsert::UpsertConfig;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
@@ -167,6 +168,9 @@ async fn main() -> Result<()> {
         println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
         println!("Data directory: {}", data_dir.display());
         println!("Commands:");
+        println!(
+            "  .table <config.json>                         — create table from config (schema + ingestion + indexes)"
+        );
         println!(
             "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
         );
@@ -350,6 +354,16 @@ async fn handle_input(
 
     if let Some(rest) = input.strip_prefix(".bloom") {
         handle_bloom(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".table") {
+        let path = rest.trim();
+        if path.is_empty() {
+            println!("Usage: .table <path_to_config.json>");
+            return Ok(false);
+        }
+        apply_table_config(ctx, Path::new(path), data_dir, catalog, repl_state)?;
         return Ok(false);
     }
 
@@ -801,6 +815,113 @@ fn handle_drop(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, table_name: &str
     }
 
     println!("Dropped table '{table_name}'");
+    Ok(())
+}
+
+fn apply_table_config(
+    ctx: &SessionContext,
+    config_path: &Path,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let contents = std::fs::read_to_string(config_path)
+        .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
+
+    let config: TableConfig = serde_json::from_str(&contents)
+        .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
+
+    let table_name = &config.table_name;
+    println!("Creating table '{table_name}' from {}", config_path.display());
+
+    // 1. Parse schema
+    if config.schema.is_empty() {
+        bail!("table config must have at least one schema field");
+    }
+    let fields: Vec<datafusion::arrow::datatypes::Field> = config
+        .schema
+        .iter()
+        .map(FieldDef::to_arrow_field)
+        .collect::<anyhow::Result<_>>()?;
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+
+    // 2. Extract star-tree config from index config
+    let star_tree_config = config
+        .index_config
+        .as_ref()
+        .and_then(|ic| ic.star_tree_config.clone());
+
+    // 3. Create table
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.create_table_with_config(table_name, schema, star_tree_config, config.upsert_config.clone())?;
+
+        // 4. Set transforms
+        if let Some(ref transforms) = config.transform_configs {
+            cat.set_transform_configs(table_name, transforms.clone())
+                .with_context(|| format!("failed to set transforms on '{table_name}'"))?;
+            println!("  Transforms: {} derived columns", transforms.len());
+        }
+
+        // 5. Set inverted indexes
+        if let Some(ref ic) = config.index_config {
+            if let Some(ref cols) = ic.inverted_index_columns {
+                cat.set_inverted_index_columns(table_name, cols.clone())
+                    .with_context(|| format!("failed to set inverted indexes on '{table_name}'"))?;
+                println!("  Inverted indexes: {}", cols.join(", "));
+            }
+            if let Some(bloom_configs) = ic.bloom_filter_column_configs() {
+                let col_names: Vec<String> = bloom_configs.iter().map(|c| c.column.clone()).collect();
+                cat.set_bloom_filter_columns(table_name, bloom_configs)
+                    .with_context(|| format!("failed to set bloom filters on '{table_name}'"))?;
+                println!("  Bloom filters: {}", col_names.join(", "));
+            }
+            if ic.star_tree_config.is_some() {
+                println!("  Star-tree index: configured");
+            }
+        }
+
+        // 6. Set retention
+        if let Some(ref rc) = config.retention_config {
+            let duration = parse_duration(&rc.period)?;
+            cat.set_retention_period(table_name, duration)
+                .with_context(|| format!("failed to set retention on '{table_name}'"))?;
+            println!("  Retention: {}", rc.period);
+        }
+
+        // 7. Save catalog
+        cat.save().context("failed to save catalog")?;
+    }
+
+    if let Some(ref uc) = config.upsert_config {
+        println!("  Upsert: PK({})", uc.primary_key_columns.join(", "));
+    }
+
+    // 8. Start ingestion if configured
+    if let Some(ref ingestion) = config.ingestion_config {
+        let ic = IngestionConfig::new(
+            ingestion.brokers.clone(),
+            ingestion.topic.clone(),
+            table_name.clone(),
+            format!("rust-olap-{table_name}"),
+        );
+
+        {
+            let mut cat = catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.set_ingestion_config(table_name, ic.clone())?;
+            cat.save()?;
+        }
+
+        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, ic)?;
+        println!("  Ingestion: {} → {table_name}", ingestion.topic);
+    }
+
+    println!("Table '{table_name}' ready.");
     Ok(())
 }
 
