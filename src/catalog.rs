@@ -269,6 +269,10 @@ pub struct SegmentMetadata {
     /// When the star-tree index was last built for this segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<DateTime<Utc>>,
+    /// Number of rows invalidated by upsert operations. Used by the
+    /// background compaction task to decide which segments need rewriting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_row_count: Option<usize>,
 }
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
@@ -855,6 +859,31 @@ impl Catalog {
         Ok(())
     }
 
+    /// Update the invalid row count for a specific segment after upsert
+    /// operations invalidate rows.
+    ///
+    /// Returns an error if the table or segment does not exist.
+    pub fn update_segment_invalid_rows(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        invalid_count: usize,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let segment = table
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+
+        segment.invalid_row_count = Some(invalid_count);
+        Ok(())
+    }
+
     /// Clear the index metadata for a specific segment (e.g. when the index is
     /// deleted or needs to be rebuilt).
     ///
@@ -1103,6 +1132,7 @@ mod tests {
             index_config_hash: None,
             index_size_bytes: None,
             indexed_at: None,
+            invalid_row_count: None,
         }
     }
 
@@ -2302,6 +2332,7 @@ mod tests {
             index_config_hash: Some("abc123def456".to_owned()),
             index_size_bytes: Some(8_192),
             indexed_at: Some(indexed_at),
+            invalid_row_count: None,
         };
 
         let json = serde_json::to_string(&segment).expect("should serialize");

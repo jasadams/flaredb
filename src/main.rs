@@ -11,6 +11,7 @@ use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::Catalog;
+use rust_olap::compaction::BackgroundCompactionTask;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
@@ -55,6 +56,7 @@ struct ReplState {
     active_ingestions: HashMap<String, ActiveIngestion>,
     indexer: BackgroundIndexer,
     retention_task: BackgroundRetentionTask,
+    compaction_task: BackgroundCompactionTask,
     mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
 }
 
@@ -63,7 +65,8 @@ impl ReplState {
         Self {
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
-            retention_task: BackgroundRetentionTask::new(catalog, data_dir),
+            retention_task: BackgroundRetentionTask::new(Arc::clone(&catalog), data_dir.clone()),
+            compaction_task: BackgroundCompactionTask::new(catalog, data_dir),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -130,6 +133,7 @@ async fn main() -> Result<()> {
         .context("failed to register OLAP schema")?;
     repl_state.indexer.start();
     repl_state.retention_task.start();
+    repl_state.compaction_task.start();
 
     recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
 
@@ -194,6 +198,7 @@ async fn main() -> Result<()> {
 
     repl_state.indexer.shutdown().await;
     repl_state.retention_task.shutdown().await;
+    repl_state.compaction_task.shutdown().await;
     Ok(())
 }
 

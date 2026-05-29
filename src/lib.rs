@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod catalog;
+pub mod compaction;
 pub mod hll;
 pub mod indexer;
 pub mod ingestion;
