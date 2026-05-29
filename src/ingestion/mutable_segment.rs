@@ -124,9 +124,7 @@ impl MutableSegment {
                     .write()
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on append: {e}"))?;
                 for i in 0..row_count {
-                    bitmap.insert(
-                        start + u32::try_from(i).context("row index overflow")?,
-                    );
+                    bitmap.insert(start + u32::try_from(i).context("row index overflow")?);
                 }
             }
 

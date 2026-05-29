@@ -176,8 +176,12 @@ impl ParquetSegment {
         let file = std::fs::File::open(&bitmap_path)
             .with_context(|| format!("failed to open bitmap file: {}", bitmap_path.display()))?;
         let reader = std::io::BufReader::new(file);
-        let bitmap = RoaringBitmap::deserialize_from(reader)
-            .with_context(|| format!("failed to deserialize bitmap from {}", bitmap_path.display()))?;
+        let bitmap = RoaringBitmap::deserialize_from(reader).with_context(|| {
+            format!(
+                "failed to deserialize bitmap from {}",
+                bitmap_path.display()
+            )
+        })?;
 
         Ok(Some(bitmap))
     }
@@ -1034,7 +1038,10 @@ mod tests {
 
         // Verify .tmp file was cleaned up (atomic rename).
         let tmp_path = segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
-        assert!(!tmp_path.exists(), "temp file should not exist after rename");
+        assert!(
+            !tmp_path.exists(),
+            "temp file should not exist after rename"
+        );
 
         // Load bitmap back and verify it matches.
         let loaded = ParquetSegment::load_bitmap(&segment_dir)
@@ -1059,8 +1066,7 @@ mod tests {
         let segment_dir = tmp.path().join("seg_002");
         std::fs::create_dir_all(&segment_dir).expect("create segment dir");
 
-        let loaded = ParquetSegment::load_bitmap(&segment_dir)
-            .expect("load_bitmap should succeed");
+        let loaded = ParquetSegment::load_bitmap(&segment_dir).expect("load_bitmap should succeed");
         assert!(
             loaded.is_none(),
             "load_bitmap should return None when no bitmap file exists"
@@ -1084,8 +1090,12 @@ mod tests {
             Some(bitmap),
         );
 
-        segment.invalidate_row(2).expect("invalidate should succeed");
-        segment.invalidate_row(4).expect("invalidate should succeed");
+        segment
+            .invalidate_row(2)
+            .expect("invalidate should succeed");
+        segment
+            .invalidate_row(4)
+            .expect("invalidate should succeed");
 
         // Verify via has_invalidated_rows.
         assert!(
@@ -1329,10 +1339,7 @@ mod tests {
         let result = segment.query(&request).expect("query should succeed");
         let counts = extract_i64_values(result.column(0).as_ref());
 
-        assert_eq!(
-            counts[0], 6,
-            "append-only segment should return all 6 rows"
-        );
+        assert_eq!(counts[0], 6, "append-only segment should return all 6 rows");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
