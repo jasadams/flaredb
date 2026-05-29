@@ -13,8 +13,6 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
 use rust_olap::compaction::BackgroundCompactionTask;
-use rust_olap::table_config::TableConfig;
-use rust_olap::upsert::UpsertConfig;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
@@ -30,7 +28,9 @@ use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::optimizer::{
     STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
 };
+use rust_olap::table_config::TableConfig;
 use rust_olap::table_provider::SegmentTable;
+use rust_olap::upsert::UpsertConfig;
 use rustyline::DefaultEditor;
 
 /// rust-olap — a single-binary columnar OLAP database
@@ -44,6 +44,10 @@ struct Cli {
     /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099)
     #[arg(long)]
     http: Option<String>,
+
+    /// Directory of JSON table configs to load on startup
+    #[arg(long)]
+    load_tables: Option<PathBuf>,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -142,6 +146,11 @@ async fn main() -> Result<()> {
 
     // Recover any ingestions that were active before the last shutdown.
     recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
+
+    // Auto-load table configs from a directory if --load-tables was specified.
+    if let Some(ref tables_dir) = cli.load_tables {
+        load_table_configs(&ctx, tables_dir, &data_dir, &catalog_arc, &mut repl_state)?;
+    }
 
     let http_addr: Option<SocketAddr> = cli
         .http
@@ -827,12 +836,20 @@ fn apply_table_config(
 ) -> Result<()> {
     let contents = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
-
     let config: TableConfig = serde_json::from_str(&contents)
         .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
+    apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state)
+}
 
+fn apply_parsed_table_config(
+    ctx: &SessionContext,
+    config: &TableConfig,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
     let table_name = &config.table_name;
-    println!("Creating table '{table_name}' from {}", config_path.display());
+    println!("Creating table '{table_name}'");
 
     // 1. Parse schema
     if config.schema.is_empty() {
@@ -857,7 +874,12 @@ fn apply_table_config(
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
 
-        cat.create_table_with_config(table_name, schema, star_tree_config, config.upsert_config.clone())?;
+        cat.create_table_with_config(
+            table_name,
+            schema,
+            star_tree_config,
+            config.upsert_config.clone(),
+        )?;
 
         // 4. Set transforms
         if let Some(ref transforms) = config.transform_configs {
@@ -874,7 +896,8 @@ fn apply_table_config(
                 println!("  Inverted indexes: {}", cols.join(", "));
             }
             if let Some(bloom_configs) = ic.bloom_filter_column_configs() {
-                let col_names: Vec<String> = bloom_configs.iter().map(|c| c.column.clone()).collect();
+                let col_names: Vec<String> =
+                    bloom_configs.iter().map(|c| c.column.clone()).collect();
                 cat.set_bloom_filter_columns(table_name, bloom_configs)
                     .with_context(|| format!("failed to set bloom filters on '{table_name}'"))?;
                 println!("  Bloom filters: {}", col_names.join(", "));
@@ -925,11 +948,95 @@ fn apply_table_config(
     Ok(())
 }
 
+/// Load all `*.json` table configs from a directory.
+///
+/// For each config file, checks whether the table already exists in the
+/// catalog. New tables are created via [`apply_table_config`], which handles
+/// schema creation, index setup, transforms, and ingestion startup. Tables
+/// that already exist are skipped (their ingestion will have been recovered
+/// by [`recover_ingestions`] which runs before this function).
+///
+/// Files are sorted alphabetically for deterministic ordering.
+fn load_table_configs(
+    ctx: &SessionContext,
+    tables_dir: &Path,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
+        .with_context(|| {
+            format!(
+                "failed to read table configs directory: {}",
+                tables_dir.display()
+            )
+        })?
+        .filter_map(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    Some(path)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                eprintln!("Warning: failed to read directory entry: {e}");
+                None
+            }
+        })
+        .collect();
+    configs.sort();
+
+    if configs.is_empty() {
+        println!("No table configs found in {}", tables_dir.display());
+        return Ok(());
+    }
+
+    let mut loaded = 0;
+    let mut skipped = 0;
+
+    for config_path in &configs {
+        let contents = std::fs::read_to_string(config_path)
+            .with_context(|| format!("failed to read config: {}", config_path.display()))?;
+        let config: TableConfig = serde_json::from_str(&contents)
+            .with_context(|| format!("failed to parse config: {}", config_path.display()))?;
+
+        let table_name = &config.table_name;
+
+        let exists = {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.get_table(table_name).is_some()
+        };
+
+        if exists {
+            println!("Table '{table_name}' already exists, skipping");
+            skipped += 1;
+            continue;
+        }
+
+        apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state).with_context(
+            || {
+                format!(
+                    "failed to apply table config from {}",
+                    config_path.display()
+                )
+            },
+        )?;
+        loaded += 1;
+    }
+
+    println!("Table configs: {loaded} loaded, {skipped} already existed");
+    Ok(())
+}
+
 fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
     let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
 
-    let field_defs: Vec<FieldDef> = serde_json::from_str(&schema_json)
-        .context("failed to parse schema JSON")?;
+    let field_defs: Vec<FieldDef> =
+        serde_json::from_str(&schema_json).context("failed to parse schema JSON")?;
 
     if field_defs.is_empty() {
         bail!("schema must have at least one field");
@@ -968,8 +1075,8 @@ fn parse_create_args(args: &str) -> Result<(String, String, Option<String>)> {
     let table_name = args[..space_idx].to_owned();
     let rest = args[space_idx..].trim();
 
-    let (schema_json, rest) = extract_single_quoted(rest)
-        .context("schema JSON must be wrapped in single quotes")?;
+    let (schema_json, rest) =
+        extract_single_quoted(rest).context("schema JSON must be wrapped in single quotes")?;
 
     let upsert_json = if let Some(after_flag) = rest.strip_prefix("--upsert") {
         let (json, _) = extract_single_quoted(after_flag.trim())

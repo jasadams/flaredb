@@ -209,7 +209,10 @@ fn extract_millis(column: &dyn Array) -> Result<Vec<Option<i64>>> {
 }
 
 /// Derive a single column by applying a `TransformFunction` to epoch-millis values.
-fn derive_column_from_millis(millis: &[Option<i64>], function: TransformFunction) -> Result<ArrayRef> {
+fn derive_column_from_millis(
+    millis: &[Option<i64>],
+    function: TransformFunction,
+) -> Result<ArrayRef> {
     let mut builder = StringBuilder::with_capacity(millis.len(), millis.len() * 10);
 
     for &opt_ms in millis {

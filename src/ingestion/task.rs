@@ -437,23 +437,12 @@ impl IngestionTask {
     ) -> Result<()> {
         use crate::parquet_segment::ParquetSegment;
 
-        let segment_dir = data_dir
-            .join("tables")
-            .join(table_name)
-            .join(segment_id);
+        let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
 
         // Load the on-disk bitmap, modify it, and persist atomically.
         let mut bitmap = ParquetSegment::load_bitmap(&segment_dir)
-            .with_context(|| {
-                format!(
-                    "failed to load bitmap for immutable segment '{segment_id}'"
-                )
-            })?
-            .with_context(|| {
-                format!(
-                    "immutable segment '{segment_id}' has no validity bitmap"
-                )
-            })?;
+            .with_context(|| format!("failed to load bitmap for immutable segment '{segment_id}'"))?
+            .with_context(|| format!("immutable segment '{segment_id}' has no validity bitmap"))?;
 
         bitmap.remove(doc_id);
 
@@ -462,20 +451,12 @@ impl IngestionTask {
         let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
         {
             let file = std::fs::File::create(&tmp_path).with_context(|| {
-                format!(
-                    "failed to create temp bitmap file: {}",
-                    tmp_path.display()
-                )
+                format!("failed to create temp bitmap file: {}", tmp_path.display())
             })?;
             let mut writer = std::io::BufWriter::new(file);
             bitmap
                 .serialize_into(&mut writer)
-                .with_context(|| {
-                    format!(
-                        "failed to serialize bitmap to {}",
-                        tmp_path.display()
-                    )
-                })?;
+                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
         }
         std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
             format!(
@@ -501,8 +482,7 @@ impl IngestionTask {
                 )
             })?;
 
-        let valid_rows =
-            usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
+        let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
         let invalid_count = total_rows.saturating_sub(valid_rows);
 
         cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;

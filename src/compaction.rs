@@ -251,7 +251,10 @@ fn collect_compaction_candidates(
             }
 
             // Check minimum thresholds.
-            #[expect(clippy::cast_precision_loss, reason = "row counts are well below f64 mantissa limit")]
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "row counts are well below f64 mantissa limit"
+            )]
             let ratio = invalid_count as f64 / seg.row_count as f64;
             if invalid_count >= policy.min_invalid_rows && ratio >= policy.min_invalid_ratio {
                 to_compact.push((table_name.to_owned(), seg.id.clone()));
