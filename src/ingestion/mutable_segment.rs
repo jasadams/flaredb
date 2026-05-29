@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::compute;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
@@ -24,6 +23,7 @@ use roaring::RoaringBitmap;
 
 use crate::segment_query::{
     AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
+    filter_batches_by_bitmap,
 };
 
 /// An in-memory write buffer for a single Kafka partition's real-time data.
@@ -278,46 +278,6 @@ impl MutableSegment {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
-
-/// Filter a list of `RecordBatch`es using a validity bitmap.
-///
-/// Each bit in the bitmap corresponds to a global row index across all
-/// batches (batch 0 rows 0..N, batch 1 rows N..N+M, etc.). Only rows
-/// whose bit is set are retained. Empty batches are dropped.
-fn filter_batches_by_bitmap(
-    batches: &[RecordBatch],
-    bitmap: &RoaringBitmap,
-) -> Result<Vec<RecordBatch>> {
-    let mut result = Vec::with_capacity(batches.len());
-    let mut global_offset: u32 = 0;
-
-    for batch in batches {
-        let num_rows =
-            u32::try_from(batch.num_rows()).context("batch row count exceeds u32::MAX")?;
-
-        let mut keep = vec![false; batch.num_rows()];
-        let mut any_valid = false;
-        for i in 0..num_rows {
-            if bitmap.contains(global_offset + i) {
-                keep[i as usize] = true;
-                any_valid = true;
-            }
-        }
-
-        if any_valid {
-            let bool_array = datafusion::arrow::array::BooleanArray::from(keep);
-            let filtered = compute::filter_record_batch(batch, &bool_array)
-                .context("failed to filter batch by validity bitmap")?;
-            if filtered.num_rows() > 0 {
-                result.push(filtered);
-            }
-        }
-
-        global_offset += num_rows;
-    }
-
-    Ok(result)
 }
 
 // ─── Segment trait implementation ──────────────────────────────────────

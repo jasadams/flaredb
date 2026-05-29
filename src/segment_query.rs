@@ -602,6 +602,54 @@ impl From<AggregationFunction> for AggFunction {
     }
 }
 
+// ─── Bitmap filtering ────────────────────────────────────────────────────
+
+/// Filter a list of `RecordBatch`es using a validity bitmap.
+///
+/// Each bit in the bitmap corresponds to a global row index across all
+/// batches (batch 0 rows 0..N, batch 1 rows N..N+M, etc.). Only rows
+/// whose bit is set are retained. Empty batches are dropped.
+///
+/// Shared by both `MutableSegment` and `ParquetSegment` for upsert
+/// validity filtering.
+pub fn filter_batches_by_bitmap(
+    batches: &[RecordBatch],
+    bitmap: &roaring::RoaringBitmap,
+) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::array::BooleanArray;
+    use datafusion::arrow::compute;
+
+    let mut result = Vec::with_capacity(batches.len());
+    let mut global_offset: u32 = 0;
+
+    for batch in batches {
+        let num_rows =
+            u32::try_from(batch.num_rows()).context("batch row count exceeds u32::MAX")?;
+
+        let mut keep = vec![false; batch.num_rows()];
+        let mut any_valid = false;
+        for i in 0..num_rows {
+            if bitmap.contains(global_offset + i) {
+                keep[i as usize] = true;
+                any_valid = true;
+            }
+        }
+
+        if any_valid {
+            let bool_array = BooleanArray::from(keep);
+            let filtered = compute::filter_record_batch(batch, &bool_array)
+                .context("failed to filter batch by validity bitmap")?;
+            if filtered.num_rows() > 0 {
+                result.push(filtered);
+            }
+        }
+
+        global_offset += num_rows;
+    }
+
+    Ok(result)
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
