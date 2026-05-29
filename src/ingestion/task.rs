@@ -41,6 +41,7 @@ use super::flush::flush_batches;
 use super::mutable_segment::MutableSegment;
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
+use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
@@ -92,6 +93,10 @@ struct LoopContext {
     table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
     /// Optional transform configs for deriving columns during ingestion.
     transforms: Option<Vec<TransformConfig>>,
+    /// Optional upsert manager for primary-key deduplication. `None` for
+    /// append-only tables. Wrapped in a `Mutex` because the ingestion loop
+    /// mutates it on each batch and `flush_segment` remaps entries.
+    upsert_manager: Option<std::sync::Mutex<PartitionUpsertManager>>,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -119,6 +124,10 @@ impl IngestionTask {
     /// Builds a `StreamConsumer`, assigns it to `partition`, seeks to the
     /// checkpoint offset (or earliest if no checkpoint exists), and spawns
     /// the ingestion loop as a background tokio task.
+    ///
+    /// If `upsert_config` is `Some`, a `PartitionUpsertManager` is created
+    /// for PK deduplication. Append-only tables pass `None` and incur zero
+    /// overhead.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         config: IngestionConfig,
@@ -130,6 +139,7 @@ impl IngestionTask {
         partition: i32,
         table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
         transforms: Option<Vec<TransformConfig>>,
+        upsert_config: Option<crate::upsert::UpsertConfig>,
     ) -> Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers)
@@ -156,6 +166,10 @@ impl IngestionTask {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(IngestionStats::new());
 
+        let upsert_manager = upsert_config.map(|uc| {
+            std::sync::Mutex::new(PartitionUpsertManager::new(uc.primary_key_columns))
+        });
+
         let ctx = LoopContext {
             shutdown: Arc::clone(&shutdown),
             stats: Arc::clone(&stats),
@@ -167,6 +181,7 @@ impl IngestionTask {
             partition,
             table_provider,
             transforms,
+            upsert_manager,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -261,9 +276,27 @@ impl IngestionTask {
                         } else {
                             batch
                         };
-                        if let Err(e) = ctx.mutable_segment.append(batch, msg.offset()) {
-                            eprintln!("Failed to append batch to mutable segment: {e:#}");
-                            continue;
+                        // Append the entire batch first, then process upserts.
+                        let start_row =
+                            match ctx.mutable_segment.append(batch.clone(), msg.offset()) {
+                                Ok(row) => row,
+                                Err(e) => {
+                                    eprintln!("Failed to append batch to mutable segment: {e:#}");
+                                    continue;
+                                }
+                            };
+                        // For upsert tables: iterate each row, hash its PK,
+                        // and invalidate any old row with the same key.
+                        if let Some(ref upsert_mutex) = ctx.upsert_manager
+                            && let Err(e) = Self::process_upsert_batch(
+                                upsert_mutex,
+                                &batch,
+                                start_row,
+                                &ctx.mutable_segment,
+                            )
+                        {
+                            eprintln!("Upsert processing error: {e:#}");
+                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
                         ctx.stats
                             .rows_ingested
@@ -292,6 +325,71 @@ impl IngestionTask {
         {
             eprintln!("Final flush error on shutdown: {e:#}");
         }
+    }
+
+    /// Process a freshly-appended batch for upsert deduplication.
+    ///
+    /// For each row in the batch, hashes its primary key and registers it in
+    /// the upsert manager. If the PK already existed, the old row is
+    /// invalidated via the segment's validity bitmap.
+    ///
+    /// Collects invalidation targets while holding the manager lock, then
+    /// releases the lock before performing invalidations.
+    fn process_upsert_batch(
+        upsert_mutex: &std::sync::Mutex<PartitionUpsertManager>,
+        batch: &datafusion::arrow::array::RecordBatch,
+        start_row: u32,
+        mutable_segment: &Arc<MutableSegment>,
+    ) -> Result<()> {
+        // Hold the manager lock for the duration of PK hashing and index
+        // updates, collecting any rows that need invalidation.
+        let invalidations: Vec<(SegmentRef, u32)> = {
+            let mut mgr = upsert_mutex
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
+
+            let mut to_invalidate = Vec::new();
+
+            for row_offset in 0..batch.num_rows() {
+                let pk_hash = mgr
+                    .hash_primary_key(batch, row_offset)
+                    .with_context(|| format!("failed to hash PK for row {row_offset}"))?;
+
+                let doc_id =
+                    start_row + u32::try_from(row_offset).context("row offset overflow")?;
+
+                let old = mgr.add_record(
+                    pk_hash,
+                    SegmentRef::Mutable(Arc::clone(mutable_segment)),
+                    doc_id,
+                );
+
+                if let Some(old_location) = old {
+                    to_invalidate.push((old_location.segment_ref, old_location.doc_id));
+                }
+            }
+
+            drop(mgr);
+            to_invalidate
+        };
+
+        // Apply invalidations outside the manager lock.
+        for (segment_ref, doc_id) in &invalidations {
+            match segment_ref {
+                SegmentRef::Mutable(old_seg) => {
+                    old_seg.invalidate_row(*doc_id)?;
+                }
+                SegmentRef::Immutable { .. } => {
+                    // Immutable segments from previous flushes: the old
+                    // row was already written to Parquet. Full cross-segment
+                    // invalidation for immutable Parquet segments is a future
+                    // enhancement. The current scope handles mutable-segment
+                    // deduplication during streaming ingestion.
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
@@ -335,6 +433,8 @@ impl IngestionTask {
         .context("failed to flush batches to Parquet")?;
 
         if let Some(meta) = segment_meta {
+            let new_segment_id = meta.id.clone();
+
             // Update catalog under a write lock.
             {
                 let mut cat = ctx
@@ -344,6 +444,15 @@ impl IngestionTask {
                 cat.add_segment(&ctx.config.table_name, meta)
                     .context("failed to add segment to catalog")?;
                 cat.save().context("failed to save catalog")?;
+            }
+
+            // For upsert tables: remap all PK index entries that pointed at the
+            // mutable segment to the newly-created immutable segment.
+            if let Some(ref upsert_mutex) = ctx.upsert_manager {
+                let mut mgr = upsert_mutex
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
+                mgr.remap_mutable_to_immutable(&new_segment_id);
             }
 
             // Write offset checkpoint.

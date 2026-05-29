@@ -101,6 +101,24 @@ impl PartitionUpsertManager {
         Ok(xxh64(&buf, 0))
     }
 
+    /// Re-point all entries currently referencing the mutable segment to
+    /// an immutable segment after a flush.
+    ///
+    /// NOTE: The `doc_id` values are NOT updated here. After `freeze()`
+    /// compacts invalidated rows, mutable `doc_id`s no longer map to Parquet
+    /// row positions. These `doc_id` values are therefore invalid for
+    /// row-level operations on the immutable segment until a proper
+    /// compaction-aware remapping is implemented.
+    pub(crate) fn remap_mutable_to_immutable(&mut self, new_segment_id: &str) {
+        for loc in self.pk_index.values_mut() {
+            if matches!(&loc.segment_ref, SegmentRef::Mutable(_)) {
+                loc.segment_ref = SegmentRef::Immutable {
+                    segment_id: new_segment_id.to_owned(),
+                };
+            }
+        }
+    }
+
     /// Remove all entries pointing at a given immutable segment.
     pub(crate) fn remove_segment(&mut self, segment_id: &str) {
         self.pk_index.retain(|_, loc| {
@@ -437,6 +455,42 @@ mod tests {
 
         mgr.remove_segment("seg-x");
         assert_eq!(mgr.len(), 1, "mutable entry should remain");
+    }
+
+    #[test]
+    fn remap_mutable_to_immutable_updates_refs() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let seg = Arc::new(MutableSegment::new_with_upsert(schema, 0, 0));
+
+        let mut mgr = PartitionUpsertManager::new(vec!["v".into()]);
+        mgr.add_record(1, SegmentRef::Mutable(Arc::clone(&seg)), 0);
+        mgr.add_record(2, SegmentRef::Mutable(Arc::clone(&seg)), 1);
+        mgr.add_record(
+            3,
+            SegmentRef::Immutable {
+                segment_id: "existing-seg".into(),
+            },
+            5,
+        );
+
+        mgr.remap_mutable_to_immutable("new-seg-id");
+        assert_eq!(mgr.len(), 3);
+
+        // Entries 1 and 2 should now be Immutable pointing at "new-seg-id".
+        mgr.remove_segment("new-seg-id");
+        assert_eq!(
+            mgr.len(),
+            1,
+            "previously-mutable entries should now be immutable at new-seg-id"
+        );
+
+        // The remaining entry should be the pre-existing "existing-seg" entry.
+        mgr.remove_segment("existing-seg");
+        assert_eq!(
+            mgr.len(),
+            0,
+            "pre-existing immutable entry should be unchanged after remap"
+        );
     }
 
     #[test]

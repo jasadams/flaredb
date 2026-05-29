@@ -569,8 +569,7 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    // Read the base schema and optional transform configs from the catalog.
-    let (base_schema, transform_configs) = {
+    let (base_schema, transform_configs, upsert_config, segment_paths) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -579,7 +578,19 @@ fn start_ingestion_pipeline(
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
         let base = Arc::clone(table_meta.schema());
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
-        (base, transforms)
+        let upsert = table_meta.upsert_config().cloned();
+        let paths: Vec<PathBuf> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| {
+                cat.data_dir()
+                    .join("tables")
+                    .join(table_name)
+                    .join(&seg.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        (base, transforms, upsert, paths)
     };
 
     // When transforms are configured, the mutable segment (and the schema
@@ -605,34 +616,16 @@ fn start_ingestion_pipeline(
     let partition: i32 = 0;
     let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
 
-    let mutable_segment = Arc::new(MutableSegment::new(
-        Arc::clone(&schema),
-        partition,
-        start_offset,
-    ));
+    let mutable_segment = Arc::new(if upsert_config.is_some() {
+        MutableSegment::new_with_upsert(Arc::clone(&schema), partition, start_offset)
+    } else {
+        MutableSegment::new(Arc::clone(&schema), partition, start_offset)
+    });
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
-    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .context("table disappeared from catalog")?;
-        let segment_paths: Vec<PathBuf> = table_meta
-            .segments()
-            .iter()
-            .map(|seg| {
-                cat.data_dir()
-                    .join("tables")
-                    .join(table_name)
-                    .join(&seg.id)
-                    .join("data.parquet")
-            })
-            .collect();
-        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths))
-    };
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
+        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
@@ -661,6 +654,7 @@ fn start_ingestion_pipeline(
         partition,
         mutable_provider,
         transform_configs,
+        upsert_config,
     )
     .context("failed to start ingestion task")?;
 
