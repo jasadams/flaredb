@@ -667,6 +667,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bloom_filter_pruning_verified_via_metrics() {
+        use crate::catalog::BloomFilterColumnConfig;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        // Create a CSV with a high-cardinality `id` column (100 unique values)
+        // so the bloom filter has meaningful content to test against.
+        let mut csv_content = String::from("id,value\n");
+        for i in 1..=100 {
+            csv_content.push_str(&format!("id_{i:03},{i}\n"));
+        }
+        let csv_path = csv_dir.join("bloom_pruning.csv");
+        std::fs::write(&csv_path, &csv_content).expect("write CSV");
+
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "id".to_owned(),
+            fpp: 0.01,
+            ndv: Some(100),
+        }];
+
+        let (_schema, metadata) = write_segment(
+            &csv_path,
+            "bloom_test",
+            data_dir,
+            None,
+            None,
+            Some(&bloom_configs),
+        )
+        .await
+        .expect("write_segment with bloom filters should succeed");
+
+        let parquet_path = data_dir
+            .join("tables")
+            .join("bloom_test")
+            .join(&metadata.id)
+            .join("data.parquet");
+        assert!(parquet_path.exists(), "data.parquet should exist");
+
+        // Register the Parquet file in DataFusion and query for a value that
+        // does NOT exist.  The bloom filter should prune the row group.
+        let ctx = SessionContext::new();
+        ctx.register_parquet(
+            "segment",
+            parquet_path.to_str().expect("path should be valid UTF-8"),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .expect("should register Parquet file");
+
+        // Query for a value that falls within the column's min/max range
+        // (so statistics-based pruning does NOT eliminate the row group) but
+        // is not actually present in the data.  The bloom filter should prune
+        // it.  Data range: id_001..id_100.  "id_050_absent" is lexicographically
+        // between id_001 and id_100 but absent from the dataset.
+        let df = ctx
+            .sql("SELECT * FROM segment WHERE id = 'id_050_absent'")
+            .await
+            .expect("SQL query should parse");
+
+        // Build the physical plan, then execute while retaining the plan Arc
+        // so we can inspect its metrics after execution completes.
+        let task_ctx = Arc::new(df.task_ctx());
+        let plan = df
+            .create_physical_plan()
+            .await
+            .expect("should create physical plan");
+
+        let results = collect(Arc::clone(&plan), task_ctx)
+            .await
+            .expect("query execution should succeed");
+
+        // The non-existent value must return zero rows.
+        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows, 0,
+            "query for non-existent id should return 0 rows"
+        );
+
+        fn find_bloom_pruned(plan: &dyn ExecutionPlan) -> Option<usize> {
+            if let Some(metrics) = plan.metrics() {
+                if let Some(value) = metrics.sum_by_name("row_groups_pruned_bloom_filter") {
+                    let pruned = match value {
+                        MetricValue::PruningMetrics {
+                            pruning_metrics, ..
+                        } => pruning_metrics.pruned(),
+                        _ => value.as_usize(),
+                    };
+                    if pruned > 0 {
+                        return Some(pruned);
+                    }
+                }
+            }
+            for child in plan.children() {
+                if let Some(pruned) = find_bloom_pruned(child.as_ref()) {
+                    return Some(pruned);
+                }
+            }
+            None
+        }
+
+        let bloom_pruned = find_bloom_pruned(plan.as_ref())
+            .expect("should find row_groups_pruned_bloom_filter metric in execution plan");
+        assert!(
+            bloom_pruned > 0,
+            "at least one row group should be pruned by bloom filter, got {bloom_pruned}"
+        );
+    }
+
+    #[tokio::test]
     async fn write_segment_without_bloom_filter_has_no_bloom_metadata() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path();

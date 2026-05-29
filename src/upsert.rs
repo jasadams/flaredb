@@ -65,17 +65,13 @@ impl UpsertConfig {
 
         for pk_col in &self.primary_key_columns {
             if schema.field_with_name(pk_col).is_err() {
-                bail!(
-                    "primary key column '{pk_col}' does not exist in the table schema"
-                );
+                bail!("primary key column '{pk_col}' does not exist in the table schema");
             }
         }
 
         if let Some(ref cmp_col) = self.comparison_column {
             let field = schema.field_with_name(cmp_col).map_err(|_| {
-                anyhow::anyhow!(
-                    "comparison column '{cmp_col}' does not exist in the table schema"
-                )
+                anyhow::anyhow!("comparison column '{cmp_col}' does not exist in the table schema")
             })?;
 
             if !is_ordered_type(field.data_type()) {
@@ -116,10 +112,7 @@ mod tests {
     fn full_config() -> UpsertConfig {
         UpsertConfig {
             mode: UpsertMode::Full,
-            primary_key_columns: vec![
-                "tenant_id".to_owned(),
-                "canonical_id".to_owned(),
-            ],
+            primary_key_columns: vec!["tenant_id".to_owned(), "canonical_id".to_owned()],
             comparison_column: Some("updated_at".to_owned()),
         }
     }
@@ -165,10 +158,7 @@ mod tests {
             comparison_column: None,
         };
         let err = config.validate(&schema).unwrap_err().to_string();
-        assert!(
-            err.contains("'nonexistent' does not exist"),
-            "got: {err}"
-        );
+        assert!(err.contains("'nonexistent' does not exist"), "got: {err}");
     }
 
     #[test]
@@ -180,10 +170,7 @@ mod tests {
             comparison_column: Some("no_such_col".to_owned()),
         };
         let err = config.validate(&schema).unwrap_err().to_string();
-        assert!(
-            err.contains("'no_such_col' does not exist"),
-            "got: {err}"
-        );
+        assert!(err.contains("'no_such_col' does not exist"), "got: {err}");
     }
 
     #[test]
@@ -213,8 +200,7 @@ mod tests {
     fn serde_round_trip_full_config() {
         let config = full_config();
         let json = serde_json::to_string(&config).expect("should serialize");
-        let restored: UpsertConfig =
-            serde_json::from_str(&json).expect("should deserialize");
+        let restored: UpsertConfig = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(config, restored);
     }
 
@@ -226,13 +212,11 @@ mod tests {
             comparison_column: None,
         };
         let json = serde_json::to_string(&config).expect("should serialize");
-        let restored: UpsertConfig =
-            serde_json::from_str(&json).expect("should deserialize");
+        let restored: UpsertConfig = serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(config, restored);
 
         // comparison_column should be absent from JSON.
-        let value: serde_json::Value =
-            serde_json::from_str(&json).expect("should parse");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse");
         assert!(
             !value.as_object().unwrap().contains_key("comparison_column"),
             "comparison_column should be omitted when None"

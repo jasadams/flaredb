@@ -444,6 +444,7 @@ impl Catalog {
                     retention_period,
                     inverted_index_columns: def.inverted_index_columns,
                     bloom_filter_columns: def.bloom_filter_columns,
+                    upsert_config: def.upsert_config,
                 },
             );
         }
@@ -495,6 +496,7 @@ impl Catalog {
                     retention_period_secs,
                     inverted_index_columns: meta.inverted_index_columns.clone(),
                     bloom_filter_columns: meta.bloom_filter_columns.clone(),
+                    upsert_config: meta.upsert_config.clone(),
                 },
             );
         }
@@ -526,29 +528,45 @@ impl Catalog {
     ///
     /// Returns an error if a table with the same name already exists.
     pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
-        self.create_table_with_config(name, schema, None)
+        self.create_table_with_config(name, schema, None, None)
     }
 
     /// Create a new table with the given name, schema, and optional star-tree
-    /// index configuration.
+    /// index and/or upsert configuration.
     ///
-    /// If `star_tree_config` is `Some`, validates the config against the schema
-    /// before creating the table. Returns an error if a table with the same
-    /// name already exists or if the config is invalid.
+    /// Validates configs against the schema before creating the table.
+    /// Star-tree and upsert configs are mutually exclusive — returns an error
+    /// if both are provided.
+    /// Returns an error if a table with the same name already exists or if
+    /// any config is invalid.
     pub fn create_table_with_config(
         &mut self,
         name: &str,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
+        upsert_config: Option<UpsertConfig>,
     ) -> Result<()> {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
+        }
+
+        if star_tree_config.is_some() && upsert_config.is_some() {
+            bail!(
+                "table '{name}' cannot have both star-tree index and upsert config — \
+                 star-tree pre-aggregation is incompatible with row-level upserts"
+            );
         }
 
         if let Some(ref config) = star_tree_config {
             config
                 .validate(&schema)
                 .with_context(|| format!("invalid star-tree config for table '{name}'"))?;
+        }
+
+        if let Some(ref config) = upsert_config {
+            config
+                .validate(&schema)
+                .with_context(|| format!("invalid upsert config for table '{name}'"))?;
         }
 
         self.tables.insert(
@@ -562,6 +580,7 @@ impl Catalog {
                 retention_period: None,
                 inverted_index_columns: None,
                 bloom_filter_columns: None,
+                upsert_config,
             },
         );
 
@@ -681,12 +700,21 @@ impl Catalog {
     /// Set or update the star-tree index configuration for an existing table.
     ///
     /// Validates the config against the table's schema before applying.
-    /// Returns an error if the table does not exist or the config is invalid.
+    /// Returns an error if the table does not exist, the config is invalid,
+    /// or the table has an upsert config (star-tree and upsert are mutually
+    /// exclusive).
     pub fn set_star_tree_config(&mut self, table_name: &str, config: StarTreeConfig) -> Result<()> {
         let table = self
             .tables
             .get(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
+
+        if table.upsert_config.is_some() {
+            bail!(
+                "table '{table_name}' has an upsert config — \
+                 star-tree and upsert configs are mutually exclusive"
+            );
+        }
 
         config
             .validate(table.schema())
@@ -994,6 +1022,48 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.bloom_filter_columns = None;
+        Ok(())
+    }
+
+    /// Set the upsert config for a table.
+    ///
+    /// Validates the config against the table's schema and checks mutual
+    /// exclusion with star-tree config. Returns an error if the table does
+    /// not exist, validation fails, or the table has a star-tree config.
+    pub fn set_upsert_config(&mut self, table_name: &str, config: UpsertConfig) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        if table.star_tree_config.is_some() {
+            bail!(
+                "table '{table_name}' has a star-tree index — \
+                 star-tree and upsert configs are mutually exclusive"
+            );
+        }
+
+        config
+            .validate(table.schema())
+            .with_context(|| format!("invalid upsert config for table '{table_name}'"))?;
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_upsert_config")?;
+        table.upsert_config = Some(config);
+        Ok(())
+    }
+
+    /// Clear the upsert config for a table.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_upsert_config(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.upsert_config = None;
         Ok(())
     }
 
@@ -1684,7 +1754,7 @@ mod tests {
         let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
         let config = test_star_tree_config();
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(config.clone()))
+            .create_table_with_config("analytics", olap_schema(), Some(config.clone()), None)
             .expect("should create table with star-tree config");
         catalog.save().expect("should save catalog");
 
@@ -1787,7 +1857,12 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
             .expect("should create table");
         catalog.save().expect("should save");
 
@@ -1833,8 +1908,12 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result =
-            catalog.create_table_with_config("analytics", olap_schema(), Some(invalid_config));
+        let result = catalog.create_table_with_config(
+            "analytics",
+            olap_schema(),
+            Some(invalid_config),
+            None,
+        );
         assert!(result.is_err(), "should reject invalid star-tree config");
 
         let err = result.unwrap_err();
@@ -1865,8 +1944,12 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result =
-            catalog.create_table_with_config("analytics", olap_schema(), Some(bad_metric_config));
+        let result = catalog.create_table_with_config(
+            "analytics",
+            olap_schema(),
+            Some(bad_metric_config),
+            None,
+        );
         assert!(result.is_err(), "should reject non-numeric metric column");
 
         let err = result.unwrap_err();
@@ -2545,7 +2628,12 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
             .expect("should create table with config");
 
         assert!(
@@ -2614,7 +2702,12 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
             .expect("should create table with config");
         catalog
             .clear_star_tree_config("analytics")
@@ -3969,6 +4062,250 @@ mod tests {
         assert!(
             table.bloom_filter_columns().is_none(),
             "bloom_filter_columns should be None for old catalog format"
+        );
+    }
+
+    // -- Upsert config tests --
+
+    fn test_upsert_config() -> UpsertConfig {
+        UpsertConfig {
+            mode: crate::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+        }
+    }
+
+    fn upsert_schema() -> SchemaRef {
+        use datafusion::arrow::datatypes::TimeUnit;
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("value", DataType::Float64, false),
+            Field::new(
+                "updated_at",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]))
+    }
+
+    #[test]
+    fn create_table_with_upsert_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let config = test_upsert_config();
+        catalog
+            .create_table_with_config("profiles", upsert_schema(), None, Some(config.clone()))
+            .expect("should create upsert table");
+
+        let table = catalog.get_table("profiles").expect("table should exist");
+        assert_eq!(table.upsert_config(), Some(&config));
+        assert!(table.star_tree_config().is_none());
+    }
+
+    #[test]
+    fn create_table_rejects_star_tree_and_upsert_together() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.create_table_with_config(
+            "bad",
+            olap_schema(),
+            Some(test_star_tree_config()),
+            Some(test_upsert_config()),
+        );
+        assert!(result.is_err(), "should reject star-tree + upsert");
+
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("cannot have both star-tree index and upsert config"),
+            "error should mention incompatibility, got: {err}"
+        );
+    }
+
+    #[test]
+    fn set_upsert_config_on_existing_table() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("profiles", upsert_schema())
+            .expect("should create table");
+
+        assert!(
+            catalog
+                .get_table("profiles")
+                .unwrap()
+                .upsert_config()
+                .is_none(),
+            "upsert config should be None initially"
+        );
+
+        let config = test_upsert_config();
+        catalog
+            .set_upsert_config("profiles", config.clone())
+            .expect("should set upsert config");
+
+        assert_eq!(
+            catalog.get_table("profiles").unwrap().upsert_config(),
+            Some(&config),
+        );
+    }
+
+    #[test]
+    fn set_upsert_config_rejects_when_star_tree_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
+            .expect("should create table with star-tree");
+
+        let result = catalog.set_upsert_config("analytics", test_upsert_config());
+        assert!(
+            result.is_err(),
+            "should reject upsert when star-tree exists"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive"),
+            "error should mention mutual exclusion"
+        );
+    }
+
+    #[test]
+    fn set_star_tree_rejects_when_upsert_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "profiles",
+                upsert_schema(),
+                None,
+                Some(test_upsert_config()),
+            )
+            .expect("should create upsert table");
+
+        let result = catalog.set_star_tree_config("profiles", test_star_tree_config());
+        assert!(
+            result.is_err(),
+            "should reject star-tree when upsert exists"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive"),
+            "error should mention mutual exclusion"
+        );
+    }
+
+    #[test]
+    fn clear_upsert_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "profiles",
+                upsert_schema(),
+                None,
+                Some(test_upsert_config()),
+            )
+            .expect("should create");
+
+        catalog
+            .clear_upsert_config("profiles")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("profiles")
+                .unwrap()
+                .upsert_config()
+                .is_none(),
+            "upsert config should be None after clear"
+        );
+    }
+
+    #[test]
+    fn upsert_config_catalog_round_trip() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let config = UpsertConfig {
+            mode: crate::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned(), "name".to_owned()],
+            comparison_column: Some("updated_at".to_owned()),
+        };
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table_with_config("profiles", upsert_schema(), None, Some(config.clone()))
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let table = loaded.get_table("profiles").expect("table should exist");
+        assert_eq!(
+            table.upsert_config(),
+            Some(&config),
+            "upsert config should survive catalog round-trip"
+        );
+    }
+
+    #[test]
+    fn upsert_config_none_omitted_from_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents = std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be object")
+                .contains_key("upsert_config"),
+            "upsert_config should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_upsert_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.upsert_config().is_none(),
+            "upsert_config should be None for old catalog format"
         );
     }
 }
