@@ -113,10 +113,11 @@ impl IngestionConfigDef {
 /// string representation that handles both simple types (via `DataType::Display`)
 /// and compound types like `List(name:inner_type:nullable)`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct FieldDef {
-    name: String,
-    data_type: String,
-    nullable: bool,
+pub struct FieldDef {
+    pub name: String,
+    #[serde(alias = "type")]
+    pub data_type: String,
+    pub nullable: bool,
 }
 
 /// Convert an Arrow `DataType` to a string representation that round-trips.
@@ -141,7 +142,7 @@ fn data_type_to_string(dt: &DataType) -> String {
 ///
 /// Handles the custom `List(name:inner_type:nullable)` format as well as
 /// standard Arrow type names via `DataType::FromStr`.
-fn data_type_from_string(s: &str) -> Result<DataType> {
+pub fn data_type_from_string(s: &str) -> Result<DataType> {
     if let Some(inner) = s
         .strip_prefix("List(")
         .and_then(|rest| rest.strip_suffix(')'))
@@ -172,7 +173,7 @@ impl FieldDef {
         }
     }
 
-    fn to_arrow_field(&self) -> Result<Field> {
+    pub fn to_arrow_field(&self) -> Result<Field> {
         let dt = data_type_from_string(&self.data_type)?;
         Ok(Field::new(&self.name, dt, self.nullable))
     }
