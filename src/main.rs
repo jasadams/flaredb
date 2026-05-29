@@ -70,6 +70,7 @@ impl ReplState {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -179,6 +180,11 @@ async fn main() -> Result<()> {
     println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
     println!("  .inverted <table> show                       — show inverted index config");
     println!("  .inverted <table> clear                      — clear inverted index config");
+    println!(
+        "  .bloom <table> set <col1,col2,...>            — enable Parquet bloom filters on columns"
+    );
+    println!("  .bloom <table> show                          — show bloom filter config");
+    println!("  .bloom <table> clear                         — clear bloom filter config");
     println!("  .status                                      — show active ingestion tasks");
     println!("  .quit                                        — exit");
     println!("  <SQL>                                        — run a SQL query");
@@ -231,6 +237,7 @@ async fn repl_loop(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_input(
     ctx: &SessionContext,
     input: &str,
@@ -292,6 +299,11 @@ async fn handle_input(
 
     if let Some(rest) = input.strip_prefix(".inverted") {
         handle_inverted(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".bloom") {
+        handle_bloom(catalog, rest.trim())?;
         return Ok(false);
     }
 
@@ -754,20 +766,18 @@ async fn handle_load(
         bail!("File not found: {path}");
     }
 
-    // Look up transform configs and inverted index columns from the catalog
-    // if the table already exists.
-    let (transforms, inverted_index_columns): (
-        Option<Vec<rust_olap::ingestion::transform::TransformConfig>>,
-        Option<Vec<String>>,
-    ) = {
+    // Look up transform configs, inverted index columns, and bloom filter
+    // columns from the catalog if the table already exists.
+    let (transforms, inverted_index_columns, bloom_filter_columns) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table = cat.get_table(table_name);
         let t = table.and_then(|t| t.transform_configs().map(<[_]>::to_vec));
         let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
+        let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
         drop(cat);
-        (t, inv)
+        (t, inv, bloom)
     };
 
     let (schema, metadata) = write_segment(
@@ -776,6 +786,7 @@ async fn handle_load(
         data_dir,
         transforms.as_deref(),
         inverted_index_columns.as_deref(),
+        bloom_filter_columns.as_deref(),
     )
     .await?;
     let row_count = metadata.row_count;
@@ -1536,6 +1547,142 @@ fn handle_inverted_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Re
     Ok(())
 }
 
+/// Dispatch `.bloom` subcommands.
+///
+/// Parses the table name and subcommand from the rest of the input after
+/// `.bloom` and delegates to the appropriate handler.
+fn handle_bloom(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .bloom <table> set <col1,col2,...>");
+        println!("       .bloom <table> show");
+        println!("       .bloom <table> clear");
+        return Ok(());
+    }
+
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let columns_str = set_args.trim();
+        if columns_str.is_empty() {
+            println!("Usage: .bloom <table> set <col1,col2,...>");
+            return Ok(());
+        }
+        handle_bloom_set(catalog, table_name, columns_str)?;
+    } else if subcmd == "show" {
+        handle_bloom_show(catalog, table_name)?;
+    } else if subcmd == "clear" {
+        handle_bloom_clear(catalog, table_name)?;
+    } else {
+        println!("Unknown .bloom subcommand: {subcmd}");
+        println!("Usage: .bloom <table> set <col1,col2,...> | show | clear");
+    }
+
+    Ok(())
+}
+
+/// Set bloom filter columns for a table (default FPP 0.01).
+fn handle_bloom_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    columns_str: &str,
+) -> Result<()> {
+    let columns: Vec<String> = columns_str
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if columns.is_empty() {
+        bail!("no columns specified");
+    }
+
+    let configs: Vec<rust_olap::catalog::BloomFilterColumnConfig> = columns
+        .iter()
+        .map(|column| rust_olap::catalog::BloomFilterColumnConfig {
+            column: column.clone(),
+            fpp: 0.01,
+            ndv: None,
+        })
+        .collect();
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_bloom_filter_columns(table_name, configs)?;
+        cat.save()
+            .context("failed to save catalog after setting bloom filter columns")?;
+    }
+
+    println!(
+        "Bloom filter columns set for '{table_name}': {}",
+        columns.join(", ")
+    );
+
+    Ok(())
+}
+
+/// Show the current bloom filter config for a table.
+fn handle_bloom_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let configs = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let cfgs = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
+        drop(cat);
+        cfgs
+    };
+
+    match configs {
+        Some(cfgs) if !cfgs.is_empty() => {
+            println!("Bloom filter columns for '{table_name}':");
+            for cfg in &cfgs {
+                if let Some(ndv) = cfg.ndv {
+                    println!("  {} (fpp={}, ndv={})", cfg.column, cfg.fpp, ndv);
+                } else {
+                    println!("  {} (fpp={})", cfg.column, cfg.fpp);
+                }
+            }
+        }
+        _ => {
+            println!("No bloom filter columns configured for '{table_name}'.");
+        }
+    }
+
+    Ok(())
+}
+
+/// Clear bloom filter columns for a table.
+fn handle_bloom_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.clear_bloom_filter_columns(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing bloom filter columns")?;
+    }
+
+    println!("Bloom filter columns cleared for '{table_name}'");
+
+    Ok(())
+}
+
 /// Parse a human-friendly duration string like `90d`, `24h`, or `30m`.
 ///
 /// Supported suffixes:
@@ -1785,7 +1932,7 @@ async fn handle_flush(
         guard.clone()
     };
 
-    let (schema, star_tree_config, inverted_index_columns) = {
+    let (schema, star_tree_config, inverted_index_columns, bloom_filter_columns) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -1795,8 +1942,9 @@ async fn handle_flush(
         let s = Arc::clone(table_meta.schema());
         let stc = table_meta.star_tree_config().cloned();
         let inv = table_meta.inverted_index_columns().map(<[_]>::to_vec);
+        let bloom = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
         drop(cat);
-        (s, stc, inv)
+        (s, stc, inv, bloom)
     };
 
     let mut total_flushed: usize = 0;
@@ -1823,6 +1971,7 @@ async fn handle_flush(
             Arc::clone(&schema),
             star_tree_config.as_ref(),
             inverted_index_columns.as_deref(),
+            bloom_filter_columns.as_deref(),
         )
         .await
         .context("failed to flush batches to Parquet during manual flush")?;

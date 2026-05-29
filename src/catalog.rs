@@ -10,6 +10,39 @@ use serde::{Deserialize, Serialize};
 use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::ingestion::transform::{TransformConfig, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
+use crate::upsert::UpsertConfig;
+
+// ---------------------------------------------------------------------------
+// Bloom filter configuration
+// ---------------------------------------------------------------------------
+
+/// Per-column bloom filter configuration for Parquet-native SBBF indexes.
+///
+/// `DataFusion` reads bloom filters by default (`bloom_filter_on_read: true`).
+/// This config controls the WRITE side: which columns get bloom filters and
+/// with what parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BloomFilterColumnConfig {
+    /// Column name to build a bloom filter on.
+    pub column: String,
+    /// False positive probability (default 0.01 = 1%).
+    #[serde(default = "default_fpp", skip_serializing_if = "is_default_fpp")]
+    pub fpp: f64,
+    /// Expected number of distinct values (optional sizing hint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndv: Option<u64>,
+}
+
+const fn default_fpp() -> f64 {
+    0.01
+}
+
+/// Serde's `skip_serializing_if` requires `fn(&T) -> bool`, so the reference
+/// parameter cannot be avoided here.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_fpp(fpp: &f64) -> bool {
+    (*fpp - 0.01).abs() < f64::EPSILON
+}
 
 // ---------------------------------------------------------------------------
 // Serde-friendly intermediate types for ingestion config
@@ -203,6 +236,12 @@ struct TableMetadataDef {
     /// for fast equality filtering during Parquet scans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inverted_index_columns: Option<Vec<String>>,
+    /// Optional per-column bloom filter configs for Parquet-native SBBF indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
+    /// Optional upsert config for primary-key deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upsert_config: Option<UpsertConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +281,8 @@ pub struct TableMetadata {
     transform_configs: Option<Vec<TransformConfig>>,
     retention_period: Option<chrono::Duration>,
     inverted_index_columns: Option<Vec<String>>,
+    bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
+    upsert_config: Option<UpsertConfig>,
 }
 
 impl TableMetadata {
@@ -278,6 +319,16 @@ impl TableMetadata {
     /// The columns configured for inverted (bitmap) indexes, if any.
     pub fn inverted_index_columns(&self) -> Option<&[String]> {
         self.inverted_index_columns.as_deref()
+    }
+
+    /// The per-column bloom filter configs, if any.
+    pub fn bloom_filter_columns(&self) -> Option<&[BloomFilterColumnConfig]> {
+        self.bloom_filter_columns.as_deref()
+    }
+
+    /// The upsert (primary-key deduplication) config, if any.
+    pub const fn upsert_config(&self) -> Option<&UpsertConfig> {
+        self.upsert_config.as_ref()
     }
 }
 
@@ -392,6 +443,8 @@ impl Catalog {
                     transform_configs: def.transform_configs,
                     retention_period,
                     inverted_index_columns: def.inverted_index_columns,
+                    bloom_filter_columns: def.bloom_filter_columns,
+                    upsert_config: def.upsert_config,
                 },
             );
         }
@@ -442,6 +495,8 @@ impl Catalog {
                     transform_configs: meta.transform_configs.clone(),
                     retention_period_secs,
                     inverted_index_columns: meta.inverted_index_columns.clone(),
+                    bloom_filter_columns: meta.bloom_filter_columns.clone(),
+                    upsert_config: meta.upsert_config.clone(),
                 },
             );
         }
@@ -473,29 +528,45 @@ impl Catalog {
     ///
     /// Returns an error if a table with the same name already exists.
     pub fn create_table(&mut self, name: &str, schema: SchemaRef) -> Result<()> {
-        self.create_table_with_config(name, schema, None)
+        self.create_table_with_config(name, schema, None, None)
     }
 
     /// Create a new table with the given name, schema, and optional star-tree
-    /// index configuration.
+    /// index and/or upsert configuration.
     ///
-    /// If `star_tree_config` is `Some`, validates the config against the schema
-    /// before creating the table. Returns an error if a table with the same
-    /// name already exists or if the config is invalid.
+    /// Validates configs against the schema before creating the table.
+    /// Star-tree and upsert configs are mutually exclusive — returns an error
+    /// if both are provided.
+    /// Returns an error if a table with the same name already exists or if
+    /// any config is invalid.
     pub fn create_table_with_config(
         &mut self,
         name: &str,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
+        upsert_config: Option<UpsertConfig>,
     ) -> Result<()> {
         if self.tables.contains_key(name) {
             bail!("table '{name}' already exists");
+        }
+
+        if star_tree_config.is_some() && upsert_config.is_some() {
+            bail!(
+                "table '{name}' cannot have both star-tree index and upsert config — \
+                 star-tree pre-aggregation is incompatible with row-level upserts"
+            );
         }
 
         if let Some(ref config) = star_tree_config {
             config
                 .validate(&schema)
                 .with_context(|| format!("invalid star-tree config for table '{name}'"))?;
+        }
+
+        if let Some(ref config) = upsert_config {
+            config
+                .validate(&schema)
+                .with_context(|| format!("invalid upsert config for table '{name}'"))?;
         }
 
         self.tables.insert(
@@ -508,6 +579,8 @@ impl Catalog {
                 transform_configs: None,
                 retention_period: None,
                 inverted_index_columns: None,
+                bloom_filter_columns: None,
+                upsert_config,
             },
         );
 
@@ -627,12 +700,21 @@ impl Catalog {
     /// Set or update the star-tree index configuration for an existing table.
     ///
     /// Validates the config against the table's schema before applying.
-    /// Returns an error if the table does not exist or the config is invalid.
+    /// Returns an error if the table does not exist, the config is invalid,
+    /// or the table has an upsert config (star-tree and upsert are mutually
+    /// exclusive).
     pub fn set_star_tree_config(&mut self, table_name: &str, config: StarTreeConfig) -> Result<()> {
         let table = self
             .tables
             .get(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
+
+        if table.upsert_config.is_some() {
+            bail!(
+                "table '{table_name}' has an upsert config — \
+                 star-tree and upsert configs are mutually exclusive"
+            );
+        }
 
         config
             .validate(table.schema())
@@ -895,6 +977,93 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.inverted_index_columns = None;
+        Ok(())
+    }
+
+    /// Set the per-column bloom filter configs for a table.
+    ///
+    /// Validates that all specified columns exist in the table schema.
+    /// Returns an error if the table does not exist or any column is missing.
+    pub fn set_bloom_filter_columns(
+        &mut self,
+        table_name: &str,
+        configs: Vec<BloomFilterColumnConfig>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        // Validate that every specified column exists in the table schema.
+        let schema = table.schema();
+        for cfg in &configs {
+            if schema.field_with_name(&cfg.column).is_err() {
+                bail!(
+                    "column '{}' not found in table '{table_name}' schema",
+                    cfg.column
+                );
+            }
+        }
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_bloom_filter_columns")?;
+        table.bloom_filter_columns = Some(configs);
+        Ok(())
+    }
+
+    /// Clear the bloom filter column configuration for a table.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_bloom_filter_columns(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.bloom_filter_columns = None;
+        Ok(())
+    }
+
+    /// Set the upsert config for a table.
+    ///
+    /// Validates the config against the table's schema and checks mutual
+    /// exclusion with star-tree config. Returns an error if the table does
+    /// not exist, validation fails, or the table has a star-tree config.
+    pub fn set_upsert_config(&mut self, table_name: &str, config: UpsertConfig) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        if table.star_tree_config.is_some() {
+            bail!(
+                "table '{table_name}' has a star-tree index — \
+                 star-tree and upsert configs are mutually exclusive"
+            );
+        }
+
+        config
+            .validate(table.schema())
+            .with_context(|| format!("invalid upsert config for table '{table_name}'"))?;
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_upsert_config")?;
+        table.upsert_config = Some(config);
+        Ok(())
+    }
+
+    /// Clear the upsert config for a table.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_upsert_config(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.upsert_config = None;
         Ok(())
     }
 
@@ -1585,7 +1754,7 @@ mod tests {
         let mut catalog = Catalog::load(data_dir).expect("should load empty catalog");
         let config = test_star_tree_config();
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(config.clone()))
+            .create_table_with_config("analytics", olap_schema(), Some(config.clone()), None)
             .expect("should create table with star-tree config");
         catalog.save().expect("should save catalog");
 
@@ -1688,7 +1857,12 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
             .expect("should create table");
         catalog.save().expect("should save");
 
@@ -1734,8 +1908,12 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result =
-            catalog.create_table_with_config("analytics", olap_schema(), Some(invalid_config));
+        let result = catalog.create_table_with_config(
+            "analytics",
+            olap_schema(),
+            Some(invalid_config),
+            None,
+        );
         assert!(result.is_err(), "should reject invalid star-tree config");
 
         let err = result.unwrap_err();
@@ -1766,8 +1944,12 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result =
-            catalog.create_table_with_config("analytics", olap_schema(), Some(bad_metric_config));
+        let result = catalog.create_table_with_config(
+            "analytics",
+            olap_schema(),
+            Some(bad_metric_config),
+            None,
+        );
         assert!(result.is_err(), "should reject non-numeric metric column");
 
         let err = result.unwrap_err();
@@ -2446,7 +2628,12 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let mut catalog = Catalog::load(tmp.path()).expect("should load");
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
             .expect("should create table with config");
 
         assert!(
@@ -2515,7 +2702,12 @@ mod tests {
 
         let mut catalog = Catalog::load(data_dir).expect("should load");
         catalog
-            .create_table_with_config("analytics", olap_schema(), Some(test_star_tree_config()))
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
             .expect("should create table with config");
         catalog
             .clear_star_tree_config("analytics")
@@ -3544,6 +3736,576 @@ mod tests {
         assert!(
             schema.field_with_name("event_hour").is_err(),
             "schema should NOT include old derived column 'event_hour'"
+        );
+    }
+
+    // -- Bloom filter config tests --
+
+    /// Helper: create test bloom filter configs.
+    fn test_bloom_configs() -> Vec<BloomFilterColumnConfig> {
+        vec![
+            BloomFilterColumnConfig {
+                column: "name".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            },
+            BloomFilterColumnConfig {
+                column: "id".to_owned(),
+                fpp: 0.05,
+                ndv: Some(100_000),
+            },
+        ]
+    }
+
+    #[test]
+    fn set_and_get_bloom_filter_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_none(),
+            "bloom_filter_columns should be None initially"
+        );
+
+        // Set configs.
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set bloom filter columns");
+
+        let stored = catalog
+            .get_table("events")
+            .unwrap()
+            .bloom_filter_columns()
+            .expect("bloom_filter_columns should be set");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].column, "name");
+        assert!((stored[0].fpp - 0.01).abs() < f64::EPSILON);
+        assert!(stored[0].ndv.is_none());
+        assert_eq!(stored[1].column, "id");
+        assert!((stored[1].fpp - 0.05).abs() < f64::EPSILON);
+        assert_eq!(stored[1].ndv, Some(100_000));
+    }
+
+    #[test]
+    fn clear_bloom_filter_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_some(),
+            "should be set"
+        );
+
+        catalog
+            .clear_bloom_filter_columns("events")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_none(),
+            "should be None after clear"
+        );
+    }
+
+    #[test]
+    fn set_bloom_filter_columns_validates_column_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let bad_configs = vec![BloomFilterColumnConfig {
+            column: "nonexistent".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+
+        let result = catalog.set_bloom_filter_columns("events", bad_configs);
+        assert!(result.is_err(), "should reject nonexistent column");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("column 'nonexistent' not found"),
+            "error should mention missing column, got: {err}"
+        );
+
+        // Configs should remain None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .bloom_filter_columns()
+                .is_none(),
+            "bloom_filter_columns should not be set after failed validation"
+        );
+    }
+
+    #[test]
+    fn set_bloom_filter_columns_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.set_bloom_filter_columns(
+            "nonexistent",
+            vec![BloomFilterColumnConfig {
+                column: "col".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            }],
+        );
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_bloom_filter_columns_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_bloom_filter_columns("nonexistent");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_columns_round_trip_through_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        // Reload and verify.
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let stored = loaded
+            .get_table("events")
+            .expect("table should exist")
+            .bloom_filter_columns()
+            .expect("bloom_filter_columns should survive round-trip");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].column, "name");
+        assert!((stored[0].fpp - 0.01).abs() < f64::EPSILON);
+        assert!(stored[0].ndv.is_none());
+        assert_eq!(stored[1].column, "id");
+        assert!((stored[1].fpp - 0.05).abs() < f64::EPSILON);
+        assert_eq!(stored[1].ndv, Some(100_000));
+    }
+
+    #[test]
+    fn bloom_filter_json_serialization_with_fpp_and_ndv() {
+        let configs = test_bloom_configs();
+        let json = serde_json::to_string_pretty(&configs).expect("should serialize");
+        let restored: Vec<BloomFilterColumnConfig> =
+            serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(
+            configs, restored,
+            "bloom filter configs should round-trip through JSON"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_json_omits_default_fpp() {
+        let config = BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01, // default
+            ndv: None,
+        };
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse JSON");
+        let obj = value.as_object().expect("should be an object");
+
+        assert!(
+            !obj.contains_key("fpp"),
+            "fpp should be omitted from JSON when at default (0.01)"
+        );
+        assert!(
+            !obj.contains_key("ndv"),
+            "ndv should be omitted from JSON when None"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_json_includes_non_default_fpp() {
+        let config = BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.05,
+            ndv: Some(50_000),
+        };
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("should parse JSON");
+        let obj = value.as_object().expect("should be an object");
+
+        assert!(
+            obj.contains_key("fpp"),
+            "fpp should be present when non-default"
+        );
+        assert_eq!(value["fpp"], 0.05);
+        assert_eq!(value["ndv"], 50_000);
+    }
+
+    #[test]
+    fn bloom_filter_columns_none_omitted_from_catalog_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("bloom_filter_columns"),
+            "bloom_filter_columns key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_columns_present_in_catalog_json_when_set() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create");
+        catalog
+            .set_bloom_filter_columns("events", test_bloom_configs())
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let bfc = &value["tables"]["events"]["bloom_filter_columns"];
+        assert!(
+            bfc.is_array(),
+            "bloom_filter_columns should be present in JSON when set"
+        );
+        let arr = bfc.as_array().expect("should be array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["column"], "name");
+        // Default FPP should be omitted.
+        assert!(
+            !arr[0].as_object().unwrap().contains_key("fpp"),
+            "default fpp should be omitted from JSON"
+        );
+        assert_eq!(arr[1]["column"], "id");
+        assert_eq!(arr[1]["fpp"], 0.05);
+        assert_eq!(arr[1]["ndv"], 100_000);
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_bloom_filter_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old-format catalog without `bloom_filter_columns`.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.bloom_filter_columns().is_none(),
+            "bloom_filter_columns should be None for old catalog format"
+        );
+    }
+
+    // -- Upsert config tests --
+
+    fn test_upsert_config() -> UpsertConfig {
+        UpsertConfig {
+            mode: crate::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+        }
+    }
+
+    fn upsert_schema() -> SchemaRef {
+        use datafusion::arrow::datatypes::TimeUnit;
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("value", DataType::Float64, false),
+            Field::new(
+                "updated_at",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]))
+    }
+
+    #[test]
+    fn create_table_with_upsert_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let config = test_upsert_config();
+        catalog
+            .create_table_with_config("profiles", upsert_schema(), None, Some(config.clone()))
+            .expect("should create upsert table");
+
+        let table = catalog.get_table("profiles").expect("table should exist");
+        assert_eq!(table.upsert_config(), Some(&config));
+        assert!(table.star_tree_config().is_none());
+    }
+
+    #[test]
+    fn create_table_rejects_star_tree_and_upsert_together() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.create_table_with_config(
+            "bad",
+            olap_schema(),
+            Some(test_star_tree_config()),
+            Some(test_upsert_config()),
+        );
+        assert!(result.is_err(), "should reject star-tree + upsert");
+
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("cannot have both star-tree index and upsert config"),
+            "error should mention incompatibility, got: {err}"
+        );
+    }
+
+    #[test]
+    fn set_upsert_config_on_existing_table() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("profiles", upsert_schema())
+            .expect("should create table");
+
+        assert!(
+            catalog
+                .get_table("profiles")
+                .unwrap()
+                .upsert_config()
+                .is_none(),
+            "upsert config should be None initially"
+        );
+
+        let config = test_upsert_config();
+        catalog
+            .set_upsert_config("profiles", config.clone())
+            .expect("should set upsert config");
+
+        assert_eq!(
+            catalog.get_table("profiles").unwrap().upsert_config(),
+            Some(&config),
+        );
+    }
+
+    #[test]
+    fn set_upsert_config_rejects_when_star_tree_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "analytics",
+                olap_schema(),
+                Some(test_star_tree_config()),
+                None,
+            )
+            .expect("should create table with star-tree");
+
+        let result = catalog.set_upsert_config("analytics", test_upsert_config());
+        assert!(
+            result.is_err(),
+            "should reject upsert when star-tree exists"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive"),
+            "error should mention mutual exclusion"
+        );
+    }
+
+    #[test]
+    fn set_star_tree_rejects_when_upsert_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "profiles",
+                upsert_schema(),
+                None,
+                Some(test_upsert_config()),
+            )
+            .expect("should create upsert table");
+
+        let result = catalog.set_star_tree_config("profiles", test_star_tree_config());
+        assert!(
+            result.is_err(),
+            "should reject star-tree when upsert exists"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive"),
+            "error should mention mutual exclusion"
+        );
+    }
+
+    #[test]
+    fn clear_upsert_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table_with_config(
+                "profiles",
+                upsert_schema(),
+                None,
+                Some(test_upsert_config()),
+            )
+            .expect("should create");
+
+        catalog
+            .clear_upsert_config("profiles")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("profiles")
+                .unwrap()
+                .upsert_config()
+                .is_none(),
+            "upsert config should be None after clear"
+        );
+    }
+
+    #[test]
+    fn upsert_config_catalog_round_trip() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let config = UpsertConfig {
+            mode: crate::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned(), "name".to_owned()],
+            comparison_column: Some("updated_at".to_owned()),
+        };
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table_with_config("profiles", upsert_schema(), None, Some(config.clone()))
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let table = loaded.get_table("profiles").expect("table should exist");
+        assert_eq!(
+            table.upsert_config(),
+            Some(&config),
+            "upsert config should survive catalog round-trip"
+        );
+    }
+
+    #[test]
+    fn upsert_config_none_omitted_from_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents = std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be object")
+                .contains_key("upsert_config"),
+            "upsert_config should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_upsert_config() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.upsert_config().is_none(),
+            "upsert_config should be None for old catalog format"
         );
     }
 }

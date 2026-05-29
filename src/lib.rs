@@ -18,3 +18,4 @@ pub mod segment_query;
 pub mod star_tree;
 pub mod table_provider;
 pub mod udaf;
+pub mod upsert;

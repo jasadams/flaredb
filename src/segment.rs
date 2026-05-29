@@ -18,25 +18,51 @@ fn parquet_row_group_size() -> usize {
         .unwrap_or(DEFAULT_MAX_ROW_GROUP_ROW_COUNT)
 }
 
-use crate::catalog::SegmentMetadata;
+use crate::catalog::{BloomFilterColumnConfig, SegmentMetadata};
 use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
 use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
+/// Build `WriterProperties` with bloom filter settings for the given columns.
+///
+/// Merges the bloom filter configs into the base writer properties (row group
+/// size). Each configured column gets SBBF enabled with its FPP and optional
+/// NDV hint.
+pub(crate) fn build_writer_properties(
+    bloom_configs: Option<&[BloomFilterColumnConfig]>,
+) -> WriterProperties {
+    let mut builder =
+        WriterProperties::builder().set_max_row_group_row_count(Some(parquet_row_group_size()));
+
+    if let Some(configs) = bloom_configs {
+        for config in configs {
+            let col_path =
+                datafusion::parquet::schema::types::ColumnPath::from(config.column.as_str());
+            builder = builder
+                .set_column_bloom_filter_enabled(col_path.clone(), true)
+                .set_column_bloom_filter_fpp(col_path.clone(), config.fpp);
+            if let Some(ndv) = config.ndv {
+                builder = builder.set_column_bloom_filter_ndv(col_path, ndv);
+            }
+        }
+    }
+
+    builder.build()
+}
+
 /// Write a slice of `RecordBatch`es to a Parquet file with the configured
-/// row group size.
+/// row group size and optional bloom filter settings.
 fn write_batches_to_parquet(
     parquet_path: &Path,
     schema: &SchemaRef,
     batches: &[datafusion::arrow::array::RecordBatch],
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
 ) -> Result<()> {
     let file = std::fs::File::create(parquet_path)
         .with_context(|| format!("failed to create Parquet file: {}", parquet_path.display()))?;
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(parquet_row_group_size()))
-        .build();
+    let props = build_writer_properties(bloom_filter_columns);
     let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
         .context("failed to create ArrowWriter")?;
 
@@ -97,6 +123,7 @@ pub async fn write_segment(
     data_dir: &Path,
     transforms: Option<&[TransformConfig]>,
     inverted_index_columns: Option<&[String]>,
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
 ) -> Result<(SchemaRef, SegmentMetadata)> {
     let df = read_source_file(source_path).await?;
 
@@ -124,7 +151,8 @@ pub async fn write_segment(
     // When inverted index columns are configured without transforms, we also
     // need to collect batches so we can build the index from them.
     let needs_collect = transforms.is_some_and(|t| !t.is_empty())
-        || inverted_index_columns.is_some_and(|c| !c.is_empty());
+        || inverted_index_columns.is_some_and(|c| !c.is_empty())
+        || bloom_filter_columns.is_some_and(|c| !c.is_empty());
 
     let (schema, row_count, collected_batches) =
         if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
@@ -146,7 +174,12 @@ pub async fn write_segment(
                 .map(datafusion::arrow::array::RecordBatch::num_rows)
                 .sum();
 
-            write_batches_to_parquet(&parquet_path, &full_schema, &transformed_batches)?;
+            write_batches_to_parquet(
+                &parquet_path,
+                &full_schema,
+                &transformed_batches,
+                bloom_filter_columns,
+            )?;
 
             (full_schema, total_rows, Some(transformed_batches))
         } else if needs_collect {
@@ -161,7 +194,7 @@ pub async fn write_segment(
                 .map(datafusion::arrow::array::RecordBatch::num_rows)
                 .sum();
 
-            write_batches_to_parquet(&parquet_path, &base_schema, &batches)?;
+            write_batches_to_parquet(&parquet_path, &base_schema, &batches, bloom_filter_columns)?;
 
             (base_schema, total_rows, Some(batches))
         } else {
@@ -334,6 +367,7 @@ pub async fn build_star_tree_for_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::parquet::file::reader::FileReader;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -344,7 +378,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -416,7 +450,7 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None)
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -468,7 +502,7 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None)
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -530,5 +564,260 @@ mod tests {
 
         let result = build_star_tree_for_segment(&fake_dir, &config, None).await;
         assert!(result.is_err(), "should fail when data.parquet is missing");
+    }
+
+    #[tokio::test]
+    async fn write_segment_with_bloom_filter_produces_bloom_metadata() {
+        use crate::catalog::BloomFilterColumnConfig;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let bloom_configs = vec![
+            BloomFilterColumnConfig {
+                column: "city".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            },
+            BloomFilterColumnConfig {
+                column: "country".to_owned(),
+                fpp: 0.05,
+                ndv: Some(200),
+            },
+        ];
+
+        let (_schema, metadata) = write_segment(
+            &csv_path,
+            "cities",
+            data_dir,
+            None,
+            None,
+            Some(&bloom_configs),
+        )
+        .await
+        .expect("write_segment with bloom filters should succeed");
+
+        // Verify the Parquet file exists and has bloom filter metadata.
+        let parquet_path = data_dir
+            .join("tables")
+            .join("cities")
+            .join(&metadata.id)
+            .join("data.parquet");
+        assert!(parquet_path.exists(), "data.parquet should exist");
+
+        // Open the Parquet file and check bloom filter offsets in row group
+        // metadata.
+        let file =
+            std::fs::File::open(&parquet_path).expect("should open Parquet file for inspection");
+        let reader = datafusion::parquet::file::reader::SerializedFileReader::new(file)
+            .expect("should create Parquet reader");
+        let file_metadata = reader.metadata().file_metadata();
+        assert!(
+            file_metadata.num_rows() > 0,
+            "Parquet file should have rows"
+        );
+
+        let row_group = reader.metadata().row_group(0);
+
+        // Find the bloom filter offsets for the configured columns. Parquet
+        // stores them as optional i64 in column chunk metadata.
+        let mut found_city_bloom = false;
+        let mut found_country_bloom = false;
+
+        for col_idx in 0..row_group.num_columns() {
+            let col_meta = row_group.column(col_idx);
+            let col_name = col_meta.column_descr().name();
+            if col_name == "city" && col_meta.bloom_filter_offset().is_some() {
+                found_city_bloom = true;
+            }
+            if col_name == "country" && col_meta.bloom_filter_offset().is_some() {
+                found_country_bloom = true;
+            }
+        }
+
+        assert!(
+            found_city_bloom,
+            "bloom filter offset should exist for 'city' column"
+        );
+        assert!(
+            found_country_bloom,
+            "bloom filter offset should exist for 'country' column"
+        );
+
+        // Verify that non-configured columns do NOT have bloom filters.
+        for col_idx in 0..row_group.num_columns() {
+            let col_meta = row_group.column(col_idx);
+            let col_name = col_meta.column_descr().name();
+            if col_name == "population" {
+                assert!(
+                    col_meta.bloom_filter_offset().is_none(),
+                    "population column should NOT have a bloom filter"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bloom_filter_pruning_verified_via_metrics() {
+        use crate::catalog::BloomFilterColumnConfig;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        // Create a CSV with a high-cardinality `id` column (100 unique values)
+        // so the bloom filter has meaningful content to test against.
+        let mut csv_content = String::from("id,value\n");
+        for i in 1..=100 {
+            csv_content.push_str(&format!("id_{i:03},{i}\n"));
+        }
+        let csv_path = csv_dir.join("bloom_pruning.csv");
+        std::fs::write(&csv_path, &csv_content).expect("write CSV");
+
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "id".to_owned(),
+            fpp: 0.01,
+            ndv: Some(100),
+        }];
+
+        let (_schema, metadata) = write_segment(
+            &csv_path,
+            "bloom_test",
+            data_dir,
+            None,
+            None,
+            Some(&bloom_configs),
+        )
+        .await
+        .expect("write_segment with bloom filters should succeed");
+
+        let parquet_path = data_dir
+            .join("tables")
+            .join("bloom_test")
+            .join(&metadata.id)
+            .join("data.parquet");
+        assert!(parquet_path.exists(), "data.parquet should exist");
+
+        // Register the Parquet file in DataFusion and query for a value that
+        // does NOT exist.  The bloom filter should prune the row group.
+        let ctx = SessionContext::new();
+        ctx.register_parquet(
+            "segment",
+            parquet_path.to_str().expect("path should be valid UTF-8"),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .expect("should register Parquet file");
+
+        // Query for a value that falls within the column's min/max range
+        // (so statistics-based pruning does NOT eliminate the row group) but
+        // is not actually present in the data.  The bloom filter should prune
+        // it.  Data range: id_001..id_100.  "id_050_absent" is lexicographically
+        // between id_001 and id_100 but absent from the dataset.
+        let df = ctx
+            .sql("SELECT * FROM segment WHERE id = 'id_050_absent'")
+            .await
+            .expect("SQL query should parse");
+
+        // Build the physical plan, then execute while retaining the plan Arc
+        // so we can inspect its metrics after execution completes.
+        let task_ctx = Arc::new(df.task_ctx());
+        let plan = df
+            .create_physical_plan()
+            .await
+            .expect("should create physical plan");
+
+        let results = collect(Arc::clone(&plan), task_ctx)
+            .await
+            .expect("query execution should succeed");
+
+        // The non-existent value must return zero rows.
+        let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows, 0,
+            "query for non-existent id should return 0 rows"
+        );
+
+        fn find_bloom_pruned(plan: &dyn ExecutionPlan) -> Option<usize> {
+            if let Some(metrics) = plan.metrics() {
+                if let Some(value) = metrics.sum_by_name("row_groups_pruned_bloom_filter") {
+                    let pruned = match value {
+                        MetricValue::PruningMetrics {
+                            pruning_metrics, ..
+                        } => pruning_metrics.pruned(),
+                        _ => value.as_usize(),
+                    };
+                    if pruned > 0 {
+                        return Some(pruned);
+                    }
+                }
+            }
+            for child in plan.children() {
+                if let Some(pruned) = find_bloom_pruned(child.as_ref()) {
+                    return Some(pruned);
+                }
+            }
+            None
+        }
+
+        let bloom_pruned = find_bloom_pruned(plan.as_ref())
+            .expect("should find row_groups_pruned_bloom_filter metric in execution plan");
+        assert!(
+            bloom_pruned > 0,
+            "at least one row group should be pruned by bloom filter, got {bloom_pruned}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_segment_without_bloom_filter_has_no_bloom_metadata() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\nNYC,US,8000000\nLA,US,4000000\nBerlin,DE,3700000\n",
+        )
+        .expect("write CSV");
+
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let parquet_path = data_dir
+            .join("tables")
+            .join("cities")
+            .join(&metadata.id)
+            .join("data.parquet");
+
+        let file =
+            std::fs::File::open(&parquet_path).expect("should open Parquet file for inspection");
+        let reader = datafusion::parquet::file::reader::SerializedFileReader::new(file)
+            .expect("should create Parquet reader");
+        let row_group = reader.metadata().row_group(0);
+
+        // No columns should have bloom filter offsets.
+        for col_idx in 0..row_group.num_columns() {
+            let col_meta = row_group.column(col_idx);
+            assert!(
+                col_meta.bloom_filter_offset().is_none(),
+                "column '{}' should NOT have a bloom filter when unconfigured",
+                col_meta.column_descr().name()
+            );
+        }
     }
 }

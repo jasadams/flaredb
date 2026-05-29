@@ -937,7 +937,7 @@ mod tests {
         );
 
         // Write the segment using the segment writer.
-        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None)
+        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -964,7 +964,7 @@ mod tests {
         // Create catalog with the table and segment.
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
         catalog
-            .create_table_with_config("cities", schema.clone(), Some(config))
+            .create_table_with_config("cities", schema.clone(), Some(config), None)
             .expect("create table");
         catalog
             .add_segment("cities", seg_meta)
@@ -1431,7 +1431,7 @@ mod tests {
 
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
         catalog
-            .create_table_with_config(table_name, schema.clone(), Some(config))
+            .create_table_with_config(table_name, schema.clone(), Some(config), None)
             .expect("create table");
         catalog
             .add_segment(table_name, seg_meta)
