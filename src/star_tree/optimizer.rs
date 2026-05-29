@@ -204,9 +204,7 @@ fn extract_table_scan_inner(
             let (scan, _) = extract_table_scan_inner(filter.input.as_ref(), true)?;
             Some((scan, preds))
         }
-        LogicalPlan::Projection(proj) => {
-            extract_table_scan_inner(proj.input.as_ref(), have_filter)
-        }
+        LogicalPlan::Projection(proj) => extract_table_scan_inner(proj.input.as_ref(), have_filter),
         _ => None,
     }
 }

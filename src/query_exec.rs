@@ -125,6 +125,7 @@ impl UserDefinedLogicalNodeCore for SegmentQueryNode {
 /// internally whether to use a star-tree index or scan raw Parquet data.
 /// The exec only cares about the `Segment` trait.
 pub(crate) struct SegmentQueryExec {
+    table_name: String,
     segments: Vec<Arc<dyn Segment>>,
     request: AggregationRequest,
     schema: SchemaRef,
@@ -144,6 +145,7 @@ impl fmt::Debug for SegmentQueryExec {
 impl SegmentQueryExec {
     /// Create a new `SegmentQueryExec`.
     pub(crate) fn new(
+        table_name: String,
         segments: Vec<Arc<dyn Segment>>,
         request: AggregationRequest,
         schema: SchemaRef,
@@ -156,11 +158,25 @@ impl SegmentQueryExec {
         ));
 
         Self {
+            table_name,
             segments,
             request,
             schema,
             properties,
         }
+    }
+
+    /// Count how many segments will use an index vs scan for this request.
+    ///
+    /// Used by [`crate::query_path::extract_query_path`] for plan
+    /// introspection in optimization tests.
+    pub(crate) fn segment_index_counts(&self) -> (usize, usize) {
+        let indexed = self
+            .segments
+            .iter()
+            .filter(|s| s.can_use_index(&self.request))
+            .count();
+        (indexed, self.segments.len())
     }
 }
 
@@ -207,8 +223,18 @@ impl ExecutionPlan for SegmentQueryExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let query_start = std::time::Instant::now();
+
         let mut per_segment_batches = Vec::with_capacity(self.segments.len());
+        let mut index_segments: usize = 0;
+        let mut scan_segments: usize = 0;
+
         for segment in &self.segments {
+            if segment.can_use_index(&self.request) {
+                index_segments += 1;
+            } else {
+                scan_segments += 1;
+            }
             let batch = segment
                 .query(&self.request)
                 .map_err(|e| DataFusionError::Execution(format!("segment query failed: {e}")))?;
@@ -218,10 +244,24 @@ impl ExecutionPlan for SegmentQueryExec {
         let final_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
             .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
 
-        tracing::debug!(
-            segments = self.segments.len(),
-            result_rows = final_batch.num_rows(),
-            "query complete"
+        let elapsed = query_start.elapsed();
+
+        let path_label = if scan_segments == 0 {
+            "STAR TREE"
+        } else if index_segments == 0 {
+            "FULL SCAN"
+        } else {
+            "PARTIAL  "
+        };
+
+        tracing::info!(
+            "{path} | {table:<16} | {elapsed:>5.0?} | segments {idx}/{total} indexed | rows {rows}",
+            path = path_label,
+            table = self.table_name,
+            elapsed = elapsed,
+            idx = index_segments,
+            total = self.segments.len(),
+            rows = final_batch.num_rows(),
         );
 
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
@@ -323,6 +363,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
         }
 
         let exec = SegmentQueryExec::new(
+            query_node.table_name().to_owned(),
             segments,
             query_node.request().clone(),
             query_node.output_arrow_schema(),
@@ -446,7 +487,7 @@ mod tests {
 
     #[test]
     fn segment_query_exec_debug_output() {
-        let exec = SegmentQueryExec::new(vec![], test_request(), test_schema());
+        let exec = SegmentQueryExec::new("test".to_owned(), vec![], test_request(), test_schema());
         let debug_str = format!("{exec:?}");
         assert!(
             debug_str.contains("SegmentQueryExec"),
@@ -460,7 +501,7 @@ mod tests {
 
     #[test]
     fn segment_query_exec_is_leaf() {
-        let exec = SegmentQueryExec::new(vec![], test_request(), test_schema());
+        let exec = SegmentQueryExec::new("test".to_owned(), vec![], test_request(), test_schema());
         assert!(
             exec.children().is_empty(),
             "exec should be a leaf node with no children"
@@ -477,7 +518,12 @@ mod tests {
             batch: make_test_batch(&["US", "JP"], &[200, 80]),
         }) as Arc<dyn Segment>;
 
-        let exec = SegmentQueryExec::new(vec![seg1, seg2], test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg1, seg2],
+            test_request(),
+            test_schema(),
+        );
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -528,7 +574,7 @@ mod tests {
 
     #[tokio::test]
     async fn segment_query_exec_handles_empty_segments() {
-        let exec = SegmentQueryExec::new(vec![], test_request(), test_schema());
+        let exec = SegmentQueryExec::new("test".to_owned(), vec![], test_request(), test_schema());
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -590,7 +636,8 @@ mod tests {
         let segments: Vec<Arc<dyn Segment>> =
             vec![fixed_seg, Arc::clone(&mutable_seg) as Arc<dyn Segment>];
 
-        let exec = SegmentQueryExec::new(segments, test_request(), test_schema());
+        let exec =
+            SegmentQueryExec::new("test".to_owned(), segments, test_request(), test_schema());
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)

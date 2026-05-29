@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
+use datafusion::arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::builder::StarTreeIndex;
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
+use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -95,7 +96,26 @@ impl<'a> StarTreeQuerier<'a> {
         )?;
 
         // ── Build output RecordBatch ─────────────────────────────────
-        self.build_output(&collected_docs, &resolved_group_by, &resolved_metrics)
+        let output = self.build_output(&collected_docs, &resolved_group_by, &resolved_metrics)?;
+
+        // Leaf record scanning may produce duplicate group-by keys (when the
+        // tree didn't split deep enough for all group-by dimensions). Merge
+        // them using the correct aggregate merge function.
+        if output.num_rows() <= 1 {
+            return Ok(output);
+        }
+        let merge_request = AggregationRequest {
+            group_by: group_by.to_vec(),
+            aggregates: agg_funcs
+                .iter()
+                .map(|(col, func)| AggregateExpr {
+                    column: col.clone(),
+                    function: AggFunction::from(*func),
+                })
+                .collect(),
+            predicates: vec![],
+        };
+        reaggregate(&[output], &merge_request)
     }
 
     /// Resolve predicate dimension names to dimension indices and
@@ -188,10 +208,26 @@ impl<'a> StarTreeQuerier<'a> {
         let node = &self.index.nodes[node_idx];
 
         if node.first_child_id == -1 {
-            collected.push(CollectedDoc {
-                aggregated_doc_id: node.aggregated_doc_id,
-                dim_values: dim_values_so_far.clone(),
-            });
+            // Leaf node: check if group-by or predicate dimensions remain
+            // unprocessed (the tree didn't split deep enough).
+            #[allow(clippy::cast_sign_loss)]
+            let next_dim = if node.dimension_id < 0 {
+                0
+            } else {
+                (node.dimension_id as usize) + 1
+            };
+
+            let has_remaining = ctx.group_by_dims.iter().any(|&d| d >= next_dim)
+                || ctx.predicates.iter().any(|p| p.dimension_idx >= next_dim);
+
+            if has_remaining {
+                self.scan_leaf_records(node, ctx, next_dim, dim_values_so_far, collected)?;
+            } else {
+                collected.push(CollectedDoc {
+                    aggregated_doc_id: node.aggregated_doc_id,
+                    dim_values: dim_values_so_far.clone(),
+                });
+            }
             return Ok(());
         }
 
@@ -251,6 +287,88 @@ impl<'a> StarTreeQuerier<'a> {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Scan raw records in a leaf node's range when the tree didn't split
+    /// deep enough to resolve all group-by or predicate dimensions.
+    ///
+    /// Emits one [`CollectedDoc`] per matching record. Duplicate group-by keys
+    /// are merged by the re-aggregation step in [`Self::query()`].
+    #[allow(clippy::cast_sign_loss)]
+    fn scan_leaf_records(
+        &self,
+        node: &super::builder::StarTreeNode,
+        ctx: &TraversalContext<'_>,
+        next_dim: usize,
+        dim_values_so_far: &[(usize, i32)],
+        collected: &mut Vec<CollectedDoc>,
+    ) -> Result<()> {
+        let remaining_preds: Vec<&ResolvedPredicate> = ctx
+            .predicates
+            .iter()
+            .filter(|p| p.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_gb: Vec<usize> = ctx
+            .group_by_dims
+            .iter()
+            .copied()
+            .filter(|&d| d >= next_dim)
+            .collect();
+
+        // Pre-fetch Int32 arrays for the dimensions we need to inspect.
+        let pred_arrays: Vec<(&ResolvedPredicate, &Int32Array)> = remaining_preds
+            .iter()
+            .map(|p| {
+                let arr = self
+                    .index
+                    .records
+                    .column(p.dimension_idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .context("dimension column should be Int32 in star-tree records")?;
+                Ok((*p, arr))
+            })
+            .collect::<Result<_>>()?;
+
+        let gb_arrays: Vec<(usize, &Int32Array)> = remaining_gb
+            .iter()
+            .map(|&dim_idx| {
+                let arr = self
+                    .index
+                    .records
+                    .column(dim_idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .context("dimension column should be Int32 in star-tree records")?;
+                Ok((dim_idx, arr))
+            })
+            .collect::<Result<_>>()?;
+
+        let start = node.start_doc_id as usize;
+        let end = node.end_doc_id as usize;
+
+        for row in start..end {
+            if pred_arrays
+                .iter()
+                .any(|(p, arr)| arr.value(row) != p.encoded_value)
+            {
+                continue;
+            }
+
+            let mut doc_dims = dim_values_so_far.to_vec();
+            for &(dim_idx, arr) in &gb_arrays {
+                doc_dims.push((dim_idx, arr.value(row)));
+            }
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            collected.push(CollectedDoc {
+                aggregated_doc_id: row as i32,
+                dim_values: doc_dims,
+            });
+        }
+
         Ok(())
     }
 
@@ -1024,6 +1142,196 @@ mod tests {
                 ("US", "LA", 200),
                 ("US", "NYC", 100),
             ]
+        );
+    }
+
+    // ─── Leaf scanning: predicate on earlier dim, GROUP BY later dim ────
+
+    #[test]
+    fn query_predicate_on_earlier_dim_group_by_later_dim_at_leaf() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("device", DataType::Utf8, false),
+            Field::new("browser", DataType::Utf8, false),
+            Field::new("duration_ms", DataType::Int64, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["US", "US", "US", "DE", "DE"])),
+                Arc::new(StringArray::from(vec![
+                    "mobile", "desktop", "mobile", "desktop", "mobile",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    "Chrome", "Firefox", "Safari", "Chrome", "Firefox",
+                ])),
+                Arc::new(Int64Array::from(vec![100, 200, 300, 400, 500])),
+            ],
+        )
+        .expect("batch should be valid");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec![
+                "country".to_owned(),
+                "device".to_owned(),
+                "browser".to_owned(),
+            ],
+            metric_aggregations: vec![MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum, AggregationFunction::Count],
+            }],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE country='US' GROUP BY device — country node is a leaf
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "country".to_owned(),
+                    value: "US".to_owned(),
+                }],
+                &["device".to_owned()],
+                &[("duration_ms".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 2, "US has 2 devices (desktop, mobile)");
+
+        let device_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("device column should be StringArray");
+        let sum_col = result.column(1).as_primitive::<Int64Type>();
+
+        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
+            .map(|i| (device_col.value(i), sum_col.value(i)))
+            .collect();
+        results.sort_by_key(|(d, _)| d.to_owned());
+
+        assert_eq!(
+            results,
+            vec![("desktop", 200), ("mobile", 400)],
+            "device-level aggregation should be correct"
+        );
+    }
+
+    #[test]
+    fn query_group_by_deeper_dim_no_predicate_at_leaf() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("device", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["US", "US", "DE", "DE"])),
+                Arc::new(StringArray::from(vec![
+                    "mobile", "desktop", "mobile", "desktop",
+                ])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .expect("batch should be valid");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "device".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // GROUP BY device (no predicate) — follow star node, which is a leaf
+        let result = querier
+            .query(
+                &[],
+                &["device".to_owned()],
+                &[("value".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 2, "should have 2 devices");
+
+        let device_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("device column");
+        let val_col = result.column(1).as_primitive::<Int64Type>();
+
+        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
+            .map(|i| (device_col.value(i), val_col.value(i)))
+            .collect();
+        results.sort_by_key(|(d, _)| d.to_owned());
+
+        assert_eq!(
+            results,
+            vec![("desktop", 60), ("mobile", 40)],
+            "device aggregation across all countries should be correct"
+        );
+    }
+
+    #[test]
+    fn query_predicate_on_deeper_dim_at_leaf() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("device", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["US", "US", "DE", "DE"])),
+                Arc::new(StringArray::from(vec![
+                    "mobile", "desktop", "mobile", "desktop",
+                ])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .expect("batch should be valid");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "device".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // SUM WHERE device='mobile' — predicate on deeper dimension at leaf
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "device".to_owned(),
+                    value: "mobile".to_owned(),
+                }],
+                &[],
+                &[("value".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1);
+        let val_col = result.column(0).as_primitive::<Int64Type>();
+        assert_eq!(
+            val_col.value(0),
+            40,
+            "SUM for mobile across all countries should be 10 + 30 = 40"
         );
     }
 }

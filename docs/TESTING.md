@@ -21,6 +21,22 @@ Test suites:
 
 Manual testing uses the debug query log to verify which code path each query takes. This is the only way to confirm the star-tree optimizer is actually rewriting queries (automated tests verify correctness, not path selection).
 
+### Query log (always-on)
+
+Every query that goes through the star-tree optimizer produces an INFO-level log line (no `RUST_LOG` needed):
+
+```
+ INFO STAR TREE | clickstream      |  519µs | segments 1/1 indexed | rows 10
+ INFO FULL SCAN | clickstream      |   12ms | segments 0/1 indexed | rows 10
+ INFO PARTIAL   | clickstream      |    8ms | segments 1/2 indexed | rows 10
+```
+
+- **STAR TREE**: all segments answered from the pre-aggregation index (zero row scanning)
+- **FULL SCAN**: all segments scanned raw Parquet data
+- **PARTIAL**: mixed — some segments indexed, some scanned (e.g., during background indexing)
+
+Queries that bypass the optimizer entirely (non-aggregate, uncovered metrics/dimensions) produce no log line — they go through DataFusion's normal path. If you expect a query to use the star-tree and see no log line, the optimizer didn't match it.
+
 ### Enable debug logging
 
 ```bash

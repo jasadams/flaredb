@@ -165,12 +165,16 @@ pub(crate) fn reaggregate(
     }
 
     if non_empty.len() == 1 {
+        let batch = non_empty[0];
         if request.group_by.is_empty() {
-            return Ok(non_empty[0].clone());
+            if batch.num_rows() <= 1 {
+                return Ok(batch.clone());
+            }
+            return reaggregate_total(batch, request);
         }
         // For grouped results, still run through reaggregate_grouped to
         // normalize Utf8View → Utf8 in GROUP BY columns.
-        return reaggregate_grouped(non_empty[0], request);
+        return reaggregate_grouped(batch, request);
     }
 
     // Concatenate all non-empty batches.
