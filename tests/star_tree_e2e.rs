@@ -87,7 +87,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
@@ -227,7 +227,7 @@ async fn query_uses_star_tree_after_index_build() {
     // background indexer does).
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config)
+        build_star_tree_for_segment(&seg_dir, &config, None)
             .await
             .expect("star-tree build should succeed");
 
@@ -298,7 +298,7 @@ async fn partial_index_coverage_returns_correct_results() {
 
     // Build star-tree only for segment 1 — segment 2 has no index.
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config)
+    build_star_tree_for_segment(&seg1_dir, &config, None)
         .await
         .unwrap();
 
@@ -345,7 +345,7 @@ async fn missing_index_file_falls_back_to_parquet() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config)
+    build_star_tree_for_segment(&seg1_dir, &config, None)
         .await
         .unwrap();
 
@@ -395,7 +395,7 @@ async fn config_change_rebuilds_index_correctly() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config_a)
+    build_star_tree_for_segment(&seg1_dir, &config_a, None)
         .await
         .unwrap();
 
@@ -427,7 +427,7 @@ async fn config_change_rebuilds_index_correctly() {
     }
 
     // Rebuild with config B.
-    build_star_tree_for_segment(&seg1_dir, &config_b)
+    build_star_tree_for_segment(&seg1_dir, &config_b, None)
         .await
         .unwrap();
 
@@ -489,7 +489,7 @@ async fn drop_config_falls_back_to_parquet_scan() {
     }
 
     let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    build_star_tree_for_segment(&seg1_dir, &config)
+    build_star_tree_for_segment(&seg1_dir, &config, None)
         .await
         .unwrap();
 
@@ -549,7 +549,7 @@ async fn multi_segment_group_by_re_aggregates_correctly() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config)
+        build_star_tree_for_segment(&seg_dir, &config, None)
             .await
             .unwrap();
     }
@@ -604,7 +604,7 @@ async fn multi_segment_total_aggregation() {
 
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config)
+        build_star_tree_for_segment(&seg_dir, &config, None)
             .await
             .unwrap();
     }
@@ -664,7 +664,7 @@ async fn star_tree_results_match_parquet_scan_results() {
     }
     for seg_id in [&seg1_id, &seg2_id] {
         let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
-        build_star_tree_for_segment(&seg_dir, &config)
+        build_star_tree_for_segment(&seg_dir, &config, None)
             .await
             .unwrap();
     }

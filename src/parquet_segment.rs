@@ -318,7 +318,7 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir)
+        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None)
             .await
             .expect("write_segment should succeed");
 
@@ -326,7 +326,7 @@ mod tests {
 
         let config = if with_star_tree {
             let config = test_star_tree_config();
-            build_star_tree_for_segment(&segment_dir, &config)
+            build_star_tree_for_segment(&segment_dir, &config, None)
                 .await
                 .expect("build star-tree should succeed");
             Some(config)

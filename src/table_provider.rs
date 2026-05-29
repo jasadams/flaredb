@@ -191,10 +191,10 @@ mod tests {
         );
 
         // Write two segments using the segment writer.
-        let (schema1, meta1) = write_segment(&csv1, "test_table", &data_dir)
+        let (schema1, meta1) = write_segment(&csv1, "test_table", &data_dir, None)
             .await
             .expect("write_segment for batch1 should succeed");
-        let (schema2, meta2) = write_segment(&csv2, "test_table", &data_dir)
+        let (schema2, meta2) = write_segment(&csv2, "test_table", &data_dir, None)
             .await
             .expect("write_segment for batch2 should succeed");
 
@@ -256,7 +256,7 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir)
+        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir, None)
             .await
             .expect("write_segment should succeed");
 
@@ -308,7 +308,7 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\nShanghai,China,24870000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir)
+        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir, None)
             .await
             .expect("write_segment should succeed");
 
@@ -387,10 +387,10 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\n",
         );
 
-        let (schema, meta1) = write_segment(&csv1, "multi_test", &data_dir)
+        let (schema, meta1) = write_segment(&csv1, "multi_test", &data_dir, None)
             .await
             .expect("write_segment should succeed");
-        let (_schema2, meta2) = write_segment(&csv2, "multi_test", &data_dir)
+        let (_schema2, meta2) = write_segment(&csv2, "multi_test", &data_dir, None)
             .await
             .expect("write_segment should succeed");
 

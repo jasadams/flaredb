@@ -39,6 +39,7 @@ use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
 use super::flush::flush_batches;
 use super::mutable_segment::MutableSegment;
+use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
@@ -89,6 +90,8 @@ struct LoopContext {
     data_dir: PathBuf,
     partition: i32,
     table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
+    /// Optional transform configs for deriving columns during ingestion.
+    transforms: Option<Vec<TransformConfig>>,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -126,6 +129,7 @@ impl IngestionTask {
         checkpoint: &OffsetCheckpoint,
         partition: i32,
         table_provider: Arc<super::mutable_table_provider::MutableTableProvider>,
+        transforms: Option<Vec<TransformConfig>>,
     ) -> Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers)
@@ -162,6 +166,7 @@ impl IngestionTask {
             data_dir: data_dir.clone(),
             partition,
             table_provider,
+            transforms,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -243,6 +248,19 @@ impl IngestionTask {
                     }
                     let row_count = batch.num_rows();
                     if row_count > 0 {
+                        // Apply transforms to derive columns before appending.
+                        let batch = if let Some(ref transforms) = ctx.transforms {
+                            match apply_transforms(&batch, transforms) {
+                                Ok(transformed) => transformed,
+                                Err(e) => {
+                                    eprintln!("Transform error: {e:#}");
+                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            batch
+                        };
                         if let Err(e) = ctx.mutable_segment.append(batch, msg.offset()) {
                             eprintln!("Failed to append batch to mutable segment: {e:#}");
                             continue;

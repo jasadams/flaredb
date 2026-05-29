@@ -75,7 +75,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
@@ -233,7 +233,7 @@ async fn background_indexer_deletes_index_files() {
 
     // Build the index first (directly, not via background indexer).
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config)
+    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config, None)
         .await
         .unwrap();
 
@@ -311,7 +311,7 @@ async fn background_indexer_rebuilds_with_new_config() {
 
     // Build with config A.
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
-    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config_a)
+    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config_a, None)
         .await
         .unwrap();
     {
@@ -558,7 +558,7 @@ async fn atomic_write_leaves_no_tmp_file() {
     let config = cities_config();
     let seg_dir = data_dir.join("tables").join("cities").join(&seg1_id);
 
-    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config)
+    let idx_size = rust_olap::segment::build_star_tree_for_segment(&seg_dir, &config, None)
         .await
         .unwrap();
 

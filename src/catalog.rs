@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
 
 use crate::ingestion::config::{IngestionConfig, MessageFormat};
+use crate::ingestion::transform::{TransformConfig, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
 
 // ---------------------------------------------------------------------------
@@ -147,6 +148,11 @@ struct TableMetadataDef {
     /// catalog files created before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ingestion_config: Option<IngestionConfigDef>,
+    /// Optional ingestion transform configs that derive new columns from
+    /// existing columns during ingestion. Uses `#[serde(default)]` for
+    /// backward compatibility with catalog files created before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transform_configs: Option<Vec<TransformConfig>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +189,7 @@ pub struct TableMetadata {
     segments: Vec<SegmentMetadata>,
     pub star_tree_config: Option<StarTreeConfig>,
     ingestion_config: Option<IngestionConfig>,
+    transform_configs: Option<Vec<TransformConfig>>,
 }
 
 impl TableMetadata {
@@ -205,6 +212,11 @@ impl TableMetadata {
     pub const fn ingestion_config(&self) -> Option<&IngestionConfig> {
         self.ingestion_config.as_ref()
     }
+
+    /// The transform configs, if any.
+    pub fn transform_configs(&self) -> Option<&[TransformConfig]> {
+        self.transform_configs.as_deref()
+    }
 }
 
 /// On-disk catalog format: version marker plus tables map.
@@ -212,6 +224,30 @@ impl TableMetadata {
 struct CatalogFile {
     version: u32,
     tables: HashMap<String, TableMetadataDef>,
+}
+
+/// Compute the base schema for a table by stripping any derived columns
+/// produced by the table's current transform configs.
+///
+/// If the table has no transforms, the schema is returned as-is.
+fn base_schema_for(table: &TableMetadata) -> Schema {
+    table.transform_configs.as_ref().map_or_else(
+        || table.schema.as_ref().clone(),
+        |configs| {
+            let derived_names: HashSet<&str> = configs
+                .iter()
+                .map(|tc| tc.derived_column.as_str())
+                .collect();
+            let base_fields: Vec<Arc<Field>> = table
+                .schema
+                .fields()
+                .iter()
+                .filter(|f| !derived_names.contains(f.name().as_str()))
+                .cloned()
+                .collect();
+            Schema::new(base_fields)
+        },
+    )
 }
 
 /// In-memory catalog that tracks all tables and their segments.
@@ -259,13 +295,23 @@ impl Catalog {
                 .with_context(|| {
                     format!("failed to deserialize ingestion config for table '{name}'")
                 })?;
+            // If the table has transform configs, compute the full runtime
+            // schema (base + derived columns).  The on-disk schema always
+            // stores only the base schema.
+            let runtime_schema = if let Some(ref configs) = def.transform_configs {
+                Arc::new(compute_full_schema(&schema, configs))
+            } else {
+                schema
+            };
+
             tables.insert(
                 name,
                 TableMetadata {
-                    schema,
+                    schema: runtime_schema,
                     segments: def.segments,
                     star_tree_config: def.star_tree_config,
                     ingestion_config,
+                    transform_configs: def.transform_configs,
                 },
             );
         }
@@ -286,16 +332,22 @@ impl Catalog {
 
         let mut table_defs = HashMap::with_capacity(self.tables.len());
         for (name, meta) in &self.tables {
+            // Persist the base schema (without derived columns) so that the
+            // on-disk format is always backward-compatible.  The full schema is
+            // recomputed from base + transform_configs at load time.
+            let schema_to_save = base_schema_for(meta);
+
             table_defs.insert(
                 name.clone(),
                 TableMetadataDef {
-                    schema: SchemaDef::from_arrow_schema(&meta.schema),
+                    schema: SchemaDef::from_arrow_schema(&schema_to_save),
                     segments: meta.segments.clone(),
                     star_tree_config: meta.star_tree_config.clone(),
                     ingestion_config: meta
                         .ingestion_config
                         .as_ref()
                         .map(IngestionConfigDef::from_config),
+                    transform_configs: meta.transform_configs.clone(),
                 },
             );
         }
@@ -359,6 +411,7 @@ impl Catalog {
                 segments: Vec::new(),
                 star_tree_config,
                 ingestion_config: None,
+                transform_configs: None,
             },
         );
 
@@ -523,6 +576,73 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.ingestion_config = None;
+        Ok(())
+    }
+
+    /// Set the transform configs for a table.
+    ///
+    /// Validates the configs against the table's base schema (without any
+    /// previously derived columns) before applying.  After validation, updates
+    /// the runtime schema to include the derived columns so that
+    /// `validate_schema`, star-tree config validation, and SQL queries all see
+    /// the full schema.
+    ///
+    /// Returns an error if the table does not exist or validation fails.
+    pub fn set_transform_configs(
+        &mut self,
+        table_name: &str,
+        configs: Vec<TransformConfig>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        // Compute the base schema (strip any derived columns from a previous
+        // set_transform_configs call) so that validation runs against the true
+        // base schema.
+        let base_schema = base_schema_for(table);
+
+        crate::ingestion::transform::validate_transforms(&configs, &base_schema)
+            .with_context(|| format!("invalid transform configs for table '{table_name}'"))?;
+
+        let full_schema = compute_full_schema(&base_schema, &configs);
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .expect("table must exist — checked above in the same &mut self call");
+        table.schema = Arc::new(full_schema);
+        table.transform_configs = Some(configs);
+        Ok(())
+    }
+
+    /// Clear the transform configs for a table.
+    ///
+    /// Reverts the runtime schema back to the base schema (without any derived
+    /// columns).  Returns an error if the table does not exist.
+    pub fn clear_transform_configs(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        if let Some(ref configs) = table.transform_configs {
+            let derived_names: HashSet<&str> = configs
+                .iter()
+                .map(|tc| tc.derived_column.as_str())
+                .collect();
+            let base_fields: Vec<Arc<Field>> = table
+                .schema
+                .fields()
+                .iter()
+                .filter(|f| !derived_names.contains(f.name().as_str()))
+                .cloned()
+                .collect();
+            table.schema = Arc::new(Schema::new(base_fields));
+        }
+
+        table.transform_configs = None;
         Ok(())
     }
 
@@ -2129,6 +2249,507 @@ mod tests {
                 .expect("table should be an object")
                 .contains_key("star_tree_config"),
             "star_tree_config should be absent from JSON after clear"
+        );
+    }
+
+    // -- Transform config tests --
+
+    /// Helper: create a schema with a timestamp column for transform tests.
+    fn ts_schema() -> SchemaRef {
+        use datafusion::arrow::datatypes::TimeUnit;
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("value", DataType::Float64, false),
+        ]))
+    }
+
+    /// Helper: create transform configs for testing.
+    fn test_transform_configs() -> Vec<TransformConfig> {
+        vec![
+            TransformConfig {
+                source_column: "event_time".to_owned(),
+                derived_column: "event_date".to_owned(),
+                function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+            },
+            TransformConfig {
+                source_column: "event_time".to_owned(),
+                derived_column: "event_hour".to_owned(),
+                function: crate::ingestion::transform::TransformFunction::HourFromTimestamp,
+            },
+        ]
+    }
+
+    #[test]
+    fn set_and_get_transform_configs() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .transform_configs()
+                .is_none(),
+            "transform_configs should be None initially"
+        );
+
+        // Set configs.
+        let configs = test_transform_configs();
+        catalog
+            .set_transform_configs("events", configs.clone())
+            .expect("should set transform configs");
+
+        let stored = catalog
+            .get_table("events")
+            .unwrap()
+            .transform_configs()
+            .expect("transform_configs should be set");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].derived_column, "event_date");
+        assert_eq!(stored[1].derived_column, "event_hour");
+    }
+
+    #[test]
+    fn clear_transform_configs() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .transform_configs()
+                .is_some(),
+            "should be set"
+        );
+
+        catalog
+            .clear_transform_configs("events")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .transform_configs()
+                .is_none(),
+            "should be None after clear"
+        );
+    }
+
+    #[test]
+    fn transform_configs_round_trip_through_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        // Reload and verify.
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let stored = loaded
+            .get_table("events")
+            .expect("table should exist")
+            .transform_configs()
+            .expect("transform_configs should survive round-trip");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].derived_column, "event_date");
+        assert_eq!(stored[1].derived_column, "event_hour");
+    }
+
+    #[test]
+    fn transform_configs_none_omitted_from_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("transform_configs"),
+            "transform_configs key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn transform_configs_present_in_json_when_set() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create");
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let tc = &value["tables"]["events"]["transform_configs"];
+        assert!(
+            tc.is_array(),
+            "transform_configs should be present in JSON when set"
+        );
+        let arr = tc.as_array().expect("should be array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["derived_column"], "event_date");
+        assert_eq!(arr[0]["function"], "DATE_FROM_TIMESTAMP");
+        assert_eq!(arr[1]["derived_column"], "event_hour");
+        assert_eq!(arr[1]["function"], "HOUR_FROM_TIMESTAMP");
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_transform_configs() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old-format catalog without `transform_configs`.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.transform_configs().is_none(),
+            "transform_configs should be None for old catalog format"
+        );
+    }
+
+    #[test]
+    fn set_transform_configs_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.set_transform_configs("nonexistent", test_transform_configs());
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn set_transform_configs_rejects_invalid_source_column() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        let bad_configs = vec![TransformConfig {
+            source_column: "nonexistent".to_owned(),
+            derived_column: "out".to_owned(),
+            function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+        }];
+
+        let result = catalog.set_transform_configs("events", bad_configs);
+        assert!(result.is_err(), "should reject non-existent source column");
+
+        // Config should NOT be set.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .transform_configs()
+                .is_none(),
+            "transform_configs should not be set after failed validation"
+        );
+    }
+
+    // -- Derived column schema projection tests (FLA-4 fix) --
+
+    #[test]
+    fn set_transform_configs_updates_runtime_schema_with_derived_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        // Before transforms: 3 fields (id, event_time, value).
+        assert_eq!(
+            catalog.get_table("events").unwrap().schema().fields().len(),
+            3,
+            "should have 3 base fields before transforms"
+        );
+
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set transform configs");
+
+        // After transforms: 5 fields (base 3 + event_date + event_hour).
+        let schema = catalog.get_table("events").unwrap().schema().clone();
+        assert_eq!(
+            schema.fields().len(),
+            5,
+            "should have 5 fields after setting transforms"
+        );
+        assert!(
+            schema.field_with_name("event_date").is_ok(),
+            "schema should include derived column 'event_date'"
+        );
+        assert!(
+            schema.field_with_name("event_hour").is_ok(),
+            "schema should include derived column 'event_hour'"
+        );
+        assert_eq!(
+            *schema.field_with_name("event_date").unwrap().data_type(),
+            DataType::Utf8,
+            "derived column 'event_date' should be Utf8"
+        );
+    }
+
+    #[test]
+    fn clear_transform_configs_reverts_schema_to_base() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        let original_schema = catalog.get_table("events").unwrap().schema().clone();
+
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set transforms");
+        assert_eq!(
+            catalog.get_table("events").unwrap().schema().fields().len(),
+            5,
+            "should have 5 fields with transforms"
+        );
+
+        catalog
+            .clear_transform_configs("events")
+            .expect("should clear transforms");
+
+        let reverted_schema = catalog.get_table("events").unwrap().schema().clone();
+        assert_eq!(
+            reverted_schema, original_schema,
+            "schema should revert to original base schema after clearing transforms"
+        );
+        assert_eq!(
+            reverted_schema.fields().len(),
+            3,
+            "should have 3 base fields after clearing transforms"
+        );
+    }
+
+    #[test]
+    fn validate_schema_passes_with_derived_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set transforms");
+
+        // Build a segment schema that includes the derived columns (as would be
+        // produced by apply_transforms during ingestion).
+        let full_schema = catalog.get_table("events").unwrap().schema();
+        let result = catalog.validate_schema("events", full_schema);
+        assert!(
+            result.is_ok(),
+            "validate_schema should pass when segment has derived columns matching the table schema"
+        );
+    }
+
+    #[test]
+    fn star_tree_config_accepts_derived_columns_as_dimensions() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        // Create a table with a timestamp + metric columns.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("revenue", DataType::Float64, false),
+        ]));
+        catalog
+            .create_table("analytics", schema)
+            .expect("should create table");
+
+        // Set transforms to derive event_date from event_time.
+        let transforms = vec![TransformConfig {
+            source_column: "event_time".to_owned(),
+            derived_column: "event_date".to_owned(),
+            function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+        }];
+        catalog
+            .set_transform_configs("analytics", transforms)
+            .expect("should set transforms");
+
+        // Now set star-tree config using derived column 'event_date' as a dimension.
+        let star_tree = StarTreeConfig {
+            dimensions_split_order: vec![
+                "country".to_owned(),
+                "event_date".to_owned(), // derived column
+            ],
+            metric_aggregations: vec![MetricAggregation {
+                column: "revenue".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let result = catalog.set_star_tree_config("analytics", star_tree);
+        assert!(
+            result.is_ok(),
+            "star-tree config should accept derived columns as dimensions, got: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn catalog_round_trip_preserves_derived_schema_at_runtime() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set transforms");
+
+        // Runtime schema should include derived columns.
+        assert_eq!(
+            catalog.get_table("events").unwrap().schema().fields().len(),
+            5,
+            "runtime schema should include derived columns before save"
+        );
+
+        catalog.save().expect("should save");
+
+        // On-disk schema should only have base fields.
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        let disk_fields = value["tables"]["events"]["schema"]["fields"]
+            .as_array()
+            .expect("should be array");
+        assert_eq!(
+            disk_fields.len(),
+            3,
+            "on-disk schema should have only base fields (3), not derived"
+        );
+
+        // Reload and verify runtime schema includes derived columns again.
+        let loaded = Catalog::load(data_dir).expect("should load catalog");
+        let table = loaded.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.schema().fields().len(),
+            5,
+            "runtime schema should include derived columns after reload"
+        );
+        assert!(
+            table.schema().field_with_name("event_date").is_ok(),
+            "reloaded schema should include derived column 'event_date'"
+        );
+        assert!(
+            table.schema().field_with_name("event_hour").is_ok(),
+            "reloaded schema should include derived column 'event_hour'"
+        );
+    }
+
+    #[test]
+    fn set_transform_configs_replaces_previous_derived_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", ts_schema())
+            .expect("should create table");
+
+        // Set initial transforms.
+        catalog
+            .set_transform_configs("events", test_transform_configs())
+            .expect("should set initial transforms");
+        assert_eq!(
+            catalog.get_table("events").unwrap().schema().fields().len(),
+            5,
+            "should have 5 fields with initial transforms"
+        );
+
+        // Replace with a different single transform.
+        let new_configs = vec![TransformConfig {
+            source_column: "event_time".to_owned(),
+            derived_column: "event_day".to_owned(),
+            function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+        }];
+        catalog
+            .set_transform_configs("events", new_configs)
+            .expect("should replace transforms");
+
+        let schema = catalog.get_table("events").unwrap().schema().clone();
+        assert_eq!(
+            schema.fields().len(),
+            4,
+            "should have 4 fields with replaced transform (3 base + 1 derived)"
+        );
+        assert!(
+            schema.field_with_name("event_day").is_ok(),
+            "schema should include new derived column 'event_day'"
+        );
+        assert!(
+            schema.field_with_name("event_date").is_err(),
+            "schema should NOT include old derived column 'event_date'"
+        );
+        assert!(
+            schema.field_with_name("event_hour").is_err(),
+            "schema should NOT include old derived column 'event_hour'"
         );
     }
 }

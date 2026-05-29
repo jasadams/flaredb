@@ -160,7 +160,7 @@ impl HarnessBuilder {
                     continue;
                 }
                 let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
-                build_star_tree_for_segment(&seg_dir, config)
+                build_star_tree_for_segment(&seg_dir, config, None)
                     .await
                     .expect("star-tree build should succeed");
             }
@@ -188,7 +188,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();

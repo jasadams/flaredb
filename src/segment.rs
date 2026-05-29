@@ -1,34 +1,38 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::config::TableParquetOptions;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties};
 use datafusion::prelude::*;
 
+fn parquet_row_group_size() -> usize {
+    std::env::var("FLAREDB_ROW_GROUP_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_ROW_GROUP_ROW_COUNT)
+}
+
 use crate::catalog::SegmentMetadata;
+use crate::ingestion::transform::{TransformConfig, apply_transforms, compute_full_schema};
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
-/// Write a new segment from a source file (CSV or Parquet) into the data directory.
-///
-/// Creates `{data_dir}/tables/{table_name}/{segment_id}/data.parquet` and returns
-/// the inferred Arrow schema together with the segment's metadata.
-pub async fn write_segment(
-    source_path: &Path,
-    table_name: &str,
-    data_dir: &Path,
-) -> Result<(SchemaRef, SegmentMetadata)> {
-    // Determine source file type by extension.
+/// Read a source file (CSV or Parquet) into a `DataFrame`.
+async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
     let ext = source_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    // Read the source file into a DataFrame via a temporary SessionContext.
     let ctx = SessionContext::new();
-    let df = match ext {
+    match ext {
         "csv" => ctx
             .read_csv(
                 source_path
@@ -37,7 +41,7 @@ pub async fn write_segment(
                 CsvReadOptions::new(),
             )
             .await
-            .with_context(|| format!("failed to read CSV file: {}", source_path.display()))?,
+            .with_context(|| format!("failed to read CSV file: {}", source_path.display())),
         "parquet" => ctx
             .read_parquet(
                 source_path
@@ -46,21 +50,31 @@ pub async fn write_segment(
                 ParquetReadOptions::default(),
             )
             .await
-            .with_context(|| format!("failed to read Parquet file: {}", source_path.display()))?,
+            .with_context(|| format!("failed to read Parquet file: {}", source_path.display())),
         _ => {
             bail!("Unsupported file type: .{ext} (use .csv or .parquet)");
         }
-    };
+    }
+}
 
-    // Capture the Arrow schema before consuming the DataFrame.
-    let schema: SchemaRef = std::sync::Arc::clone(df.schema().inner());
+/// Write a new segment from a source file (CSV or Parquet) into the data directory.
+///
+/// Creates `{data_dir}/tables/{table_name}/{segment_id}/data.parquet` and returns
+/// the inferred Arrow schema together with the segment's metadata.
+///
+/// If `transforms` is provided, derived columns are computed and appended to
+/// each batch before writing to Parquet. The returned schema includes the
+/// derived columns.
+pub async fn write_segment(
+    source_path: &Path,
+    table_name: &str,
+    data_dir: &Path,
+    transforms: Option<&[TransformConfig]>,
+) -> Result<(SchemaRef, SegmentMetadata)> {
+    let df = read_source_file(source_path).await?;
 
-    // Count rows. We clone the DataFrame because `count()` consumes it.
-    let row_count = df
-        .clone()
-        .count()
-        .await
-        .context("failed to count rows in source file")?;
+    // Capture the base Arrow schema before consuming the DataFrame.
+    let base_schema: SchemaRef = Arc::clone(df.schema().inner());
 
     // Generate a ULID segment ID.
     let segment_id = ulid::Ulid::new().to_string();
@@ -74,22 +88,69 @@ pub async fn write_segment(
         )
     })?;
 
-    // Write data.parquet into the segment directory.
     let parquet_path = segment_dir.join("data.parquet");
-    df.write_parquet(
-        parquet_path
-            .to_str()
-            .context("segment path is not valid UTF-8")?,
-        DataFrameWriteOptions::new().with_single_file_output(true),
-        None,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "failed to write Parquet segment: {}",
-            parquet_path.display()
+
+    // When transforms are configured, we need to collect, transform, and write
+    // manually (DataFrame::write_parquet consumes the DataFrame without letting
+    // us modify batches in between).
+    let (schema, row_count) = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
+        let full_schema = Arc::new(compute_full_schema(&base_schema, transforms));
+
+        let batches = df
+            .collect()
+            .await
+            .context("failed to collect DataFrame for transform")?;
+
+        let mut total_rows: usize = 0;
+        let file = std::fs::File::create(&parquet_path).with_context(|| {
+            format!("failed to create Parquet file: {}", parquet_path.display())
+        })?;
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(parquet_row_group_size()))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&full_schema), Some(props))
+            .context("failed to create ArrowWriter")?;
+
+        for batch in &batches {
+            let transformed = apply_transforms(batch, transforms)
+                .context("failed to apply transforms during segment write")?;
+            total_rows += transformed.num_rows();
+            writer
+                .write(&transformed)
+                .context("failed to write transformed batch to Parquet")?;
+        }
+
+        writer.close().context("failed to close ArrowWriter")?;
+
+        (full_schema, total_rows)
+    } else {
+        // No transforms — use the original DataFrame write path.
+        let row_count = df
+            .clone()
+            .count()
+            .await
+            .context("failed to count rows in source file")?;
+
+        let mut parquet_opts = TableParquetOptions::default();
+        parquet_opts.global.max_row_group_size = parquet_row_group_size();
+
+        df.write_parquet(
+            parquet_path
+                .to_str()
+                .context("segment path is not valid UTF-8")?,
+            DataFrameWriteOptions::new().with_single_file_output(true),
+            Some(parquet_opts),
         )
-    })?;
+        .await
+        .with_context(|| {
+            format!(
+                "failed to write Parquet segment: {}",
+                parquet_path.display()
+            )
+        })?;
+
+        (base_schema, row_count)
+    };
 
     // Read back the file size from the written Parquet file.
     let size_bytes = std::fs::metadata(&parquet_path)
@@ -128,6 +189,7 @@ pub async fn write_segment(
 pub async fn build_star_tree_for_segment(
     segment_dir: &Path,
     config: &StarTreeConfig,
+    transforms: Option<&[TransformConfig]>,
 ) -> Result<u64> {
     let parquet_path = segment_dir.join("data.parquet");
     if !parquet_path.exists() {
@@ -154,17 +216,30 @@ pub async fn build_star_tree_for_segment(
             )
         })?;
 
-    let batches = df.collect().await.with_context(|| {
+    let raw_batches = df.collect().await.with_context(|| {
         format!(
             "failed to collect batches for star-tree build: {}",
             parquet_path.display()
         )
     })?;
 
-    if batches.is_empty() {
+    if raw_batches.is_empty() {
         // Empty segment — nothing to index.
         return Ok(0);
     }
+
+    // Apply transforms if provided, so that derived columns (e.g. event_date)
+    // are available as star-tree dimensions even when the Parquet file was
+    // written before transforms were configured.
+    let batches = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
+        raw_batches
+            .iter()
+            .map(|b| apply_transforms(b, transforms))
+            .collect::<Result<Vec<_>>>()
+            .context("failed to apply transforms during star-tree build")?
+    } else {
+        raw_batches
+    };
 
     // Build the star-tree index.
     let index = StarTreeBuilder::build(&batches, config).with_context(|| {
@@ -219,7 +294,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None)
             .await
             .expect("write_segment should succeed");
 
@@ -291,7 +366,7 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir)
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None)
             .await
             .expect("write_segment should succeed");
 
@@ -312,7 +387,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let index_size = build_star_tree_for_segment(&segment_dir, &config)
+        let index_size = build_star_tree_for_segment(&segment_dir, &config, None)
             .await
             .expect("build_star_tree_for_segment should succeed");
 
@@ -343,7 +418,7 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir)
+        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None)
             .await
             .expect("write_segment should succeed");
 
@@ -358,7 +433,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let index_size = build_star_tree_for_segment(&segment_dir, &config)
+        let index_size = build_star_tree_for_segment(&segment_dir, &config, None)
             .await
             .expect("build_star_tree_for_segment should succeed");
 
@@ -403,7 +478,7 @@ mod tests {
             max_leaf_records: 10_000,
         };
 
-        let result = build_star_tree_for_segment(&fake_dir, &config).await;
+        let result = build_star_tree_for_segment(&fake_dir, &config, None).await;
         assert!(result.is_err(), "should fail when data.parquet is missing");
     }
 }

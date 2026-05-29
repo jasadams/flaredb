@@ -7,3 +7,4 @@ pub mod flush;
 pub mod mutable_segment;
 pub mod mutable_table_provider;
 pub mod task;
+pub mod transform;
