@@ -1,6 +1,7 @@
 mod http_api;
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -136,61 +137,97 @@ async fn main() -> Result<()> {
     // Recover any ingestions that were active before the last shutdown.
     recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
 
-    if let Some(ref addr_str) = cli.http {
-        let addr: SocketAddr = addr_str
-            .parse()
-            .with_context(|| format!("invalid HTTP listen address: {addr_str}"))?;
+    let http_addr: Option<SocketAddr> = cli
+        .http
+        .as_ref()
+        .map(|addr_str| {
+            addr_str
+                .parse()
+                .with_context(|| format!("invalid HTTP listen address: {addr_str}"))
+        })
+        .transpose()?;
+
+    if std::io::stdin().is_terminal() {
+        // Interactive mode — start HTTP server in the background if requested,
+        // print help text, and run the REPL.
+        if let Some(addr) = http_addr {
+            let http_ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                    eprintln!("HTTP server error: {e:#}");
+                }
+            });
+        }
+
+        println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
+        println!("Data directory: {}", data_dir.display());
+        println!("Commands:");
+        println!(
+            "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
+        );
+        println!("  .tables                                      — list registered tables");
+        println!("  .schema <table_name>                         — show table schema");
+        println!(
+            "  .drop <table_name>                           — drop a table and delete its data"
+        );
+        println!(
+            "  .index <table> set '<json>'                  — set star-tree index config on a table"
+        );
+        println!("  .index <table> drop                          — drop the star-tree index");
+        println!("  .index <table> status                        — show index build status");
+        println!("  .index <table> show                          — show current index config");
+        println!("  .index                                       — list tables with indexes");
+        println!(
+            "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
+        );
+        println!(
+            "  .stop <table_name>                           — stop streaming ingestion and flush"
+        );
+        println!(
+            "  .flush <table_name>                          — force-flush mutable segments to Parquet"
+        );
+        println!("  .transform <table> set '<json>'               — set transform configs");
+        println!("  .transform <table> show                      — show current transforms");
+        println!("  .transform <table> clear                     — clear transforms");
+        println!(
+            "  .retention <table> <duration>                — set retention (e.g. 90d, 24h, 30m)"
+        );
+        println!("  .retention <table> off                       — clear retention period");
+        println!("  .retention <table>                           — show current retention period");
+        println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
+        println!("  .inverted <table> show                       — show inverted index config");
+        println!("  .inverted <table> clear                      — clear inverted index config");
+        println!(
+            "  .bloom <table> set <col1,col2,...>            — enable Parquet bloom filters on columns"
+        );
+        println!("  .bloom <table> show                          — show bloom filter config");
+        println!("  .bloom <table> clear                         — clear bloom filter config");
+        println!("  .status                                      — show active ingestion tasks");
+        println!("  .quit                                        — exit");
+        println!("  <SQL>                                        — run a SQL query");
+        println!();
+
+        repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
+    } else if let Some(addr) = http_addr {
+        // Server mode (non-TTY + --http): run the HTTP server in the foreground
+        // and block until Ctrl+C.
+        println!("FlareDB HTTP server mode");
+        println!("Data directory: {}", data_dir.display());
+        println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
         let http_ctx = ctx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
-                eprintln!("HTTP server error: {e:#}");
+        tokio::select! {
+            result = http_api::start_http_server(addr, http_ctx) => {
+                if let Err(e) = result {
+                    eprintln!("HTTP server error: {e:#}");
+                }
             }
-        });
+            _ = tokio::signal::ctrl_c() => {
+                println!("Shutting down...");
+            }
+        }
+    } else {
+        bail!("stdin is not a terminal and --http was not specified. Nothing to do.");
     }
-
-    println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
-    println!("Data directory: {}", data_dir.display());
-    println!("Commands:");
-    println!(
-        "  .load <path> <table_name>                    — load a CSV or Parquet file as a table"
-    );
-    println!("  .tables                                      — list registered tables");
-    println!("  .schema <table_name>                         — show table schema");
-    println!("  .drop <table_name>                           — drop a table and delete its data");
-    println!(
-        "  .index <table> set '<json>'                  — set star-tree index config on a table"
-    );
-    println!("  .index <table> drop                          — drop the star-tree index");
-    println!("  .index <table> status                        — show index build status");
-    println!("  .index <table> show                          — show current index config");
-    println!("  .index                                       — list tables with indexes");
-    println!(
-        "  .ingest <topic> <table> [--brokers host:port] — start streaming ingestion from Kafka"
-    );
-    println!("  .stop <table_name>                           — stop streaming ingestion and flush");
-    println!(
-        "  .flush <table_name>                          — force-flush mutable segments to Parquet"
-    );
-    println!("  .transform <table> set '<json>'               — set transform configs");
-    println!("  .transform <table> show                      — show current transforms");
-    println!("  .transform <table> clear                     — clear transforms");
-    println!("  .retention <table> <duration>                — set retention (e.g. 90d, 24h, 30m)");
-    println!("  .retention <table> off                       — clear retention period");
-    println!("  .retention <table>                           — show current retention period");
-    println!("  .inverted <table> set <col1,col2,...>         — set inverted index columns");
-    println!("  .inverted <table> show                       — show inverted index config");
-    println!("  .inverted <table> clear                      — clear inverted index config");
-    println!(
-        "  .bloom <table> set <col1,col2,...>            — enable Parquet bloom filters on columns"
-    );
-    println!("  .bloom <table> show                          — show bloom filter config");
-    println!("  .bloom <table> clear                         — clear bloom filter config");
-    println!("  .status                                      — show active ingestion tasks");
-    println!("  .quit                                        — exit");
-    println!("  <SQL>                                        — run a SQL query");
-    println!();
-
-    repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
 
     repl_state.indexer.shutdown().await;
     repl_state.retention_task.shutdown().await;
@@ -2663,5 +2700,36 @@ mod tests {
     fn format_duration_singular() {
         let d = chrono::Duration::try_days(1).expect("valid duration");
         assert_eq!(format_duration(&d), "1 day");
+    }
+
+    #[tokio::test]
+    async fn http_server_stays_alive_and_serves_queries() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind to ephemeral port");
+        let addr = listener.local_addr().expect("should have local addr");
+        let ctx = SessionContext::new();
+        let router = http_api::create_router(ctx);
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("server should run");
+        });
+        tokio::task::yield_now().await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({ "sql": "SELECT 42 AS answer" }))
+            .send()
+            .await
+            .expect("request should succeed");
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.expect("should parse JSON");
+        let rows = body["result_table"]["rows"]
+            .as_array()
+            .expect("should have rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], serde_json::json!(42));
+        server_handle.abort();
     }
 }
