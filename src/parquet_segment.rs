@@ -7,8 +7,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::*;
 
 use crate::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
-    build_datafusion_agg_expr, build_empty_result_schema,
+    AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -241,6 +240,7 @@ mod tests {
     use crate::segment::build_star_tree_for_segment;
     use crate::segment::write_segment;
     use crate::segment_query::EqualityPredicate;
+    use crate::segment_query::{AggFunction, AggregateExpr};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
     // ─── Test helpers ───────────────────────────────────────────────────

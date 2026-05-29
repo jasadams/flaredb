@@ -177,7 +177,7 @@ fn extract_string_literal(expr: &Expr) -> Option<String> {
 /// `TableScan`, extracting equality predicates from any `Filter` node or
 /// from the `TableScan`'s own pushed-down filters.
 ///
-/// Handles all plan shapes produced by DataFusion's optimizer:
+/// Handles all plan shapes produced by `DataFusion`'s optimizer:
 ///   - `TableScan`
 ///   - `Filter → TableScan`
 ///   - `Projection → TableScan` (filter pushed into scan)
@@ -209,12 +209,12 @@ fn extract_table_scan_inner(
     }
 }
 
-/// Extract equality predicates that DataFusion pushed down into the
+/// Extract equality predicates that `DataFusion` pushed down into the
 /// `TableScan::filters` field.
 fn extract_pushed_down_predicates(scan: &TableScan) -> Vec<ExtractedPredicate> {
     scan.filters
         .iter()
-        .filter_map(|expr| extract_eq_predicates(expr))
+        .filter_map(extract_eq_predicates)
         .flatten()
         .collect()
 }
@@ -309,15 +309,12 @@ impl StarTreeOptimizer {
         //   Aggregate → Filter → TableScan
         //   Aggregate → Projection → TableScan (filter pushed into scan)
         //   Aggregate → Projection → Filter → TableScan
-        let (table_scan, predicates) = match extract_table_scan(aggregate.input.as_ref()) {
-            Some(result) => result,
-            None => {
-                tracing::debug!(
-                    input = %aggregate.input.display(),
-                    "star-tree skip: cannot find TableScan in plan"
-                );
-                return Ok(None);
-            }
+        let Some((table_scan, predicates)) = extract_table_scan(aggregate.input.as_ref()) else {
+            tracing::debug!(
+                input = %aggregate.input.display(),
+                "star-tree skip: cannot find TableScan in plan"
+            );
+            return Ok(None);
         };
 
         // ── Step 4: Look up the table's star-tree config ────────────

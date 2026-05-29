@@ -46,7 +46,7 @@ pub(crate) struct SegmentQueryNode {
 
 impl SegmentQueryNode {
     /// Create a new `SegmentQueryNode`.
-    pub(crate) fn new(
+    pub(crate) const fn new(
         table_name: String,
         request: AggregationRequest,
         schema: DFSchemaRef,
@@ -64,7 +64,7 @@ impl SegmentQueryNode {
     }
 
     /// The aggregation request to execute against each segment.
-    pub(crate) fn request(&self) -> &AggregationRequest {
+    pub(crate) const fn request(&self) -> &AggregationRequest {
         &self.request
     }
 
@@ -288,7 +288,7 @@ pub struct SegmentQueryPlanner {
 
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner`.
-    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    pub const fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
         Self {
             catalog,
             data_dir,
@@ -309,6 +309,7 @@ impl SegmentQueryPlanner {
 
 #[async_trait]
 impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
+    #[allow(clippy::significant_drop_tightening)]
     async fn plan_extension(
         &self,
         _planner: &dyn datafusion::physical_planner::PhysicalPlanner,

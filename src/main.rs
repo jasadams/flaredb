@@ -353,13 +353,13 @@ fn recover_indexes(
 
             // Clean up orphaned .tmp files from incomplete builds.
             let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-            if tmp_path.exists() {
-                if let Err(e) = std::fs::remove_file(&tmp_path) {
-                    eprintln!(
-                        "Warning: failed to clean up orphaned temp file {}: {e}",
-                        tmp_path.display()
-                    );
-                }
+            if tmp_path.exists()
+                && let Err(e) = std::fs::remove_file(&tmp_path)
+            {
+                eprintln!(
+                    "Warning: failed to clean up orphaned temp file {}: {e}",
+                    tmp_path.display()
+                );
             }
 
             // Check if this segment needs (re)building.
@@ -406,7 +406,7 @@ fn recover_indexes(
 /// Scan the catalog for tables with saved ingestion configs and auto-resume
 /// ingestion from the checkpointed offsets.
 ///
-/// This is called once during startup, after the catalog and DataFusion schema
+/// This is called once during startup, after the catalog and `DataFusion` schema
 /// have been initialized. Each table that has a saved `ingestion_config` is
 /// treated as if the user had typed `.ingest` for it.
 fn recover_ingestions(
@@ -494,10 +494,11 @@ fn resume_ingestion(
 }
 
 /// Shared pipeline assembly: load checkpoint, create mutable segment +
-/// table provider, register with DataFusion, start IngestionTask.
+/// table provider, register with `DataFusion`, start `IngestionTask`.
 ///
 /// Called by both `handle_ingest` (new ingestion from REPL) and
 /// `resume_ingestion` (auto-recovery on startup).
+#[allow(clippy::significant_drop_tightening)]
 fn start_ingestion_pipeline(
     ctx: &SessionContext,
     data_dir: &Path,
@@ -928,6 +929,7 @@ fn handle_index_set(
 ///
 /// Clears the `star_tree_config` from the catalog, saves it, and submits
 /// background `Delete` jobs for every segment that has an index.
+#[allow(clippy::significant_drop_tightening)]
 fn handle_index_drop(
     catalog: &Arc<RwLock<Catalog>>,
     _data_dir: &Path,
@@ -1030,11 +1032,9 @@ fn handle_index_status(
 
     let pending = repl_state.indexer.pending_for_table(table_name);
 
-    let progress_pct = if total_segments == 0 {
-        0
-    } else {
-        (indexed_segments * 100) / total_segments
-    };
+    let progress_pct = (indexed_segments * 100)
+        .checked_div(total_segments)
+        .unwrap_or(0);
 
     println!("Index status for '{table_name}':");
     println!("  Config: {dim_count} dimensions, {metric_count} metrics");

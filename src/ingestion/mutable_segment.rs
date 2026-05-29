@@ -108,6 +108,7 @@ impl MutableSegment {
                 .write()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on freeze: {e}"))?;
             let batches = std::mem::take(&mut *guard);
+            drop(guard);
             let offset = self.latest_offset.load(Ordering::Relaxed);
             (batches, offset)
         };
@@ -145,7 +146,10 @@ impl MutableSegment {
 
     /// Wall-clock time this segment was created (or last frozen).
     pub fn created_at(&self) -> Instant {
-        *self.created_at.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .created_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

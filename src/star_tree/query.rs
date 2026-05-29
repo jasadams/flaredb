@@ -30,6 +30,7 @@ pub struct DimensionPredicate {
 /// and collects `aggregated_doc_id`s from terminal nodes. It then indexes
 /// into the aggregated `RecordBatch` to extract pre-computed values and
 /// decodes dimension dictionaries back to string values in the output.
+#[derive(Debug)]
 pub struct StarTreeQuerier<'a> {
     index: &'a StarTreeIndex,
 }
@@ -83,7 +84,6 @@ impl<'a> StarTreeQuerier<'a> {
 
         // ── Walk the tree and collect matching aggregated doc IDs ─────
         let ctx = TraversalContext {
-            num_dimensions,
             predicates: &resolved_predicates,
             group_by_dims: &resolved_group_by,
         };
@@ -475,7 +475,6 @@ impl<'a> StarTreeQuerier<'a> {
 
 /// Immutable context for tree traversal, avoiding parameter threading.
 struct TraversalContext<'a> {
-    num_dimensions: usize,
     predicates: &'a [ResolvedPredicate],
     group_by_dims: &'a [usize],
 }

@@ -183,6 +183,7 @@ fn write_seed_csv(path: &PathBuf, user_count: u32) -> Result<()> {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 

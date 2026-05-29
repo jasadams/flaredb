@@ -17,6 +17,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 // ---------------------------------------------------------------------------
 
 /// A single index build/rebuild/delete job for the background indexer.
+#[derive(Debug)]
 pub struct IndexJob {
     pub table_name: String,
     pub segment_id: String,
@@ -26,6 +27,7 @@ pub struct IndexJob {
 }
 
 /// The action to perform on a segment's star-tree index.
+#[derive(Debug)]
 pub enum IndexAction {
     /// Build a new star-tree index (segment has no index yet).
     Build,
@@ -36,6 +38,7 @@ pub enum IndexAction {
 }
 
 /// Snapshot of the indexer's progress.
+#[derive(Debug)]
 pub struct IndexerStatus {
     /// Number of jobs still waiting in the queue.
     pub pending: usize,
@@ -54,6 +57,7 @@ pub struct IndexerStatus {
 /// Jobs are submitted via [`submit`] and processed sequentially in FIFO order
 /// by a single background loop. The loop is started lazily on the first call
 /// to [`start`] and runs until [`shutdown`] is called.
+#[derive(Debug)]
 pub struct BackgroundIndexer {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,

@@ -84,6 +84,7 @@ pub struct StarTreeIndex {
 ///    star nodes where multiple children exist.
 /// 3. **Create aggregated docs** — bottom-up pass assigning a single
 ///    pre-computed aggregate row to each node.
+#[derive(Debug)]
 pub struct StarTreeBuilder {
     config: StarTreeConfig,
 
@@ -108,6 +109,9 @@ pub struct StarTreeBuilder {
     /// `(column_name, function)` pairs for each metric column.
     metric_specs: Vec<(String, AggregationFunction)>,
 }
+
+/// Dimension + metric column buffers returned by aggregation helpers.
+type AggregatedColumns = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
 
 /// Tagged value for metric columns. After the initial `sort_and_aggregate`,
 /// all integer metrics are widened to `Int64` and all float metrics to `Float64`.
@@ -739,7 +743,7 @@ fn aggregate_consecutive_rows(
     metric_columns: &[Vec<MetricValue>],
     metric_specs: &[(String, AggregationFunction)],
     num_dimensions: usize,
-) -> Result<(Vec<Vec<i32>>, Vec<Vec<MetricValue>>)> {
+) -> Result<AggregatedColumns> {
     let num_rows = dim_columns[0].len();
     let num_metrics = metric_columns.len();
 

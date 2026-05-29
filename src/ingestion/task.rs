@@ -53,7 +53,7 @@ pub struct IngestionStats {
 }
 
 impl IngestionStats {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             rows_ingested: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -98,6 +98,7 @@ struct LoopContext {
 /// mutable segment. The task shuts down cooperatively when
 /// [`IngestionTask::shutdown`] is called.
 #[derive(Debug)]
+#[allow(dead_code)] // Fields intentionally retained: task owns these Arcs to keep them alive.
 pub struct IngestionTask {
     config: IngestionConfig,
     schema: SchemaRef,
@@ -115,6 +116,7 @@ impl IngestionTask {
     /// Builds a `StreamConsumer`, assigns it to `partition`, seeks to the
     /// checkpoint offset (or earliest if no checkpoint exists), and spawns
     /// the ingestion loop as a background tokio task.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         config: IngestionConfig,
         schema: SchemaRef,
@@ -138,10 +140,9 @@ impl IngestionTask {
         // start consuming from the specified offset immediately.
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition(&config.topic, partition);
-        let start_offset = match checkpoint.get(partition) {
-            Some(offset) => Offset::Offset(offset + 1),
-            None => Offset::Beginning,
-        };
+        let start_offset = checkpoint
+            .get(partition)
+            .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
         tpl.set_partition_offset(&config.topic, partition, start_offset)
             .with_context(|| format!("failed to set start offset for partition {partition}"))?;
         consumer
@@ -262,18 +263,16 @@ impl IngestionTask {
             let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
                 || ctx.mutable_segment.created_at().elapsed() >= ctx.config.max_segment_duration;
 
-            if should_flush {
-                if let Err(e) = Self::flush_segment(&ctx).await {
-                    eprintln!("Flush error: {e:#}");
-                }
+            if should_flush && let Err(e) = Self::flush_segment(&ctx).await {
+                eprintln!("Flush error: {e:#}");
             }
         }
 
         // Final flush on shutdown: persist any remaining buffered data.
-        if ctx.mutable_segment.row_count() > 0 {
-            if let Err(e) = Self::flush_segment(&ctx).await {
-                eprintln!("Final flush error on shutdown: {e:#}");
-            }
+        if ctx.mutable_segment.row_count() > 0
+            && let Err(e) = Self::flush_segment(&ctx).await
+        {
+            eprintln!("Final flush error on shutdown: {e:#}");
         }
     }
 

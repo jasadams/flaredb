@@ -15,7 +15,7 @@ use std::time::Duration;
 const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 100_000;
 
 /// Default maximum wall-clock duration before a mutable segment is flushed.
-const DEFAULT_MAX_SEGMENT_DURATION: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_SEGMENT_DURATION: Duration = Duration::from_mins(1);
 
 /// The message format used for deserializing Kafka payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,12 @@ pub struct IngestionConfig {
 
 impl IngestionConfig {
     /// Create a new `IngestionConfig` with default flush thresholds.
-    pub fn new(kafka_brokers: String, topic: String, table_name: String, group_id: String) -> Self {
+    pub const fn new(
+        kafka_brokers: String,
+        topic: String,
+        table_name: String,
+        group_id: String,
+    ) -> Self {
         Self {
             kafka_brokers,
             topic,
