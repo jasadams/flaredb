@@ -643,14 +643,17 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (base_schema, transform_configs, upsert_config, segment_dirs) = {
+    let (schema, transform_configs, upsert_config, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
-        let base = Arc::clone(table_meta.schema());
+        // The catalog schema already includes derived columns (added by
+        // set_transform_configs), so use it directly — do NOT call
+        // compute_full_schema again, which would duplicate them.
+        let schema = Arc::clone(table_meta.schema());
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
         let upsert = table_meta.upsert_config().cloned();
         let dirs: Vec<(String, PathBuf)> = table_meta
@@ -663,26 +666,13 @@ fn start_ingestion_pipeline(
                 )
             })
             .collect();
-        (base, transforms, upsert, dirs)
+        (schema, transforms, upsert, dirs)
     };
 
     let segment_paths: Vec<PathBuf> = segment_dirs
         .iter()
         .map(|(_, dir)| dir.join("data.parquet"))
         .collect();
-
-    // When transforms are configured, the mutable segment (and the schema
-    // registered with DataFusion) must use the full schema that includes
-    // derived columns.
-    let schema: Arc<datafusion::arrow::datatypes::Schema> =
-        if let Some(ref transforms) = transform_configs {
-            Arc::new(rust_olap::ingestion::transform::compute_full_schema(
-                &base_schema,
-                transforms,
-            ))
-        } else {
-            base_schema
-        };
 
     let checkpoint_path = data_dir
         .join("tables")
