@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::AggregateFunction as AggFuncExpr;
-use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan, Operator};
+use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan, Operator, TableScan};
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 
@@ -171,6 +171,56 @@ fn extract_string_literal(expr: &Expr) -> Option<String> {
     }
 }
 
+// ─── Extract TableScan from plan tree ──────────────────────────────────
+
+/// Walk through the plan below an `Aggregate` node to find the underlying
+/// `TableScan`, extracting equality predicates from any `Filter` node or
+/// from the `TableScan`'s own pushed-down filters.
+///
+/// Handles all plan shapes produced by DataFusion's optimizer:
+///   - `TableScan`
+///   - `Filter → TableScan`
+///   - `Projection → TableScan` (filter pushed into scan)
+///   - `Projection → Filter → TableScan`
+fn extract_table_scan(plan: &LogicalPlan) -> Option<(&TableScan, Vec<ExtractedPredicate>)> {
+    extract_table_scan_inner(plan, false)
+}
+
+fn extract_table_scan_inner(
+    plan: &LogicalPlan,
+    have_filter: bool,
+) -> Option<(&TableScan, Vec<ExtractedPredicate>)> {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let preds = if have_filter {
+                Vec::new()
+            } else {
+                extract_pushed_down_predicates(scan)
+            };
+            Some((scan, preds))
+        }
+        LogicalPlan::Filter(filter) => {
+            let preds = extract_eq_predicates(&filter.predicate)?;
+            let (scan, _) = extract_table_scan_inner(filter.input.as_ref(), true)?;
+            Some((scan, preds))
+        }
+        LogicalPlan::Projection(proj) => {
+            extract_table_scan_inner(proj.input.as_ref(), have_filter)
+        }
+        _ => None,
+    }
+}
+
+/// Extract equality predicates that DataFusion pushed down into the
+/// `TableScan::filters` field.
+fn extract_pushed_down_predicates(scan: &TableScan) -> Vec<ExtractedPredicate> {
+    scan.filters
+        .iter()
+        .filter_map(|expr| extract_eq_predicates(expr))
+        .flatten()
+        .collect()
+}
+
 // ─── Validation: check query against star-tree config ───────────────────
 
 /// Check whether all extracted aggregation functions are covered by the
@@ -253,21 +303,23 @@ impl StarTreeOptimizer {
             return Ok(None);
         };
 
-        // ── Step 3: Pattern-match the input (optional Filter → TableScan) ──
-        let (table_scan, predicates) = match aggregate.input.as_ref() {
-            LogicalPlan::TableScan(scan) => (scan, Vec::new()),
-            LogicalPlan::Filter(filter) => {
-                match filter.input.as_ref() {
-                    LogicalPlan::TableScan(scan) => {
-                        match extract_eq_predicates(&filter.predicate) {
-                            Some(preds) => (scan, preds),
-                            None => return Ok(None), // Unsupported filter expression
-                        }
-                    }
-                    _ => return Ok(None), // Not Filter → TableScan
-                }
+        // ── Step 3: Pattern-match the input to find the TableScan ──────
+        //
+        // DataFusion's optimizer may rewrite the plan in several ways before
+        // our rule runs. We handle all common shapes:
+        //   Aggregate → TableScan
+        //   Aggregate → Filter → TableScan
+        //   Aggregate → Projection → TableScan (filter pushed into scan)
+        //   Aggregate → Projection → Filter → TableScan
+        let (table_scan, predicates) = match extract_table_scan(aggregate.input.as_ref()) {
+            Some(result) => result,
+            None => {
+                tracing::debug!(
+                    input = %aggregate.input.display(),
+                    "star-tree skip: cannot find TableScan in plan"
+                );
+                return Ok(None);
             }
-            _ => return Ok(None), // Not Aggregate → [Filter →] TableScan
         };
 
         // ── Step 4: Look up the table's star-tree config ────────────
@@ -319,6 +371,14 @@ impl StarTreeOptimizer {
                 })
                 .collect(),
         };
+
+        tracing::debug!(
+            table = table_name,
+            group_by = ?request.group_by,
+            aggregates = request.aggregates.len(),
+            predicates = ?request.predicates,
+            "query rewritten to use star-tree index"
+        );
 
         let scan_node = SegmentQueryNode::new(
             table_name.to_owned(),
