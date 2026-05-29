@@ -21,10 +21,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TransformFunction {
-    /// Extract the date portion as a `YYYY-MM-DD` string.
+    /// Extract the date portion as a `YYYY-MM-DD` string from a timestamp column.
     DateFromTimestamp,
-    /// Extract the hour as a zero-padded string (`"00"` through `"23"`).
+    /// Extract the hour as a zero-padded string (`"00"` through `"23"`) from a timestamp column.
     HourFromTimestamp,
+    /// Extract the date as `YYYY-MM-DD` from a string column (first 10 characters).
+    DateFromString,
+    /// Extract date+hour as `YYYY-MM-DD HH` from a string column (first 13 characters).
+    HourFromString,
 }
 
 /// Configuration for a single derived column.
@@ -69,13 +73,22 @@ pub fn validate_transforms(transforms: &[TransformConfig], schema: &Schema) -> R
             )
         })?;
 
-        // Source column must be timestamp-compatible.
-        if !is_timestamp_compatible(field.data_type()) {
+        // Validate source column type is compatible with the function.
+        let type_ok = match tc.function {
+            TransformFunction::DateFromTimestamp | TransformFunction::HourFromTimestamp => {
+                is_timestamp_compatible(field.data_type())
+            }
+            TransformFunction::DateFromString | TransformFunction::HourFromString => {
+                matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+            }
+        };
+        if !type_ok {
             bail!(
-                "transform source column '{}' has type {} which is not timestamp-compatible \
-                 (expected Timestamp, Date32, Date64, or Int64)",
+                "transform source column '{}' has type {} which is not compatible \
+                 with function {:?}",
                 tc.source_column,
-                field.data_type()
+                field.data_type(),
+                tc.function
             );
         }
 
@@ -196,7 +209,7 @@ fn extract_millis(column: &dyn Array) -> Result<Vec<Option<i64>>> {
 }
 
 /// Derive a single column by applying a `TransformFunction` to epoch-millis values.
-fn derive_column(millis: &[Option<i64>], function: TransformFunction) -> Result<ArrayRef> {
+fn derive_column_from_millis(millis: &[Option<i64>], function: TransformFunction) -> Result<ArrayRef> {
     let mut builder = StringBuilder::with_capacity(millis.len(), millis.len() * 10);
 
     for &opt_ms in millis {
@@ -211,7 +224,41 @@ fn derive_column(millis: &[Option<i64>], function: TransformFunction) -> Result<
                     TransformFunction::HourFromTimestamp => {
                         builder.append_value(dt.format("%H").to_string());
                     }
+                    TransformFunction::DateFromString | TransformFunction::HourFromString => {
+                        unreachable!("string functions should not use millis path")
+                    }
                 }
+            }
+        }
+    }
+
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Derive a column by extracting a substring from a Utf8 source column.
+fn derive_column_from_string(source: &dyn Array, function: TransformFunction) -> Result<ArrayRef> {
+    let str_array = source
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .context("expected StringArray for string-based transform")?;
+
+    let len = match function {
+        TransformFunction::DateFromString => 10,
+        TransformFunction::HourFromString => 13,
+        _ => unreachable!("timestamp functions should not use string path"),
+    };
+
+    let mut builder = StringBuilder::with_capacity(str_array.len(), str_array.len() * len);
+
+    for i in 0..str_array.len() {
+        if str_array.is_null(i) {
+            builder.append_null();
+        } else {
+            let val = str_array.value(i);
+            if val.len() >= len {
+                builder.append_value(&val[..len]);
+            } else {
+                builder.append_value(val);
             }
         }
     }
@@ -243,8 +290,16 @@ pub fn apply_transforms(
             .index_of(&tc.source_column)
             .with_context(|| format!("source column '{}' not found in batch", tc.source_column))?;
         let source_col = batch.column(col_idx);
-        let millis = extract_millis(source_col.as_ref())?;
-        let derived = derive_column(&millis, tc.function)?;
+
+        let derived = match tc.function {
+            TransformFunction::DateFromTimestamp | TransformFunction::HourFromTimestamp => {
+                let millis = extract_millis(source_col.as_ref())?;
+                derive_column_from_millis(&millis, tc.function)?
+            }
+            TransformFunction::DateFromString | TransformFunction::HourFromString => {
+                derive_column_from_string(source_col.as_ref(), tc.function)?
+            }
+        };
         columns.push(derived);
     }
 
@@ -492,8 +547,8 @@ mod tests {
         assert!(result.is_err(), "should reject non-timestamp source column");
         let err = result.unwrap_err().to_string();
         assert!(
-            err.contains("not timestamp-compatible"),
-            "error should mention not timestamp-compatible, got: {err}"
+            err.contains("not compatible"),
+            "error should mention incompatibility, got: {err}"
         );
     }
 
