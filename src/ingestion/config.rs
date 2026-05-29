@@ -48,12 +48,7 @@ pub struct IngestionConfig {
 
 impl IngestionConfig {
     /// Create a new `IngestionConfig` with default flush thresholds.
-    pub fn new(
-        kafka_brokers: String,
-        topic: String,
-        table_name: String,
-        group_id: String,
-    ) -> Self {
+    pub fn new(kafka_brokers: String, topic: String, table_name: String, group_id: String) -> Self {
         Self {
             kafka_brokers,
             topic,

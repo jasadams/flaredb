@@ -97,36 +97,37 @@ pub async fn flush_batches(
     let (index_config_hash, index_size_bytes, indexed_at) = if let Some(config) = star_tree_config {
         let config_clone = config.clone();
         let seg_dir = segment_dir.clone();
-        let (idx_size, config_hash) = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, String)> {
-            let index = StarTreeBuilder::build(&[merged], &config_clone)
-                .context("failed to build star-tree index during flush")?;
+        let (idx_size, config_hash) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, String)> {
+                let index = StarTreeBuilder::build(&[merged], &config_clone)
+                    .context("failed to build star-tree index during flush")?;
 
-            let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-            let final_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
-            index
-                .write_to(&tmp_path)
-                .context("failed to write star-tree index temp file")?;
-            std::fs::rename(&tmp_path, &final_path).with_context(|| {
-                format!(
-                    "failed to rename star-tree index: {} -> {}",
-                    tmp_path.display(),
-                    final_path.display()
-                )
-            })?;
-            let size = std::fs::metadata(&final_path)
-                .with_context(|| {
+                let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+                let final_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
+                index
+                    .write_to(&tmp_path)
+                    .context("failed to write star-tree index temp file")?;
+                std::fs::rename(&tmp_path, &final_path).with_context(|| {
                     format!(
-                        "failed to read metadata for star-tree index: {}",
+                        "failed to rename star-tree index: {} -> {}",
+                        tmp_path.display(),
                         final_path.display()
                     )
-                })?
-                .len();
+                })?;
+                let size = std::fs::metadata(&final_path)
+                    .with_context(|| {
+                        format!(
+                            "failed to read metadata for star-tree index: {}",
+                            final_path.display()
+                        )
+                    })?
+                    .len();
 
-            Ok((size, config_clone.config_hash()))
-        })
-        .await
-        .context("star-tree build task panicked")?
-        .context("star-tree build failed during flush")?;
+                Ok((size, config_clone.config_hash()))
+            })
+            .await
+            .context("star-tree build task panicked")?
+            .context("star-tree build failed during flush")?;
 
         (Some(config_hash), Some(idx_size), Some(Utc::now()))
     } else {

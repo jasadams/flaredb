@@ -183,7 +183,10 @@ impl BackgroundIndexer {
             .pending
             .lock()
             .expect("indexer pending queue lock poisoned");
-        queue.iter().filter(|job| job.table_name == table_name).count()
+        queue
+            .iter()
+            .filter(|job| job.table_name == table_name)
+            .count()
     }
 
     /// Remove all pending jobs for a specific table from the queue.
