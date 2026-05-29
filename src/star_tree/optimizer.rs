@@ -1283,6 +1283,253 @@ mod tests {
         );
     }
 
+    // ─── Integration: mixed equality + range returns correct results ──────
+
+    #[tokio::test]
+    async fn mixed_equality_and_range_returns_correct_results() {
+        let (ctx, _catalog, _tmp) = setup_test_env().await;
+
+        // Query: SUM(population) WHERE country = 'US' AND population > 5000000
+        // country = 'US' is an equality predicate on a dimension.
+        // population > 5000000 is a range predicate on a metric column.
+        // The presence of the range predicate forces the optimizer to bail
+        // to Parquet scan. The query should still return correct results.
+        let df = ctx
+            .sql(
+                "SELECT SUM(population) AS total_pop FROM cities \
+                 WHERE country = 'US' AND population > 5000000",
+            )
+            .await
+            .expect("SQL should parse");
+
+        let results = df.collect().await.expect("collect should succeed");
+        assert_eq!(results.len(), 1, "should have one result batch");
+
+        let batch = &results[0];
+        let pop_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("population column should be Int64Array");
+
+        // US cities: NYC (8M), LA (4M), Chicago (2.7M).
+        // Only NYC (8M) has population > 5M.
+        assert_eq!(
+            pop_col.value(0),
+            8_000_000,
+            "SUM(population) WHERE country='US' AND population > 5M should be 8,000,000 via Parquet scan"
+        );
+    }
+
+    // ─── Integration: timestamp range predicate bails to Parquet ─────────
+
+    /// Convert a year to milliseconds since Unix epoch (Jan 1 of that year).
+    fn year_to_epoch_millis(year: i32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(year, 1, 1)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid time")
+            .and_utc()
+            .timestamp_millis()
+    }
+
+    /// Build the test `RecordBatch` with a `TimestampMillisecond` column.
+    fn build_cities_ts_batch(
+        schema: &Arc<datafusion::arrow::datatypes::Schema>,
+    ) -> datafusion::arrow::record_batch::RecordBatch {
+        use datafusion::arrow::array::TimestampMillisecondArray;
+
+        // Cities with founding years: NYC 1624, LA 1850, Chicago 1837,
+        // Berlin 1237, Munich 1158, Tokyo 1457.
+        let founded_millis: Vec<i64> = [1624, 1850, 1837, 1237, 1158, 1457]
+            .iter()
+            .map(|&y| year_to_epoch_millis(y))
+            .collect();
+
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo",
+                ])),
+                Arc::new(StringArray::from(vec!["US", "US", "US", "DE", "DE", "JP"])),
+                Arc::new(Int64Array::from(vec![
+                    8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000,
+                ])),
+                Arc::new(TimestampMillisecondArray::from(founded_millis)),
+            ],
+        )
+        .expect("should create RecordBatch")
+    }
+
+    /// Write a `RecordBatch` as a Parquet segment and build a star-tree index,
+    /// catalog, and `SessionContext` for the given table name.
+    ///
+    /// Returns `(SessionContext, Arc<RwLock<Catalog>>, TempDir)`.
+    async fn setup_env_from_batch(
+        table_name: &str,
+        schema: Arc<datafusion::arrow::datatypes::Schema>,
+        batch: datafusion::arrow::record_batch::RecordBatch,
+    ) -> (SessionContext, Arc<RwLock<Catalog>>, TempDir) {
+        use datafusion::dataframe::DataFrameWriteOptions;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+
+        // Write the RecordBatch to Parquet via DataFusion.
+        let write_ctx = SessionContext::new();
+        write_ctx
+            .register_batch("source", batch.clone())
+            .expect("register batch");
+
+        let segment_id = ulid::Ulid::new().to_string();
+        let seg_dir = data_dir.join("tables").join(table_name).join(&segment_id);
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+        let parquet_path = seg_dir.join("data.parquet");
+
+        write_ctx
+            .table("source")
+            .await
+            .expect("get table")
+            .write_parquet(
+                parquet_path.to_str().expect("valid UTF-8"),
+                DataFrameWriteOptions::new().with_single_file_output(true),
+                None,
+            )
+            .await
+            .expect("write parquet");
+
+        // Build star-tree index from the written Parquet.
+        let read_ctx = SessionContext::new();
+        let df = read_ctx
+            .read_parquet(
+                parquet_path.to_str().expect("valid UTF-8"),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .expect("should read parquet");
+        let batches = df.collect().await.expect("should collect batches");
+
+        let config = test_star_tree_config();
+        let index = StarTreeBuilder::build(&batches, &config).expect("build star-tree");
+        index
+            .write_to(&seg_dir.join(STAR_TREE_INDEX_FILENAME))
+            .expect("write star-tree index");
+
+        // Create catalog with table and segment.
+        let row_count = batch.num_rows();
+        let seg_meta = crate::catalog::SegmentMetadata {
+            id: segment_id,
+            row_count,
+            size_bytes: std::fs::metadata(&parquet_path).expect("meta").len(),
+            created_at: chrono::Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+        };
+
+        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config(table_name, schema.clone(), Some(config))
+            .expect("create table");
+        catalog
+            .add_segment(table_name, seg_meta)
+            .expect("add segment");
+        catalog.save().expect("save catalog");
+        let catalog = Arc::new(RwLock::new(catalog));
+
+        // Build SessionContext with optimizer and planner.
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+        let planner =
+            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog), data_dir.clone());
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+
+        // Register the table provider.
+        let seg_paths: Vec<PathBuf> = catalog
+            .read()
+            .expect("read catalog")
+            .get_table(table_name)
+            .expect("table exists")
+            .segments()
+            .iter()
+            .map(|s| {
+                data_dir
+                    .join("tables")
+                    .join(table_name)
+                    .join(&s.id)
+                    .join("data.parquet")
+            })
+            .collect();
+        let table = crate::table_provider::SegmentTable::new(schema, seg_paths);
+        ctx.register_table(table_name, Arc::new(table))
+            .expect("register table");
+
+        (ctx, catalog, tmp)
+    }
+
+    /// Set up a test environment with a table that includes a
+    /// `TimestampMillisecond` column for testing timestamp range predicates.
+    async fn setup_test_env_with_timestamps() -> (SessionContext, Arc<RwLock<Catalog>>, TempDir) {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("country", DataType::Utf8, false),
+            Field::new("population", DataType::Int64, false),
+            Field::new(
+                "founded_ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]));
+
+        let batch = build_cities_ts_batch(&schema);
+        setup_env_from_batch("cities_ts", schema, batch).await
+    }
+
+    #[tokio::test]
+    async fn timestamp_range_predicate_bails_to_parquet() {
+        let (ctx, _catalog, _tmp) = setup_test_env_with_timestamps().await;
+
+        // Query: SUM(population) WHERE founded_ts > '1800-01-01T00:00:00'
+        // founded_ts is a Timestamp(Millisecond) column that is NOT a dimension
+        // or metric in the star-tree config. The range predicate forces the
+        // optimizer to bail to Parquet scan.
+        let df = ctx
+            .sql(
+                "SELECT SUM(population) AS total_pop FROM cities_ts \
+                 WHERE founded_ts > TIMESTAMP '1800-01-01 00:00:00'",
+            )
+            .await
+            .expect("SQL should parse");
+
+        let results = df.collect().await.expect("collect should succeed");
+        assert_eq!(results.len(), 1, "should have one result batch");
+
+        let batch = &results[0];
+        let pop_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("population column should be Int64Array");
+
+        // Cities founded after 1800: LA (1850, 4M), Chicago (1837, 2.7M).
+        // NYC (1624), Berlin (1237), Munich (1158), Tokyo (1457) are all before 1800.
+        assert_eq!(
+            pop_col.value(0),
+            6_700_000,
+            "SUM(population) WHERE founded_ts > 1800 should be 6,700,000 (LA + Chicago) via Parquet scan"
+        );
+    }
+
     // ─── Integration: range on non-dimension non-metric bails to Parquet ─
 
     #[tokio::test]
