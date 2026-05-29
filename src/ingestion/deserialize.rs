@@ -1,0 +1,865 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! JSON message deserialization into Arrow `RecordBatch`.
+//!
+//! Parses raw Kafka message bytes as JSON objects and builds a columnar
+//! `RecordBatch` column-by-column, coercing JSON types to the target Arrow
+//! schema.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use datafusion::arrow::array::{
+    ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
+    Int32Builder, Int64Builder, LargeStringBuilder, RecordBatch, StringBuilder, UInt8Builder,
+    UInt16Builder, UInt32Builder, UInt64Builder, new_empty_array,
+};
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use serde_json::Value;
+
+/// Deserialize a batch of raw JSON messages into an Arrow `RecordBatch`.
+///
+/// Each message in `messages` is parsed as a JSON object. Values are coerced
+/// column-by-column to match the target `schema`. Rows that fail to parse as
+/// valid JSON, are not JSON objects, have unsupported column types, or are
+/// missing required (non-nullable) fields are skipped entirely. The returned
+/// `usize` counts how many rows were skipped.
+///
+/// For nullable fields, missing or `null` JSON values become Arrow nulls.
+pub fn deserialize_json_batch(
+    messages: &[&[u8]],
+    schema: &SchemaRef,
+) -> Result<(RecordBatch, usize)> {
+    // First pass: parse all messages and determine which rows are valid.
+    let mut parsed_rows: Vec<Option<serde_json::Map<String, Value>>> =
+        Vec::with_capacity(messages.len());
+    let mut error_count: usize = 0;
+
+    for msg in messages {
+        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(msg) {
+            parsed_rows.push(Some(map));
+        } else {
+            parsed_rows.push(None);
+            error_count += 1;
+        }
+    }
+
+    // Second pass: validate rows against schema requirements and mark invalid
+    // rows (missing non-nullable fields or unsupported types).
+    // Initialize row_valid directly from the first pass — rows that failed
+    // JSON parsing are already marked invalid.
+    let mut row_valid: Vec<bool> = parsed_rows.iter().map(Option::is_some).collect();
+
+    for (row_idx, maybe_row) in parsed_rows.iter().enumerate() {
+        let Some(row) = maybe_row else {
+            continue;
+        };
+
+        for field in schema.fields() {
+            // Check for unsupported types up front.
+            if !is_supported_type(field.data_type()) {
+                row_valid[row_idx] = false;
+                error_count += 1;
+                break;
+            }
+
+            let json_val = row.get(field.name());
+            let is_missing_or_null = json_val.is_none() || matches!(json_val, Some(Value::Null));
+
+            if !field.is_nullable() && is_missing_or_null {
+                row_valid[row_idx] = false;
+                error_count += 1;
+                break;
+            }
+
+            // Check that non-null values can actually coerce to the target type.
+            if let Some(val) = json_val.filter(|v| !v.is_null())
+                && !can_coerce(val, field.data_type())
+            {
+                row_valid[row_idx] = false;
+                error_count += 1;
+                break;
+            }
+        }
+    }
+
+    // Third pass: build Arrow arrays column-by-column from valid rows only.
+    let valid_row_count = row_valid.iter().filter(|v| **v).count();
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            build_column(
+                field.name(),
+                field.data_type(),
+                &parsed_rows,
+                &row_valid,
+                valid_row_count,
+            )
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+
+    let batch = RecordBatch::try_new(Arc::clone(schema), columns)
+        .context("failed to construct RecordBatch from deserialized columns")?;
+
+    Ok((batch, error_count))
+}
+
+/// Returns `true` if the data type is one we support for JSON coercion.
+const fn is_supported_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Utf8
+            | DataType::LargeUtf8
+    )
+}
+
+/// Returns `true` if the JSON value can be coerced to the given Arrow type.
+fn can_coerce(val: &Value, dt: &DataType) -> bool {
+    match dt {
+        DataType::Boolean => val.is_boolean(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64 => val.is_number(),
+        DataType::Utf8 | DataType::LargeUtf8 => val.is_string(),
+        _ => false,
+    }
+}
+
+/// Build a single Arrow column from the valid parsed rows.
+///
+/// Uses the appropriate typed builder for each `DataType`, appending values
+/// from valid rows and skipping invalid ones. Missing or null JSON values are
+/// appended as Arrow nulls.
+fn build_column(
+    field_name: &str,
+    data_type: &DataType,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> Result<ArrayRef> {
+    match data_type {
+        DataType::Boolean => Ok(build_boolean_column(
+            field_name,
+            parsed_rows,
+            row_valid,
+            capacity,
+        )),
+        DataType::Int8 => build_int8_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Int16 => build_int16_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Int32 => build_int32_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Int64 => build_int64_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::UInt8 => build_uint8_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::UInt16 => build_uint16_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::UInt32 => build_uint32_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::UInt64 => build_uint64_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Float32 => build_float32_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Float64 => build_float64_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Utf8 => Ok(build_utf8_column(
+            field_name,
+            parsed_rows,
+            row_valid,
+            capacity,
+        )),
+        DataType::LargeUtf8 => Ok(build_large_utf8_column(
+            field_name,
+            parsed_rows,
+            row_valid,
+            capacity,
+        )),
+        // Unsupported types: the validation pass already skipped all rows that
+        // reference unsupported columns, so we only reach here with zero valid rows.
+        // Return a zero-length array of the correct type.
+        _ => Ok(new_empty_array(data_type)),
+    }
+}
+
+/// Extract a JSON value from a parsed row, returning `None` for missing or null.
+fn extract_json_value<'a>(
+    row: Option<&'a serde_json::Map<String, Value>>,
+    field_name: &str,
+) -> Option<&'a Value> {
+    row.and_then(|map| map.get(field_name))
+        .filter(|v| !v.is_null())
+}
+
+// ---------------------------------------------------------------------------
+// Typed column builders
+//
+// Each builder iterates over valid rows only, appending the coerced value or
+// an Arrow null when the JSON field is missing/null.
+// ---------------------------------------------------------------------------
+
+macro_rules! build_int_column {
+    ($fn_name:ident, $builder:ident, $int_ty:ty) => {
+        fn $fn_name(
+            field_name: &str,
+            parsed_rows: &[Option<serde_json::Map<String, Value>>],
+            row_valid: &[bool],
+            capacity: usize,
+        ) -> Result<ArrayRef> {
+            let mut builder = $builder::with_capacity(capacity);
+            for (row, valid) in parsed_rows.iter().zip(row_valid) {
+                if !valid {
+                    continue;
+                }
+                match extract_json_value(row.as_ref(), field_name) {
+                    Some(Value::Number(n)) => {
+                        // Try integer first, then truncate from float.
+                        let val = n
+                            .as_i64()
+                            .and_then(|i| <$int_ty>::try_from(i).ok())
+                            .or_else(|| n.as_u64().and_then(|u| <$int_ty>::try_from(u).ok()))
+                            .or_else(|| {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "spec requires truncating float to int"
+                                )]
+                                n.as_f64().map(|f| f as $int_ty)
+                            })
+                            .context(concat!(
+                                "failed to coerce JSON number to ",
+                                stringify!($int_ty)
+                            ))?;
+                        builder.append_value(val);
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+    };
+}
+
+macro_rules! build_uint_column {
+    ($fn_name:ident, $builder:ident, $uint_ty:ty) => {
+        fn $fn_name(
+            field_name: &str,
+            parsed_rows: &[Option<serde_json::Map<String, Value>>],
+            row_valid: &[bool],
+            capacity: usize,
+        ) -> Result<ArrayRef> {
+            let mut builder = $builder::with_capacity(capacity);
+            for (row, valid) in parsed_rows.iter().zip(row_valid) {
+                if !valid {
+                    continue;
+                }
+                match extract_json_value(row.as_ref(), field_name) {
+                    Some(Value::Number(n)) => {
+                        let val = n
+                            .as_u64()
+                            .and_then(|u| <$uint_ty>::try_from(u).ok())
+                            .or_else(|| n.as_i64().and_then(|i| <$uint_ty>::try_from(i).ok()))
+                            .or_else(|| {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss,
+                                    reason = "spec requires truncating float to uint"
+                                )]
+                                n.as_f64().map(|f| f as $uint_ty)
+                            })
+                            .context(concat!(
+                                "failed to coerce JSON number to ",
+                                stringify!($uint_ty)
+                            ))?;
+                        builder.append_value(val);
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+    };
+}
+
+build_int_column!(build_int8_column, Int8Builder, i8);
+build_int_column!(build_int16_column, Int16Builder, i16);
+build_int_column!(build_int32_column, Int32Builder, i32);
+build_int_column!(build_int64_column, Int64Builder, i64);
+
+build_uint_column!(build_uint8_column, UInt8Builder, u8);
+build_uint_column!(build_uint16_column, UInt16Builder, u16);
+build_uint_column!(build_uint32_column, UInt32Builder, u32);
+build_uint_column!(build_uint64_column, UInt64Builder, u64);
+
+fn build_float32_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> Result<ArrayRef> {
+    let mut builder = Float32Builder::with_capacity(capacity);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::Number(n)) => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "f64 → f32 truncation is expected for Float32 columns"
+                )]
+                let val = n.as_f64().context("JSON number is not a valid f64")? as f32;
+                builder.append_value(val);
+            }
+            _ => builder.append_null(),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn build_float64_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> Result<ArrayRef> {
+    let mut builder = Float64Builder::with_capacity(capacity);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::Number(n)) => {
+                let val = n.as_f64().context("JSON number is not a valid f64")?;
+                builder.append_value(val);
+            }
+            _ => builder.append_null(),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn build_boolean_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> ArrayRef {
+    let mut builder = BooleanBuilder::with_capacity(capacity);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::Bool(b)) => builder.append_value(*b),
+            _ => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+fn build_utf8_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> ArrayRef {
+    let mut builder = StringBuilder::with_capacity(capacity, capacity * 32);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::String(s)) => builder.append_value(s),
+            _ => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+fn build_large_utf8_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> ArrayRef {
+    let mut builder = LargeStringBuilder::with_capacity(capacity, capacity * 32);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::String(s)) => builder.append_value(s),
+            _ => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{
+        Array, AsArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
+        Int32Array, Int64Array, LargeStringArray, StringArray, UInt8Array, UInt16Array,
+        UInt32Array, UInt64Array,
+    };
+    use datafusion::arrow::datatypes::{Field, Schema};
+
+    /// Helper: build a SchemaRef from (name, type, nullable) tuples.
+    fn make_schema(fields: &[(&str, DataType, bool)]) -> SchemaRef {
+        Arc::new(Schema::new(
+            fields
+                .iter()
+                .map(|(name, dt, nullable)| Field::new(*name, dt.clone(), *nullable))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    // -- Test 1: Valid JSON batch produces correct RecordBatch with all rows --
+
+    #[test]
+    fn valid_json_batch_all_rows() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("name", DataType::Utf8, false),
+            ("score", DataType::Float64, true),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "name": "alice", "score": 9.5}"#,
+            br#"{"id": 2, "name": "bob", "score": 7.2}"#,
+            br#"{"id": 3, "name": "carol", "score": 8.0}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should deserialize valid batch");
+
+        assert_eq!(errors, 0, "no errors expected for valid input");
+        assert_eq!(batch.num_rows(), 3, "all 3 rows should be present");
+        assert_eq!(batch.num_columns(), 3);
+
+        let ids = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        assert_eq!(ids.value(0), 1);
+        assert_eq!(ids.value(1), 2);
+        assert_eq!(ids.value(2), 3);
+
+        let names = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("should be StringArray");
+        assert_eq!(names.value(0), "alice");
+        assert_eq!(names.value(1), "bob");
+        assert_eq!(names.value(2), "carol");
+
+        let scores = batch
+            .column(2)
+            .as_primitive::<datafusion::arrow::datatypes::Float64Type>();
+        assert!((scores.value(0) - 9.5).abs() < f64::EPSILON);
+        assert!((scores.value(1) - 7.2).abs() < f64::EPSILON);
+        assert!((scores.value(2) - 8.0).abs() < f64::EPSILON);
+    }
+
+    // -- Test 2: Mixed valid/invalid rows produce partial batch with correct error count --
+
+    #[test]
+    fn mixed_valid_and_invalid_rows() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("value", DataType::Utf8, false),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "value": "ok"}"#,   // valid
+            b"not json at all",               // parse failure
+            br#"{"id": 3, "value": "good"}"#, // valid
+            br#"[1, 2, 3]"#,                  // JSON but not an object
+            br#"{"id": 5}"#,                  // missing non-nullable "value"
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle mixed input");
+
+        assert_eq!(errors, 3, "3 rows should be counted as errors");
+        assert_eq!(batch.num_rows(), 2, "only 2 valid rows");
+
+        let ids = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        assert_eq!(ids.value(0), 1);
+        assert_eq!(ids.value(1), 3);
+    }
+
+    // -- Test 3: Type coercion for all supported types --
+
+    #[test]
+    fn type_coercion_numbers() {
+        let schema = make_schema(&[
+            ("i8_col", DataType::Int8, true),
+            ("i16_col", DataType::Int16, true),
+            ("i32_col", DataType::Int32, true),
+            ("i64_col", DataType::Int64, true),
+            ("u8_col", DataType::UInt8, true),
+            ("u16_col", DataType::UInt16, true),
+            ("u32_col", DataType::UInt32, true),
+            ("u64_col", DataType::UInt64, true),
+            ("f32_col", DataType::Float32, true),
+            ("f64_col", DataType::Float64, true),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"i8_col": 42, "i16_col": 1000, "i32_col": 100000, "i64_col": 9999999999, "u8_col": 200, "u16_col": 50000, "u32_col": 3000000000, "u64_col": 18000000000000000000, "f32_col": 3.14, "f64_col": 2.718281828}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle numeric coercion");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let i8_arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .unwrap();
+        assert_eq!(i8_arr.value(0), 42);
+
+        let i16_arr = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .unwrap();
+        assert_eq!(i16_arr.value(0), 1000);
+
+        let i32_arr = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(i32_arr.value(0), 100_000);
+
+        let i64_arr = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(i64_arr.value(0), 9_999_999_999);
+
+        let u8_arr = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        assert_eq!(u8_arr.value(0), 200);
+
+        let u16_arr = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .unwrap();
+        assert_eq!(u16_arr.value(0), 50_000);
+
+        let u32_arr = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        assert_eq!(u32_arr.value(0), 3_000_000_000);
+
+        let u64_arr = batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(u64_arr.value(0), 18_000_000_000_000_000_000);
+
+        let f32_arr = batch
+            .column(8)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert!((f32_arr.value(0) - 3.14).abs() < 0.001);
+
+        let f64_arr = batch
+            .column(9)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!((f64_arr.value(0) - 2.718_281_828).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn type_coercion_strings_and_booleans() {
+        let schema = make_schema(&[
+            ("flag", DataType::Boolean, true),
+            ("label", DataType::Utf8, true),
+            ("description", DataType::LargeUtf8, true),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"flag": true, "label": "hello", "description": "world"}"#,
+            br#"{"flag": false, "label": "test", "description": "data"}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle booleans and strings");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 2);
+
+        let flags = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        assert!(flags.value(0));
+        assert!(!flags.value(1));
+
+        let labels = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(labels.value(0), "hello");
+        assert_eq!(labels.value(1), "test");
+
+        let descs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .unwrap();
+        assert_eq!(descs.value(0), "world");
+        assert_eq!(descs.value(1), "data");
+    }
+
+    #[test]
+    fn type_coercion_float_truncated_to_int() {
+        let schema = make_schema(&[("count", DataType::Int32, false)]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"count": 7.9}"#];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should truncate float to int");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(arr.value(0), 7, "7.9 should truncate to 7");
+    }
+
+    #[test]
+    fn json_null_becomes_arrow_null() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("name", DataType::Utf8, true),
+            ("score", DataType::Float64, true),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "name": null, "score": 9.5}"#,
+            br#"{"id": 2, "name": "bob", "score": null}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle null values");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 2);
+
+        let names = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(names.is_null(0), "first name should be null");
+        assert!(!names.is_null(1), "second name should not be null");
+        assert_eq!(names.value(1), "bob");
+
+        let scores = batch
+            .column(2)
+            .as_primitive::<datafusion::arrow::datatypes::Float64Type>();
+        assert!(!scores.is_null(0));
+        assert!(scores.is_null(1), "second score should be null");
+    }
+
+    // -- Test 4: Nullable vs non-nullable field handling --
+
+    #[test]
+    fn missing_non_nullable_field_skips_row() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("name", DataType::Utf8, false),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "name": "alice"}"#, // valid
+            br#"{"id": 2}"#,                  // missing non-nullable "name"
+            br#"{"name": "carol"}"#,          // missing non-nullable "id"
+            br#"{"id": 4, "name": "dave"}"#,  // valid
+        ];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should handle missing non-nullable fields");
+
+        assert_eq!(errors, 2, "2 rows missing non-nullable fields");
+        assert_eq!(batch.num_rows(), 2);
+
+        let ids = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        assert_eq!(ids.value(0), 1);
+        assert_eq!(ids.value(1), 4);
+    }
+
+    #[test]
+    fn missing_nullable_field_becomes_null() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("opt", DataType::Utf8, true),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "opt": "present"}"#, // has optional field
+            br#"{"id": 2}"#,                   // missing optional field
+        ];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should handle missing nullable fields");
+
+        assert_eq!(errors, 0, "missing nullable fields are not errors");
+        assert_eq!(batch.num_rows(), 2);
+
+        let opt = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(!opt.is_null(0));
+        assert_eq!(opt.value(0), "present");
+        assert!(opt.is_null(1), "missing nullable field should be null");
+    }
+
+    // -- Test 5: Empty input produces empty RecordBatch with 0 errors --
+
+    #[test]
+    fn empty_input_produces_empty_batch() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("name", DataType::Utf8, true),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle empty input");
+
+        assert_eq!(errors, 0, "no errors for empty input");
+        assert_eq!(batch.num_rows(), 0, "no rows for empty input");
+        assert_eq!(
+            batch.num_columns(),
+            2,
+            "schema columns should still be present"
+        );
+    }
+
+    // -- Additional edge case tests --
+
+    #[test]
+    fn unsupported_data_type_skips_row() {
+        let schema = make_schema(&[
+            ("ts", DataType::Date32, false), // Not in supported types list
+        ]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"ts": 19000}"#];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should skip rows with unsupported types");
+
+        assert_eq!(errors, 1, "unsupported type should count as error");
+        assert_eq!(batch.num_rows(), 0);
+    }
+
+    #[test]
+    fn wrong_json_type_for_field_skips_row() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("name", DataType::Utf8, false),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "name": "ok"}"#,               // valid
+            br#"{"id": "not_a_number", "name": "bad"}"#, // string where int expected
+            br#"{"id": 3, "name": 42}"#,                 // number where string expected
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should skip type-mismatched rows");
+
+        assert_eq!(errors, 2, "2 rows with wrong types");
+        assert_eq!(batch.num_rows(), 1);
+
+        let ids = batch
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        assert_eq!(ids.value(0), 1);
+    }
+
+    #[test]
+    fn null_non_nullable_field_skips_row() {
+        let schema = make_schema(&[("id", DataType::Int64, false)]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"id": null}"#];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should skip null non-nullable field");
+
+        assert_eq!(errors, 1);
+        assert_eq!(batch.num_rows(), 0);
+    }
+
+    #[test]
+    fn all_rows_invalid_produces_empty_batch() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            ("name", DataType::Utf8, false),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            b"not json",
+            b"also not json",
+            br#"[1, 2, 3]"#,
+            br#"{"id": 1}"#, // missing non-nullable "name"
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle all-invalid input");
+
+        assert_eq!(errors, 4, "all 4 rows should be errors");
+        assert_eq!(batch.num_rows(), 0, "no valid rows");
+        assert_eq!(batch.num_columns(), 2, "schema columns still present");
+    }
+}

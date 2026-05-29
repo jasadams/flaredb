@@ -1,0 +1,101 @@
+user_id,session_id,event_type,page_url,referrer,device,browser,country,city,duration_ms,timestamp
+872,296,form_submit,/account,direct,mobile,Firefox,GB,Mumbai,23702,1779973849475
+501,1232,page_view,/,direct,mobile,Safari,FR,Seoul,18428,1779973849475
+309,555,search,/cart,direct,desktop,Edge,CA,Sao Paulo,14349,1779973849475
+859,1732,add_to_cart,/blog,https://hackernews.com,tablet,Edge,DE,Seoul,19461,1779973849475
+939,806,search,/blog/post,https://linkedin.com,desktop,Chrome,BR,Sydney,10661,1779973849476
+936,1843,video_play,/checkout,https://google.com,tablet,Edge,IN,New York,1494,1779973849476
+713,1736,page_view,/search,direct,mobile,Edge,KR,Toronto,17958,1779973849476
+435,1929,click,/docs/api-reference,direct,tablet,Firefox,GB,Tokyo,7499,1779973849476
+573,1338,purchase,/docs/api-reference,https://bing.com,tablet,Edge,IN,Tokyo,29643,1779973849476
+978,737,add_to_cart,/blog,https://twitter.com,desktop,Edge,FR,Sao Paulo,12750,1779973849476
+615,54,scroll,/docs/getting-started,https://twitter.com,desktop,Safari,JP,Seoul,28510,1779973849476
+922,50,page_view,/pricing,direct,desktop,Edge,US,Toronto,5711,1779973849476
+586,939,scroll,/contact,https://twitter.com,tablet,Firefox,AU,Tokyo,26143,1779973849476
+89,1573,form_submit,/cart,https://hackernews.com,desktop,Chrome,GB,Toronto,29244,1779973849476
+563,44,scroll,/contact,https://google.com,desktop,Chrome,JP,New York,17024,1779973849476
+643,2285,page_view,/search,https://hackernews.com,desktop,Firefox,FR,London,10688,1779973849477
+549,2235,click,/docs/api-reference,https://linkedin.com,tablet,Edge,FR,Paris,18020,1779973849477
+57,789,video_play,/blog/post,https://google.com,tablet,Edge,US,Tokyo,4717,1779973849477
+402,2552,page_view,/account,https://bing.com,mobile,Safari,DE,Sao Paulo,11537,1779973849477
+632,262,form_submit,/products/detail,https://hackernews.com,desktop,Chrome,JP,Paris,9165,1779973849477
+523,2460,video_play,/checkout,direct,mobile,Chrome,JP,Sao Paulo,15174,1779973849477
+565,267,form_submit,/products,https://reddit.com,tablet,Chrome,JP,Sao Paulo,9693,1779973849477
+157,85,form_submit,/,direct,tablet,Safari,CA,Toronto,24420,1779973849477
+638,632,purchase,/blog/post,direct,desktop,Safari,IN,Sao Paulo,24000,1779973849477
+257,2086,page_view,/products,direct,tablet,Chrome,US,Seoul,518,1779973849477
+955,1597,click,/pricing,https://google.com,mobile,Safari,DE,Mumbai,985,1779973849477
+200,2759,form_submit,/account,https://twitter.com,tablet,Edge,FR,London,1521,1779973849478
+463,1755,add_to_cart,/docs,https://bing.com,desktop,Firefox,AU,Paris,9683,1779973849478
+997,167,page_view,/docs/getting-started,https://google.com,mobile,Chrome,JP,Sao Paulo,5221,1779973849478
+40,227,purchase,/pricing,https://twitter.com,desktop,Edge,GB,London,17990,1779973849478
+509,2436,add_to_cart,/products/detail,direct,desktop,Firefox,FR,Toronto,27178,1779973849478
+121,1591,video_play,/contact,https://hackernews.com,mobile,Edge,KR,Sydney,16316,1779973849478
+458,905,purchase,/checkout,direct,tablet,Chrome,BR,London,9186,1779973849478
+274,2038,search,/blog/post,https://google.com,mobile,Safari,KR,Mumbai,11053,1779973849478
+979,524,purchase,/products,https://hackernews.com,desktop,Chrome,DE,Berlin,9948,1779973849478
+537,30,video_play,/docs/getting-started,https://hackernews.com,tablet,Edge,GB,Berlin,6724,1779973849478
+829,1071,click,/,direct,mobile,Edge,KR,Tokyo,3051,1779973849478
+590,3,purchase,/blog/post,direct,mobile,Safari,FR,Seoul,10891,1779973849478
+144,1567,add_to_cart,/docs/getting-started,https://linkedin.com,desktop,Edge,GB,Berlin,7912,1779973849479
+85,2540,add_to_cart,/contact,https://linkedin.com,desktop,Safari,CA,Tokyo,21551,1779973849479
+56,2469,add_to_cart,/account,https://bing.com,mobile,Safari,KR,Paris,4026,1779973849479
+372,904,add_to_cart,/contact,https://hackernews.com,tablet,Chrome,AU,Tokyo,3831,1779973849479
+487,1342,video_play,/cart,https://bing.com,tablet,Safari,BR,Sydney,25935,1779973849479
+668,2076,add_to_cart,/products,direct,mobile,Edge,KR,Toronto,25915,1779973849479
+486,513,form_submit,/docs,https://hackernews.com,desktop,Edge,GB,Seoul,5847,1779973849479
+648,639,search,/products/detail,direct,mobile,Chrome,AU,Toronto,12920,1779973849479
+539,142,search,/about,https://linkedin.com,mobile,Safari,FR,Mumbai,25267,1779973849479
+238,2705,search,/,https://google.com,tablet,Edge,IN,New York,2554,1779973849479
+353,2494,purchase,/contact,direct,desktop,Edge,CA,Seoul,418,1779973849479
+576,2623,purchase,/,https://bing.com,mobile,Safari,GB,Sydney,1558,1779973849480
+321,1625,scroll,/docs/getting-started,https://google.com,tablet,Edge,GB,New York,23214,1779973849480
+65,1441,page_view,/checkout,direct,desktop,Chrome,CA,Seoul,12767,1779973849480
+849,12,purchase,/checkout,https://bing.com,desktop,Chrome,AU,Sydney,21931,1779973849480
+9,206,add_to_cart,/docs/api-reference,https://linkedin.com,mobile,Edge,DE,Seoul,15545,1779973849480
+187,880,video_play,/checkout,direct,desktop,Edge,CA,Toronto,14820,1779973849480
+517,1554,page_view,/docs/api-reference,direct,desktop,Firefox,DE,Paris,13358,1779973849480
+426,2568,scroll,/,direct,mobile,Firefox,CA,Toronto,27467,1779973849480
+442,1112,scroll,/,https://google.com,desktop,Edge,AU,Sao Paulo,6442,1779973849480
+437,2940,page_view,/blog,https://google.com,mobile,Firefox,US,Tokyo,14323,1779973849480
+527,198,purchase,/blog/post,https://reddit.com,mobile,Safari,KR,New York,29826,1779973849480
+216,1847,scroll,/pricing,https://bing.com,mobile,Safari,FR,Seoul,15763,1779973849481
+749,324,page_view,/docs/api-reference,https://linkedin.com,tablet,Firefox,CA,Mumbai,27480,1779973849481
+815,742,search,/about,https://twitter.com,desktop,Edge,FR,Tokyo,24781,1779973849481
+858,1012,page_view,/contact,direct,desktop,Firefox,IN,Seoul,25591,1779973849481
+125,1823,form_submit,/products/detail,https://twitter.com,tablet,Chrome,BR,Sao Paulo,10060,1779973849481
+981,1343,scroll,/checkout,direct,desktop,Chrome,US,New York,20461,1779973849481
+914,1208,click,/blog,direct,mobile,Chrome,AU,Toronto,2208,1779973849481
+997,1185,add_to_cart,/pricing,direct,desktop,Chrome,BR,Paris,14170,1779973849481
+22,2706,add_to_cart,/docs/api-reference,direct,desktop,Edge,IN,Seoul,7460,1779973849481
+984,2313,scroll,/,https://linkedin.com,desktop,Firefox,DE,New York,23130,1779973849481
+669,2174,scroll,/about,https://twitter.com,mobile,Chrome,AU,London,22562,1779973849481
+433,2550,video_play,/blog/post,direct,tablet,Safari,AU,Sydney,14354,1779973849482
+394,2357,click,/docs/getting-started,direct,mobile,Firefox,JP,Paris,19914,1779973849482
+964,2075,video_play,/docs/getting-started,https://linkedin.com,desktop,Safari,GB,New York,4451,1779973849482
+240,953,click,/blog/post,direct,mobile,Safari,GB,London,27372,1779973849482
+607,1156,scroll,/blog/post,https://reddit.com,tablet,Chrome,CA,Tokyo,152,1779973849482
+932,2546,scroll,/,https://bing.com,mobile,Chrome,IN,New York,21210,1779973849482
+135,1328,search,/contact,https://reddit.com,tablet,Safari,GB,Berlin,27807,1779973849482
+372,2326,form_submit,/about,https://reddit.com,tablet,Edge,CA,London,22419,1779973849482
+264,676,video_play,/blog,https://linkedin.com,desktop,Chrome,US,New York,22670,1779973849482
+470,2147,click,/account,direct,desktop,Firefox,DE,Mumbai,13336,1779973849482
+995,1700,click,/cart,direct,mobile,Edge,KR,New York,3572,1779973849482
+975,1957,search,/pricing,https://twitter.com,desktop,Safari,DE,London,16460,1779973849482
+415,2330,video_play,/docs/getting-started,direct,desktop,Firefox,DE,Sydney,2507,1779973849483
+408,2149,purchase,/docs/api-reference,https://hackernews.com,tablet,Chrome,DE,Paris,20814,1779973849483
+328,656,form_submit,/products/detail,direct,desktop,Safari,FR,Sydney,13080,1779973849483
+933,581,form_submit,/blog/post,direct,desktop,Firefox,DE,Tokyo,27944,1779973849483
+936,429,form_submit,/contact,direct,desktop,Firefox,US,London,12557,1779973849483
+299,560,page_view,/blog,https://linkedin.com,desktop,Chrome,FR,Sydney,10601,1779973849483
+83,105,search,/blog/post,https://bing.com,tablet,Edge,IN,Paris,16987,1779973849483
+461,54,page_view,/docs/getting-started,https://twitter.com,mobile,Firefox,AU,Berlin,19931,1779973849483
+479,74,click,/pricing,https://hackernews.com,mobile,Chrome,KR,Berlin,12734,1779973849483
+569,1809,search,/docs/getting-started,https://reddit.com,mobile,Chrome,GB,Sao Paulo,2367,1779973849483
+113,1096,search,/products/detail,https://hackernews.com,desktop,Edge,US,Berlin,10048,1779973849484
+254,1799,add_to_cart,/about,direct,tablet,Safari,US,London,28390,1779973849484
+85,541,click,/,direct,desktop,Edge,KR,Mumbai,22207,1779973849484
+703,1098,search,/pricing,direct,mobile,Firefox,JP,Sydney,29350,1779973849484
+965,440,page_view,/pricing,direct,tablet,Safari,DE,Tokyo,15295,1779973849484
+726,529,page_view,/products,direct,mobile,Chrome,US,Paris,24602,1779973849484
+309,1235,click,/contact,direct,tablet,Edge,AU,Mumbai,14766,1779973849484

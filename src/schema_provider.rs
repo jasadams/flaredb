@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -15,8 +16,14 @@ use crate::table_provider::SegmentTable;
 /// metadata from the shared [`Catalog`]. This is the glue that lets `DataFusion`'s
 /// SQL engine query tables managed by rust-olap without manual per-table
 /// registration.
+///
+/// The `overrides` map holds table providers that were explicitly registered
+/// via [`SchemaProvider::register_table`] (e.g., a [`MutableTableProvider`]
+/// during streaming ingestion). When a table name appears in `overrides`, the
+/// override takes precedence over the catalog-backed `SegmentTable`.
 pub struct OlapSchema {
     catalog: Arc<RwLock<Catalog>>,
+    overrides: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -29,8 +36,11 @@ impl fmt::Debug for OlapSchema {
 
 impl OlapSchema {
     /// Create a new `OlapSchema` wrapping the given shared catalog.
-    pub const fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
-        Self { catalog }
+    pub fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
+        Self {
+            catalog,
+            overrides: RwLock::new(HashMap::new()),
+        }
     }
 }
 
@@ -41,7 +51,7 @@ impl SchemaProvider for OlapSchema {
     }
 
     fn table_names(&self) -> Vec<String> {
-        match self.catalog.read() {
+        let mut names: Vec<String> = match self.catalog.read() {
             Ok(catalog) => catalog
                 .list_tables()
                 .into_iter()
@@ -51,10 +61,30 @@ impl SchemaProvider for OlapSchema {
                 eprintln!("BUG: catalog RwLock poisoned in table_names(): {e}");
                 Vec::new()
             }
+        };
+
+        // Merge in any override names not already present from the catalog.
+        if let Ok(overrides) = self.overrides.read() {
+            for key in overrides.keys() {
+                if !names.contains(key) {
+                    names.push(key.clone());
+                }
+            }
         }
+
+        names
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        // Check overrides first — an explicitly registered provider (e.g. a
+        // MutableTableProvider during streaming ingestion) takes precedence
+        // over the catalog-backed SegmentTable.
+        if let Ok(overrides) = self.overrides.read()
+            && let Some(provider) = overrides.get(name)
+        {
+            return Ok(Some(Arc::clone(provider)));
+        }
+
         let catalog = self
             .catalog
             .read()
@@ -84,7 +114,37 @@ impl SchemaProvider for OlapSchema {
         Ok(Some(Arc::new(SegmentTable::new(schema, segment_paths))))
     }
 
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn TableProvider>,
+    ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        let mut overrides = self
+            .overrides
+            .write()
+            .map_err(|e| DataFusionError::Internal(format!("overrides lock poisoned: {e}")))?;
+        Ok(overrides.insert(name, table))
+    }
+
+    fn deregister_table(
+        &self,
+        name: &str,
+    ) -> datafusion::common::Result<Option<Arc<dyn TableProvider>>> {
+        let mut overrides = self
+            .overrides
+            .write()
+            .map_err(|e| DataFusionError::Internal(format!("overrides lock poisoned: {e}")))?;
+        Ok(overrides.remove(name))
+    }
+
     fn table_exist(&self, name: &str) -> bool {
+        // Check overrides first.
+        if let Ok(overrides) = self.overrides.read()
+            && overrides.contains_key(name)
+        {
+            return true;
+        }
+
         match self.catalog.read() {
             Ok(catalog) => catalog.get_table(name).is_some(),
             Err(e) => {
@@ -126,6 +186,9 @@ mod tests {
             row_count: 1000,
             size_bytes: 50_000,
             created_at: Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
         }
     }
 

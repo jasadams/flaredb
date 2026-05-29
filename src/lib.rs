@@ -1,0 +1,16 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+pub mod catalog;
+pub mod indexer;
+pub mod ingestion;
+pub mod parquet_segment;
+pub mod query_exec;
+pub mod query_path;
+pub mod schema_provider;
+pub mod segment;
+pub mod segment_query;
+pub mod star_tree;
+pub mod table_provider;
