@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod indexer;
 pub mod ingestion;
 pub mod parquet_segment;
+pub mod query_exec;
 pub mod schema_provider;
 pub mod segment;
 pub mod segment_query;

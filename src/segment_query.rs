@@ -37,7 +37,7 @@ pub struct EqualityPredicate {
 }
 
 /// A pushed-down aggregation request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AggregationRequest {
     pub group_by: Vec<String>,
     pub aggregates: Vec<AggregateExpr>,

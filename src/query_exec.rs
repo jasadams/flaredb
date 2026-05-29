@@ -1,0 +1,512 @@
+use std::any::Any;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::{DFSchemaRef, DataFusionError, Result};
+use datafusion::execution::TaskContext;
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, PlanProperties};
+use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
+};
+
+use crate::catalog::Catalog;
+use crate::parquet_segment::ParquetSegment;
+use crate::segment_query::{AggregationRequest, Segment};
+
+// ─── SegmentQueryNode (custom logical plan node) ───────────────────────
+
+/// A custom logical plan node that carries an [`AggregationRequest`] and
+/// table name. This is the logical representation of a pushed-down
+/// aggregation query that will be executed against one or more segments.
+///
+/// Unlike `StarTreeScanNode`, this node carries no filesystem paths or
+/// segment directories — the physical planner resolves those from the
+/// catalog at planning time.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub(crate) struct SegmentQueryNode {
+    table_name: String,
+    request: AggregationRequest,
+    schema: DFSchemaRef,
+}
+
+impl SegmentQueryNode {
+    /// Create a new `SegmentQueryNode`.
+    pub(crate) fn new(
+        table_name: String,
+        request: AggregationRequest,
+        schema: DFSchemaRef,
+    ) -> Self {
+        Self {
+            table_name,
+            request,
+            schema,
+        }
+    }
+
+    /// The name of the table this query targets.
+    pub(crate) fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
+    /// The aggregation request to execute against each segment.
+    pub(crate) fn request(&self) -> &AggregationRequest {
+        &self.request
+    }
+
+    /// The output Arrow schema for execution.
+    pub(crate) fn output_arrow_schema(&self) -> SchemaRef {
+        Arc::clone(self.schema.inner())
+    }
+}
+
+impl PartialOrd for SegmentQueryNode {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.table_name.partial_cmp(&other.table_name)
+    }
+}
+
+impl UserDefinedLogicalNodeCore for SegmentQueryNode {
+    fn name(&self) -> &'static str {
+        "SegmentQuery"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        // Leaf node — no inputs.
+        vec![]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        // No expressions — all query info is stored in the node's fields.
+        vec![]
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "SegmentQuery: table={}, group_by=[{}], aggregates={}, predicates={}",
+            self.table_name,
+            self.request.group_by.join(", "),
+            self.request.aggregates.len(),
+            self.request.predicates.len(),
+        )
+    }
+
+    fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, _inputs: Vec<LogicalPlan>) -> Result<Self> {
+        // Nothing to rewrite — this is a leaf node with no expressions.
+        Ok(self.clone())
+    }
+}
+
+// ─── SegmentQueryExec (physical execution plan) ────────────────────────
+
+/// Physical execution plan that calls `segment.query()` on each segment
+/// and re-aggregates the results into a single output batch.
+///
+/// This plan is segment-implementation-agnostic: each segment decides
+/// internally whether to use a star-tree index or scan raw Parquet data.
+/// The exec only cares about the `Segment` trait.
+pub(crate) struct SegmentQueryExec {
+    segments: Vec<Arc<dyn Segment>>,
+    request: AggregationRequest,
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+}
+
+impl fmt::Debug for SegmentQueryExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentQueryExec")
+            .field("segments_count", &self.segments.len())
+            .field("request", &self.request)
+            .field("schema", &self.schema)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SegmentQueryExec {
+    /// Create a new `SegmentQueryExec`.
+    pub(crate) fn new(
+        segments: Vec<Arc<dyn Segment>>,
+        request: AggregationRequest,
+        schema: SchemaRef,
+    ) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+
+        Self {
+            segments,
+            request,
+            schema,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for SegmentQueryExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "SegmentQueryExec: segments={}, group_by=[{}], aggregates={}",
+            self.segments.len(),
+            self.request.group_by.join(", "),
+            self.request.aggregates.len(),
+        )
+    }
+}
+
+impl ExecutionPlan for SegmentQueryExec {
+    fn name(&self) -> &'static str {
+        "SegmentQueryExec"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        // Leaf node — no children.
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Leaf node — no children to replace.
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            let batch = segment
+                .query(&self.request)
+                .map_err(|e| DataFusionError::Execution(format!("segment query failed: {e}")))?;
+            per_segment_batches.push(batch);
+        }
+
+        let final_batch =
+            crate::segment_query::reaggregate(&per_segment_batches, &self.request)
+                .map_err(|e| {
+                    DataFusionError::Execution(format!("re-aggregation failed: {e}"))
+                })?;
+
+        let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
+        Ok(Box::pin(stream))
+    }
+}
+
+// ─── SegmentQueryPlanner (ExtensionPlanner) ────────────────────────────
+
+/// Converts [`SegmentQueryNode`] logical nodes into [`SegmentQueryExec`]
+/// physical execution plans.
+///
+/// The planner resolves the table name from the catalog to build the list
+/// of concrete segment implementations (`ParquetSegment` for now, with
+/// `MutableSegment` added later).
+#[derive(Debug)]
+pub(crate) struct SegmentQueryPlanner {
+    catalog: Arc<RwLock<Catalog>>,
+    data_dir: PathBuf,
+}
+
+impl SegmentQueryPlanner {
+    /// Create a new `SegmentQueryPlanner`.
+    pub(crate) fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+        Self { catalog, data_dir }
+    }
+}
+
+#[async_trait]
+impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
+    async fn plan_extension(
+        &self,
+        _planner: &dyn datafusion::physical_planner::PhysicalPlanner,
+        node: &dyn datafusion::logical_expr::UserDefinedLogicalNode,
+        _logical_inputs: &[&LogicalPlan],
+        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        _session_state: &datafusion::execution::SessionState,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(query_node) = node.as_any().downcast_ref::<SegmentQueryNode>() else {
+            return Ok(None); // Not our node — delegate to another planner.
+        };
+
+        let (table_schema, star_tree_config, segment_metas) = {
+            let cat = self.catalog.read().map_err(|e| {
+                DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
+            })?;
+            let table = cat.get_table(query_node.table_name()).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "table '{}' not found",
+                    query_node.table_name()
+                ))
+            })?;
+            (
+                Arc::clone(table.schema()),
+                table.star_tree_config().cloned(),
+                table.segments().to_vec(),
+            )
+        };
+
+        let segments: Vec<Arc<dyn Segment>> = segment_metas
+            .iter()
+            .map(|seg| {
+                let seg_dir = self
+                    .data_dir
+                    .join("tables")
+                    .join(query_node.table_name())
+                    .join(&seg.id);
+                Arc::new(ParquetSegment::new(
+                    seg_dir,
+                    Arc::clone(&table_schema),
+                    star_tree_config.clone(),
+                )) as Arc<dyn Segment>
+            })
+            .collect();
+
+        let exec = SegmentQueryExec::new(
+            segments,
+            query_node.request().clone(),
+            query_node.output_arrow_schema(),
+        );
+        Ok(Some(Arc::new(exec)))
+    }
+}
+
+// ─── Tests ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::DFSchema;
+
+    use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
+
+    use super::*;
+
+    // ─── SegmentQueryNode tests ────────────────────────────────────────
+
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("sum(population)", DataType::Int64, true),
+        ]))
+    }
+
+    fn test_request() -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        }
+    }
+
+    fn test_df_schema() -> DFSchemaRef {
+        Arc::new(
+            DFSchema::try_from(test_schema().as_ref().clone())
+                .expect("should create DFSchema from Arrow schema"),
+        )
+    }
+
+    #[test]
+    fn segment_query_node_accessors() {
+        let node =
+            SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
+
+        assert_eq!(node.table_name(), "cities", "table_name should match");
+        assert_eq!(
+            node.request().group_by,
+            vec!["country".to_owned()],
+            "request group_by should match"
+        );
+        assert_eq!(
+            node.output_arrow_schema(),
+            test_schema(),
+            "output_arrow_schema should match"
+        );
+    }
+
+    #[test]
+    fn segment_query_node_is_leaf() {
+        let node =
+            SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
+
+        assert!(
+            <SegmentQueryNode as UserDefinedLogicalNodeCore>::inputs(&node).is_empty(),
+            "should be a leaf node with no inputs"
+        );
+        assert!(
+            <SegmentQueryNode as UserDefinedLogicalNodeCore>::expressions(&node).is_empty(),
+            "should have no expressions"
+        );
+    }
+
+    #[test]
+    fn segment_query_node_partial_ord_by_table_name() {
+        let node_a =
+            SegmentQueryNode::new("alpha".to_owned(), test_request(), test_df_schema());
+        let node_b =
+            SegmentQueryNode::new("beta".to_owned(), test_request(), test_df_schema());
+
+        assert!(node_a < node_b, "alpha should be ordered before beta");
+    }
+
+    // ─── SegmentQueryExec tests ────────────────────────────────────────
+
+    /// A test-only Segment implementation that returns a fixed batch.
+    #[derive(Debug)]
+    struct FixedSegment {
+        batch: RecordBatch,
+    }
+
+    impl Segment for FixedSegment {
+        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+            Ok(self.batch.clone())
+        }
+
+        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+            false
+        }
+    }
+
+    fn make_test_batch(countries: &[&str], pops: &[i64]) -> RecordBatch {
+        let schema = test_schema();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(
+                    countries.iter().copied().collect::<Vec<&str>>(),
+                )),
+                Arc::new(Int64Array::from(pops.to_vec())),
+            ],
+        )
+        .expect("should create test batch")
+    }
+
+    #[test]
+    fn segment_query_exec_debug_output() {
+        let exec = SegmentQueryExec::new(vec![], test_request(), test_schema());
+        let debug_str = format!("{exec:?}");
+        assert!(
+            debug_str.contains("SegmentQueryExec"),
+            "debug output should contain SegmentQueryExec, got: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("segments_count: 0"),
+            "debug output should show segment count, got: {debug_str}"
+        );
+    }
+
+    #[test]
+    fn segment_query_exec_is_leaf() {
+        let exec = SegmentQueryExec::new(vec![], test_request(), test_schema());
+        assert!(
+            exec.children().is_empty(),
+            "exec should be a leaf node with no children"
+        );
+    }
+
+    #[tokio::test]
+    async fn segment_query_exec_executes_and_reaggregates() {
+        // Two segments, each with partial data.
+        let seg1 = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US", "DE"], &[100, 50]),
+        }) as Arc<dyn Segment>;
+        let seg2 = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US", "JP"], &[200, 80]),
+        }) as Arc<dyn Segment>;
+
+        let exec = SegmentQueryExec::new(vec![seg1, seg2], test_request(), test_schema());
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
+            .await
+            .expect("collect should succeed");
+
+        assert_eq!(batches.len(), 1, "should produce one output batch");
+        let result = &batches[0];
+
+        // After reaggregation: DE=50, JP=80, US=300 (sorted by reaggregate).
+        assert_eq!(
+            result.num_rows(),
+            3,
+            "should have 3 rows after reaggregation"
+        );
+
+        let countries: Vec<String> = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country column should be StringArray")
+            .iter()
+            .map(|v| v.expect("non-null").to_owned())
+            .collect();
+
+        let pops: Vec<i64> = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("pop column should be Int64Array")
+            .iter()
+            .map(|v| v.expect("non-null"))
+            .collect();
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 50),
+                ("JP".to_owned(), 80),
+                ("US".to_owned(), 300),
+            ],
+            "reaggregated results should be correct"
+        );
+    }
+
+    #[tokio::test]
+    async fn segment_query_exec_handles_empty_segments() {
+        let exec = SegmentQueryExec::new(vec![], test_request(), test_schema());
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
+            .await
+            .expect("collect should succeed");
+
+        assert_eq!(batches.len(), 1, "should produce one output batch");
+        assert_eq!(
+            batches[0].num_rows(),
+            0,
+            "empty segments should produce zero rows"
+        );
+    }
+}
