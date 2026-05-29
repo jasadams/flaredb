@@ -157,6 +157,10 @@ struct TableMetadataDef {
     /// are automatically deleted by the background retention task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention_period_secs: Option<u64>,
+    /// Optional list of columns on which to build inverted (bitmap) indexes
+    /// for fast equality filtering during Parquet scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inverted_index_columns: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +199,7 @@ pub struct TableMetadata {
     ingestion_config: Option<IngestionConfig>,
     transform_configs: Option<Vec<TransformConfig>>,
     retention_period: Option<chrono::Duration>,
+    inverted_index_columns: Option<Vec<String>>,
 }
 
 impl TableMetadata {
@@ -226,6 +231,11 @@ impl TableMetadata {
     /// The data retention period, if any.
     pub const fn retention_period(&self) -> Option<&chrono::Duration> {
         self.retention_period.as_ref()
+    }
+
+    /// The columns configured for inverted (bitmap) indexes, if any.
+    pub fn inverted_index_columns(&self) -> Option<&[String]> {
+        self.inverted_index_columns.as_deref()
     }
 }
 
@@ -339,6 +349,7 @@ impl Catalog {
                     ingestion_config,
                     transform_configs: def.transform_configs,
                     retention_period,
+                    inverted_index_columns: def.inverted_index_columns,
                 },
             );
         }
@@ -388,6 +399,7 @@ impl Catalog {
                         .map(IngestionConfigDef::from_config),
                     transform_configs: meta.transform_configs.clone(),
                     retention_period_secs,
+                    inverted_index_columns: meta.inverted_index_columns.clone(),
                 },
             );
         }
@@ -453,6 +465,7 @@ impl Catalog {
                 ingestion_config: None,
                 transform_configs: None,
                 retention_period: None,
+                inverted_index_columns: None,
             },
         );
 
@@ -798,6 +811,48 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.retention_period = None;
+        Ok(())
+    }
+
+    /// Set the columns on which to build inverted (bitmap) indexes.
+    ///
+    /// Validates that all specified columns exist in the table schema.
+    /// Returns an error if the table does not exist or any column is missing.
+    pub fn set_inverted_index_columns(
+        &mut self,
+        table_name: &str,
+        columns: Vec<String>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        // Validate that every specified column exists in the table schema.
+        let schema = table.schema();
+        for col in &columns {
+            if schema.field_with_name(col).is_err() {
+                bail!("column '{col}' not found in table '{table_name}' schema");
+            }
+        }
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_inverted_index_columns")?;
+        table.inverted_index_columns = Some(columns);
+        Ok(())
+    }
+
+    /// Clear the inverted index column configuration for a table.
+    ///
+    /// Returns an error if the table does not exist.
+    pub fn clear_inverted_index_columns(&mut self, table_name: &str) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.inverted_index_columns = None;
         Ok(())
     }
 
@@ -3065,6 +3120,231 @@ mod tests {
         assert!(
             table.retention_period().is_none(),
             "retention_period should be None for old catalog format"
+        );
+    }
+
+    // -- Inverted index columns tests --
+
+    #[test]
+    fn set_and_get_inverted_index_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        // Initially None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .inverted_index_columns()
+                .is_none(),
+            "inverted_index_columns should be None initially"
+        );
+
+        // Set columns.
+        catalog
+            .set_inverted_index_columns("events", vec!["name".to_owned()])
+            .expect("should set inverted index columns");
+
+        let stored = catalog
+            .get_table("events")
+            .unwrap()
+            .inverted_index_columns()
+            .expect("inverted_index_columns should be set");
+        assert_eq!(stored, &["name"]);
+    }
+
+    #[test]
+    fn clear_inverted_index_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_inverted_index_columns("events", vec!["name".to_owned()])
+            .expect("should set");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .inverted_index_columns()
+                .is_some(),
+            "should be set"
+        );
+
+        catalog
+            .clear_inverted_index_columns("events")
+            .expect("should clear");
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .inverted_index_columns()
+                .is_none(),
+            "should be None after clear"
+        );
+    }
+
+    #[test]
+    fn set_inverted_index_columns_validates_column_exists() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let result = catalog.set_inverted_index_columns("events", vec!["nonexistent".to_owned()]);
+        assert!(result.is_err(), "should reject nonexistent column");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("column 'nonexistent' not found"),
+            "error should mention missing column, got: {err}"
+        );
+
+        // Columns should remain None.
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .inverted_index_columns()
+                .is_none(),
+            "inverted_index_columns should not be set after failed validation"
+        );
+    }
+
+    #[test]
+    fn set_inverted_index_columns_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.set_inverted_index_columns("nonexistent", vec!["col".to_owned()]);
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn clear_inverted_index_columns_missing_table_errors() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+
+        let result = catalog.clear_inverted_index_columns("nonexistent");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("not found"),
+            "error should mention 'not found'"
+        );
+    }
+
+    #[test]
+    fn inverted_index_columns_round_trip_through_catalog() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        catalog
+            .set_inverted_index_columns("events", vec!["name".to_owned(), "id".to_owned()])
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        // Reload and verify.
+        let loaded = Catalog::load(data_dir).expect("should load");
+        let stored = loaded
+            .get_table("events")
+            .expect("table should exist")
+            .inverted_index_columns()
+            .expect("inverted_index_columns should survive round-trip");
+        assert_eq!(stored, &["name", "id"]);
+    }
+
+    #[test]
+    fn inverted_index_columns_none_omitted_from_json() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("plain", test_schema())
+            .expect("should create");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+        assert!(
+            !value["tables"]["plain"]
+                .as_object()
+                .expect("table should be an object")
+                .contains_key("inverted_index_columns"),
+            "inverted_index_columns key should be absent from JSON when None"
+        );
+    }
+
+    #[test]
+    fn inverted_index_columns_present_in_json_when_set() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create");
+        catalog
+            .set_inverted_index_columns("events", vec!["name".to_owned()])
+            .expect("should set");
+        catalog.save().expect("should save");
+
+        let contents =
+            std::fs::read_to_string(data_dir.join("catalog.json")).expect("should read file");
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("should parse JSON");
+
+        let iic = &value["tables"]["events"]["inverted_index_columns"];
+        assert!(
+            iic.is_array(),
+            "inverted_index_columns should be present in JSON when set"
+        );
+        let arr = iic.as_array().expect("should be array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0], "name");
+    }
+
+    #[test]
+    fn catalog_backward_compat_loads_old_format_without_inverted_index_columns() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Simulate an old-format catalog without `inverted_index_columns`.
+        let old_json = r#"{
+            "version": 1,
+            "tables": {
+                "legacy": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false}
+                        ]
+                    },
+                    "segments": []
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), old_json)
+            .expect("should write old format catalog");
+
+        let loaded = Catalog::load(data_dir).expect("should load old format");
+        let table = loaded.get_table("legacy").expect("table should exist");
+        assert!(
+            table.inverted_index_columns().is_none(),
+            "inverted_index_columns should be None for old catalog format"
         );
     }
 

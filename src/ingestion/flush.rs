@@ -21,6 +21,7 @@ use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::prelude::*;
 
 use crate::catalog::SegmentMetadata;
+use crate::inverted_index;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
@@ -36,6 +37,7 @@ pub async fn flush_batches(
     data_dir: &Path,
     schema: SchemaRef,
     star_tree_config: Option<&StarTreeConfig>,
+    inverted_index_columns: Option<&[String]>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -91,6 +93,12 @@ pub async fn flush_batches(
         })?
         .len();
 
+    // Prepare inverted index build input by zipping the two Options together.
+    // Clone the batch before the star-tree closure takes ownership.
+    let inv_build_input = inverted_index_columns
+        .filter(|c| !c.is_empty())
+        .map(|cols| (cols.to_vec(), merged.clone()));
+
     // Build star-tree index inline if the table has a star-tree config.
     // The build is CPU-intensive, so run it on a blocking thread to avoid
     // starving the tokio async runtime.
@@ -133,6 +141,17 @@ pub async fn flush_batches(
     } else {
         (None, None, None)
     };
+
+    // Build inverted index if columns are configured.
+    if let Some((inv_cols, batch)) = inv_build_input {
+        let seg_dir = segment_dir.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            inverted_index::build_and_write(&seg_dir, &[batch], &inv_cols)
+        })
+        .await
+        .context("inverted index build task panicked")?
+        .context("inverted index build failed during flush")?;
+    }
 
     Ok(Some(SegmentMetadata {
         id: segment_id,
@@ -195,10 +214,17 @@ mod tests {
             &[7.5, 6.0, 9.0],
         );
 
-        let metadata = flush_batches(vec![b1, b2], "users", tmp.path(), Arc::clone(&schema), None)
-            .await
-            .expect("flush_batches should succeed")
-            .expect("should return Some for non-empty batches");
+        let metadata = flush_batches(
+            vec![b1, b2],
+            "users",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+        )
+        .await
+        .expect("flush_batches should succeed")
+        .expect("should return Some for non-empty batches");
 
         // Verify row count.
         assert_eq!(metadata.row_count, 5, "should have 5 rows total");
@@ -243,6 +269,7 @@ mod tests {
             "scores",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
         )
         .await
@@ -302,6 +329,7 @@ mod tests {
             tmp.path(),
             Arc::clone(&schema),
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed for empty input");
@@ -314,6 +342,7 @@ mod tests {
             "empty_table",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
         )
         .await
@@ -341,6 +370,7 @@ mod tests {
             tmp.path(),
             Arc::clone(&schema),
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -359,10 +389,17 @@ mod tests {
         let schema = test_schema();
 
         let batch = make_batch(&schema, &[42, 43], &["a", "b"], &[1.1, 2.2]);
-        let metadata = flush_batches(vec![batch], "single", tmp.path(), Arc::clone(&schema), None)
-            .await
-            .expect("flush_batches should succeed")
-            .expect("should return Some for non-empty batch");
+        let metadata = flush_batches(
+            vec![batch],
+            "single",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+        )
+        .await
+        .expect("flush_batches should succeed")
+        .expect("should return Some for non-empty batch");
 
         assert_eq!(metadata.row_count, 2, "single batch should have 2 rows");
 
