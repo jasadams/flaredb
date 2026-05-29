@@ -166,6 +166,9 @@ async fn main() -> Result<()> {
     println!(
         "  .flush <table_name>                          — force-flush mutable segments to Parquet"
     );
+    println!("  .transform <table> set '<json>'               — set transform configs");
+    println!("  .transform <table> show                      — show current transforms");
+    println!("  .transform <table> clear                     — clear transforms");
     println!("  .status                                      — show active ingestion tasks");
     println!("  .quit                                        — exit");
     println!("  <SQL>                                        — run a SQL query");
@@ -263,6 +266,11 @@ async fn handle_input(
 
     if let Some(rest) = input.strip_prefix(".index") {
         handle_index(catalog, data_dir, rest.trim(), repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".transform") {
+        handle_transform(catalog, rest.trim())?;
         return Ok(false);
     }
 
@@ -528,15 +536,31 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let schema = {
+    // Read the base schema and optional transform configs from the catalog.
+    let (base_schema, transform_configs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
-        Arc::clone(table_meta.schema())
+        let base = Arc::clone(table_meta.schema());
+        let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
+        (base, transforms)
     };
+
+    // When transforms are configured, the mutable segment (and the schema
+    // registered with DataFusion) must use the full schema that includes
+    // derived columns.
+    let schema: Arc<datafusion::arrow::datatypes::Schema> =
+        if let Some(ref transforms) = transform_configs {
+            Arc::new(rust_olap::ingestion::transform::compute_full_schema(
+                &base_schema,
+                transforms,
+            ))
+        } else {
+            base_schema
+        };
 
     let checkpoint_path = data_dir
         .join("tables")
@@ -603,6 +627,7 @@ fn start_ingestion_pipeline(
         &checkpoint,
         partition,
         mutable_provider,
+        transform_configs,
     )
     .context("failed to start ingestion task")?;
 
@@ -708,7 +733,17 @@ async fn handle_load(
         bail!("File not found: {path}");
     }
 
-    let (schema, metadata) = write_segment(source_path, table_name, data_dir).await?;
+    // Look up transform configs from the catalog if the table already exists.
+    let transforms: Option<Vec<rust_olap::ingestion::transform::TransformConfig>> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.transform_configs().map(<[_]>::to_vec))
+    };
+
+    let (schema, metadata) =
+        write_segment(source_path, table_name, data_dir, transforms.as_deref()).await?;
     let row_count = metadata.row_count;
     let segment_id = metadata.id.clone();
 
@@ -1128,6 +1163,122 @@ fn handle_index_list(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
         println!("  {name}  ({dim_count} dimensions, {metric_count} metrics)");
     }
 
+    Ok(())
+}
+
+/// Dispatch `.transform` subcommands.
+///
+/// Parses the subcommand from the rest of the input after `.transform` and
+/// delegates to the appropriate handler.
+fn handle_transform(catalog: &Arc<RwLock<Catalog>>, rest: &str) -> Result<()> {
+    if rest.is_empty() {
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+        return Ok(());
+    }
+
+    // Extract table name (first token) and subcommand (everything after).
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+        return Ok(());
+    };
+    let table_name = rest[..space_idx].trim();
+    let subcmd = rest[space_idx..].trim();
+
+    if table_name.is_empty() || subcmd.is_empty() {
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+        return Ok(());
+    }
+
+    if let Some(set_args) = subcmd.strip_prefix("set") {
+        let json_config = set_args.trim();
+        if json_config.is_empty() {
+            println!("Usage: .transform <table> set '<json_array>'");
+            return Ok(());
+        }
+        handle_transform_set(catalog, table_name, json_config)?;
+    } else if subcmd == "show" {
+        handle_transform_show(catalog, table_name)?;
+    } else if subcmd == "clear" {
+        handle_transform_clear(catalog, table_name)?;
+    } else {
+        println!("Unknown .transform subcommand: {subcmd}");
+        println!("Usage: .transform <table> set '<json>' | show | clear");
+    }
+
+    Ok(())
+}
+
+/// Set transform configs for a table.
+fn handle_transform_set(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    json_config: &str,
+) -> Result<()> {
+    // Strip optional surrounding single quotes.
+    let json_config = json_config
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(json_config)
+        .trim();
+
+    let configs: Vec<rust_olap::ingestion::transform::TransformConfig> =
+        serde_json::from_str(json_config)
+            .with_context(|| format!("failed to parse transform config JSON: {json_config}"))?;
+
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.set_transform_configs(table_name, configs)?;
+        cat.save()
+            .context("failed to save catalog after setting transform configs")?;
+    }
+
+    println!("Transform configs saved for '{table_name}'");
+    Ok(())
+}
+
+/// Show the current transform configs for a table.
+fn handle_transform_show(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    let configs = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        let configs = table_meta.transform_configs().map(<[_]>::to_vec);
+        drop(cat);
+        configs
+    };
+
+    let Some(configs) = configs else {
+        println!("No transform configs set for '{table_name}'.");
+        return Ok(());
+    };
+
+    let json = serde_json::to_string_pretty(&configs)
+        .context("failed to serialize transform configs for display")?;
+    println!("Transform configs for '{table_name}':");
+    println!("{json}");
+
+    Ok(())
+}
+
+/// Clear transform configs for a table.
+fn handle_transform_clear(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result<()> {
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.clear_transform_configs(table_name)?;
+        cat.save()
+            .context("failed to save catalog after clearing transform configs")?;
+    }
+
+    println!("Transform configs cleared for '{table_name}'");
     Ok(())
 }
 
