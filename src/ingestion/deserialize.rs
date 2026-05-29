@@ -14,10 +14,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{
     ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
-    Int32Builder, Int64Builder, LargeStringBuilder, RecordBatch, StringBuilder, UInt8Builder,
-    UInt16Builder, UInt32Builder, UInt64Builder, new_empty_array,
+    Int32Builder, Int64Builder, LargeStringBuilder, ListBuilder, RecordBatch, StringBuilder,
+    UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder, new_empty_array,
 };
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
 use serde_json::Value;
 
 /// Deserialize a batch of raw JSON messages into an Arrow `RecordBatch`.
@@ -109,23 +109,29 @@ pub fn deserialize_json_batch(
 }
 
 /// Returns `true` if the data type is one we support for JSON coercion.
-const fn is_supported_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-    )
+///
+/// Supports scalar types (Boolean, integers, floats, strings) and
+/// `List(scalar)` for multi-value columns.
+fn is_supported_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::List(field) => is_supported_type(field.data_type()),
+        _ => matches!(
+            dt,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+        ),
+    }
 }
 
 /// Returns `true` if the JSON value can be coerced to the given Arrow type.
@@ -143,6 +149,13 @@ fn can_coerce(val: &Value, dt: &DataType) -> bool {
         | DataType::Float32
         | DataType::Float64 => val.is_number(),
         DataType::Utf8 | DataType::LargeUtf8 => val.is_string(),
+        DataType::List(field) => {
+            // A JSON array where every non-null element matches the inner type.
+            val.as_array().is_some_and(|arr| {
+                arr.iter()
+                    .all(|elem| elem.is_null() || can_coerce(elem, field.data_type()))
+            })
+        }
         _ => false,
     }
 }
@@ -188,6 +201,9 @@ fn build_column(
             row_valid,
             capacity,
         )),
+        DataType::List(inner_field) => {
+            build_list_column(field_name, inner_field, parsed_rows, row_valid, capacity)
+        }
         // Unsupported types: the validation pass already skipped all rows that
         // reference unsupported columns, so we only reach here with zero valid rows.
         // Return a zero-length array of the correct type.
@@ -406,6 +422,125 @@ fn build_large_utf8_column(
         }
     }
     Arc::new(builder.finish())
+}
+
+/// Build a List column from JSON arrays.
+///
+/// Dispatches to the correct inner builder type based on the list's element
+/// data type. Each JSON array element is appended to the inner builder, then
+/// the list row is finalized. Missing or null JSON values produce null list
+/// entries.
+fn build_list_column(
+    field_name: &str,
+    inner_field: &Arc<Field>,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> Result<ArrayRef> {
+    match inner_field.data_type() {
+        DataType::Boolean => Ok(build_list_typed::<BooleanBuilder>(
+            field_name,
+            inner_field,
+            parsed_rows,
+            row_valid,
+            capacity,
+            BooleanBuilder::with_capacity(capacity * 4),
+            |builder, val| match val {
+                Value::Bool(b) => builder.append_value(*b),
+                _ => builder.append_null(),
+            },
+        )),
+        DataType::Int64 => Ok(build_list_typed::<Int64Builder>(
+            field_name,
+            inner_field,
+            parsed_rows,
+            row_valid,
+            capacity,
+            Int64Builder::with_capacity(capacity * 4),
+            |builder, val| match val {
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        builder.append_value(i);
+                    } else if let Some(u) = n.as_u64() {
+                        #[expect(
+                            clippy::cast_possible_wrap,
+                            reason = "u64 values exceeding i64::MAX are truncated by design"
+                        )]
+                        builder.append_value(u as i64);
+                    } else {
+                        builder.append_null();
+                    }
+                }
+                _ => builder.append_null(),
+            },
+        )),
+        DataType::Float64 => Ok(build_list_typed::<Float64Builder>(
+            field_name,
+            inner_field,
+            parsed_rows,
+            row_valid,
+            capacity,
+            Float64Builder::with_capacity(capacity * 4),
+            |builder, val| match val {
+                Value::Number(n) => {
+                    if let Some(f) = n.as_f64() {
+                        builder.append_value(f);
+                    } else {
+                        builder.append_null();
+                    }
+                }
+                _ => builder.append_null(),
+            },
+        )),
+        DataType::Utf8 => Ok(build_list_typed::<StringBuilder>(
+            field_name,
+            inner_field,
+            parsed_rows,
+            row_valid,
+            capacity,
+            StringBuilder::with_capacity(capacity * 4, capacity * 64),
+            |builder, val| match val {
+                Value::String(s) => builder.append_value(s),
+                _ => builder.append_null(),
+            },
+        )),
+        other => anyhow::bail!("unsupported inner type for List column '{field_name}': {other}"),
+    }
+}
+
+/// Generic helper to build a `ListArray` with a typed inner builder.
+///
+/// Iterates valid rows, extracts JSON arrays from each row, and uses the
+/// `append_element` closure to push each array element (including nulls)
+/// into the inner builder.
+fn build_list_typed<B: datafusion::arrow::array::ArrayBuilder>(
+    field_name: &str,
+    inner_field: &Arc<Field>,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    _capacity: usize,
+    inner_builder: B,
+    append_element: impl Fn(&mut B, &Value),
+) -> ArrayRef {
+    let mut list_builder = ListBuilder::new(inner_builder).with_field(Arc::clone(inner_field));
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::Array(elements)) => {
+                for elem in elements {
+                    // The closure handles both null and non-null elements:
+                    // null JSON values are caught by the wildcard arm in each
+                    // closure, which calls the builder's `append_null`.
+                    append_element(list_builder.values(), elem);
+                }
+                list_builder.append(true);
+            }
+            _ => list_builder.append(false),
+        }
+    }
+    Arc::new(list_builder.finish())
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +922,221 @@ mod tests {
     }
 
     // -- Additional edge case tests --
+
+    // -- List column tests --
+
+    #[test]
+    fn list_of_strings_deserializes() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            (
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "tags": ["rust", "olap"]}"#,
+            br#"{"id": 2, "tags": ["arrow"]}"#,
+            br#"{"id": 3, "tags": []}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should deserialize list columns");
+
+        assert_eq!(errors, 0, "no errors expected");
+        assert_eq!(batch.num_rows(), 3);
+
+        let list_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .expect("should be ListArray");
+
+        // Row 0: ["rust", "olap"]
+        let row0 = list_col.value(0);
+        let row0_strings = row0
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("inner should be StringArray");
+        assert_eq!(row0_strings.len(), 2);
+        assert_eq!(row0_strings.value(0), "rust");
+        assert_eq!(row0_strings.value(1), "olap");
+
+        // Row 1: ["arrow"]
+        let row1 = list_col.value(1);
+        let row1_strings = row1
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("inner should be StringArray");
+        assert_eq!(row1_strings.len(), 1);
+        assert_eq!(row1_strings.value(0), "arrow");
+
+        // Row 2: [] (empty array)
+        let row2 = list_col.value(2);
+        assert_eq!(row2.len(), 0, "empty JSON array should produce empty list");
+    }
+
+    #[test]
+    fn list_of_numbers_deserializes() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            (
+                "scores",
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                true,
+            ),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "scores": [10, 20, 30]}"#,
+            br#"{"id": 2, "scores": [99]}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should deserialize int list");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 2);
+
+        let list_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .expect("should be ListArray");
+
+        let row0 = list_col.value(0);
+        let row0_ints = row0
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("inner should be Int64Array");
+        assert_eq!(row0_ints.len(), 3);
+        assert_eq!(row0_ints.value(0), 10);
+        assert_eq!(row0_ints.value(1), 20);
+        assert_eq!(row0_ints.value(2), 30);
+    }
+
+    #[test]
+    fn list_of_floats_deserializes() {
+        let schema = make_schema(&[(
+            "vals",
+            DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
+            true,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"vals": [1.5, 2.5, 3.5]}"#];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should deserialize float list");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let list_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .expect("should be ListArray");
+
+        let row0 = list_col.value(0);
+        let row0_floats = row0
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("inner should be Float64Array");
+        assert_eq!(row0_floats.len(), 3);
+        assert!((row0_floats.value(0) - 1.5).abs() < f64::EPSILON);
+        assert!((row0_floats.value(1) - 2.5).abs() < f64::EPSILON);
+        assert!((row0_floats.value(2) - 3.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn null_list_becomes_arrow_null() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            (
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"id": 1, "tags": null}"#, br#"{"id": 2}"#];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle null list");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 2);
+
+        let list_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .expect("should be ListArray");
+
+        assert!(list_col.is_null(0), "null JSON list should be Arrow null");
+        assert!(
+            list_col.is_null(1),
+            "missing JSON list should be Arrow null"
+        );
+    }
+
+    #[test]
+    fn non_array_json_for_list_field_skips_row() {
+        let schema = make_schema(&[
+            ("id", DataType::Int64, false),
+            (
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                false, // non-nullable
+            ),
+        ]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"id": 1, "tags": "not_an_array"}"#, // string where array expected
+            br#"{"id": 2, "tags": ["valid"]}"#,      // valid
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should skip non-array values");
+
+        assert_eq!(errors, 1, "non-array for list field should count as error");
+        assert_eq!(batch.num_rows(), 1);
+    }
+
+    #[test]
+    fn list_with_null_elements_inside() {
+        let schema = make_schema(&[(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"tags": ["hello", null, "world"]}"#];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should handle null elements in list");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let list_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .expect("should be ListArray");
+
+        let row0 = list_col.value(0);
+        let row0_strings = row0
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("inner should be StringArray");
+        assert_eq!(row0_strings.len(), 3);
+        assert_eq!(row0_strings.value(0), "hello");
+        assert!(row0_strings.is_null(1), "null element should be Arrow null");
+        assert_eq!(row0_strings.value(2), "world");
+    }
 
     #[test]
     fn unsupported_data_type_skips_row() {
