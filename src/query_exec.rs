@@ -18,6 +18,8 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
 };
 
+use rayon::prelude::*;
+
 use crate::catalog::Catalog;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
@@ -255,20 +257,29 @@ impl ExecutionPlan for SegmentQueryExec {
     ) -> Result<SendableRecordBatchStream> {
         let query_start = std::time::Instant::now();
 
-        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
-        let mut index_segments: usize = 0;
-        let mut scan_segments: usize = 0;
+        let index_segments = self
+            .segments
+            .iter()
+            .filter(|s| s.can_use_index(&self.request))
+            .count();
+        let scan_segments = self.segments.len() - index_segments;
 
-        for segment in &self.segments {
-            if segment.can_use_index(&self.request) {
-                index_segments += 1;
-            } else {
-                scan_segments += 1;
-            }
-            let batch = segment
-                .query(&self.request)
-                .map_err(|e| DataFusionError::Execution(format!("segment query failed: {e}")))?;
-            per_segment_batches.push(batch);
+        let handle = tokio::runtime::Handle::current();
+        let request = &self.request;
+        let results: Vec<std::result::Result<RecordBatch, String>> = self
+            .segments
+            .par_iter()
+            .map(|segment| {
+                let _guard = handle.enter();
+                segment
+                    .query(request)
+                    .map_err(|e| format!("segment query failed: {e}"))
+            })
+            .collect();
+
+        let mut per_segment_batches = Vec::with_capacity(results.len());
+        for result in results {
+            per_segment_batches.push(result.map_err(|e| DataFusionError::Execution(e))?);
         }
 
         let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();
