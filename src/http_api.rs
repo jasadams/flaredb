@@ -430,6 +430,8 @@ async fn index() -> axum::response::Html<&'static str> {
   <code onclick="q(this)">SELECT tenant_id, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as unique_users, DISTINCTCOUNTHLL(session_id) as unique_sessions FROM events GROUP BY tenant_id</code>
   <code onclick="q(this)">SELECT tenant_id, COUNT(*) as sessions, SUM(duration_sec) as total_duration, SUM(event_count) as total_events FROM sessions GROUP BY tenant_id</code>
   <code onclick="q(this)">SELECT event_type, country, COUNT(*) as cnt FROM events WHERE tenant_id = 'acme-corp' GROUP BY event_type, country ORDER BY cnt DESC LIMIT 20</code>
+  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as rows, COUNT(DISTINCT canonical_id) as unique_users FROM profiles GROUP BY tenant_id</code>
+  <code onclick="q(this)">SELECT canonical_id, total_events, total_sessions, last_country, last_device FROM profiles WHERE tenant_id = 'acme-corp' ORDER BY total_events DESC LIMIT 10</code>
 </div>
 <script>
 function q(el) { document.getElementById('sql').value = el.textContent; run(); }
