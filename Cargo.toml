@@ -3,6 +3,9 @@ name = "rust-olap"
 version = "0.1.0"
 edition = "2024"
 
+[profile.release]
+strip = true
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
