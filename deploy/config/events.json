@@ -21,7 +21,7 @@
   ],
   "ingestionConfig": {
     "topic": "unified-events",
-    "brokers": "redpanda:9092"
+    "brokers": "localhost:19092"
   },
   "transformConfigs": [
     {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"},

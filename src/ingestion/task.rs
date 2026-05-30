@@ -334,7 +334,10 @@ impl IngestionTask {
 
             // Check flush triggers.
             let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
-                || ctx.config.max_segment_duration.is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d);
+                || ctx
+                    .config
+                    .max_segment_duration
+                    .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d);
 
             if should_flush && let Err(e) = Self::flush_segment(&ctx).await {
                 eprintln!("Flush error: {e:#}");

@@ -36,7 +36,7 @@
   },
   "ingestionConfig": {
     "topic": "profile-updates",
-    "brokers": "redpanda:9092"
+    "brokers": "localhost:19092"
   },
   "indexConfig": {
     "invertedIndexColumns": ["tenant_id", "last_country", "last_device"]

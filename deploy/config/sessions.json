@@ -7,14 +7,14 @@
     {"name": "start_time", "type": "Utf8", "nullable": false},
     {"name": "end_time", "type": "Utf8", "nullable": true},
     {"name": "duration_sec", "type": "Int64", "nullable": true},
-    {"name": "event_count", "type": "Int32", "nullable": true},
+    {"name": "event_count", "type": "Int64", "nullable": true},
     {"name": "device_type", "type": "Utf8", "nullable": true},
     {"name": "browser", "type": "Utf8", "nullable": true},
     {"name": "country", "type": "Utf8", "nullable": true}
   ],
   "ingestionConfig": {
     "topic": "session-events",
-    "brokers": "redpanda:9092"
+    "brokers": "localhost:19092"
   },
   "transformConfigs": [
     {"source_column": "start_time", "derived_column": "session_date", "function": "DATE_FROM_STRING"},

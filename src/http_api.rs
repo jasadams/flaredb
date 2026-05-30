@@ -407,11 +407,20 @@ async fn execute_query_with_stats(
     ctx: &SessionContext,
     sql: &str,
 ) -> Result<QueryResponse, QueryError> {
+    let query_start = std::time::Instant::now();
     QUERY_STATS
         .scope(RefCell::new(None), async {
             let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
             let batches = df.collect().await.map_err(QueryError::Execution)?;
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
             let stats = QUERY_STATS.with(|slot| slot.borrow_mut().take());
+            let stats = Some(stats.unwrap_or_else(|| QueryStats {
+                elapsed_ms: u64::try_from(query_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                path: "DATASOURCE_SCAN".to_owned(),
+                segments_total: 0,
+                segments_indexed: 0,
+                rows_scanned: rows,
+            }));
             Ok(record_batches_to_response(&batches, stats))
         })
         .await
