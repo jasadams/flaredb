@@ -1,3 +1,4 @@
+mod flight_sql;
 mod http_api;
 
 use std::collections::HashMap;
@@ -44,6 +45,14 @@ struct Cli {
     /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099)
     #[arg(long)]
     http: Option<String>,
+
+    /// Start Arrow Flight SQL server on the given address (e.g. 0.0.0.0:8815)
+    #[arg(long)]
+    flight: Option<String>,
+
+    /// Bearer token for Flight SQL authentication (env: `FLARE_FLIGHT_TOKEN`)
+    #[arg(long, env = "FLARE_FLIGHT_TOKEN")]
+    flight_token: Option<String>,
 
     /// Directory of JSON table configs to load on startup
     #[arg(long)]
@@ -162,6 +171,16 @@ async fn main() -> Result<()> {
         })
         .transpose()?;
 
+    let flight_addr: Option<SocketAddr> = cli
+        .flight
+        .as_ref()
+        .map(|addr_str| {
+            addr_str
+                .parse()
+                .with_context(|| format!("invalid Flight SQL listen address: {addr_str}"))
+        })
+        .transpose()?;
+
     if std::io::stdin().is_terminal() {
         // Interactive mode — start HTTP server in the background if requested,
         // print help text, and run the REPL.
@@ -170,6 +189,18 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
                     eprintln!("HTTP server error: {e:#}");
+                }
+            });
+        }
+
+        if let Some(addr) = flight_addr {
+            let flight_ctx = ctx.clone();
+            let flight_token = cli.flight_token.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    flight_sql::start_flight_sql_server(addr, flight_ctx, flight_token).await
+                {
+                    eprintln!("Flight SQL server error: {e:#}");
                 }
             });
         }
@@ -229,25 +260,42 @@ async fn main() -> Result<()> {
         println!();
 
         repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
-    } else if let Some(addr) = http_addr {
-        // Server mode (non-TTY + --http): run the HTTP server in the foreground
-        // and block until Ctrl+C.
-        println!("FlareDB HTTP server mode");
+    } else if http_addr.is_some() || flight_addr.is_some() {
+        // Server mode (non-TTY + --http and/or --flight): run the server(s)
+        // in the foreground and block until Ctrl+C.
+        println!("FlareDB server mode");
         println!("Data directory: {}", data_dir.display());
         println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
-        let http_ctx = ctx.clone();
-        tokio::select! {
-            result = http_api::start_http_server(addr, http_ctx) => {
-                if let Err(e) = result {
+
+        if let Some(addr) = http_addr {
+            let http_ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                println!("Shutting down...");
-            }
+            });
         }
+
+        if let Some(addr) = flight_addr {
+            let flight_ctx = ctx.clone();
+            let flight_token = cli.flight_token.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    flight_sql::start_flight_sql_server(addr, flight_ctx, flight_token).await
+                {
+                    eprintln!("Flight SQL server error: {e:#}");
+                }
+            });
+        }
+
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed to listen for Ctrl+C")?;
+        println!("Shutting down...");
     } else {
-        bail!("stdin is not a terminal and --http was not specified. Nothing to do.");
+        bail!(
+            "stdin is not a terminal and neither --http nor --flight was specified. Nothing to do."
+        );
     }
 
     repl_state.indexer.shutdown().await;
