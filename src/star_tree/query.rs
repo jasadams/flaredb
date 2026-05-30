@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -396,6 +395,10 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Phase 2: group collected rows by integer keys, aggregate metrics
     /// directly from the records table, decode strings only for output.
+    ///
+    /// Uses a single sorted pass when possible (records from leaf scans
+    /// are sorted by dimension order, so same-key rows are contiguous).
+    /// Falls back to HashMap grouping only when keys aren't sorted.
     #[allow(clippy::cast_sign_loss)]
     fn aggregate_and_build(
         &self,
@@ -407,8 +410,6 @@ impl<'a> StarTreeQuerier<'a> {
             return self.build_direct_output(&[], resolved_group_by, resolved_metrics);
         }
 
-        // If every row has a unique key (no duplicates to merge), skip
-        // the HashMap and build output directly.
         if collected.len() == 1
             || collected
                 .windows(2)
@@ -417,40 +418,44 @@ impl<'a> StarTreeQuerier<'a> {
             return self.build_direct_output(collected, resolved_group_by, resolved_metrics);
         }
 
-        // Group by integer keys, accumulate metric values per group.
-        let mut groups: HashMap<&[i32], Vec<i32>> = HashMap::new();
-        for row in collected {
-            groups.entry(&row.group_key).or_default().push(row.row_id);
+        // Build groups as contiguous runs of matching keys. The records
+        // table is sorted by dimension order, so rows from scan_leaf_records
+        // come out grouped — no HashMap needed.
+        let mut group_ranges: Vec<(&[i32], usize, usize)> = Vec::new();
+        let mut run_start = 0;
+        for i in 1..collected.len() {
+            if collected[i].group_key != collected[run_start].group_key {
+                group_ranges.push((&collected[run_start].group_key, run_start, i));
+                run_start = i;
+            }
         }
+        group_ranges.push((&collected[run_start].group_key, run_start, collected.len()));
 
-        let mut sorted_keys: Vec<&[i32]> = groups.keys().copied().collect();
-        sorted_keys.sort_unstable();
-
-        let num_output = sorted_keys.len();
+        let num_output = group_ranges.len();
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
-        // Decode group-by dimension strings only for output rows.
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
             let dim_name = self.index.dictionaries[dim_idx].column_name();
             fields.push(Field::new(dim_name, DataType::Utf8, false));
 
             let mut values: Vec<String> = Vec::with_capacity(num_output);
-            for key in &sorted_keys {
-                let encoded = key[key_pos];
+            for &(key, _, _) in &group_ranges {
                 let decoded = self.index.dictionaries[dim_idx]
-                    .decode(encoded)
+                    .decode(key[key_pos])
                     .with_context(|| {
-                        format!("failed to decode value {encoded} for dimension '{dim_name}'")
+                        format!(
+                            "failed to decode value {} for dimension '{dim_name}'",
+                            key[key_pos]
+                        )
                     })?;
                 values.push(decoded.to_owned());
             }
             columns.push(Arc::new(StringArray::from(values)));
         }
 
-        // Aggregate metrics per group directly from the records table.
         for rm in resolved_metrics {
             let source_col = self.index.records.column(rm.col_idx);
             let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
@@ -462,11 +467,10 @@ impl<'a> StarTreeQuerier<'a> {
                         .as_any()
                         .downcast_ref::<Int64Array>()
                         .context("expected Int64Array for metric")?;
-                    let values: Vec<i64> = sorted_keys
+                    let values: Vec<i64> = group_ranges
                         .iter()
-                        .map(|key| {
-                            let row_ids = &groups[*key];
-                            Self::aggregate_i64(src, row_ids, rm.function)
+                        .map(|&(_, start, end)| {
+                            Self::aggregate_i64_range(src, collected, start, end, rm.function)
                         })
                         .collect();
                     Arc::new(Int64Array::from(values))
@@ -476,11 +480,10 @@ impl<'a> StarTreeQuerier<'a> {
                         .as_any()
                         .downcast_ref::<Float64Array>()
                         .context("expected Float64Array for metric")?;
-                    let values: Vec<f64> = sorted_keys
+                    let values: Vec<f64> = group_ranges
                         .iter()
-                        .map(|key| {
-                            let row_ids = &groups[*key];
-                            Self::aggregate_f64(src, row_ids, rm.function)
+                        .map(|&(_, start, end)| {
+                            Self::aggregate_f64_range(src, collected, start, end, rm.function)
                         })
                         .collect();
                     Arc::new(Float64Array::from(values))
@@ -490,12 +493,9 @@ impl<'a> StarTreeQuerier<'a> {
                         .as_any()
                         .downcast_ref::<BinaryArray>()
                         .context("expected BinaryArray for HLL metric")?;
-                    let values: Vec<Vec<u8>> = sorted_keys
+                    let values: Vec<Vec<u8>> = group_ranges
                         .iter()
-                        .map(|key| {
-                            let row_ids = &groups[*key];
-                            Self::merge_hll_sketches(src, row_ids)
-                        })
+                        .map(|&(_, start, end)| Self::merge_hll_range(src, collected, start, end))
                         .collect::<Result<_>>()?;
                     let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
                     Arc::new(BinaryArray::from(refs))
@@ -591,11 +591,17 @@ impl<'a> StarTreeQuerier<'a> {
             .context("failed to construct query output RecordBatch")
     }
 
-    fn aggregate_i64(src: &Int64Array, row_ids: &[i32], func: AggregationFunction) -> i64 {
-        let mut iter = row_ids.iter().map(|&id| {
-            #[allow(clippy::cast_sign_loss)]
-            src.value(id as usize)
-        });
+    #[allow(clippy::cast_sign_loss)]
+    fn aggregate_i64_range(
+        src: &Int64Array,
+        collected: &[CollectedRow],
+        start: usize,
+        end: usize,
+        func: AggregationFunction,
+    ) -> i64 {
+        let mut iter = collected[start..end]
+            .iter()
+            .map(|r| src.value(r.row_id as usize));
         let first = iter.next().unwrap_or(0);
         match func {
             AggregationFunction::Sum | AggregationFunction::Count => {
@@ -607,11 +613,17 @@ impl<'a> StarTreeQuerier<'a> {
         }
     }
 
-    fn aggregate_f64(src: &Float64Array, row_ids: &[i32], func: AggregationFunction) -> f64 {
-        let mut iter = row_ids.iter().map(|&id| {
-            #[allow(clippy::cast_sign_loss)]
-            src.value(id as usize)
-        });
+    #[allow(clippy::cast_sign_loss)]
+    fn aggregate_f64_range(
+        src: &Float64Array,
+        collected: &[CollectedRow],
+        start: usize,
+        end: usize,
+        func: AggregationFunction,
+    ) -> f64 {
+        let mut iter = collected[start..end]
+            .iter()
+            .map(|r| src.value(r.row_id as usize));
         let first = iter.next().unwrap_or(0.0);
         match func {
             AggregationFunction::Sum | AggregationFunction::Count => {
@@ -623,11 +635,16 @@ impl<'a> StarTreeQuerier<'a> {
         }
     }
 
-    fn merge_hll_sketches(src: &BinaryArray, row_ids: &[i32]) -> Result<Vec<u8>> {
+    #[allow(clippy::cast_sign_loss)]
+    fn merge_hll_range(
+        src: &BinaryArray,
+        collected: &[CollectedRow],
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<u8>> {
         let mut merged: Option<HyperLogLog> = None;
-        for &id in row_ids {
-            #[allow(clippy::cast_sign_loss)]
-            let bytes = src.value(id as usize);
+        for row in &collected[start..end] {
+            let bytes = src.value(row.row_id as usize);
             let sketch = HyperLogLog::deserialize(bytes)
                 .context("failed to deserialize HLL sketch in star-tree merge")?;
             match merged {

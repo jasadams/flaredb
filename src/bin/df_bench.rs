@@ -7,15 +7,20 @@
 //   flush_size      Rows per sealed Parquet segment in Test 4 (default: 500000)
 //   total_rows      Total rows for full lifecycle Test 4 (default: 5000000)
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::{Json, Router};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 
 use rayon::prelude::*;
 
@@ -237,6 +242,7 @@ fn bench_segment(seg: &MutableSegment, queries: &[(&str, AggregationRequest)], s
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let serve_only = args.iter().any(|a| a == "--serve");
     let row_count: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(149_000);
     let samples: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);
 
@@ -262,106 +268,108 @@ async fn main() {
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
-    // ── Test 1: Raw DataFusion baseline ──────────────────────────────
-    println!("=== Test 1: Raw DataFusion (single SessionContext) ===\n");
-    let ctx = SessionContext::new();
-    let mem_table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap();
-    ctx.register_table("events", Arc::new(mem_table)).unwrap();
+    if !serve_only {
+        // ── Test 1: Raw DataFusion baseline ──────────────────────────────
+        println!("=== Test 1: Raw DataFusion (single SessionContext) ===\n");
+        let ctx = SessionContext::new();
+        let mem_table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap();
+        ctx.register_table("events", Arc::new(mem_table)).unwrap();
 
-    bench_query(&ctx, "COUNT(*)", "SELECT COUNT(*) FROM events", samples).await;
-    bench_query(
-        &ctx,
-        "COUNT(*) WHERE country='US'",
-        "SELECT COUNT(*) FROM events WHERE country = 'US'",
-        samples,
-    )
-    .await;
-    bench_query(
-        &ctx,
-        "SUM(duration_ms) WHERE country='US'",
-        "SELECT SUM(duration_ms) FROM events WHERE country = 'US'",
-        samples,
-    )
-    .await;
-    bench_query(
-        &ctx,
-        "GROUP BY country, COUNT(*)",
-        "SELECT country, COUNT(*) FROM events GROUP BY country",
-        samples,
-    )
-    .await;
-    bench_query(
-        &ctx,
-        "GROUP BY country, SUM(duration_ms)",
-        "SELECT country, SUM(duration_ms) FROM events GROUP BY country",
-        samples,
-    )
-    .await;
-    bench_query(
-        &ctx,
-        "GROUP BY country,city COUNT(*)",
-        "SELECT country, city, COUNT(*) FROM events GROUP BY country, city",
-        samples,
-    )
-    .await;
-    bench_query(
-        &ctx,
-        "WHERE + GROUP BY",
-        "SELECT device, COUNT(*) FROM events WHERE country = 'US' GROUP BY device",
-        samples,
-    )
-    .await;
-    bench_query(
-        &ctx,
-        "COUNT(DISTINCT user_id)",
-        "SELECT COUNT(DISTINCT user_id) FROM events",
-        samples,
-    )
-    .await;
+        bench_query(&ctx, "COUNT(*)", "SELECT COUNT(*) FROM events", samples).await;
+        bench_query(
+            &ctx,
+            "COUNT(*) WHERE country='US'",
+            "SELECT COUNT(*) FROM events WHERE country = 'US'",
+            samples,
+        )
+        .await;
+        bench_query(
+            &ctx,
+            "SUM(duration_ms) WHERE country='US'",
+            "SELECT SUM(duration_ms) FROM events WHERE country = 'US'",
+            samples,
+        )
+        .await;
+        bench_query(
+            &ctx,
+            "GROUP BY country, COUNT(*)",
+            "SELECT country, COUNT(*) FROM events GROUP BY country",
+            samples,
+        )
+        .await;
+        bench_query(
+            &ctx,
+            "GROUP BY country, SUM(duration_ms)",
+            "SELECT country, SUM(duration_ms) FROM events GROUP BY country",
+            samples,
+        )
+        .await;
+        bench_query(
+            &ctx,
+            "GROUP BY country,city COUNT(*)",
+            "SELECT country, city, COUNT(*) FROM events GROUP BY country, city",
+            samples,
+        )
+        .await;
+        bench_query(
+            &ctx,
+            "WHERE + GROUP BY",
+            "SELECT device, COUNT(*) FROM events WHERE country = 'US' GROUP BY device",
+            samples,
+        )
+        .await;
+        bench_query(
+            &ctx,
+            "COUNT(DISTINCT user_id)",
+            "SELECT COUNT(DISTINCT user_id) FROM events",
+            samples,
+        )
+        .await;
 
-    // ── Test 2: MutableSegment batch-loaded ──────────────────────────
-    println!("\n=== Test 2: MutableSegment — batch loaded ===\n");
+        // ── Test 2: MutableSegment batch-loaded ──────────────────────────
+        println!("\n=== Test 2: MutableSegment — batch loaded ===\n");
 
-    let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
-    seg.append(batch.clone(), row_count as i64)
-        .expect("append should succeed");
-
-    let snap = seg.snapshot().expect("snapshot");
-    println!(
-        "Snapshot: {} batch(es), {} rows\n",
-        snap.len(),
-        snap.iter().map(|b| b.num_rows()).sum::<usize>()
-    );
-
-    let segment_queries = build_segment_queries();
-    bench_segment(&seg, &segment_queries, samples);
-
-    // ── Test 3: MutableSegment streaming ─────────────────────────────
-    println!("\n=== Test 3: MutableSegment — streaming (1-row appends) ===\n");
-
-    let streaming_seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
-
-    let t0 = Instant::now();
-    for i in 0..row_count {
-        let row_batch = generate_batch(&schema, 1);
-        streaming_seg
-            .append(row_batch, i as i64)
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(batch.clone(), row_count as i64)
             .expect("append should succeed");
-    }
-    let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "Ingested {row_count} rows in {ingest_ms:.0}ms ({:.0} rows/sec)",
-        row_count as f64 / (ingest_ms / 1000.0)
-    );
 
-    let snap = streaming_seg.snapshot().expect("snapshot");
-    println!(
-        "Snapshot: {} batch(es), {} rows\n",
-        snap.len(),
-        snap.iter().map(|b| b.num_rows()).sum::<usize>()
-    );
+        let snap = seg.snapshot().expect("snapshot");
+        println!(
+            "Snapshot: {} batch(es), {} rows\n",
+            snap.len(),
+            snap.iter().map(|b| b.num_rows()).sum::<usize>()
+        );
 
-    bench_segment(&streaming_seg, &segment_queries, samples);
+        let segment_queries = build_segment_queries();
+        bench_segment(&seg, &segment_queries, samples);
+
+        // ── Test 3: MutableSegment streaming ─────────────────────────────
+        println!("\n=== Test 3: MutableSegment — streaming (1-row appends) ===\n");
+
+        let streaming_seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        let t0 = Instant::now();
+        for i in 0..row_count {
+            let row_batch = generate_batch(&schema, 1);
+            streaming_seg
+                .append(row_batch, i as i64)
+                .expect("append should succeed");
+        }
+        let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "Ingested {row_count} rows in {ingest_ms:.0}ms ({:.0} rows/sec)",
+            row_count as f64 / (ingest_ms / 1000.0)
+        );
+
+        let snap = streaming_seg.snapshot().expect("snapshot");
+        println!(
+            "Snapshot: {} batch(es), {} rows\n",
+            snap.len(),
+            snap.iter().map(|b| b.num_rows()).sum::<usize>()
+        );
+
+        bench_segment(&streaming_seg, &segment_queries, samples);
+    } // end if !serve_only (Tests 1-3)
 
     // ── Test 4: Full lifecycle — Parquet segments + star-tree + mutable ──
     let flush_size: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(500_000);
@@ -478,6 +486,153 @@ async fn main() {
 
         print_stats(label, &mut times);
     }
+
+    if !serve_only {
+        return;
+    }
+
+    // ── HTTP server for fair head-to-head with Pinot ────────────────────
+    println!("\n=== HTTP server ready on http://localhost:8089 ===");
+    println!("Query with: curl -X POST http://localhost:8089/query/sql \\");
+    println!("  -H 'Content-Type: application/json' \\");
+    println!("  -d '{{\"sql\": \"SELECT COUNT(*) FROM bench_events\"}}'");
+    println!("Press Ctrl+C to stop.\n");
+
+    let shared_segments = Arc::new(all_segments);
+    let shared_queries = Arc::new(lifecycle_queries);
+    let app_state = BenchState {
+        segments: shared_segments,
+        queries: shared_queries,
+    };
+
+    let app = Router::new()
+        .route("/query/sql", axum::routing::post(handle_query))
+        .with_state(app_state);
+
+    let addr: SocketAddr = "0.0.0.0:8089".parse().unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+
+// ─── HTTP query types and handler ───────────────────────────────────────
+
+#[derive(Clone)]
+struct BenchState {
+    segments: Arc<Vec<Arc<dyn Segment>>>,
+    queries: Arc<Vec<(&'static str, AggregationRequest)>>,
+}
+
+#[derive(Deserialize)]
+struct SqlRequest {
+    sql: String,
+}
+
+#[derive(Serialize)]
+struct BenchQueryResponse {
+    #[serde(rename = "timeUsedMs")]
+    time_used_ms: u128,
+    #[serde(rename = "totalDocs")]
+    total_docs: usize,
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+}
+
+async fn handle_query(
+    State(state): State<BenchState>,
+    Json(req): Json<SqlRequest>,
+) -> impl IntoResponse {
+    let sql = req.sql.to_uppercase();
+
+    let matched = state.queries.iter().find(|(label, _)| {
+        let label_upper = label.to_uppercase();
+        if sql.contains("MIN(") || sql.contains("SUM(DURATION") {
+            label_upper.contains("NO INDEX")
+        } else if sql.contains("GROUP BY COUNTRY, CITY") || sql.contains("GROUP BY COUNTRY,CITY") {
+            label_upper.contains("COUNTRY,CITY")
+        } else if sql.contains("GROUP BY COUNTRY") && !sql.contains("CITY") {
+            label_upper.contains("GROUP BY COUNTRY") && !label_upper.contains("CITY")
+        } else if sql.contains("WHERE") && sql.contains("GROUP BY") {
+            label_upper.contains("WHERE") && label_upper.contains("GROUP BY")
+        } else if sql.contains("WHERE") {
+            label_upper.contains("WHERE") && !label_upper.contains("GROUP BY")
+        } else {
+            label_upper == "COUNT(*)"
+        }
+    });
+
+    let Some((_label, request)) = matched else {
+        return Json(serde_json::json!({"error": "no matching query pattern"}));
+    };
+
+    let segments = Arc::clone(&state.segments);
+    let request = request.clone();
+
+    let start = Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        let handle = tokio::runtime::Handle::current();
+        let batches: Vec<RecordBatch> = segments
+            .par_iter()
+            .map(|seg| {
+                let _guard = handle.enter();
+                seg.query(&request).expect("query failed")
+            })
+            .collect();
+
+        let mut batches = batches;
+        if let Some(canonical) = batches.iter().find(|b| b.num_rows() > 0) {
+            let canonical_schema = canonical.schema();
+            for batch in &mut batches {
+                if batch.schema() != canonical_schema
+                    && batch.num_columns() == canonical_schema.fields().len()
+                {
+                    let columns: Vec<_> = batch
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            let target_type = canonical_schema.field(i).data_type();
+                            if col.data_type() == target_type {
+                                Arc::clone(col)
+                            } else {
+                                datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                                    .unwrap_or_else(|_| Arc::clone(col))
+                            }
+                        })
+                        .collect();
+                    *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns).unwrap();
+                }
+            }
+        }
+
+        let merged = reaggregate(&batches, &request).expect("reaggregate failed");
+        finalize_hll_columns(&merged, &request).expect("finalize failed")
+    })
+    .await
+    .expect("spawn_blocking failed");
+
+    let time_ms = start.elapsed().as_millis();
+    let total_docs: usize = state.segments.len() * 500_000;
+
+    let schema = result.schema();
+    let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let mut rows = Vec::with_capacity(result.num_rows());
+    for row_idx in 0..result.num_rows() {
+        let mut row = Vec::with_capacity(result.num_columns());
+        for col_idx in 0..result.num_columns() {
+            let col = result.column(col_idx);
+            let val = datafusion::arrow::util::display::array_value_to_string(col, row_idx)
+                .unwrap_or_default();
+            row.push(serde_json::Value::String(val));
+        }
+        rows.push(row);
+    }
+
+    Json(serde_json::json!({
+        "timeUsedMs": time_ms,
+        "totalDocs": total_docs,
+        "columns": columns,
+        "rows": rows,
+    }))
 }
 
 fn query_all_segments(

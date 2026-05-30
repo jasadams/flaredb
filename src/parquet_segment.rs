@@ -196,14 +196,18 @@ impl ParquetSegment {
     /// When a validity bitmap is present, the raw Parquet data is first
     /// filtered to exclude invalidated rows before aggregation.
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        let t_total = std::time::Instant::now();
         let parquet_path = self.segment_dir.join("data.parquet");
         let parquet_str = parquet_path
             .to_str()
             .context("segment parquet path is not valid UTF-8")?;
 
+        let t0 = std::time::Instant::now();
         let ctx = SessionContext::new();
+        let ctx_us = t0.elapsed().as_micros();
 
         // Read the raw Parquet data.
+        let t0 = std::time::Instant::now();
         let raw_batches = ctx
             .read_parquet(parquet_str, ParquetReadOptions::default())
             .await
@@ -211,6 +215,8 @@ impl ParquetSegment {
             .collect()
             .await
             .context("failed to collect raw Parquet batches")?;
+        let read_us = t0.elapsed().as_micros();
+        let read_rows: usize = raw_batches.iter().map(|b| b.num_rows()).sum();
 
         // Apply validity bitmap filtering if present.
         let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
@@ -240,6 +246,7 @@ impl ParquetSegment {
         };
 
         // Register filtered data as a MemTable for DataFusion aggregation.
+        let t0 = std::time::Instant::now();
         let batch_schema = filtered_batches[0].schema();
         let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
             .context("failed to create MemTable from filtered Parquet data")?;
@@ -305,6 +312,17 @@ impl ParquetSegment {
                     .context("failed to concatenate result batches")?
             }
         };
+
+        let agg_us = t0.elapsed().as_micros();
+
+        tracing::debug!(
+            ctx_us,
+            read_us,
+            read_rows,
+            agg_us,
+            total_us = t_total.elapsed().as_micros(),
+            "parquet scan"
+        );
 
         if !has_hll {
             return Ok(base_batch);
