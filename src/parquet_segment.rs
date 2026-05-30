@@ -80,7 +80,10 @@ impl ParquetSegment {
             match StarTreeIndex::read_from(&idx_path) {
                 Ok(index) => Some(index),
                 Err(e) => {
-                    tracing::warn!("failed to load star-tree index from {}: {e}", idx_path.display());
+                    tracing::warn!(
+                        "failed to load star-tree index from {}: {e}",
+                        idx_path.display()
+                    );
                     None
                 }
             }
@@ -318,10 +321,7 @@ impl ParquetSegment {
 /// Build a batch with just the distinct GROUP BY keys (or a single empty
 /// row if there are no GROUP BY columns). Used when all aggregates are HLL
 /// and we don't need `DataFusion` to compute any non-HLL aggregates.
-async fn build_group_keys_only(
-    df: &DataFrame,
-    group_by: &[String],
-) -> Result<RecordBatch> {
+async fn build_group_keys_only(df: &DataFrame, group_by: &[String]) -> Result<RecordBatch> {
     use datafusion::arrow::datatypes::{DataType as DT, Field as F, Schema as S};
 
     if group_by.is_empty() {
@@ -331,7 +331,10 @@ async fn build_group_keys_only(
 
     let group_exprs: Vec<Expr> = group_by.iter().map(col).collect();
     let df = df.clone().select(group_exprs)?.distinct()?;
-    let batches = df.collect().await.context("failed to collect distinct group keys")?;
+    let batches = df
+        .collect()
+        .await
+        .context("failed to collect distinct group keys")?;
 
     if batches.is_empty() {
         let fields: Vec<F> = group_by.iter().map(|n| F::new(n, DT::Utf8, true)).collect();

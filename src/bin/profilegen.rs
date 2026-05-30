@@ -35,7 +35,11 @@ use serde::Deserialize;
 use tokio::time::sleep;
 
 #[derive(Debug, Parser)]
-#[command(name = "profilegen", version, about = "Profile updater — events in, profile snapshots out")]
+#[command(
+    name = "profilegen",
+    version,
+    about = "Profile updater — events in, profile snapshots out"
+)]
 struct Cli {
     /// Kafka broker addresses.
     #[arg(long, default_value = "localhost:19092")]
@@ -172,14 +176,31 @@ impl Profile {
                 r#""last_page":"{}","last_country":"{}","last_device":"{}","last_browser":"{}","#,
                 r#""action":"update","timestamp":"{}","trigger":"periodic"}}"#,
             ),
-            self.canonical_id, self.tenant_id, self.user_id,
-            self.first_seen, self.last_seen, self.last_seen,
-            self.total_events, self.total_sessions,
-            self.total_events, self.total_events, self.total_events, self.total_events,
-            self.total_sessions, self.total_sessions, self.total_sessions, self.total_sessions,
+            self.canonical_id,
+            self.tenant_id,
+            self.user_id,
+            self.first_seen,
+            self.last_seen,
+            self.last_seen,
+            self.total_events,
+            self.total_sessions,
+            self.total_events,
+            self.total_events,
+            self.total_events,
+            self.total_events,
+            self.total_sessions,
+            self.total_sessions,
+            self.total_sessions,
+            self.total_sessions,
             if self.total_sessions > 0 { 180 } else { 0 },
-            self.page_views, self.clicks, self.logins, self.feature_uses,
-            self.last_page, self.last_country, self.last_device, self.last_browser,
+            self.page_views,
+            self.clicks,
+            self.logins,
+            self.feature_uses,
+            self.last_page,
+            self.last_country,
+            self.last_device,
+            self.last_browser,
             now_str,
         )
     }
@@ -332,6 +353,9 @@ async fn main() -> Result<()> {
 
     let ev = events_consumed.load(Ordering::Relaxed);
     let pf = profiles_flushed.load(Ordering::Relaxed);
-    eprintln!("Done. Consumed {ev} events, flushed {pf} profile updates, {} unique users", profiles.len());
+    eprintln!(
+        "Done. Consumed {ev} events, flushed {pf} profile updates, {} unique users",
+        profiles.len()
+    );
     Ok(())
 }

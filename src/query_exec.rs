@@ -298,24 +298,19 @@ impl ExecutionPlan for SegmentQueryExec {
                             }
                         })
                         .collect();
-                    *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns)
-                        .map_err(|e| {
-                            DataFusionError::Execution(format!(
-                                "schema normalization failed: {e}"
-                            ))
-                        })?;
+                    *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns).map_err(
+                        |e| DataFusionError::Execution(format!("schema normalization failed: {e}")),
+                    )?;
                 }
             }
         }
 
-        let merged_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
-            .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
+        let merged_batch =
+            crate::segment_query::reaggregate(&per_segment_batches, &self.request)
+                .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
 
-        let final_batch =
-            crate::segment_query::finalize_hll_columns(&merged_batch, &self.request)
-                .map_err(|e| {
-                    DataFusionError::Execution(format!("HLL finalization failed: {e}"))
-                })?;
+        let final_batch = crate::segment_query::finalize_hll_columns(&merged_batch, &self.request)
+            .map_err(|e| DataFusionError::Execution(format!("HLL finalization failed: {e}")))?;
 
         let elapsed = query_start.elapsed();
 

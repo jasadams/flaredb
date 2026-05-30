@@ -172,10 +172,7 @@ pub(crate) fn build_empty_result_schema(
 /// - `Max` → maximum of all values
 ///
 /// For grouped aggregations, rows with matching GROUP BY keys are merged.
-pub fn reaggregate(
-    batches: &[RecordBatch],
-    request: &AggregationRequest,
-) -> Result<RecordBatch> {
+pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Result<RecordBatch> {
     // Filter out empty batches.
     let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
 
@@ -315,11 +312,9 @@ pub(crate) fn compute_hll_sketches_for_scan(
             };
 
             for (h_idx, (_, agg)) in hll_aggs.iter().enumerate() {
-                let col = batch
-                    .column_by_name(&agg.column)
-                    .with_context(|| {
-                        format!("HLL column '{}' not found in raw data", agg.column)
-                    })?;
+                let col = batch.column_by_name(&agg.column).with_context(|| {
+                    format!("HLL column '{}' not found in raw data", agg.column)
+                })?;
                 let sketch = hll_maps[h_idx]
                     .entry(key.clone())
                     .or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
@@ -507,9 +502,7 @@ impl GroupedMetricAccumulators {
                     self.is_hll_metric[m_idx] = true;
                 }
                 _ if agg.function == AggFunction::DistinctCountHll => {
-                    bail!(
-                        "expected Binary column for DistinctCountHll metric, got {dt}"
-                    );
+                    bail!("expected Binary column for DistinctCountHll metric, got {dt}");
                 }
                 other => {
                     bail!("unexpected metric type in re-aggregation: {other}");

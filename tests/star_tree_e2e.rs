@@ -744,8 +744,7 @@ async fn where_filter_on_star_tree_dimension() {
     let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
     let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
 
-    let query =
-        "SELECT city, SUM(population) AS total FROM cities WHERE country = 'US' GROUP BY city ORDER BY city";
+    let query = "SELECT city, SUM(population) AS total FROM cities WHERE country = 'US' GROUP BY city ORDER BY city";
 
     // Query WITHOUT star-tree — baseline.
     let ctx_no_index = create_session(&catalog, &data_dir);
@@ -864,7 +863,10 @@ async fn where_filter_value_missing_from_one_segment() {
         .await
         .unwrap();
     let total_rows: usize = results_none.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(total_rows, 0, "WHERE filter on nonexistent value should return zero rows");
+    assert_eq!(
+        total_rows, 0,
+        "WHERE filter on nonexistent value should return zero rows"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -906,7 +908,11 @@ fn events_star_tree_config() -> StarTreeConfig {
             },
             MetricAggregation {
                 column: "revenue".to_owned(),
-                functions: vec![AggregationFunction::Sum, AggregationFunction::Min, AggregationFunction::Max],
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
             },
         ],
         max_leaf_records: 2,
@@ -914,9 +920,7 @@ fn events_star_tree_config() -> StarTreeConfig {
 }
 
 /// Set up the events test environment with two indexed segments.
-async fn setup_events_env(
-    tmp: &TempDir,
-) -> (Arc<RwLock<Catalog>>, PathBuf, SessionContext) {
+async fn setup_events_env(tmp: &TempDir) -> (Arc<RwLock<Catalog>>, PathBuf, SessionContext) {
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
@@ -1008,8 +1012,10 @@ async fn multiple_where_predicates() {
     let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
 
     let results = ctx
-        .sql("SELECT COUNT(*) AS cnt FROM events \
-              WHERE country = 'US' AND event_type = 'click'")
+        .sql(
+            "SELECT COUNT(*) AS cnt FROM events \
+              WHERE country = 'US' AND event_type = 'click'",
+        )
         .await
         .unwrap()
         .collect()
@@ -1028,9 +1034,11 @@ async fn mixed_aggregates_single_query() {
     let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
 
     let results = ctx
-        .sql("SELECT country, COUNT(*) AS cnt, SUM(revenue) AS total, \
+        .sql(
+            "SELECT country, COUNT(*) AS cnt, SUM(revenue) AS total, \
               MIN(revenue) AS lo, MAX(revenue) AS hi \
-              FROM events GROUP BY country ORDER BY country")
+              FROM events GROUP BY country ORDER BY country",
+        )
         .await
         .unwrap()
         .collect()
@@ -1094,9 +1102,11 @@ async fn group_by_all_dimensions() {
     let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
 
     let results = ctx
-        .sql("SELECT country, event_type, device, COUNT(*) AS cnt \
+        .sql(
+            "SELECT country, event_type, device, COUNT(*) AS cnt \
               FROM events GROUP BY country, event_type, device \
-              ORDER BY country, event_type, device")
+              ORDER BY country, event_type, device",
+        )
         .await
         .unwrap()
         .collect()
@@ -1116,7 +1126,11 @@ async fn group_by_all_dimensions() {
     let total_count: i64 = results
         .iter()
         .flat_map(|b| {
-            let arr = b.column(cnt_col_idx).as_any().downcast_ref::<Int64Array>().unwrap();
+            let arr = b
+                .column(cnt_col_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
             (0..arr.len()).map(move |i| arr.value(i))
         })
         .sum();
@@ -1133,8 +1147,10 @@ async fn fallback_group_by_non_dimension() {
     // 'revenue' is a metric column, not a dimension — optimizer can't use
     // the star-tree for GROUP BY revenue. Falls back to Parquet scan.
     let results = ctx
-        .sql("SELECT revenue, COUNT(*) AS cnt FROM events \
-              GROUP BY revenue ORDER BY revenue")
+        .sql(
+            "SELECT revenue, COUNT(*) AS cnt FROM events \
+              GROUP BY revenue ORDER BY revenue",
+        )
         .await
         .unwrap()
         .collect()
@@ -1143,7 +1159,10 @@ async fn fallback_group_by_non_dimension() {
 
     let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
     // Revenue values: 0 (×5), 3, 5, 8, 12, 95, 150, 200 = 8 distinct
-    assert_eq!(total_rows, 8, "GROUP BY revenue should produce 8 distinct values");
+    assert_eq!(
+        total_rows, 8,
+        "GROUP BY revenue should produce 8 distinct values"
+    );
 }
 
 /// Optimizer fallback: aggregation function not in star-tree config.
@@ -1154,8 +1173,10 @@ async fn fallback_uncovered_aggregation() {
     let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
 
     let results = ctx
-        .sql("SELECT country, AVG(revenue) AS avg_rev FROM events \
-              GROUP BY country ORDER BY country")
+        .sql(
+            "SELECT country, AVG(revenue) AS avg_rev FROM events \
+              GROUP BY country ORDER BY country",
+        )
         .await
         .unwrap()
         .collect()
@@ -1231,8 +1252,10 @@ async fn hll_partial_index_coverage() {
 
     // Grouped: US has cities in both segments (New York in seg1, Chicago+LA in seg2).
     let grouped = ctx
-        .sql("SELECT country, DISTINCTCOUNTHLL(city) AS hll_count FROM cities \
-              GROUP BY country ORDER BY country")
+        .sql(
+            "SELECT country, DISTINCTCOUNTHLL(city) AS hll_count FROM cities \
+              GROUP BY country ORDER BY country",
+        )
         .await
         .unwrap()
         .collect()

@@ -17,7 +17,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
     Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
-    Int64Builder, RecordBatch, StringBuilder, StringArray, StringDictionaryBuilder,
+    Int64Builder, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
@@ -35,10 +35,16 @@ const INITIAL_BUILDER_CAPACITY: usize = 4096;
 
 fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
     match dt {
-        DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(INITIAL_BUILDER_CAPACITY))),
-        DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(INITIAL_BUILDER_CAPACITY))),
+        DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(
+            INITIAL_BUILDER_CAPACITY,
+        ))),
+        DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(
+            INITIAL_BUILDER_CAPACITY,
+        ))),
         DataType::Utf8 => Ok(Box::new(StringDictionaryBuilder::<Int32Type>::new())),
-        DataType::Boolean => Ok(Box::new(BooleanBuilder::with_capacity(INITIAL_BUILDER_CAPACITY))),
+        DataType::Boolean => Ok(Box::new(BooleanBuilder::with_capacity(
+            INITIAL_BUILDER_CAPACITY,
+        ))),
         other => bail!("unsupported column type for builder: {other}"),
     }
 }
@@ -176,10 +182,7 @@ impl std::fmt::Debug for ColumnBuilders {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ColumnBuilders")
             .field("schema", &self.schema)
-            .field(
-                "rows",
-                &self.builders.first().map_or(0, |b| b.len()),
-            )
+            .field("rows", &self.builders.first().map_or(0, |b| b.len()))
             .finish()
     }
 }
@@ -199,10 +202,7 @@ impl ColumnBuilders {
                 if f.data_type() == &DataType::Utf8 {
                     Field::new(
                         f.name(),
-                        DataType::Dictionary(
-                            Box::new(DataType::Int32),
-                            Box::new(DataType::Utf8),
-                        ),
+                        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
                         f.is_nullable(),
                     )
                 } else {
@@ -544,11 +544,7 @@ impl MutableSegment {
             .any(|a| a.function == AggFunction::DistinctCountHll);
 
         let t0 = Instant::now();
-        let raw_for_hll = if has_hll {
-            Some(batches.clone())
-        } else {
-            None
-        };
+        let raw_for_hll = if has_hll { Some(batches.clone()) } else { None };
         let hll_clone_us = t0.elapsed().as_micros();
 
         let t0 = Instant::now();
@@ -596,12 +592,25 @@ impl MutableSegment {
             } else {
                 let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
                 let df = df.select(group_exprs)?.distinct()?;
-                let batches = df.collect().await.context("failed to collect distinct keys")?;
+                let batches = df
+                    .collect()
+                    .await
+                    .context("failed to collect distinct keys")?;
                 if batches.is_empty() {
-                    let fields: Vec<datafusion::arrow::datatypes::Field> = request.group_by.iter()
-                        .map(|n| datafusion::arrow::datatypes::Field::new(n, datafusion::arrow::datatypes::DataType::Utf8, true))
+                    let fields: Vec<datafusion::arrow::datatypes::Field> = request
+                        .group_by
+                        .iter()
+                        .map(|n| {
+                            datafusion::arrow::datatypes::Field::new(
+                                n,
+                                datafusion::arrow::datatypes::DataType::Utf8,
+                                true,
+                            )
+                        })
                         .collect();
-                    RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::new(fields)))
+                    RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::new(
+                        fields,
+                    )))
                 } else if batches.len() == 1 {
                     batches.into_iter().next().unwrap()
                 } else {
