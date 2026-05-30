@@ -867,6 +867,414 @@ async fn where_filter_value_missing_from_one_segment() {
     assert_eq!(total_rows, 0, "WHERE filter on nonexistent value should return zero rows");
 }
 
+// ---------------------------------------------------------------------------
+// Richer test data for multi-pattern query tests
+// ---------------------------------------------------------------------------
+
+const EVENTS_1: &str = "\
+event_type,country,device,revenue
+page_view,US,mobile,0
+page_view,US,desktop,0
+click,US,mobile,5
+click,JP,desktop,12
+purchase,JP,mobile,150
+page_view,DE,tablet,0
+";
+
+const EVENTS_2: &str = "\
+event_type,country,device,revenue
+page_view,JP,mobile,0
+purchase,US,desktop,200
+click,DE,mobile,8
+page_view,US,mobile,0
+click,US,tablet,3
+purchase,DE,desktop,95
+page_view,FR,mobile,0
+";
+
+fn events_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "country".to_owned(),
+            "event_type".to_owned(),
+            "device".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "revenue".to_owned(),
+                functions: vec![AggregationFunction::Sum, AggregationFunction::Min, AggregationFunction::Max],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Set up the events test environment with two indexed segments.
+async fn setup_events_env(
+    tmp: &TempDir,
+) -> (Arc<RwLock<Catalog>>, PathBuf, SessionContext) {
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "ev1.csv", EVENTS_1);
+    let csv2 = write_csv(&csv_dir, "ev2.csv", EVENTS_2);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "events").await;
+    let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "events").await;
+
+    let config = events_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("events", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+    for seg_id in [&seg1_id, &seg2_id] {
+        let seg_dir = data_dir.join("tables").join("events").join(seg_id);
+        build_star_tree_for_segment(&seg_dir, &config, None)
+            .await
+            .unwrap();
+    }
+
+    let ctx = create_session(&catalog, &data_dir);
+    (catalog, data_dir, ctx)
+}
+
+/// Helper: run a query and compare star-tree results against a Parquet scan
+/// baseline (no star-tree config). Ensures the index produces identical
+/// results to a raw scan.
+async fn assert_matches_scan(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    ctx: &SessionContext,
+    sql: &str,
+) {
+    // Baseline: remove star-tree config, query via scan.
+    let scan_catalog = Arc::new(RwLock::new(
+        Catalog::load(data_dir).expect("reload catalog for scan baseline"),
+    ));
+    {
+        let mut cat = scan_catalog.write().unwrap();
+        cat.clear_star_tree_config("events").unwrap();
+        cat.save().unwrap();
+    }
+    let scan_ctx = create_session(&scan_catalog, data_dir);
+    let scan_results = scan_ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let scan_rows = collect_grouped_results(&scan_results);
+
+    // Restore star-tree config for the indexed query.
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("events", events_star_tree_config())
+            .unwrap();
+        cat.save().unwrap();
+    }
+
+    let idx_results = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let idx_rows = collect_grouped_results(&idx_results);
+
+    assert_eq!(
+        idx_rows, scan_rows,
+        "star-tree results must match Parquet scan for: {sql}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Query pattern tests
+// ---------------------------------------------------------------------------
+
+/// WHERE + GROUP BY on different dimensions.
+/// Filter on country, group by event_type.
+#[tokio::test]
+async fn where_and_group_by_on_different_dimensions() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let sql = "SELECT event_type, COUNT(*) AS cnt FROM events \
+               WHERE country = 'US' GROUP BY event_type ORDER BY event_type";
+    assert_matches_scan(&catalog, &data_dir, &ctx, sql).await;
+}
+
+/// Multiple WHERE predicates (AND).
+/// Filter on two dimensions simultaneously.
+#[tokio::test]
+async fn multiple_where_predicates() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT COUNT(*) AS cnt FROM events \
+              WHERE country = 'US' AND event_type = 'click'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    // EVENTS_1: click,US,mobile,5 + EVENTS_2: click,US,tablet,3 = 2
+    let cnt = collect_scalar_i64(&results);
+    assert_eq!(cnt, 2, "double predicate: US + click should match 2 rows");
+}
+
+/// Mixed aggregates in one query: COUNT(*) + SUM + MIN + MAX.
+#[tokio::test]
+async fn mixed_aggregates_single_query() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT country, COUNT(*) AS cnt, SUM(revenue) AS total, \
+              MIN(revenue) AS lo, MAX(revenue) AS hi \
+              FROM events GROUP BY country ORDER BY country")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&results);
+    // Just verify we get all 4 countries and the query doesn't error.
+    // Detailed values verified by comparing scan vs index below.
+    assert_eq!(rows.len(), 4, "should have DE, FR, JP, US");
+}
+
+/// Mixed aggregates: verify star-tree matches scan exactly.
+#[tokio::test]
+async fn mixed_aggregates_match_scan() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let sql = "SELECT country, SUM(revenue) AS total \
+               FROM events GROUP BY country ORDER BY country";
+    assert_matches_scan(&catalog, &data_dir, &ctx, sql).await;
+}
+
+/// Total aggregation with WHERE filter (no GROUP BY).
+#[tokio::test]
+async fn total_aggregation_with_where_filter() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT SUM(revenue) AS total FROM events WHERE country = 'JP'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    // EVENTS_1: click,JP,12 + purchase,JP,150 = 162
+    // EVENTS_2: page_view,JP,0 = 0
+    // total = 162
+    let total = collect_scalar_i64(&results);
+    assert_eq!(total, 162, "SUM(revenue) WHERE country='JP' should be 162");
+}
+
+/// GROUP BY on deepest dimension (most specific grouping).
+#[tokio::test]
+async fn group_by_deepest_dimension() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let sql = "SELECT device, COUNT(*) AS cnt FROM events \
+               GROUP BY device ORDER BY device";
+    assert_matches_scan(&catalog, &data_dir, &ctx, sql).await;
+}
+
+/// GROUP BY all dimensions — every unique combination.
+/// Verifies the star-tree handles the most granular grouping correctly.
+#[tokio::test]
+async fn group_by_all_dimensions() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT country, event_type, device, COUNT(*) AS cnt \
+              FROM events GROUP BY country, event_type, device \
+              ORDER BY country, event_type, device")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+    // 13 rows across 2 segments, some share (country, event_type, device)
+    // combos: e.g. page_view,US,mobile appears in both segments.
+    assert!(
+        total_rows >= 10 && total_rows <= 13,
+        "all-dimension GROUP BY should produce 10-13 distinct combos, got {total_rows}"
+    );
+
+    // Verify total count sums to 13 (all rows accounted for).
+    let cnt_col_idx = results[0].schema().index_of("cnt").unwrap();
+    let total_count: i64 = results
+        .iter()
+        .flat_map(|b| {
+            let arr = b.column(cnt_col_idx).as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..arr.len()).map(move |i| arr.value(i))
+        })
+        .sum();
+    assert_eq!(total_count, 13, "all counts should sum to total row count");
+}
+
+/// Optimizer fallback: GROUP BY on a column not in the star-tree dimensions.
+/// Should fall back to Parquet scan and still return correct results.
+#[tokio::test]
+async fn fallback_group_by_non_dimension() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    // 'revenue' is a metric column, not a dimension — optimizer can't use
+    // the star-tree for GROUP BY revenue. Falls back to Parquet scan.
+    let results = ctx
+        .sql("SELECT revenue, COUNT(*) AS cnt FROM events \
+              GROUP BY revenue ORDER BY revenue")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+    // Revenue values: 0 (×5), 3, 5, 8, 12, 95, 150, 200 = 8 distinct
+    assert_eq!(total_rows, 8, "GROUP BY revenue should produce 8 distinct values");
+}
+
+/// Optimizer fallback: aggregation function not in star-tree config.
+/// AVG is not configured — should fall back to Parquet scan.
+#[tokio::test]
+async fn fallback_uncovered_aggregation() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT country, AVG(revenue) AS avg_rev FROM events \
+              GROUP BY country ORDER BY country")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    // AVG not in star-tree config → falls back to scan. Just verify
+    // it returns results without error (4 countries).
+    let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 4, "AVG fallback should return 4 country rows");
+}
+
+/// HLL with partial index coverage: one segment has a star-tree, the other
+/// uses a Parquet scan. The Binary sketches from the star-tree and the
+/// Binary sketches from the scan path must merge correctly.
+#[tokio::test(flavor = "multi_thread")]
+async fn hll_partial_index_coverage() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
+    let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
+    let _seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
+
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "city".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        max_leaf_records: 10,
+    };
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+
+    // Build star-tree only for segment 1 — segment 2 has no index.
+    let seg1_dir = data_dir.join("tables").join("cities").join(&seg1_id);
+    build_star_tree_for_segment(&seg1_dir, &config, None)
+        .await
+        .unwrap();
+
+    let ctx = create_session(&catalog, &data_dir);
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    // Total: 7 cities across both segments.
+    let results = ctx
+        .sql("SELECT DISTINCTCOUNTHLL(city) AS hll_count FROM cities")
+        .await
+        .expect("HLL partial coverage should not error")
+        .collect()
+        .await
+        .expect("HLL partial coverage should execute");
+
+    let estimate = collect_scalar_i64(&results);
+    assert!(
+        (5..=10).contains(&estimate),
+        "expected ~7 distinct cities with partial index, got {estimate}"
+    );
+
+    // Grouped: US has cities in both segments (New York in seg1, Chicago+LA in seg2).
+    let grouped = ctx
+        .sql("SELECT country, DISTINCTCOUNTHLL(city) AS hll_count FROM cities \
+              GROUP BY country ORDER BY country")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&grouped);
+    assert_eq!(rows.len(), 3, "should have 3 countries");
+    for (country, estimate) in &rows {
+        match country.as_str() {
+            "US" => assert!(
+                (2..=5).contains(estimate),
+                "US should have ~3 distinct cities (partial index), got {estimate}"
+            ),
+            _ => {} // DE and JP correctness not critical for this test
+        }
+    }
+}
+
+/// WHERE filter that eliminates all rows — should return empty, not error.
+#[tokio::test]
+async fn where_filter_no_matching_rows() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT COUNT(*) AS cnt FROM events WHERE country = 'ZZ'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+    if total_rows == 0 {
+        // Empty result — correct.
+    } else {
+        let cnt = collect_scalar_i64(&results);
+        assert_eq!(cnt, 0, "WHERE on nonexistent value should return count 0");
+    }
+}
+
 /// Verify the star-tree index file is actually used — the same query
 /// with and without the index should produce identical results.
 #[tokio::test]

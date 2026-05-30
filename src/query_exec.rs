@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchemaRef, DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
@@ -239,6 +240,41 @@ impl ExecutionPlan for SegmentQueryExec {
                 .query(&self.request)
                 .map_err(|e| DataFusionError::Execution(format!("segment query failed: {e}")))?;
             per_segment_batches.push(batch);
+        }
+
+        // Normalize schemas: star-tree and scan paths produce identical
+        // columns in the same order but with different field names
+        // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
+        // string types (Utf8 vs Utf8View). Align all batches to the first
+        // non-empty schema so concat_batches in reaggregate succeeds.
+        if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
+            let canonical_schema = canonical.schema();
+            for batch in &mut per_segment_batches {
+                if batch.schema() != canonical_schema
+                    && batch.num_columns() == canonical_schema.fields().len()
+                {
+                    let columns: Vec<_> = batch
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            let target_type = canonical_schema.field(i).data_type();
+                            if col.data_type() == target_type {
+                                Arc::clone(col)
+                            } else {
+                                datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                                    .unwrap_or_else(|_| Arc::clone(col))
+                            }
+                        })
+                        .collect();
+                    *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns)
+                        .map_err(|e| {
+                            DataFusionError::Execution(format!(
+                                "schema normalization failed: {e}"
+                            ))
+                        })?;
+                }
+            }
         }
 
         let merged_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
