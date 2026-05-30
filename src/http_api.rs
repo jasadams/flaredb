@@ -424,14 +424,18 @@ async fn index() -> axum::response::Html<&'static str> {
 <button onclick="run()">Run Query</button>
 <div id="result"></div>
 <div class="examples">
-  <h2>Example queries</h2>
-  <code onclick="q(this)">SELECT COUNT(*) as total FROM events</code>
+  <h2>Events <span style="color:#666;font-weight:400">(star-tree indexed, append-only)</span></h2>
   <code onclick="q(this)">SELECT tenant_id, event_date, COUNT(*) as events FROM events GROUP BY tenant_id, event_date ORDER BY event_date DESC</code>
   <code onclick="q(this)">SELECT tenant_id, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as unique_users, DISTINCTCOUNTHLL(session_id) as unique_sessions FROM events GROUP BY tenant_id</code>
-  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as sessions, SUM(duration_sec) as total_duration, SUM(event_count) as total_events FROM sessions GROUP BY tenant_id</code>
   <code onclick="q(this)">SELECT event_type, country, COUNT(*) as cnt FROM events WHERE tenant_id = 'acme-corp' GROUP BY event_type, country ORDER BY cnt DESC LIMIT 20</code>
-  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as rows, COUNT(DISTINCT canonical_id) as unique_users FROM profiles GROUP BY tenant_id</code>
-  <code onclick="q(this)">SELECT canonical_id, total_events, total_sessions, last_country, last_device FROM profiles WHERE tenant_id = 'acme-corp' ORDER BY total_events DESC LIMIT 10</code>
+  <code onclick="q(this)">SELECT country, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as users FROM events WHERE event_type = 'page_view' GROUP BY country ORDER BY events DESC</code>
+  <h2>Sessions <span style="color:#666;font-weight:400">(star-tree indexed, append-only)</span></h2>
+  <code onclick="q(this)">SELECT tenant_id, session_date, COUNT(*) as sessions, SUM(duration_sec) as total_sec, SUM(event_count) as total_events FROM sessions GROUP BY tenant_id, session_date ORDER BY session_date DESC</code>
+  <code onclick="q(this)">SELECT country, device_type, COUNT(*) as sessions, SUM(event_count) as events FROM sessions WHERE tenant_id = 'globex-inc' GROUP BY country, device_type ORDER BY sessions DESC LIMIT 15</code>
+  <h2>Profiles <span style="color:#666;font-weight:400">(upsert on tenant_id + canonical_id)</span></h2>
+  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as total_rows, COUNT(DISTINCT canonical_id) as unique_users FROM profiles GROUP BY tenant_id</code>
+  <code onclick="q(this)">SELECT canonical_id, user_id, total_events, total_sessions, page_views, clicks, last_country, last_device FROM profiles WHERE tenant_id = 'acme-corp' ORDER BY total_events DESC LIMIT 10</code>
+  <code onclick="q(this)">SELECT last_country, COUNT(*) as users, SUM(total_events) as events, SUM(total_sessions) as sessions FROM profiles WHERE tenant_id = 'globex-inc' GROUP BY last_country ORDER BY users DESC</code>
 </div>
 <script>
 function q(el) { document.getElementById('sql').value = el.textContent; run(); }
