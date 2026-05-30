@@ -17,14 +17,14 @@ const NULL_MARKER: u8 = 0x00;
 
 /// Identifies which segment holds a record.
 #[derive(Debug, Clone)]
-pub(crate) enum SegmentRef {
+pub enum SegmentRef {
     Mutable(Arc<MutableSegment>),
     Immutable { segment_id: String },
 }
 
 /// Pinpoints a record's location: which segment and which row.
 #[derive(Debug, Clone)]
-pub(crate) struct RecordLocation {
+pub struct RecordLocation {
     pub segment_ref: SegmentRef,
     pub doc_id: u32,
 }
@@ -35,7 +35,7 @@ pub(crate) struct RecordLocation {
 /// their current location across all segments (mutable and immutable) in a
 /// single Kafka partition.
 #[derive(Debug)]
-pub(crate) struct PartitionUpsertManager {
+pub struct PartitionUpsertManager {
     primary_key_columns: Vec<String>,
     pk_index: HashMap<u64, RecordLocation>,
 }
@@ -122,23 +122,8 @@ impl PartitionUpsertManager {
         }
     }
 
-    /// Remove all entries pointing at a given immutable segment.
-    pub(crate) fn remove_segment(&mut self, segment_id: &str) {
-        self.pk_index.retain(|_, loc| {
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: id } if id == segment_id)
-        });
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.pk_index.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pk_index.is_empty()
-    }
-
-    pub(crate) fn primary_key_columns(&self) -> &[String] {
-        &self.primary_key_columns
     }
 
     /// Rebuild the PK index from existing immutable segments on disk.
@@ -359,6 +344,24 @@ fn append_timestamp(
             let arr = array.as_primitive::<TimestampNanosecondType>();
             buf.extend_from_slice(&arr.value(row).to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+impl PartitionUpsertManager {
+    /// Remove all entries pointing at a given immutable segment.
+    pub(crate) fn remove_segment(&mut self, segment_id: &str) {
+        self.pk_index.retain(|_, loc| {
+            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: id } if id == segment_id)
+        });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pk_index.is_empty()
+    }
+
+    pub(crate) fn primary_key_columns(&self) -> &[String] {
+        &self.primary_key_columns
     }
 }
 
