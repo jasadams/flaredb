@@ -73,22 +73,19 @@ impl<'a> StarTreeQuerier<'a> {
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
+        let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 
-        // ── Validate and resolve predicates ──────────────────────────
         let Some(resolved_predicates) =
             self.resolve_predicates(predicates, num_dimensions)?
         else {
             return self.empty_result(group_by, agg_funcs);
         };
 
-        // ── Validate group-by dimensions ─────────────────────────────
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
-
-        // ── Validate and resolve requested metric specs ──────────────
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
 
-        // ── Walk the tree and collect matching aggregated doc IDs ─────
+        let t0 = std::time::Instant::now();
         let ctx = TraversalContext {
             predicates: &resolved_predicates,
             group_by_dims: &resolved_group_by,
@@ -96,32 +93,46 @@ impl<'a> StarTreeQuerier<'a> {
         let mut collected_docs: Vec<CollectedDoc> = Vec::new();
         self.traverse_node(
             &ctx,
-            0, // root node index
+            0,
             &mut Vec::with_capacity(num_dimensions),
             &mut collected_docs,
         )?;
+        let traverse_us = t0.elapsed().as_micros();
 
-        // ── Build output RecordBatch ─────────────────────────────────
+        let t0 = std::time::Instant::now();
         let output = self.build_output(&collected_docs, &resolved_group_by, &resolved_metrics)?;
+        let build_us = t0.elapsed().as_micros();
 
-        // Leaf record scanning may produce duplicate group-by keys (when the
-        // tree didn't split deep enough for all group-by dimensions). Merge
-        // them using the correct aggregate merge function.
-        if output.num_rows() <= 1 {
-            return Ok(output);
-        }
-        let merge_request = AggregationRequest {
-            group_by: group_by.to_vec(),
-            aggregates: agg_funcs
-                .iter()
-                .map(|(col, func)| AggregateExpr {
-                    column: col.clone(),
-                    function: AggFunction::from(*func),
-                })
-                .collect(),
-            predicates: vec![],
+        let t0 = std::time::Instant::now();
+        let result = if output.num_rows() <= 1 {
+            output
+        } else {
+            let merge_request = AggregationRequest {
+                group_by: group_by.to_vec(),
+                aggregates: agg_funcs
+                    .iter()
+                    .map(|(col, func)| AggregateExpr {
+                        column: col.clone(),
+                        function: AggFunction::from(*func),
+                    })
+                    .collect(),
+                predicates: vec![],
+            };
+            reaggregate(&[output], &merge_request)?
         };
-        reaggregate(&[output], &merge_request)
+        let reagg_us = t0.elapsed().as_micros();
+
+        tracing::debug!(
+            traverse_us,
+            build_us,
+            reagg_us,
+            collected = collected_docs.len(),
+            output_rows = result.num_rows(),
+            total_us = t_total.elapsed().as_micros(),
+            "star-tree query"
+        );
+
+        Ok(result)
     }
 
     /// Resolve predicate dimension names to dimension indices and

@@ -179,7 +179,10 @@ async fn main() {
     let samples: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);
 
     tracing_subscriber::fmt()
-        .with_env_filter("rust_olap::ingestion::mutable_segment=info,df_bench=info")
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rust_olap::ingestion::mutable_segment=info,df_bench=info".parse().unwrap())
+        )
         .with_target(false)
         .init();
 
