@@ -41,6 +41,9 @@ pub struct ParquetSegment {
     segment_dir: PathBuf,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
+    /// Star-tree index loaded once at segment creation. Pinot does the
+    /// same — the index lives in memory for the segment's lifetime.
+    star_tree_index: Option<StarTreeIndex>,
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
@@ -53,6 +56,7 @@ impl std::fmt::Debug for ParquetSegment {
             .field("segment_dir", &self.segment_dir)
             .field("schema", &self.schema)
             .field("star_tree_config", &self.star_tree_config)
+            .field("has_star_tree_index", &self.star_tree_index.is_some())
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .finish()
     }
@@ -71,10 +75,24 @@ impl ParquetSegment {
         star_tree_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
     ) -> Self {
+        let star_tree_index = if star_tree_config.is_some() {
+            let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+            match StarTreeIndex::read_from(&idx_path) {
+                Ok(index) => Some(index),
+                Err(e) => {
+                    tracing::warn!("failed to load star-tree index from {}: {e}", idx_path.display());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             segment_dir,
             schema,
             star_tree_config,
+            star_tree_index,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
         }
     }
@@ -131,12 +149,12 @@ impl ParquetSegment {
 
     /// Query via the star-tree pre-aggregation index.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        let idx_path = self.segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        let index = StarTreeIndex::read_from(&idx_path).with_context(|| {
-            format!("failed to read star-tree index from {}", idx_path.display())
-        })?;
+        let index = self
+            .star_tree_index
+            .as_ref()
+            .context("star-tree index not loaded")?;
 
-        let querier = StarTreeQuerier::new(&index);
+        let querier = StarTreeQuerier::new(index);
 
         let predicates: Vec<DimensionPredicate> = request
             .predicates
@@ -375,25 +393,18 @@ fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig)
 
 impl Segment for ParquetSegment {
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
-        // Star-tree pre-aggregations are invalid when any rows have been
-        // invalidated — the pre-computed aggregates include the deleted
-        // rows and cannot be corrected without a full rebuild.
         if self.has_invalidated_rows() {
             return false;
         }
 
-        // Must have a star-tree config.
         let Some(config) = &self.star_tree_config else {
             return false;
         };
 
-        // The index file must exist on disk.
-        let idx_path = self.segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        if !idx_path.exists() {
+        if self.star_tree_index.is_none() {
             return false;
         }
 
-        // All aggregates, group-by columns, and predicates must be covered.
         all_aggs_covered(request, config)
             && all_group_by_covered(request, config)
             && all_predicates_covered(request, config)

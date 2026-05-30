@@ -377,10 +377,11 @@ impl MutableSegment {
         Ok(())
     }
 
-    /// Return a snapshot: frozen batches (cheap Arc clones) plus in-flight
-    /// builder rows materialised via `finish_cloned()`.
+    /// Return a snapshot: frozen batches plus in-flight builder rows.
+    /// Dictionary-encoded columns are cast back to the table schema types
+    /// so downstream consumers (DataFusion SQL, table providers) get Utf8.
     pub fn snapshot(&self) -> Result<Vec<RecordBatch>> {
-        let batches = {
+        let raw_batches = {
             let guard = self
                 .buffer
                 .read()
@@ -393,9 +394,14 @@ impl MutableSegment {
             result
         };
 
-        if batches.is_empty() {
-            return Ok(batches);
+        if raw_batches.is_empty() {
+            return Ok(raw_batches);
         }
+
+        let batches = raw_batches
+            .into_iter()
+            .map(|b| cast_to_table_schema(&b, &self.schema))
+            .collect::<Result<Vec<_>>>()?;
 
         let Some(ref bitmap_lock) = self.valid_doc_ids else {
             return Ok(batches);
@@ -877,7 +883,7 @@ mod tests {
         .expect("failed to create test city RecordBatch")
     }
 
-    /// Extract string values from an Arrow array (handles both Utf8 and Utf8View).
+    /// Extract string values from an Arrow array (handles Utf8, Utf8View, and Dictionary).
     fn extract_string_values(array: &dyn Array) -> Vec<String> {
         match array.data_type() {
             DataType::Utf8 => {
@@ -888,7 +894,13 @@ mod tests {
                 let arr = array.as_string_view();
                 (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
             }
-            other => panic!("expected Utf8 or Utf8View string column, got {other}"),
+            DataType::Dictionary(_, _) => {
+                let cast = datafusion::arrow::compute::cast(array, &DataType::Utf8)
+                    .expect("failed to cast Dictionary to Utf8");
+                let arr = cast.as_string::<i32>();
+                (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
+            }
+            other => panic!("expected Utf8, Utf8View, or Dictionary string column, got {other}"),
         }
     }
 
