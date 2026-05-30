@@ -26,6 +26,12 @@ use crate::segment_query::{
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
 };
 
+/// When the mutable segment accumulates this many individual batches,
+/// consolidate them into a single batch. Keeps query performance stable
+/// as the segment grows — `DataFusion` processes one large batch much
+/// faster than thousands of 1-row batches.
+const CONSOLIDATION_THRESHOLD: usize = 1000;
+
 /// An in-memory write buffer for a single Kafka partition's real-time data.
 ///
 /// `MutableSegment` accumulates `RecordBatch`es from the ingestion task and
@@ -125,6 +131,20 @@ impl MutableSegment {
                     .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on append: {e}"))?;
                 for i in 0..row_count {
                     bitmap.insert(start + u32::try_from(i).context("row index overflow")?);
+                }
+            }
+
+            // Consolidate many small batches into one to keep query
+            // performance stable as the mutable segment grows. Row order
+            // and bitmap indices are preserved because concat keeps the
+            // same logical row sequence.
+            if guard.len() >= CONSOLIDATION_THRESHOLD {
+                let schema = guard[0].schema();
+                if let Ok(merged) =
+                    datafusion::arrow::compute::concat_batches(&schema, guard.iter())
+                {
+                    guard.clear();
+                    guard.push(merged);
                 }
             }
 
