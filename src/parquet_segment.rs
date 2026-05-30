@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -80,22 +79,6 @@ impl ParquetSegment {
         }
     }
 
-    /// Invalidate a row by clearing its bit in the validity bitmap.
-    ///
-    /// Called by the PK manager when a newer record supersedes this row.
-    /// Returns an error if the segment has no validity bitmap (append-only).
-    pub(crate) fn invalidate_row(&self, row_index: u32) -> Result<()> {
-        let bitmap_lock = self
-            .valid_doc_ids
-            .as_ref()
-            .context("cannot invalidate rows on an append-only segment (no validity bitmap)")?;
-        bitmap_lock
-            .write()
-            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}"))?
-            .remove(row_index);
-        Ok(())
-    }
-
     /// Whether the segment has any invalidated rows (bitmap exists and has
     /// cleared bits compared to the full range).
     ///
@@ -122,46 +105,6 @@ impl ParquetSegment {
         let max_id = bitmap.max().unwrap_or(0);
         let expected_len = u64::from(max_id) + 1;
         bitmap.len() < expected_len
-    }
-
-    /// Persist the validity bitmap to disk as `valid_docs.bitmap` in the
-    /// segment directory.
-    ///
-    /// Uses atomic write: writes to a `.tmp` file first, then renames to
-    /// the final path. This ensures readers never see a partial bitmap.
-    pub(crate) fn save_bitmap(&self) -> Result<()> {
-        let bitmap_lock = self
-            .valid_doc_ids
-            .as_ref()
-            .context("cannot save bitmap for an append-only segment")?;
-
-        let final_path = self.segment_dir.join(VALID_DOCS_FILENAME);
-        let tmp_path = self.segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
-
-        {
-            let bitmap = bitmap_lock
-                .read()
-                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on save: {e}"))?;
-            let file = std::fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temp bitmap file: {}", tmp_path.display())
-            })?;
-            let mut writer = BufWriter::new(file);
-            bitmap
-                .serialize_into(&mut writer)
-                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
-            // `bitmap` read lock and `writer` (file handle) are dropped here,
-            // releasing the lock and flushing the file before the rename.
-        }
-
-        std::fs::rename(&tmp_path, &final_path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                final_path.display()
-            )
-        })?;
-
-        Ok(())
     }
 
     /// Load a validity bitmap from `valid_docs.bitmap` in the given segment
@@ -1010,57 +953,6 @@ mod tests {
     // ─── Validity bitmap tests ─────────────────────────────────────────
 
     #[test]
-    fn bitmap_persistence_round_trip() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let segment_dir = tmp.path().join("seg_001");
-        std::fs::create_dir_all(&segment_dir).expect("create segment dir");
-
-        // Create a bitmap with rows 0..6, then invalidate rows 1 and 4.
-        let mut bitmap = RoaringBitmap::new();
-        for i in 0..6 {
-            bitmap.insert(i);
-        }
-        bitmap.remove(1);
-        bitmap.remove(4);
-
-        let segment = ParquetSegment::new(
-            segment_dir.clone(),
-            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            None,
-            Some(bitmap.clone()),
-        );
-
-        segment.save_bitmap().expect("save_bitmap should succeed");
-
-        // Verify the file exists.
-        let bitmap_path = segment_dir.join(VALID_DOCS_FILENAME);
-        assert!(bitmap_path.exists(), "bitmap file should exist after save");
-
-        // Verify .tmp file was cleaned up (atomic rename).
-        let tmp_path = segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
-        assert!(
-            !tmp_path.exists(),
-            "temp file should not exist after rename"
-        );
-
-        // Load bitmap back and verify it matches.
-        let loaded = ParquetSegment::load_bitmap(&segment_dir)
-            .expect("load_bitmap should succeed")
-            .expect("bitmap file should exist");
-
-        assert_eq!(
-            loaded, bitmap,
-            "loaded bitmap should match the saved bitmap"
-        );
-        assert!(loaded.contains(0), "row 0 should be valid");
-        assert!(!loaded.contains(1), "row 1 should be invalidated");
-        assert!(loaded.contains(2), "row 2 should be valid");
-        assert!(loaded.contains(3), "row 3 should be valid");
-        assert!(!loaded.contains(4), "row 4 should be invalidated");
-        assert!(loaded.contains(5), "row 5 should be valid");
-    }
-
-    #[test]
     fn load_bitmap_returns_none_when_file_absent() {
         let tmp = TempDir::new().expect("create temp dir");
         let segment_dir = tmp.path().join("seg_002");
@@ -1071,50 +963,6 @@ mod tests {
             loaded.is_none(),
             "load_bitmap should return None when no bitmap file exists"
         );
-    }
-
-    #[test]
-    fn invalidate_row_clears_bit_in_bitmap() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let segment_dir = tmp.path().to_path_buf();
-
-        let mut bitmap = RoaringBitmap::new();
-        for i in 0..5 {
-            bitmap.insert(i);
-        }
-
-        let segment = ParquetSegment::new(
-            segment_dir,
-            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-            None,
-            Some(bitmap),
-        );
-
-        segment
-            .invalidate_row(2)
-            .expect("invalidate should succeed");
-        segment
-            .invalidate_row(4)
-            .expect("invalidate should succeed");
-
-        // Verify via has_invalidated_rows.
-        assert!(
-            segment.has_invalidated_rows(),
-            "segment should report invalidated rows after invalidation"
-        );
-
-        // Save and reload to verify the bits are actually cleared.
-        std::fs::create_dir_all(&segment.segment_dir).ok();
-        segment.save_bitmap().expect("save_bitmap should succeed");
-        let loaded = ParquetSegment::load_bitmap(&segment.segment_dir)
-            .expect("load_bitmap should succeed")
-            .expect("bitmap should exist");
-
-        assert!(loaded.contains(0), "row 0 should remain valid");
-        assert!(loaded.contains(1), "row 1 should remain valid");
-        assert!(!loaded.contains(2), "row 2 should be invalidated");
-        assert!(loaded.contains(3), "row 3 should remain valid");
-        assert!(!loaded.contains(4), "row 4 should be invalidated");
     }
 
     #[test]

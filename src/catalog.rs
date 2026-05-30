@@ -59,7 +59,8 @@ struct IngestionConfigDef {
     topic: String,
     group_id: String,
     max_rows_per_segment: usize,
-    max_segment_duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_segment_duration_secs: Option<u64>,
     format: String,
 }
 
@@ -74,7 +75,7 @@ impl IngestionConfigDef {
             topic: config.topic.clone(),
             group_id: config.group_id.clone(),
             max_rows_per_segment: config.max_rows_per_segment,
-            max_segment_duration_secs: config.max_segment_duration.as_secs(),
+            max_segment_duration_secs: config.max_segment_duration.map(|d| d.as_secs()),
             format,
         }
     }
@@ -95,8 +96,9 @@ impl IngestionConfigDef {
             self.group_id.clone(),
         );
         config.max_rows_per_segment = self.max_rows_per_segment;
-        config.max_segment_duration =
-            std::time::Duration::from_secs(self.max_segment_duration_secs);
+        config.max_segment_duration = self
+            .max_segment_duration_secs
+            .map(std::time::Duration::from_secs);
         config.format = format;
         Ok(config)
     }
@@ -2198,7 +2200,7 @@ mod tests {
 
         let mut config = test_ingestion_config("events");
         config.max_rows_per_segment = 50_000;
-        config.max_segment_duration = std::time::Duration::from_secs(120);
+        config.max_segment_duration = Some(std::time::Duration::from_secs(120));
         catalog
             .set_ingestion_config("events", config)
             .expect("should set");
@@ -2218,7 +2220,7 @@ mod tests {
         assert_eq!(stored.max_rows_per_segment, 50_000);
         assert_eq!(
             stored.max_segment_duration,
-            std::time::Duration::from_secs(120)
+            Some(std::time::Duration::from_secs(120))
         );
     }
 
@@ -2311,7 +2313,7 @@ mod tests {
             topic: "clicks".to_owned(),
             group_id: "my-group".to_owned(),
             max_rows_per_segment: 25_000,
-            max_segment_duration_secs: 300,
+            max_segment_duration_secs: Some(300),
             format: "json".to_owned(),
         };
 

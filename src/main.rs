@@ -13,8 +13,6 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
 use rust_olap::compaction::BackgroundCompactionTask;
-use rust_olap::table_config::TableConfig;
-use rust_olap::upsert::UpsertConfig;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
@@ -30,7 +28,9 @@ use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::optimizer::{
     STAR_TREE_INDEX_FILENAME, StarTreeOptimizer, StarTreeQueryPlanner,
 };
+use rust_olap::table_config::TableConfig;
 use rust_olap::table_provider::SegmentTable;
+use rust_olap::upsert::UpsertConfig;
 use rustyline::DefaultEditor;
 
 /// rust-olap — a single-binary columnar OLAP database
@@ -832,7 +832,10 @@ fn apply_table_config(
         .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
 
     let table_name = &config.table_name;
-    println!("Creating table '{table_name}' from {}", config_path.display());
+    println!(
+        "Creating table '{table_name}' from {}",
+        config_path.display()
+    );
 
     // 1. Parse schema
     if config.schema.is_empty() {
@@ -857,7 +860,12 @@ fn apply_table_config(
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
 
-        cat.create_table_with_config(table_name, schema, star_tree_config, config.upsert_config.clone())?;
+        cat.create_table_with_config(
+            table_name,
+            schema,
+            star_tree_config,
+            config.upsert_config.clone(),
+        )?;
 
         // 4. Set transforms
         if let Some(ref transforms) = config.transform_configs {
@@ -874,7 +882,8 @@ fn apply_table_config(
                 println!("  Inverted indexes: {}", cols.join(", "));
             }
             if let Some(bloom_configs) = ic.bloom_filter_column_configs() {
-                let col_names: Vec<String> = bloom_configs.iter().map(|c| c.column.clone()).collect();
+                let col_names: Vec<String> =
+                    bloom_configs.iter().map(|c| c.column.clone()).collect();
                 cat.set_bloom_filter_columns(table_name, bloom_configs)
                     .with_context(|| format!("failed to set bloom filters on '{table_name}'"))?;
                 println!("  Bloom filters: {}", col_names.join(", "));
@@ -902,12 +911,18 @@ fn apply_table_config(
 
     // 8. Start ingestion if configured
     if let Some(ref ingestion) = config.ingestion_config {
-        let ic = IngestionConfig::new(
+        let mut ic = IngestionConfig::new(
             ingestion.brokers.clone(),
             ingestion.topic.clone(),
             table_name.clone(),
             format!("rust-olap-{table_name}"),
         );
+        if let Some(rows) = ingestion.max_rows_per_segment {
+            ic.max_rows_per_segment = rows;
+        }
+        if let Some(secs) = ingestion.max_segment_duration_secs {
+            ic.max_segment_duration = Some(std::time::Duration::from_secs(secs));
+        }
 
         {
             let mut cat = catalog
@@ -928,8 +943,8 @@ fn apply_table_config(
 fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
     let (table_name, schema_json, upsert_json) = parse_create_args(args)?;
 
-    let field_defs: Vec<FieldDef> = serde_json::from_str(&schema_json)
-        .context("failed to parse schema JSON")?;
+    let field_defs: Vec<FieldDef> =
+        serde_json::from_str(&schema_json).context("failed to parse schema JSON")?;
 
     if field_defs.is_empty() {
         bail!("schema must have at least one field");
@@ -968,8 +983,8 @@ fn parse_create_args(args: &str) -> Result<(String, String, Option<String>)> {
     let table_name = args[..space_idx].to_owned();
     let rest = args[space_idx..].trim();
 
-    let (schema_json, rest) = extract_single_quoted(rest)
-        .context("schema JSON must be wrapped in single quotes")?;
+    let (schema_json, rest) =
+        extract_single_quoted(rest).context("schema JSON must be wrapped in single quotes")?;
 
     let upsert_json = if let Some(after_flag) = rest.strip_prefix("--upsert") {
         let (json, _) = extract_single_quoted(after_flag.trim())
