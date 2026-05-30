@@ -381,8 +381,85 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
     Ok(record_batches_to_response(&batches))
 }
 
+async fn index() -> axum::response::Html<&'static str> {
+    axum::response::Html(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<title>FlareDB</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+         background: #0a0a0a; color: #e0e0e0; padding: 2rem; }
+  h1 { font-size: 1.5rem; margin-bottom: 1.5rem; color: #ff6b35; }
+  h1 span { color: #666; font-weight: 400; font-size: 0.9rem; }
+  textarea { width: 100%; height: 80px; background: #1a1a2e; color: #e0e0e0;
+             border: 1px solid #333; border-radius: 6px; padding: 12px;
+             font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 14px;
+             resize: vertical; }
+  textarea:focus { outline: none; border-color: #ff6b35; }
+  button { background: #ff6b35; color: #fff; border: none; padding: 8px 24px;
+           border-radius: 6px; cursor: pointer; font-size: 14px; margin-top: 8px; }
+  button:hover { background: #ff8c5a; }
+  #result { margin-top: 1.5rem; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px;
+          font-family: 'JetBrains Mono', monospace; }
+  th { background: #1a1a2e; padding: 8px 12px; text-align: left; border-bottom: 2px solid #ff6b35;
+       color: #ff6b35; font-weight: 600; white-space: nowrap; }
+  td { padding: 6px 12px; border-bottom: 1px solid #222; white-space: nowrap; }
+  tr:hover td { background: #1a1a2e; }
+  .meta { color: #666; font-size: 12px; margin-top: 8px; }
+  .error { color: #ff4444; background: #2a1a1a; padding: 12px; border-radius: 6px;
+           font-family: monospace; font-size: 13px; }
+  .examples { margin-top: 2rem; }
+  .examples h2 { font-size: 0.9rem; color: #666; margin-bottom: 0.5rem; }
+  .examples code { display: block; background: #1a1a2e; padding: 8px 12px; margin: 4px 0;
+                   border-radius: 4px; cursor: pointer; font-size: 12px; color: #aaa; }
+  .examples code:hover { color: #ff6b35; border-left: 2px solid #ff6b35; }
+</style>
+</head>
+<body>
+<h1>FlareDB <span>columnar OLAP engine</span></h1>
+<textarea id="sql" placeholder="SELECT COUNT(*) FROM events">SELECT tenant_id, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as unique_users FROM events GROUP BY tenant_id</textarea>
+<button onclick="run()">Run Query</button>
+<div id="result"></div>
+<div class="examples">
+  <h2>Example queries</h2>
+  <code onclick="q(this)">SELECT COUNT(*) as total FROM events</code>
+  <code onclick="q(this)">SELECT tenant_id, event_date, COUNT(*) as events FROM events GROUP BY tenant_id, event_date ORDER BY event_date DESC</code>
+  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as unique_users, DISTINCTCOUNTHLL(session_id) as unique_sessions FROM events GROUP BY tenant_id</code>
+  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as sessions, SUM(duration_sec) as total_duration, SUM(event_count) as total_events FROM sessions GROUP BY tenant_id</code>
+  <code onclick="q(this)">SELECT event_type, country, COUNT(*) as cnt FROM events WHERE tenant_id = 'acme-corp' GROUP BY event_type, country ORDER BY cnt DESC LIMIT 20</code>
+</div>
+<script>
+function q(el) { document.getElementById('sql').value = el.textContent; run(); }
+async function run() {
+  const sql = document.getElementById('sql').value.trim();
+  if (!sql) return;
+  const t0 = performance.now();
+  try {
+    const r = await fetch('/query/sql', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({sql})});
+    const d = await r.json();
+    const ms = (performance.now()-t0).toFixed(0);
+    if (d.error) { document.getElementById('result').innerHTML = `<div class="error">${d.error}</div>`; return; }
+    const cols = d.result_table.data_schema.column_names;
+    const rows = d.result_table.rows;
+    let h = `<table><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr>`;
+    rows.forEach(r => { h += `<tr>${r.map(v=>`<td>${v===null?'NULL':typeof v==='number'?v.toLocaleString():v}</td>`).join('')}</tr>`; });
+    h += `</table><div class="meta">${rows.length} row${rows.length!==1?'s':''} in ${ms}ms</div>`;
+    document.getElementById('result').innerHTML = h;
+  } catch(e) { document.getElementById('result').innerHTML = `<div class="error">${e}</div>`; }
+}
+document.getElementById('sql').addEventListener('keydown', e => { if ((e.metaKey||e.ctrlKey) && e.key==='Enter') run(); });
+</script>
+</body>
+</html>"#,
+    )
+}
+
 pub fn create_router(ctx: SessionContext) -> Router {
     Router::new()
+        .route("/", axum::routing::get(index))
         .route("/query/sql", post(query_sql))
         .with_state(ctx)
 }

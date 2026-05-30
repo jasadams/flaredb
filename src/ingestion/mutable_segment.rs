@@ -22,8 +22,8 @@ use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::segment_query::{
-    AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
-    filter_batches_by_bitmap,
+    AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
+    build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
 };
 
 /// An in-memory write buffer for a single Kafka partition's real-time data.
@@ -299,14 +299,22 @@ impl MutableSegment {
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let batches = self.snapshot()?;
 
-        // If the snapshot is empty, return an empty RecordBatch with the
-        // expected schema (group-by columns + aggregate columns).
         if batches.is_empty() {
             let schema = build_empty_result_schema(request, &self.schema)?;
             return Ok(RecordBatch::new_empty(schema));
         }
 
-        // Register the snapshot as a MemTable in a temporary SessionContext.
+        let has_hll = request
+            .aggregates
+            .iter()
+            .any(|a| a.function == AggFunction::DistinctCountHll);
+
+        let raw_for_hll = if has_hll {
+            Some(batches.clone())
+        } else {
+            None
+        };
+
         let mem_table = MemTable::try_new(Arc::clone(&self.schema), vec![batches])
             .context("failed to create MemTable from mutable segment snapshot")?;
 
@@ -331,39 +339,72 @@ impl MutableSegment {
                 })?;
         }
 
-        // Build GROUP BY and aggregate expressions.
-        let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
-        let agg_exprs: Vec<Expr> = request
+        let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
             .iter()
-            .map(build_datafusion_agg_expr)
+            .filter(|a| !has_hll || a.function != AggFunction::DistinctCountHll)
             .collect();
 
-        let df = df
-            .aggregate(group_exprs, agg_exprs)
-            .context("failed to run DataFrame aggregate")?;
+        let base_batch = if non_hll_aggs.is_empty() {
+            if request.group_by.is_empty() {
+                RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty()))
+            } else {
+                let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+                let df = df.select(group_exprs)?.distinct()?;
+                let batches = df.collect().await.context("failed to collect distinct keys")?;
+                if batches.is_empty() {
+                    let fields: Vec<datafusion::arrow::datatypes::Field> = request.group_by.iter()
+                        .map(|n| datafusion::arrow::datatypes::Field::new(n, datafusion::arrow::datatypes::DataType::Utf8, true))
+                        .collect();
+                    RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::new(fields)))
+                } else if batches.len() == 1 {
+                    batches.into_iter().next().unwrap()
+                } else {
+                    let schema = batches[0].schema();
+                    datafusion::arrow::compute::concat_batches(&schema, &batches)
+                        .context("failed to concat group key batches")?
+                }
+            }
+        } else {
+            let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+            let agg_exprs: Vec<Expr> = non_hll_aggs
+                .iter()
+                .map(|a| build_datafusion_agg_expr(a))
+                .collect();
 
-        let result_batches = df
-            .collect()
-            .await
-            .context("failed to collect aggregation results")?;
+            let df = df
+                .aggregate(group_exprs, agg_exprs)
+                .context("failed to run DataFrame aggregate")?;
 
-        // Concatenate all result batches into a single RecordBatch.
-        if result_batches.is_empty() {
-            let schema = build_empty_result_schema(request, &self.schema)?;
-            return Ok(RecordBatch::new_empty(schema));
+            let result_batches = df
+                .collect()
+                .await
+                .context("failed to collect aggregation results")?;
+
+            if result_batches.is_empty() {
+                let schema = build_empty_result_schema(request, &self.schema)?;
+                RecordBatch::new_empty(schema)
+            } else if result_batches.len() == 1 {
+                result_batches
+                    .into_iter()
+                    .next()
+                    .context("internal error: batch count was 1 but iterator was empty")?
+            } else {
+                let result_schema = result_batches[0].schema();
+                datafusion::arrow::compute::concat_batches(&result_schema, &result_batches)
+                    .context("failed to concatenate result batches")?
+            }
+        };
+
+        if !has_hll {
+            return Ok(base_batch);
         }
 
-        if result_batches.len() == 1 {
-            return result_batches
-                .into_iter()
-                .next()
-                .context("internal error: batch count was 1 but iterator was empty");
-        }
-
-        let result_schema = result_batches[0].schema();
-        datafusion::arrow::compute::concat_batches(&result_schema, &result_batches)
-            .context("failed to concatenate result batches")
+        compute_hll_sketches_for_scan(
+            &raw_for_hll.expect("raw_for_hll set when has_hll is true"),
+            &base_batch,
+            request,
+        )
     }
 }
 

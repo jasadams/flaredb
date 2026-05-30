@@ -85,7 +85,13 @@ struct LoopContext {
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
+    /// Full schema including derived transform columns — used for the mutable
+    /// segment, table provider, and flushed Parquet files.
     schema: SchemaRef,
+    /// Base schema without derived columns — used for deserializing raw Kafka
+    /// messages (derived columns are appended by `apply_transforms` after
+    /// deserialization).
+    deserialize_schema: SchemaRef,
     mutable_segment: Arc<MutableSegment>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
@@ -136,6 +142,7 @@ impl IngestionTask {
     pub fn start(
         config: IngestionConfig,
         schema: SchemaRef,
+        deserialize_schema: SchemaRef,
         mutable_segment: Arc<MutableSegment>,
         catalog: Arc<std::sync::RwLock<Catalog>>,
         data_dir: PathBuf,
@@ -194,6 +201,7 @@ impl IngestionTask {
             stats: Arc::clone(&stats),
             config: config.clone(),
             schema: Arc::clone(&schema),
+            deserialize_schema,
             mutable_segment: Arc::clone(&mutable_segment),
             catalog: Arc::clone(&catalog),
             data_dir: data_dir.clone(),
@@ -272,7 +280,7 @@ impl IngestionTask {
             let payload = msg.payload().unwrap_or_default();
             let messages = &[payload];
 
-            match deserialize_json_batch(messages, &ctx.schema) {
+            match deserialize_json_batch(messages, &ctx.deserialize_schema) {
                 Ok((batch, error_count)) => {
                     if error_count > 0 {
                         // error_count is at most messages.len() which fits in u64.

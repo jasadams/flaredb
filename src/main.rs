@@ -634,14 +634,15 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (base_schema, transform_configs, upsert_config, segment_dirs) = {
+    let (schema, deserialize_schema, transform_configs, upsert_config, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
-        let base = Arc::clone(table_meta.schema());
+        let full = Arc::clone(table_meta.schema());
+        let base = table_meta.base_schema();
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
         let upsert = table_meta.upsert_config().cloned();
         let dirs: Vec<(String, PathBuf)> = table_meta
@@ -654,26 +655,13 @@ fn start_ingestion_pipeline(
                 )
             })
             .collect();
-        (base, transforms, upsert, dirs)
+        (full, base, transforms, upsert, dirs)
     };
 
     let segment_paths: Vec<PathBuf> = segment_dirs
         .iter()
         .map(|(_, dir)| dir.join("data.parquet"))
         .collect();
-
-    // When transforms are configured, the mutable segment (and the schema
-    // registered with DataFusion) must use the full schema that includes
-    // derived columns.
-    let schema: Arc<datafusion::arrow::datatypes::Schema> =
-        if let Some(ref transforms) = transform_configs {
-            Arc::new(rust_olap::ingestion::transform::compute_full_schema(
-                &base_schema,
-                transforms,
-            ))
-        } else {
-            base_schema
-        };
 
     let checkpoint_path = data_dir
         .join("tables")
@@ -716,6 +704,7 @@ fn start_ingestion_pipeline(
     let task = IngestionTask::start(
         config,
         Arc::clone(&schema),
+        deserialize_schema,
         Arc::clone(&mutable_segment),
         Arc::clone(catalog),
         data_dir.to_path_buf(),

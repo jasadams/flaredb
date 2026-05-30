@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -10,8 +10,8 @@ use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::segment_query::{
-    AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
-    filter_batches_by_bitmap,
+    AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
+    build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -206,6 +206,18 @@ impl ParquetSegment {
             return Ok(RecordBatch::new_empty(schema));
         }
 
+        let has_hll = request
+            .aggregates
+            .iter()
+            .any(|a| a.function == AggFunction::DistinctCountHll);
+
+        // Keep a copy of the raw data for HLL sketch computation.
+        let raw_for_hll = if has_hll {
+            Some(filtered_batches.clone())
+        } else {
+            None
+        };
+
         // Register filtered data as a MemTable for DataFusion aggregation.
         let batch_schema = filtered_batches[0].schema();
         let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
@@ -231,46 +243,91 @@ impl ParquetSegment {
                 })?;
         }
 
-        // Build GROUP BY expressions.
-        let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
-
-        // Build aggregate expressions.
-        let agg_exprs: Vec<Expr> = request
+        let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
             .iter()
-            .map(build_datafusion_agg_expr)
+            .filter(|a| a.function != AggFunction::DistinctCountHll)
             .collect();
 
-        let df = df
-            .aggregate(group_exprs, agg_exprs)
-            .context("failed to run DataFrame aggregate")?;
+        let base_batch = if non_hll_aggs.is_empty() {
+            // All aggregates are HLL — no DataFusion aggregate needed.
+            // Build a base batch with just the distinct GROUP BY keys
+            // (or a single empty row if no GROUP BY).
+            build_group_keys_only(&df, &request.group_by).await?
+        } else {
+            let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+            let agg_exprs: Vec<Expr> = non_hll_aggs
+                .iter()
+                .map(|a| build_datafusion_agg_expr(a))
+                .collect();
 
-        let batches = df
-            .collect()
-            .await
-            .context("failed to collect aggregation results")?;
+            let df = df
+                .aggregate(group_exprs, agg_exprs)
+                .context("failed to run DataFrame aggregate")?;
 
-        // Concatenate all result batches into a single RecordBatch.
-        if batches.is_empty() {
-            // Return an empty batch with the expected schema.
-            let schema = build_empty_result_schema(request, &self.schema)?;
-            return Ok(RecordBatch::new_empty(schema));
+            let batches = df
+                .collect()
+                .await
+                .context("failed to collect aggregation results")?;
+
+            if batches.is_empty() {
+                let schema = build_empty_result_schema(request, &self.schema)?;
+                RecordBatch::new_empty(schema)
+            } else if batches.len() == 1 {
+                batches
+                    .into_iter()
+                    .next()
+                    .context("internal error: batch count was 1 but iterator was empty")?
+            } else {
+                let result_schema = batches[0].schema();
+                datafusion::arrow::compute::concat_batches(&result_schema, &batches)
+                    .context("failed to concatenate result batches")?
+            }
+        };
+
+        if !has_hll {
+            return Ok(base_batch);
         }
 
-        if batches.len() == 1 {
-            return batches
-                .into_iter()
-                .next()
-                .context("internal error: batch count was 1 but iterator was empty");
-        }
-
-        let result_schema = batches[0].schema();
-        datafusion::arrow::compute::concat_batches(&result_schema, &batches)
-            .context("failed to concatenate result batches")
+        compute_hll_sketches_for_scan(
+            &raw_for_hll.expect("raw_for_hll set when has_hll is true"),
+            &base_batch,
+            request,
+        )
     }
 }
 
-// ─── Bitmap filtering ───────────────────────────────────────────────────
+/// Build a batch with just the distinct GROUP BY keys (or a single empty
+/// row if there are no GROUP BY columns). Used when all aggregates are HLL
+/// and we don't need `DataFusion` to compute any non-HLL aggregates.
+async fn build_group_keys_only(
+    df: &DataFrame,
+    group_by: &[String],
+) -> Result<RecordBatch> {
+    use datafusion::arrow::datatypes::{DataType as DT, Field as F, Schema as S};
+
+    if group_by.is_empty() {
+        let schema = Arc::new(S::empty());
+        return Ok(RecordBatch::new_empty(schema));
+    }
+
+    let group_exprs: Vec<Expr> = group_by.iter().map(col).collect();
+    let df = df.clone().select(group_exprs)?.distinct()?;
+    let batches = df.collect().await.context("failed to collect distinct group keys")?;
+
+    if batches.is_empty() {
+        let fields: Vec<F> = group_by.iter().map(|n| F::new(n, DT::Utf8, true)).collect();
+        return Ok(RecordBatch::new_empty(Arc::new(S::new(fields))));
+    }
+
+    if batches.len() == 1 {
+        return Ok(batches.into_iter().next().unwrap());
+    }
+
+    let schema = batches[0].schema();
+    datafusion::arrow::compute::concat_batches(&schema, &batches)
+        .context("failed to concatenate group key batches")
+}
 
 // ─── Coverage checking ──────────────────────────────────────────────────
 

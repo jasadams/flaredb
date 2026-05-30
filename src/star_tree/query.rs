@@ -10,7 +10,6 @@ use datafusion::arrow::record_batch::RecordBatch;
 use super::builder::StarTreeIndex;
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
-use crate::hll::HyperLogLog;
 use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 
 // ─── Public types ────────────────────────────────────────────────────────
@@ -77,7 +76,11 @@ impl<'a> StarTreeQuerier<'a> {
         let num_dimensions = self.index.dictionaries.len();
 
         // ── Validate and resolve predicates ──────────────────────────
-        let resolved_predicates = self.resolve_predicates(predicates, num_dimensions)?;
+        let Some(resolved_predicates) =
+            self.resolve_predicates(predicates, num_dimensions)?
+        else {
+            return self.empty_result(group_by, agg_funcs);
+        };
 
         // ── Validate group-by dimensions ─────────────────────────────
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
@@ -123,23 +126,20 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Resolve predicate dimension names to dimension indices and
     /// dictionary-encode the filter values.
+    /// Returns `None` if any predicate value is absent from its dimension's
+    /// dictionary — meaning zero rows can match in this segment.
     fn resolve_predicates(
         &self,
         predicates: &[DimensionPredicate],
         num_dimensions: usize,
-    ) -> Result<Vec<ResolvedPredicate>> {
+    ) -> Result<Option<Vec<ResolvedPredicate>>> {
         let mut resolved = Vec::with_capacity(predicates.len());
 
         for pred in predicates {
             let dim_idx = self.find_dimension_index(&pred.dimension, num_dimensions)?;
-            let encoded_value = self.index.dictionaries[dim_idx]
-                .encode(&pred.value)
-                .with_context(|| {
-                    format!(
-                        "predicate value '{}' not found in dictionary for dimension '{}'",
-                        pred.value, pred.dimension
-                    )
-                })?;
+            let Some(encoded_value) = self.index.dictionaries[dim_idx].encode(&pred.value) else {
+                return Ok(None);
+            };
 
             resolved.push(ResolvedPredicate {
                 dimension_idx: dim_idx,
@@ -147,10 +147,24 @@ impl<'a> StarTreeQuerier<'a> {
             });
         }
 
-        Ok(resolved)
+        Ok(Some(resolved))
     }
 
     /// Resolve group-by dimension names to dimension indices.
+    /// Build an empty `RecordBatch` with the correct output schema.
+    /// Used when a predicate value is absent from the dictionary.
+    fn empty_result(
+        &self,
+        group_by: &[String],
+        agg_funcs: &[(String, AggregationFunction)],
+    ) -> Result<RecordBatch> {
+        let num_dimensions = self.index.dictionaries.len();
+        let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
+        let resolved_metrics = self.resolve_metrics(agg_funcs)?;
+        let output = self.build_output(&[], &resolved_group_by, &resolved_metrics)?;
+        Ok(output)
+    }
+
     fn resolve_group_by(&self, group_by: &[String], num_dimensions: usize) -> Result<Vec<usize>> {
         group_by
             .iter()
@@ -432,8 +446,9 @@ impl<'a> StarTreeQuerier<'a> {
 
     /// Build the metric output columns from collected aggregated doc IDs.
     ///
-    /// For Binary (HLL sketch) columns, deserializes and computes cardinality,
-    /// outputting `Int64` instead of `Binary`.
+    /// Binary (HLL sketch) columns are passed through as `Binary` so that
+    /// the segment-query layer can merge sketches across segments before
+    /// evaluating cardinality.
     fn build_metric_columns(
         &self,
         collected: &[CollectedDoc],
@@ -445,13 +460,7 @@ impl<'a> StarTreeQuerier<'a> {
             let source_col = self.index.records.column(rm.col_idx);
             let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
 
-            // Determine the output type up-front: Binary (HLL) becomes Int64.
-            let output_type = if rm.data_type == DataType::Binary {
-                DataType::Int64
-            } else {
-                rm.data_type.clone()
-            };
-            fields.push(Field::new(&field_name, output_type, false));
+            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
@@ -489,28 +498,21 @@ impl<'a> StarTreeQuerier<'a> {
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Binary => {
-                    // HLL sketches stored as Binary: deserialize each,
-                    // compute cardinality, and output as Int64.
                     let src = source_col
                         .as_any()
                         .downcast_ref::<BinaryArray>()
                         .with_context(|| {
                             format!("metric column {m_idx} ('{field_name}') expected Binary")
                         })?;
-                    let values: Vec<i64> = collected
+                    let values: Vec<&[u8]> = collected
                         .iter()
                         .map(|doc| {
                             #[allow(clippy::cast_sign_loss)]
                             let row = doc.aggregated_doc_id as usize;
-                            let bytes = src.value(row);
-                            let sketch = HyperLogLog::deserialize(bytes)
-                                .expect("valid HLL sketch in star-tree records");
-                            #[allow(clippy::cast_possible_wrap)]
-                            let count = sketch.count() as i64;
-                            count
+                            src.value(row)
                         })
                         .collect();
-                    Arc::new(Int64Array::from(values))
+                    Arc::new(BinaryArray::from(values))
                 }
                 ref other => bail!("unexpected metric data type: {other}"),
             };
@@ -794,11 +796,11 @@ mod tests {
     // ─── Edge case: filter returns no results ───────────────────────────
 
     #[test]
-    fn query_nonexistent_predicate_value_returns_error() {
+    fn query_nonexistent_predicate_value_returns_empty() {
         let index = build_city_index();
         let querier = StarTreeQuerier::new(&index);
 
-        let err = querier
+        let result = querier
             .query(
                 &[DimensionPredicate {
                     dimension: "country".to_owned(),
@@ -807,11 +809,12 @@ mod tests {
                 &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
-            .expect_err("should fail for value not in dictionary");
+            .expect("missing predicate value should return empty, not error");
 
-        assert!(
-            err.to_string().contains("not found in dictionary"),
-            "error should mention missing dictionary value, got: {err}"
+        assert_eq!(
+            result.num_rows(),
+            0,
+            "predicate value not in dictionary should yield zero rows"
         );
     }
 

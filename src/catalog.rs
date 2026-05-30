@@ -293,9 +293,35 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
-    /// The Arrow schema for this table.
+    /// The full runtime schema for this table, including any derived columns
+    /// from transform configs.
     pub const fn schema(&self) -> &SchemaRef {
         &self.schema
+    }
+
+    /// The base schema (without derived transform columns).
+    ///
+    /// This is the schema that matches the raw ingestion data — use it for
+    /// deserializing messages from Kafka. The full schema (with derived
+    /// columns) is available via [`schema()`].
+    pub fn base_schema(&self) -> SchemaRef {
+        self.transform_configs.as_ref().map_or_else(
+            || Arc::clone(&self.schema),
+            |configs| {
+                let derived_names: HashSet<&str> = configs
+                    .iter()
+                    .map(|tc| tc.derived_column.as_str())
+                    .collect();
+                let base_fields: Vec<Arc<Field>> = self
+                    .schema
+                    .fields()
+                    .iter()
+                    .filter(|f| !derived_names.contains(f.name().as_str()))
+                    .cloned()
+                    .collect();
+                Arc::new(Schema::new(base_fields))
+            },
+        )
     }
 
     /// The segments belonging to this table.

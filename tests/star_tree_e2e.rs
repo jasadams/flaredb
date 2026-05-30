@@ -625,6 +625,248 @@ async fn multi_segment_total_aggregation() {
     );
 }
 
+/// `DISTINCTCOUNTHLL` through the star-tree optimizer path.
+///
+/// The star-tree pre-computes HLL sketches, and the optimizer should
+/// serve HLL queries from the index. This test verifies that the
+/// HLL query through the star-tree path produces correct results
+/// without panicking.
+#[tokio::test]
+async fn hll_query_through_star_tree() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
+    let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
+    let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
+
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "city".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        max_leaf_records: 10,
+    };
+
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+
+    for seg_id in [&seg1_id, &seg2_id] {
+        let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
+        build_star_tree_for_segment(&seg_dir, &config, None)
+            .await
+            .expect("star-tree build with HLL should succeed");
+    }
+
+    let ctx = create_session(&catalog, &data_dir);
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    // Total distinct cities: Tokyo, New York, Berlin, Chicago, Osaka, Munich, LA = 7
+    let results = ctx
+        .sql("SELECT DISTINCTCOUNTHLL(city) AS hll_count FROM cities")
+        .await
+        .expect("HLL SQL should parse")
+        .collect()
+        .await
+        .expect("HLL query should execute without panicking");
+
+    let estimate = collect_scalar_i64(&results);
+    assert!(
+        (5..=10).contains(&estimate),
+        "expected ~7 distinct cities, got {estimate}"
+    );
+
+    // GROUP BY with HLL
+    let grouped = ctx
+        .sql("SELECT country, DISTINCTCOUNTHLL(city) AS hll_count FROM cities GROUP BY country ORDER BY country")
+        .await
+        .expect("grouped HLL SQL should parse")
+        .collect()
+        .await
+        .expect("grouped HLL query should execute without panicking");
+
+    let rows = collect_grouped_results(&grouped);
+    // DE: Berlin, Munich = 2
+    // JP: Tokyo, Osaka = 2
+    // US: New York, Chicago, LA = 3
+    assert_eq!(rows.len(), 3, "should have 3 country groups");
+    for (country, estimate) in &rows {
+        match country.as_str() {
+            "DE" => assert!(
+                (1..=3).contains(estimate),
+                "DE should have ~2 distinct cities, got {estimate}"
+            ),
+            "JP" => assert!(
+                (1..=3).contains(estimate),
+                "JP should have ~2 distinct cities, got {estimate}"
+            ),
+            "US" => assert!(
+                (2..=5).contains(estimate),
+                "US should have ~3 distinct cities, got {estimate}"
+            ),
+            other => panic!("unexpected country: {other}"),
+        }
+    }
+}
+
+/// WHERE filter on a star-tree dimension column.
+///
+/// The star-tree optimizer should handle filter predicates on dimension
+/// columns — either by pushing the filter into the star-tree query or
+/// by falling back to a Parquet scan. The results must match a scan
+/// without the index.
+#[tokio::test]
+async fn where_filter_on_star_tree_dimension() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
+    let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
+    let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
+
+    let query =
+        "SELECT city, SUM(population) AS total FROM cities WHERE country = 'US' GROUP BY city ORDER BY city";
+
+    // Query WITHOUT star-tree — baseline.
+    let ctx_no_index = create_session(&catalog, &data_dir);
+    let baseline = ctx_no_index
+        .sql(query)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let baseline_rows = collect_grouped_results(&baseline);
+    assert_eq!(
+        baseline_rows,
+        vec![
+            ("Chicago".to_owned(), 2_700_000),
+            ("Los Angeles".to_owned(), 3_900_000),
+            ("New York".to_owned(), 8_400_000),
+        ],
+        "baseline without index should return US cities only"
+    );
+
+    // Now set the config and build indexes.
+    let config = test_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+    for seg_id in [&seg1_id, &seg2_id] {
+        let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
+        build_star_tree_for_segment(&seg_dir, &config, None)
+            .await
+            .unwrap();
+    }
+
+    // Query WITH star-tree — should match baseline.
+    let ctx_with_index = create_session(&catalog, &data_dir);
+    let results = ctx_with_index
+        .sql(query)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let result_rows = collect_grouped_results(&results);
+    assert_eq!(
+        result_rows, baseline_rows,
+        "star-tree query with WHERE filter on dimension must match Parquet scan"
+    );
+}
+
+/// WHERE filter on a value that only exists in one segment's star-tree
+/// dictionary. The segment whose dictionary doesn't contain the value
+/// should return zero rows — not error.
+#[tokio::test]
+async fn where_filter_value_missing_from_one_segment() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    // Segment 1 has FR, segment 2 does not.
+    let csv1 = write_csv(
+        &csv_dir,
+        "with_fr.csv",
+        "city,country,population\nParis,FR,2200000\nTokyo,JP,14000000\n",
+    );
+    let csv2 = write_csv(
+        &csv_dir,
+        "no_fr.csv",
+        "city,country,population\nBerlin,DE,3600000\nNew York,US,8400000\n",
+    );
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
+    let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
+
+    let config = test_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+    for seg_id in [&seg1_id, &seg2_id] {
+        let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
+        build_star_tree_for_segment(&seg_dir, &config, None)
+            .await
+            .unwrap();
+    }
+
+    let ctx = create_session(&catalog, &data_dir);
+
+    // FR only exists in segment 1. Segment 2's star-tree should return
+    // empty — not error because 'FR' is missing from its dictionary.
+    let results = ctx
+        .sql("SELECT country, SUM(population) AS total FROM cities WHERE country = 'FR' GROUP BY country")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&results);
+    assert_eq!(
+        rows,
+        vec![("FR".to_owned(), 2_200_000)],
+        "WHERE filter on value missing from one segment should still return correct results"
+    );
+
+    // Also test a value that doesn't exist in ANY segment — should return empty.
+    let results_none = ctx
+        .sql("SELECT country, SUM(population) AS total FROM cities WHERE country = 'XX' GROUP BY country")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let total_rows: usize = results_none.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 0, "WHERE filter on nonexistent value should return zero rows");
+}
+
 /// Verify the star-tree index file is actually used — the same query
 /// with and without the index should produce identical results.
 #[tokio::test]

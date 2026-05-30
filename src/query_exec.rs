@@ -241,8 +241,14 @@ impl ExecutionPlan for SegmentQueryExec {
             per_segment_batches.push(batch);
         }
 
-        let final_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
+        let merged_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
             .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
+
+        let final_batch =
+            crate::segment_query::finalize_hll_columns(&merged_batch, &self.request)
+                .map_err(|e| {
+                    DataFusionError::Execution(format!("HLL finalization failed: {e}"))
+                })?;
 
         let elapsed = query_start.elapsed();
 
