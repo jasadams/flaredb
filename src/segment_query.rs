@@ -172,7 +172,7 @@ pub(crate) fn build_empty_result_schema(
 /// - `Max` → maximum of all values
 ///
 /// For grouped aggregations, rows with matching GROUP BY keys are merged.
-pub(crate) fn reaggregate(
+pub fn reaggregate(
     batches: &[RecordBatch],
     request: &AggregationRequest,
 ) -> Result<RecordBatch> {
@@ -219,7 +219,7 @@ pub(crate) fn reaggregate(
 /// sketches so they can be merged across segments. This function is the
 /// final evaluation step — called once at the end of the pipeline to
 /// produce the `Int64` cardinality that `DataFusion`'s plan expects.
-pub(crate) fn finalize_hll_columns(
+pub fn finalize_hll_columns(
     batch: &RecordBatch,
     request: &AggregationRequest,
 ) -> Result<RecordBatch> {

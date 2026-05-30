@@ -37,7 +37,7 @@ const VALID_DOCS_FILENAME: &str = "valid_docs.bitmap";
 /// the segment is append-only with zero overhead. When `Some`, each bit
 /// corresponds to a row in the Parquet file — bit set means the row is
 /// valid, bit cleared means the row was superseded by a newer record.
-pub(crate) struct ParquetSegment {
+pub struct ParquetSegment {
     segment_dir: PathBuf,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
@@ -65,7 +65,7 @@ impl ParquetSegment {
     /// `startree.idx`. Pass `valid_doc_ids` for upsert-enabled segments;
     /// `None` for append-only segments (zero overhead).
     #[must_use]
-    pub(crate) fn new(
+    pub fn new(
         segment_dir: PathBuf,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
