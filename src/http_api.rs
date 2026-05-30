@@ -1,9 +1,10 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -13,6 +14,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::prelude::SessionContext;
+use rust_olap::query_exec::{QUERY_STATS, QueryStats};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -23,6 +25,8 @@ pub struct SqlRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryResponse {
     result_table: ResultTable,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query_stats: Option<QueryStats>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,7 +60,10 @@ impl fmt::Display for QueryError {
     }
 }
 
-pub fn record_batches_to_response(batches: &[RecordBatch]) -> QueryResponse {
+pub fn record_batches_to_response(
+    batches: &[RecordBatch],
+    query_stats: Option<QueryStats>,
+) -> QueryResponse {
     let (column_names, column_data_types) = batches.first().map_or_else(
         || (Vec::new(), Vec::new()),
         |first| {
@@ -91,6 +98,7 @@ pub fn record_batches_to_response(batches: &[RecordBatch]) -> QueryResponse {
             },
             rows,
         },
+        query_stats,
     }
 }
 
@@ -354,9 +362,21 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
 
 async fn query_sql(
     State(ctx): State<SessionContext>,
+    headers: HeaderMap,
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
-    match execute_query(&ctx, &req.sql).await {
+    let include_stats = headers
+        .get("x-include-stats")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+    let result = if include_stats {
+        execute_query_with_stats(&ctx, &req.sql).await
+    } else {
+        execute_query(&ctx, &req.sql).await
+    };
+
+    match result {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(QueryError::Planning(e)) => (
             StatusCode::BAD_REQUEST,
@@ -378,7 +398,23 @@ async fn query_sql(
 async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse, QueryError> {
     let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
     let batches = df.collect().await.map_err(QueryError::Execution)?;
-    Ok(record_batches_to_response(&batches))
+    Ok(record_batches_to_response(&batches, None))
+}
+
+/// Execute a query inside a [`QUERY_STATS`] task-local scope so that
+/// [`SegmentQueryExec::execute()`] can deposit its stats for us to read.
+async fn execute_query_with_stats(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<QueryResponse, QueryError> {
+    QUERY_STATS
+        .scope(RefCell::new(None), async {
+            let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
+            let batches = df.collect().await.map_err(QueryError::Execution)?;
+            let stats = QUERY_STATS.with(|slot| slot.borrow_mut().take());
+            Ok(record_batches_to_response(&batches, stats))
+        })
+        .await
 }
 
 async fn index() -> axum::response::Html<&'static str> {
@@ -521,7 +557,7 @@ mod tests {
     #[test]
     fn arrow_to_json_conversion() {
         let batch = build_test_batch();
-        let response = record_batches_to_response(&[batch]);
+        let response = record_batches_to_response(&[batch], None);
         let table = &response.result_table;
 
         assert_eq!(
@@ -560,7 +596,7 @@ mod tests {
 
     #[test]
     fn arrow_to_json_empty_batches() {
-        let response = record_batches_to_response(&[]);
+        let response = record_batches_to_response(&[], None);
         let table = &response.result_table;
 
         assert!(
@@ -609,6 +645,10 @@ mod tests {
         assert_eq!(
             query_response.result_table.rows[0][1],
             serde_json::json!("hello")
+        );
+        assert!(
+            query_response.query_stats.is_none(),
+            "query_stats should be absent when X-Include-Stats header is not set"
         );
     }
 
@@ -662,6 +702,103 @@ mod tests {
             response.status(),
             StatusCode::BAD_REQUEST,
             "malformed JSON should return 400 (axum 0.8 Json extractor rejection)"
+        );
+    }
+
+    #[test]
+    fn query_stats_omitted_from_json_when_none() {
+        let response = record_batches_to_response(&[], None);
+        let json = serde_json::to_value(&response).expect("serialize");
+
+        assert!(
+            json.get("query_stats").is_none(),
+            "query_stats key should be absent from JSON when stats are None"
+        );
+    }
+
+    #[test]
+    fn query_stats_included_in_json_when_present() {
+        let stats = QueryStats {
+            elapsed_ms: 42,
+            path: "STAR_TREE".to_owned(),
+            segments_total: 10,
+            segments_indexed: 8,
+            rows_scanned: 50_000,
+        };
+        let response = record_batches_to_response(&[], Some(stats));
+        let json = serde_json::to_value(&response).expect("serialize");
+
+        let stats_json = json
+            .get("query_stats")
+            .expect("query_stats should be present");
+        assert_eq!(stats_json["elapsed_ms"], 42);
+        assert_eq!(stats_json["path"], "STAR_TREE");
+        assert_eq!(stats_json["segments_total"], 10);
+        assert_eq!(stats_json["segments_indexed"], 8);
+        assert_eq!(stats_json["rows_scanned"], 50_000);
+    }
+
+    #[tokio::test]
+    async fn handler_omits_stats_without_header() {
+        let ctx = SessionContext::new();
+        let router = create_router(ctx);
+
+        let body = serde_json::json!({ "sql": "SELECT 1 AS n" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).expect("deserialize");
+
+        assert!(
+            json.get("query_stats").is_none(),
+            "query_stats should be absent from response without X-Include-Stats header"
+        );
+    }
+
+    #[tokio::test]
+    async fn handler_includes_stats_with_header() {
+        // For a plain DataFusion query (no SegmentQueryExec), the task-local
+        // will not be populated. The response should still succeed with stats
+        // as None because no segment executor ran to deposit stats.
+        let ctx = SessionContext::new();
+        let router = create_router(ctx);
+
+        let body = serde_json::json!({ "sql": "SELECT 1 AS n" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .header("x-include-stats", "true")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "query with X-Include-Stats header should succeed"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let query_response: QueryResponse =
+            serde_json::from_slice(&body_bytes).expect("deserialize QueryResponse");
+
+        assert_eq!(query_response.result_table.rows.len(), 1);
+        assert!(
+            query_response.query_stats.is_none(),
+            "plain DataFusion queries don't go through SegmentQueryExec, so stats should be None"
         );
     }
 }

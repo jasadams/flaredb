@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -21,6 +22,34 @@ use crate::catalog::Catalog;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
+
+// ─── QueryStats ───────────────────────────────────────────────────────
+
+/// Execution statistics for a single query, surfaced via the HTTP API
+/// when the `X-Include-Stats: true` request header is present.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QueryStats {
+    /// Wall-clock time for segment execution in milliseconds.
+    pub elapsed_ms: u64,
+    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, or `"PARTIAL"`.
+    pub path: String,
+    /// Total number of segments queried.
+    pub segments_total: usize,
+    /// Number of segments that used a star-tree index.
+    pub segments_indexed: usize,
+    /// Total rows scanned across all segments (pre-reaggregation).
+    pub rows_scanned: usize,
+}
+
+tokio::task_local! {
+    /// Task-local slot for passing [`QueryStats`] from the DataFusion
+    /// execution plan back to the HTTP handler without changing the
+    /// `ExecutionPlan::execute()` return type.
+    ///
+    /// Each tokio task gets its own independent slot, so concurrent
+    /// queries never interfere with each other.
+    pub static QUERY_STATS: RefCell<Option<QueryStats>>;
+}
 
 /// Shared registry mapping table names to their active mutable segments.
 ///
@@ -242,6 +271,8 @@ impl ExecutionPlan for SegmentQueryExec {
             per_segment_batches.push(batch);
         }
 
+        let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();
+
         // Normalize schemas: star-tree and scan paths produce identical
         // columns in the same order but with different field names
         // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
@@ -289,11 +320,11 @@ impl ExecutionPlan for SegmentQueryExec {
         let elapsed = query_start.elapsed();
 
         let path_label = if scan_segments == 0 {
-            "STAR TREE"
+            "STAR_TREE"
         } else if index_segments == 0 {
-            "FULL SCAN"
+            "FULL_SCAN"
         } else {
-            "PARTIAL  "
+            "PARTIAL"
         };
 
         tracing::info!(
@@ -305,6 +336,19 @@ impl ExecutionPlan for SegmentQueryExec {
             total = self.segments.len(),
             rows = final_batch.num_rows(),
         );
+
+        // Store stats in the task-local if one is set by the HTTP handler.
+        // The `try_with` silently succeeds if no task-local scope is active
+        // (e.g. REPL queries), so this is zero-cost when stats are not requested.
+        let _ = QUERY_STATS.try_with(|slot| {
+            *slot.borrow_mut() = Some(QueryStats {
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                path: path_label.to_owned(),
+                segments_total: self.segments.len(),
+                segments_indexed: index_segments,
+                rows_scanned,
+            });
+        });
 
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
@@ -724,5 +768,69 @@ mod tests {
             ],
             "re-aggregated results should include data from both fixed and mutable segments"
         );
+    }
+
+    // ─── QueryStats task-local tests ──────────────────────────────────
+
+    #[tokio::test]
+    async fn execute_populates_query_stats_in_task_local() {
+        let seg = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US"], &[100]),
+        }) as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg],
+            test_request(),
+            test_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let _batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let stats = stats.expect("stats should be populated after execution");
+        assert_eq!(stats.segments_total, 1, "should report 1 total segment");
+        assert_eq!(stats.segments_indexed, 0, "FixedSegment does not use index");
+        assert_eq!(stats.path, "FULL_SCAN", "path should be FULL_SCAN");
+        assert_eq!(
+            stats.rows_scanned, 1,
+            "should report 1 row scanned from the single segment batch"
+        );
+        assert!(
+            stats.elapsed_ms < 10_000,
+            "elapsed_ms should be reasonable, got {}",
+            stats.elapsed_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_without_task_local_does_not_panic() {
+        // When no QUERY_STATS scope is active (e.g. REPL usage), execute
+        // should still work without errors.
+        let seg = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US"], &[100]),
+        }) as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg],
+            test_request(),
+            test_schema(),
+        ));
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches = datafusion::physical_plan::collect(exec, ctx)
+            .await
+            .expect("collect should succeed without task-local scope");
+
+        assert_eq!(batches.len(), 1, "should produce one output batch");
+        assert_eq!(batches[0].num_rows(), 1, "should have 1 row in result");
     }
 }
