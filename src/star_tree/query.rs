@@ -76,9 +76,7 @@ impl<'a> StarTreeQuerier<'a> {
         let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 
-        let Some(resolved_predicates) =
-            self.resolve_predicates(predicates, num_dimensions)?
-        else {
+        let Some(resolved_predicates) = self.resolve_predicates(predicates, num_dimensions)? else {
             return self.empty_result(group_by, agg_funcs);
         };
 
@@ -267,6 +265,22 @@ impl<'a> StarTreeQuerier<'a> {
         let child_dim_id = self.index.nodes[first_child].dimension_id;
         #[allow(clippy::cast_sign_loss)]
         let child_dim_level = child_dim_id as usize;
+
+        // Early exit: all group-by and predicate dimensions are already
+        // resolved (above child_dim_level). Use this node's pre-aggregated
+        // value instead of descending through star nodes to the leaves.
+        let all_resolved = ctx.group_by_dims.iter().all(|&d| d < child_dim_level)
+            && ctx
+                .predicates
+                .iter()
+                .all(|p| p.dimension_idx < child_dim_level);
+        if all_resolved {
+            collected.push(CollectedDoc {
+                aggregated_doc_id: node.aggregated_doc_id,
+                dim_values: dim_values_so_far.clone(),
+            });
+            return Ok(());
+        }
 
         let predicate_for_dim = ctx
             .predicates

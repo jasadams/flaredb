@@ -11,29 +11,47 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use datafusion::arrow::array::{Int64Array, StringArray, RecordBatch};
+use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use rand::Rng;
+
+use rayon::prelude::*;
 
 use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
-    reaggregate, finalize_hll_columns,
+    finalize_hll_columns, reaggregate,
 };
 use rust_olap::star_tree::config::{MetricAggregation, StarTreeConfig};
 
 const COUNTRIES: &[&str] = &["US", "GB", "DE", "FR", "JP", "AU", "CA", "BR", "IN", "KR"];
 const CITIES: &[&str] = &[
-    "New York", "London", "Berlin", "Paris", "Tokyo",
-    "Sydney", "Toronto", "Sao Paulo", "Mumbai", "Seoul",
+    "New York",
+    "London",
+    "Berlin",
+    "Paris",
+    "Tokyo",
+    "Sydney",
+    "Toronto",
+    "Sao Paulo",
+    "Mumbai",
+    "Seoul",
 ];
 const EVENT_TYPES: &[&str] = &[
-    "page_view", "click", "scroll", "form_submit", "video_play",
-    "add_to_cart", "purchase", "signup", "login", "search",
+    "page_view",
+    "click",
+    "scroll",
+    "form_submit",
+    "video_play",
+    "add_to_cart",
+    "purchase",
+    "signup",
+    "login",
+    "search",
 ];
 const DEVICES: &[&str] = &["desktop", "mobile", "tablet"];
 const BROWSERS: &[&str] = &["Chrome", "Firefox", "Safari", "Edge"];
@@ -69,7 +87,9 @@ fn generate_batch(schema: &SchemaRef, rows: usize) -> RecordBatch {
     let countries: Vec<&str> = (0..rows).map(|_| pick(&mut rng, COUNTRIES)).collect();
     let cities: Vec<&str> = (0..rows).map(|_| pick(&mut rng, CITIES)).collect();
     let durations: Vec<i64> = (0..rows).map(|_| rng.random_range(100..30_000)).collect();
-    let timestamps: Vec<i64> = (0..rows).map(|i| ts_base - (rows as i64 - i as i64)).collect();
+    let timestamps: Vec<i64> = (0..rows)
+        .map(|i| ts_base - (rows as i64 - i as i64))
+        .collect();
     let pages: Vec<&str> = (0..rows).map(|_| "/home").collect();
 
     RecordBatch::try_new(
@@ -123,36 +143,78 @@ async fn bench_query(ctx: &SessionContext, label: &str, sql: &str, samples: usiz
 
 fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
     vec![
-        ("COUNT(*)", AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr { column: "*".to_owned(), function: AggFunction::Count }],
-            predicates: vec![],
-        }),
-        ("COUNT(*) WHERE country='US'", AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr { column: "*".to_owned(), function: AggFunction::Count }],
-            predicates: vec![EqualityPredicate { column: "country".to_owned(), value: "US".to_owned() }],
-        }),
-        ("GROUP BY country, COUNT(*)", AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr { column: "*".to_owned(), function: AggFunction::Count }],
-            predicates: vec![],
-        }),
-        ("GROUP BY country,city COUNT(*)", AggregationRequest {
-            group_by: vec!["country".to_owned(), "city".to_owned()],
-            aggregates: vec![AggregateExpr { column: "*".to_owned(), function: AggFunction::Count }],
-            predicates: vec![],
-        }),
-        ("WHERE + GROUP BY", AggregationRequest {
-            group_by: vec!["device".to_owned()],
-            aggregates: vec![AggregateExpr { column: "*".to_owned(), function: AggFunction::Count }],
-            predicates: vec![EqualityPredicate { column: "country".to_owned(), value: "US".to_owned() }],
-        }),
-        ("SUM(duration_ms) no index (scan)", AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr { column: "duration_ms".to_owned(), function: AggFunction::Min }],
-            predicates: vec![],
-        }),
+        (
+            "COUNT(*)",
+            AggregationRequest {
+                group_by: vec![],
+                aggregates: vec![AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                }],
+                predicates: vec![],
+            },
+        ),
+        (
+            "COUNT(*) WHERE country='US'",
+            AggregationRequest {
+                group_by: vec![],
+                aggregates: vec![AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                }],
+                predicates: vec![EqualityPredicate {
+                    column: "country".to_owned(),
+                    value: "US".to_owned(),
+                }],
+            },
+        ),
+        (
+            "GROUP BY country, COUNT(*)",
+            AggregationRequest {
+                group_by: vec!["country".to_owned()],
+                aggregates: vec![AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                }],
+                predicates: vec![],
+            },
+        ),
+        (
+            "GROUP BY country,city COUNT(*)",
+            AggregationRequest {
+                group_by: vec!["country".to_owned(), "city".to_owned()],
+                aggregates: vec![AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                }],
+                predicates: vec![],
+            },
+        ),
+        (
+            "WHERE + GROUP BY",
+            AggregationRequest {
+                group_by: vec!["device".to_owned()],
+                aggregates: vec![AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                }],
+                predicates: vec![EqualityPredicate {
+                    column: "country".to_owned(),
+                    value: "US".to_owned(),
+                }],
+            },
+        ),
+        (
+            "SUM(duration_ms) no index (scan)",
+            AggregationRequest {
+                group_by: vec!["country".to_owned()],
+                aggregates: vec![AggregateExpr {
+                    column: "duration_ms".to_owned(),
+                    function: AggFunction::Min,
+                }],
+                predicates: vec![],
+            },
+        ),
     ]
 }
 
@@ -180,8 +242,11 @@ async fn main() {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rust_olap::ingestion::mutable_segment=info,df_bench=info".parse().unwrap())
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "rust_olap::ingestion::mutable_segment=info,df_bench=info"
+                    .parse()
+                    .unwrap()
+            }),
         )
         .with_target(false)
         .init();
@@ -192,7 +257,10 @@ async fn main() {
 
     let t0 = Instant::now();
     let batch = generate_batch(&schema, row_count);
-    println!("Generated {row_count} rows in {:.1}ms\n", t0.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "Generated {row_count} rows in {:.1}ms\n",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
 
     // ── Test 1: Raw DataFusion baseline ──────────────────────────────
     println!("=== Test 1: Raw DataFusion (single SessionContext) ===\n");
@@ -201,22 +269,69 @@ async fn main() {
     ctx.register_table("events", Arc::new(mem_table)).unwrap();
 
     bench_query(&ctx, "COUNT(*)", "SELECT COUNT(*) FROM events", samples).await;
-    bench_query(&ctx, "COUNT(*) WHERE country='US'", "SELECT COUNT(*) FROM events WHERE country = 'US'", samples).await;
-    bench_query(&ctx, "SUM(duration_ms) WHERE country='US'", "SELECT SUM(duration_ms) FROM events WHERE country = 'US'", samples).await;
-    bench_query(&ctx, "GROUP BY country, COUNT(*)", "SELECT country, COUNT(*) FROM events GROUP BY country", samples).await;
-    bench_query(&ctx, "GROUP BY country, SUM(duration_ms)", "SELECT country, SUM(duration_ms) FROM events GROUP BY country", samples).await;
-    bench_query(&ctx, "GROUP BY country,city COUNT(*)", "SELECT country, city, COUNT(*) FROM events GROUP BY country, city", samples).await;
-    bench_query(&ctx, "WHERE + GROUP BY", "SELECT device, COUNT(*) FROM events WHERE country = 'US' GROUP BY device", samples).await;
-    bench_query(&ctx, "COUNT(DISTINCT user_id)", "SELECT COUNT(DISTINCT user_id) FROM events", samples).await;
+    bench_query(
+        &ctx,
+        "COUNT(*) WHERE country='US'",
+        "SELECT COUNT(*) FROM events WHERE country = 'US'",
+        samples,
+    )
+    .await;
+    bench_query(
+        &ctx,
+        "SUM(duration_ms) WHERE country='US'",
+        "SELECT SUM(duration_ms) FROM events WHERE country = 'US'",
+        samples,
+    )
+    .await;
+    bench_query(
+        &ctx,
+        "GROUP BY country, COUNT(*)",
+        "SELECT country, COUNT(*) FROM events GROUP BY country",
+        samples,
+    )
+    .await;
+    bench_query(
+        &ctx,
+        "GROUP BY country, SUM(duration_ms)",
+        "SELECT country, SUM(duration_ms) FROM events GROUP BY country",
+        samples,
+    )
+    .await;
+    bench_query(
+        &ctx,
+        "GROUP BY country,city COUNT(*)",
+        "SELECT country, city, COUNT(*) FROM events GROUP BY country, city",
+        samples,
+    )
+    .await;
+    bench_query(
+        &ctx,
+        "WHERE + GROUP BY",
+        "SELECT device, COUNT(*) FROM events WHERE country = 'US' GROUP BY device",
+        samples,
+    )
+    .await;
+    bench_query(
+        &ctx,
+        "COUNT(DISTINCT user_id)",
+        "SELECT COUNT(DISTINCT user_id) FROM events",
+        samples,
+    )
+    .await;
 
     // ── Test 2: MutableSegment batch-loaded ──────────────────────────
     println!("\n=== Test 2: MutableSegment — batch loaded ===\n");
 
     let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
-    seg.append(batch.clone(), row_count as i64).expect("append should succeed");
+    seg.append(batch.clone(), row_count as i64)
+        .expect("append should succeed");
 
     let snap = seg.snapshot().expect("snapshot");
-    println!("Snapshot: {} batch(es), {} rows\n", snap.len(), snap.iter().map(|b| b.num_rows()).sum::<usize>());
+    println!(
+        "Snapshot: {} batch(es), {} rows\n",
+        snap.len(),
+        snap.iter().map(|b| b.num_rows()).sum::<usize>()
+    );
 
     let segment_queries = build_segment_queries();
     bench_segment(&seg, &segment_queries, samples);
@@ -229,19 +344,31 @@ async fn main() {
     let t0 = Instant::now();
     for i in 0..row_count {
         let row_batch = generate_batch(&schema, 1);
-        streaming_seg.append(row_batch, i as i64).expect("append should succeed");
+        streaming_seg
+            .append(row_batch, i as i64)
+            .expect("append should succeed");
     }
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("Ingested {row_count} rows in {ingest_ms:.0}ms ({:.0} rows/sec)", row_count as f64 / (ingest_ms / 1000.0));
+    println!(
+        "Ingested {row_count} rows in {ingest_ms:.0}ms ({:.0} rows/sec)",
+        row_count as f64 / (ingest_ms / 1000.0)
+    );
 
     let snap = streaming_seg.snapshot().expect("snapshot");
-    println!("Snapshot: {} batch(es), {} rows\n", snap.len(), snap.iter().map(|b| b.num_rows()).sum::<usize>());
+    println!(
+        "Snapshot: {} batch(es), {} rows\n",
+        snap.len(),
+        snap.iter().map(|b| b.num_rows()).sum::<usize>()
+    );
 
     bench_segment(&streaming_seg, &segment_queries, samples);
 
     // ── Test 4: Full lifecycle — Parquet segments + star-tree + mutable ──
     let flush_size: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(500_000);
-    let total_rows: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
+    let total_rows: usize = args
+        .get(4)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5_000_000);
 
     println!("\n=== Test 4: Full lifecycle — {total_rows} rows, flush every {flush_size} ===\n");
 
@@ -280,7 +407,9 @@ async fn main() {
     let t0 = Instant::now();
     while total_ingested < total_rows {
         let row_batch = generate_batch(&schema, 1);
-        active_seg.append(row_batch, total_ingested as i64).expect("append failed");
+        active_seg
+            .append(row_batch, total_ingested as i64)
+            .expect("append failed");
         total_ingested += 1;
         rows_in_active += 1;
 
@@ -299,10 +428,7 @@ async fn main() {
             .expect("flush failed");
 
             if let Some(m) = meta {
-                let seg_dir = data_dir
-                    .join("tables")
-                    .join("bench_events")
-                    .join(&m.id);
+                let seg_dir = data_dir.join("tables").join("bench_events").join(&m.id);
                 let ps = ParquetSegment::new(
                     seg_dir,
                     Arc::clone(&schema),
@@ -333,7 +459,10 @@ async fn main() {
     let lifecycle_queries = build_segment_queries();
 
     for (label, request) in &lifecycle_queries {
-        let indexed = all_segments.iter().filter(|s| s.can_use_index(request)).count();
+        let indexed = all_segments
+            .iter()
+            .filter(|s| s.can_use_index(request))
+            .count();
         let scanned = all_segments.len() - indexed;
         println!("{label:<45} path: {indexed} indexed, {scanned} scanned");
 
@@ -356,11 +485,14 @@ fn query_all_segments(
     request: &AggregationRequest,
 ) -> anyhow::Result<RecordBatch> {
     let t0 = Instant::now();
-    let mut per_segment_batches = Vec::with_capacity(segments.len());
-    for segment in segments {
-        let batch = segment.query(request)?;
-        per_segment_batches.push(batch);
-    }
+    let handle = tokio::runtime::Handle::current();
+    let mut per_segment_batches: Vec<RecordBatch> = segments
+        .par_iter()
+        .map(|segment| {
+            let _guard = handle.enter();
+            segment.query(request).expect("segment query failed")
+        })
+        .collect();
     let segment_us = t0.elapsed().as_micros();
 
     let t1 = Instant::now();
@@ -403,9 +535,15 @@ fn query_all_segments(
     let hll_us = t3.elapsed().as_micros();
 
     tracing::info!(
-        segment_us, normalize_us, reagg_us, hll_us,
+        segment_us,
+        normalize_us,
+        reagg_us,
+        hll_us,
         total_us = t0.elapsed().as_micros(),
-        rows = per_segment_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        rows = per_segment_batches
+            .iter()
+            .map(|b| b.num_rows())
+            .sum::<usize>(),
         "query_all_segments"
     );
 

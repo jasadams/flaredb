@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive"] }
 datafusion = "53"
 rand = "0.9"
+rayon = "1"
 rdkafka = { version = "0.39", features = ["cmake-build"] }
 roaring = "0.11"
 rustyline = "18"
