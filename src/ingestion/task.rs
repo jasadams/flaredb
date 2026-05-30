@@ -85,13 +85,7 @@ struct LoopContext {
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
-    /// Full schema including derived transform columns — used for the mutable
-    /// segment, table provider, and flushed Parquet files.
     schema: SchemaRef,
-    /// Base schema without derived columns — used for deserializing raw Kafka
-    /// messages (derived columns are appended by `apply_transforms` after
-    /// deserialization).
-    deserialize_schema: SchemaRef,
     mutable_segment: Arc<MutableSegment>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
@@ -142,7 +136,6 @@ impl IngestionTask {
     pub fn start(
         config: IngestionConfig,
         schema: SchemaRef,
-        deserialize_schema: SchemaRef,
         mutable_segment: Arc<MutableSegment>,
         catalog: Arc<std::sync::RwLock<Catalog>>,
         data_dir: PathBuf,
@@ -201,7 +194,6 @@ impl IngestionTask {
             stats: Arc::clone(&stats),
             config: config.clone(),
             schema: Arc::clone(&schema),
-            deserialize_schema,
             mutable_segment: Arc::clone(&mutable_segment),
             catalog: Arc::clone(&catalog),
             data_dir: data_dir.clone(),
@@ -280,7 +272,7 @@ impl IngestionTask {
             let payload = msg.payload().unwrap_or_default();
             let messages = &[payload];
 
-            match deserialize_json_batch(messages, &ctx.deserialize_schema) {
+            match deserialize_json_batch(messages, &ctx.schema) {
                 Ok((batch, error_count)) => {
                     if error_count > 0 {
                         // error_count is at most messages.len() which fits in u64.
@@ -341,12 +333,8 @@ impl IngestionTask {
             }
 
             // Check flush triggers.
-            let row_trigger = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment;
-            let time_trigger = ctx
-                .config
-                .max_segment_duration
-                .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d);
-            let should_flush = row_trigger || time_trigger;
+            let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
+                || ctx.config.max_segment_duration.is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d);
 
             if should_flush && let Err(e) = Self::flush_segment(&ctx).await {
                 eprintln!("Flush error: {e:#}");

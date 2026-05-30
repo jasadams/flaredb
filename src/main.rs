@@ -44,6 +44,10 @@ struct Cli {
     /// Start HTTP query server on the given address (e.g. 0.0.0.0:8099)
     #[arg(long)]
     http: Option<String>,
+
+    /// Directory of JSON table configs to load on startup
+    #[arg(long)]
+    load_tables: Option<PathBuf>,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -142,6 +146,11 @@ async fn main() -> Result<()> {
 
     // Recover any ingestions that were active before the last shutdown.
     recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
+
+    // Auto-load table configs from a directory if --load-tables was specified.
+    if let Some(ref tables_dir) = cli.load_tables {
+        load_table_configs(&ctx, tables_dir, &data_dir, &catalog_arc, &mut repl_state)?;
+    }
 
     let http_addr: Option<SocketAddr> = cli
         .http
@@ -634,15 +643,17 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (schema, deserialize_schema, transform_configs, upsert_config, segment_dirs) = {
+    let (schema, transform_configs, upsert_config, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
-        let full = Arc::clone(table_meta.schema());
-        let base = table_meta.base_schema();
+        // The catalog schema already includes derived columns (added by
+        // set_transform_configs), so use it directly — do NOT call
+        // compute_full_schema again, which would duplicate them.
+        let schema = Arc::clone(table_meta.schema());
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
         let upsert = table_meta.upsert_config().cloned();
         let dirs: Vec<(String, PathBuf)> = table_meta
@@ -655,7 +666,7 @@ fn start_ingestion_pipeline(
                 )
             })
             .collect();
-        (full, base, transforms, upsert, dirs)
+        (schema, transforms, upsert, dirs)
     };
 
     let segment_paths: Vec<PathBuf> = segment_dirs
@@ -704,7 +715,6 @@ fn start_ingestion_pipeline(
     let task = IngestionTask::start(
         config,
         Arc::clone(&schema),
-        deserialize_schema,
         Arc::clone(&mutable_segment),
         Arc::clone(catalog),
         data_dir.to_path_buf(),
@@ -816,15 +826,20 @@ fn apply_table_config(
 ) -> Result<()> {
     let contents = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file: {}", config_path.display()))?;
-
     let config: TableConfig = serde_json::from_str(&contents)
         .with_context(|| format!("failed to parse table config: {}", config_path.display()))?;
+    apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state)
+}
 
+fn apply_parsed_table_config(
+    ctx: &SessionContext,
+    config: &TableConfig,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
     let table_name = &config.table_name;
-    println!(
-        "Creating table '{table_name}' from {}",
-        config_path.display()
-    );
+    println!("Creating table '{table_name}'");
 
     // 1. Parse schema
     if config.schema.is_empty() {
@@ -837,26 +852,23 @@ fn apply_table_config(
         .collect::<anyhow::Result<_>>()?;
     let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
 
-    // 2. Extract star-tree config from index config
+    // 2. Extract star-tree config from index config (applied AFTER transforms
+    // so derived columns are available for validation).
     let star_tree_config = config
         .index_config
         .as_ref()
         .and_then(|ic| ic.star_tree_config.clone());
 
-    // 3. Create table
+    // 3. Create table WITHOUT star-tree config — derived columns from
+    // transforms don't exist yet, so star-tree validation would fail.
     {
         let mut cat = catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
 
-        cat.create_table_with_config(
-            table_name,
-            schema,
-            star_tree_config,
-            config.upsert_config.clone(),
-        )?;
+        cat.create_table_with_config(table_name, schema, None, config.upsert_config.clone())?;
 
-        // 4. Set transforms
+        // 4. Set transforms (must happen before star-tree config)
         if let Some(ref transforms) = config.transform_configs {
             cat.set_transform_configs(table_name, transforms.clone())
                 .with_context(|| format!("failed to set transforms on '{table_name}'"))?;
@@ -877,12 +889,15 @@ fn apply_table_config(
                     .with_context(|| format!("failed to set bloom filters on '{table_name}'"))?;
                 println!("  Bloom filters: {}", col_names.join(", "));
             }
-            if ic.star_tree_config.is_some() {
-                println!("  Star-tree index: configured");
-            }
         }
 
-        // 6. Set retention
+        // 6. Set star-tree config AFTER transforms so derived columns exist
+        if let Some(ref stc) = star_tree_config {
+            cat.set_star_tree_config(table_name, stc.clone())?;
+            println!("  Star-tree index: configured");
+        }
+
+        // 7. Set retention
         if let Some(ref rc) = config.retention_config {
             let duration = parse_duration(&rc.period)?;
             cat.set_retention_period(table_name, duration)
@@ -890,7 +905,7 @@ fn apply_table_config(
             println!("  Retention: {}", rc.period);
         }
 
-        // 7. Save catalog
+        // 8. Save catalog
         cat.save().context("failed to save catalog")?;
     }
 
@@ -926,6 +941,90 @@ fn apply_table_config(
     }
 
     println!("Table '{table_name}' ready.");
+    Ok(())
+}
+
+/// Load all `*.json` table configs from a directory.
+///
+/// For each config file, checks whether the table already exists in the
+/// catalog. New tables are created via [`apply_table_config`], which handles
+/// schema creation, index setup, transforms, and ingestion startup. Tables
+/// that already exist are skipped (their ingestion will have been recovered
+/// by [`recover_ingestions`] which runs before this function).
+///
+/// Files are sorted alphabetically for deterministic ordering.
+fn load_table_configs(
+    ctx: &SessionContext,
+    tables_dir: &Path,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
+        .with_context(|| {
+            format!(
+                "failed to read table configs directory: {}",
+                tables_dir.display()
+            )
+        })?
+        .filter_map(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    Some(path)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                eprintln!("Warning: failed to read directory entry: {e}");
+                None
+            }
+        })
+        .collect();
+    configs.sort();
+
+    if configs.is_empty() {
+        println!("No table configs found in {}", tables_dir.display());
+        return Ok(());
+    }
+
+    let mut loaded = 0;
+    let mut skipped = 0;
+
+    for config_path in &configs {
+        let contents = std::fs::read_to_string(config_path)
+            .with_context(|| format!("failed to read config: {}", config_path.display()))?;
+        let config: TableConfig = serde_json::from_str(&contents)
+            .with_context(|| format!("failed to parse config: {}", config_path.display()))?;
+
+        let table_name = &config.table_name;
+
+        let exists = {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.get_table(table_name).is_some()
+        };
+
+        if exists {
+            println!("Table '{table_name}' already exists, skipping");
+            skipped += 1;
+            continue;
+        }
+
+        apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state).with_context(
+            || {
+                format!(
+                    "failed to apply table config from {}",
+                    config_path.display()
+                )
+            },
+        )?;
+        loaded += 1;
+    }
+
+    println!("Table configs: {loaded} loaded, {skipped} already existed");
     Ok(())
 }
 

@@ -167,5 +167,34 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ── FlareDB (OLAP database) ──────────────────────────────────────────
+
+  flaredb:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: >
+      --data-dir /data
+      --http 0.0.0.0:8099
+      --flight 0.0.0.0:8815
+      --load-tables /config
+    volumes:
+      - ./config:/config:ro
+      - flaredb-data:/data
+    ports:
+      - "8099:8099"
+      - "8815:8815"
+    depends_on:
+      init-flink-jobs:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8099/query/sql -X POST -H 'Content-Type: application/json' -d '{\"sql\":\"SELECT 1\"}' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
 volumes:
   redpanda-data:
+  flaredb-data:

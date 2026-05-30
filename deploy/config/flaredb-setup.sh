@@ -4,6 +4,10 @@
 #
 # Prerequisites: docker compose up -d (Redpanda + Flink must be running)
 # FlareDB: cargo run -- --data-dir /tmp/flaredb-arcstream
+#
+# NOTE: This script uses localhost:19092 (Redpanda's external port) for local
+# development. In Docker Compose mode, the JSON config files use redpanda:9092
+# (internal DNS) instead, and this script is not needed — use --load-tables.
 
 cat << 'COMMANDS'
 # ── Events table (append, star-tree indexed) ─────────────────────────
