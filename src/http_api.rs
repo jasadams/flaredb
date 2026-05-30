@@ -581,4 +581,84 @@ mod tests {
             "malformed JSON should return 400 (axum 0.8 Json extractor rejection)"
         );
     }
+
+    #[tokio::test]
+    async fn http_query_information_schema_tables() {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::SessionConfig;
+        use rust_olap::catalog::Catalog;
+        use rust_olap::schema_provider::OlapSchema;
+        use std::sync::RwLock;
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+
+        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        catalog
+            .create_table("http_test_table", schema)
+            .expect("create table");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
+
+        let config = SessionConfig::new().with_information_schema(true);
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+
+        let router = create_router(ctx);
+
+        let body = serde_json::json!({
+            "sql": "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "information_schema query should return 200"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let query_response: QueryResponse =
+            serde_json::from_slice(&body_bytes).expect("deserialize QueryResponse");
+
+        assert_eq!(
+            query_response.result_table.data_schema.column_names,
+            vec!["table_name"],
+            "should return table_name column"
+        );
+
+        let table_names: Vec<&str> = query_response
+            .result_table
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            table_names.contains(&"http_test_table"),
+            "should contain 'http_test_table' in results, got: {table_names:?}"
+        );
+    }
 }

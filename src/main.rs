@@ -134,7 +134,9 @@ async fn main() -> Result<()> {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
+    let config = SessionConfig::new().with_information_schema(true);
     let state = SessionStateBuilder::new()
+        .with_config(config)
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
         .with_query_planner(Arc::new(query_planner))
