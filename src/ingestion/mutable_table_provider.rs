@@ -114,16 +114,27 @@ impl TableProvider for MutableTableProvider {
         let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
 
         // Snapshot all mutable segments under a brief read lock.
+        // Pass projection to snapshot_projected so we only cast needed columns.
+        // Skip projection for empty index lists (e.g. COUNT(*)) since a
+        // zero-column RecordBatch can't represent a nonzero row count.
+        let proj_slice = projection
+            .filter(|v| !v.is_empty())
+            .map(|v| v.as_slice());
         let snapshots = {
             let guard = self.mutable_segments.read().map_err(|e| {
                 datafusion::common::DataFusionError::Execution(format!(
                     "mutable segments lock poisoned: {e}"
                 ))
             })?;
-            guard.iter().map(|seg| seg.snapshot()).collect::<Vec<_>>()
+            guard
+                .iter()
+                .map(|seg| seg.snapshot_projected(proj_slice))
+                .collect::<Vec<_>>()
         };
 
         // Build MemoryExec plans from non-empty snapshots.
+        // When we projected during snapshot, the batches already have the
+        // projected schema, so pass projection=None to MemorySourceConfig.
         let mut mutable_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
         for snapshot_result in snapshots {
             let batches = snapshot_result.map_err(|e| {
@@ -134,11 +145,16 @@ impl TableProvider for MutableTableProvider {
             if batches.is_empty() {
                 continue;
             }
-            let mem_plan = MemorySourceConfig::try_new_exec(
-                &[batches],
-                Arc::clone(&self.schema),
-                projection.cloned(),
-            )?;
+            let mem_plan = if proj_slice.is_some() {
+                let batch_schema = batches[0].schema();
+                MemorySourceConfig::try_new_exec(&[batches], batch_schema, None)?
+            } else {
+                MemorySourceConfig::try_new_exec(
+                    &[batches],
+                    Arc::clone(&self.schema),
+                    projection.cloned(),
+                )?
+            };
             mutable_plans.push(mem_plan);
         }
 

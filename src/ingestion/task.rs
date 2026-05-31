@@ -44,8 +44,9 @@ use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
-/// Maximum number of times to retry `flush_batches()` before giving up.
-const MAX_FLUSH_RETRIES: u32 = 3;
+/// Maximum number of attempts for `flush_batches()` (initial + retries).
+/// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
+const MAX_FLUSH_RETRIES: u32 = 4;
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
