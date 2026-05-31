@@ -90,6 +90,16 @@ impl BackgroundRetentionTask {
         self.handle = Some(handle);
     }
 
+    /// Take ownership of the background task's `JoinHandle`, if running.
+    ///
+    /// After calling this, the caller is responsible for awaiting the handle
+    /// (e.g. for health monitoring). [`shutdown`] will no longer be able to
+    /// await the task, so the caller must ensure the task is monitored
+    /// externally.
+    pub const fn take_handle(&mut self) -> Option<JoinHandle<()>> {
+        self.handle.take()
+    }
+
     /// Signal the background loop to stop and wait for it to finish.
     pub async fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
