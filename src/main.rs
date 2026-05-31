@@ -13,6 +13,7 @@ use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::health::HealthRegistry;
 use rust_olap::compaction::BackgroundCompactionTask;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
@@ -74,16 +75,22 @@ struct ReplState {
     retention_task: BackgroundRetentionTask,
     compaction_task: BackgroundCompactionTask,
     mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
+    health_registry: HealthRegistry,
 }
 
 impl ReplState {
-    fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        data_dir: PathBuf,
+        health_registry: HealthRegistry,
+    ) -> Self {
         Self {
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
             retention_task: BackgroundRetentionTask::new(Arc::clone(&catalog), data_dir.clone()),
             compaction_task: BackgroundCompactionTask::new(catalog, data_dir),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
+            health_registry,
         }
     }
 }
@@ -101,6 +108,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let start_time = Instant::now();
 
     std::fs::create_dir_all(&cli.data_dir).with_context(|| {
         format!(
@@ -118,10 +126,16 @@ async fn main() -> Result<()> {
 
     let catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
     let catalog_arc = Arc::new(RwLock::new(catalog));
+    let health_registry: HealthRegistry =
+        Arc::new(RwLock::new(HashMap::new()));
 
     let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
 
-    let mut repl_state = ReplState::new(Arc::clone(&catalog_arc), data_dir.clone());
+    let mut repl_state = ReplState::new(
+        Arc::clone(&catalog_arc),
+        data_dir.clone(),
+        Arc::clone(&health_registry),
+    );
 
     // Build a custom SessionState with the star-tree optimizer rule and
     // extension planner so aggregation queries can be served from pre-computed
@@ -187,9 +201,14 @@ async fn main() -> Result<()> {
         // Interactive mode — start HTTP server in the background if requested,
         // print help text, and run the REPL.
         if let Some(addr) = http_addr {
-            let http_ctx = ctx.clone();
+            let http_state = http_api::AppState {
+                ctx: ctx.clone(),
+                catalog: Arc::clone(&catalog_arc),
+                start_time,
+                ingestion_health: Arc::clone(&health_registry),
+            };
             tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                if let Err(e) = http_api::start_http_server(addr, http_state).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
             });
@@ -270,9 +289,14 @@ async fn main() -> Result<()> {
         println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
 
         if let Some(addr) = http_addr {
-            let http_ctx = ctx.clone();
+            let http_state = http_api::AppState {
+                ctx: ctx.clone(),
+                catalog: Arc::clone(&catalog_arc),
+                start_time,
+                ingestion_health: Arc::clone(&health_registry),
+            };
             tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                if let Err(e) = http_api::start_http_server(addr, http_state).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
             });
@@ -790,6 +814,7 @@ fn start_ingestion_pipeline(
         transform_configs,
         upsert_config,
         &segment_dirs,
+        Arc::clone(&repl_state.health_registry),
     )
     .context("failed to start ingestion task")?;
 
@@ -2459,7 +2484,11 @@ mod tests {
     /// Create a `ReplState` for testing, with a background indexer that is
     /// started and ready to process jobs.
     fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
-        let mut state = ReplState::new(Arc::clone(catalog), data_dir.to_path_buf());
+        let mut state = ReplState::new(
+            Arc::clone(catalog),
+            data_dir.to_path_buf(),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
         state.indexer.start();
         state
     }
@@ -3067,12 +3096,22 @@ mod tests {
 
     #[tokio::test]
     async fn http_server_stays_alive_and_serves_queries() {
+        use rust_olap::catalog::Catalog;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("should bind to ephemeral port");
         let addr = listener.local_addr().expect("should have local addr");
         let ctx = SessionContext::new();
-        let router = http_api::create_router(ctx);
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("load empty catalog");
+        let state = http_api::AppState {
+            ctx,
+            catalog: Arc::new(RwLock::new(catalog)),
+            start_time: Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let router = http_api::create_router(state);
         let server_handle = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await

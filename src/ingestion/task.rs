@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use rdkafka::Message;
@@ -42,6 +43,7 @@ use super::flush::flush_batches;
 use super::mutable_segment::MutableSegment;
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
+use crate::health::HealthRegistry;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
 /// Maximum number of attempts for `flush_batches()` (initial + retries).
@@ -110,6 +112,9 @@ struct LoopContext {
     /// append-only tables. Wrapped in a `Mutex` because the ingestion loop
     /// mutates it on each batch and `flush_segment` remaps entries.
     upsert_manager: Option<std::sync::Mutex<PartitionUpsertManager>>,
+    /// Shared health registry for reporting ingestion status to the
+    /// `/health` endpoint.
+    health_registry: HealthRegistry,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -158,6 +163,7 @@ impl IngestionTask {
         transforms: Option<Vec<TransformConfig>>,
         upsert_config: Option<crate::upsert::UpsertConfig>,
         existing_segment_dirs: &[(String, PathBuf)],
+        health_registry: HealthRegistry,
     ) -> Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers)
@@ -214,6 +220,7 @@ impl IngestionTask {
             table_provider,
             transforms,
             upsert_manager,
+            health_registry,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -252,15 +259,39 @@ impl IngestionTask {
         self.shutdown.load(Ordering::Relaxed)
     }
 
+    /// Update the health registry entry for this table.
+    fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut crate::health::TableHealth)) {
+        if let Ok(mut registry) = ctx.health_registry.write() {
+            let entry = registry
+                .entry(ctx.config.table_name.clone())
+                .or_insert_with(|| crate::health::TableHealth {
+                    status: "consuming".to_owned(),
+                    last_flush_at: None,
+                    flush_count: 0,
+                    latest_offset: None,
+                    partition: Some(ctx.partition),
+                    error: None,
+                });
+            f(entry);
+        }
+    }
+
     /// The ingestion loop that runs inside `tokio::spawn`.
     ///
     /// Continuously polls Kafka, deserializes messages, appends to the mutable
     /// segment, and flushes when thresholds are exceeded. On shutdown, performs
     /// a final flush of any remaining data.
+    #[allow(clippy::too_many_lines)]
     async fn ingestion_loop(ctx: LoopContext, consumer: StreamConsumer) {
         // Whether the consumer is currently paused due to a flush failure.
         // Used for backpressure: pause on failure, resume after success.
         let mut consumer_paused = false;
+
+        // Set initial health status to "consuming".
+        Self::update_health(&ctx, |h| {
+            "consuming".clone_into(&mut h.status);
+            h.partition = Some(ctx.partition);
+        });
 
         loop {
             if ctx.shutdown.load(Ordering::Relaxed) {
@@ -285,6 +316,11 @@ impl IngestionTask {
                     continue;
                 }
             };
+
+            let msg_offset = msg.offset();
+            Self::update_health(&ctx, |h| {
+                h.latest_offset = Some(msg_offset);
+            });
 
             let payload = msg.payload().unwrap_or_default();
             let messages = &[payload];
@@ -363,6 +399,14 @@ impl IngestionTask {
             if should_flush {
                 match Self::flush_segment(&ctx).await {
                     Ok(()) => {
+                        // Update health: record successful flush.
+                        Self::update_health(&ctx, |h| {
+                            h.last_flush_at = Some(Utc::now());
+                            h.flush_count = ctx.stats.flushes.load(Ordering::Relaxed);
+                            // Clear any previous error on successful flush.
+                            h.error = None;
+                        });
+
                         // Flush succeeded — if consumer was previously paused
                         // due to a flush failure, resume it.
                         if consumer_paused {
@@ -381,6 +425,9 @@ impl IngestionTask {
                                     ctx.partition,
                                 );
                                 consumer_paused = false;
+                                Self::update_health(&ctx, |h| {
+                                    "consuming".clone_into(&mut h.status);
+                                });
                             }
                         }
                     }
@@ -405,6 +452,11 @@ impl IngestionTask {
                                 ctx.partition,
                             );
                         }
+                        // Update health: mark as error with the failure message.
+                        Self::update_health(&ctx, |h| {
+                            "error".clone_into(&mut h.status);
+                            h.error = Some(format!("{e:#}"));
+                        });
                         tracing::error!(
                             "flush failed for table '{}' after retries, stopping consumption: {e:#}",
                             ctx.config.table_name,
@@ -416,14 +468,33 @@ impl IngestionTask {
         }
 
         // Final flush on shutdown: persist any remaining buffered data.
-        if ctx.mutable_segment.row_count() > 0
-            && let Err(e) = Self::flush_segment(&ctx).await
-        {
-            tracing::error!(
-                "final flush on shutdown failed for table '{}': {e:#}",
-                ctx.config.table_name,
-            );
+        if ctx.mutable_segment.row_count() > 0 {
+            match Self::flush_segment(&ctx).await {
+                Ok(()) => {
+                    Self::update_health(&ctx, |h| {
+                        h.last_flush_at = Some(Utc::now());
+                        h.flush_count = ctx.stats.flushes.load(Ordering::Relaxed);
+                    });
+                }
+                Err(e) => {
+                    Self::update_health(&ctx, |h| {
+                        "error".clone_into(&mut h.status);
+                        h.error = Some(format!("{e:#}"));
+                    });
+                    tracing::error!(
+                        "final flush on shutdown failed for table '{}': {e:#}",
+                        ctx.config.table_name,
+                    );
+                }
+            }
         }
+
+        // Mark as stopped unless an error already occurred.
+        Self::update_health(&ctx, |h| {
+            if h.status != "error" {
+                "stopped".clone_into(&mut h.status);
+            }
+        });
     }
 
     /// Process a freshly-appended batch for upsert deduplication.
