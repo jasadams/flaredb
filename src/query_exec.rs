@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -763,15 +763,21 @@ pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     mutable_segments: Option<MutableSegmentsRegistry>,
+    /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
+    /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
+    /// every query. Entries are evicted when a segment disappears from the
+    /// catalog (e.g., after compaction replaces it).
+    segment_cache: RwLock<HashMap<String, Arc<ParquetSegment>>>,
 }
 
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner`.
-    pub const fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
         Self {
             catalog,
             data_dir,
             mutable_segments: None,
+            segment_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -783,6 +789,133 @@ impl SegmentQueryPlanner {
     pub fn with_mutable_segments(mut self, mutable_segments: MutableSegmentsRegistry) -> Self {
         self.mutable_segments = Some(mutable_segments);
         self
+    }
+
+    /// Build segments for an upsert-enabled table without caching.
+    ///
+    /// Upsert invalidation updates the on-disk bitmap but NOT cached
+    /// `ParquetSegment` instances, so serving from the cache would return
+    /// stale (deleted) rows. Fresh segments are created each query with
+    /// the current bitmap loaded from disk.
+    fn build_uncached_segments(
+        &self,
+        table_name: &str,
+        segment_metas: &[crate::catalog::SegmentMetadata],
+        table_schema: &SchemaRef,
+        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+    ) -> Vec<Arc<dyn Segment>> {
+        segment_metas
+            .iter()
+            .map(|seg| {
+                let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
+                let bitmap = match ParquetSegment::load_bitmap(&seg_dir) {
+                    Ok(bm) => bm,
+                    Err(e) => {
+                        tracing::warn!(
+                            segment_id = %seg.id,
+                            error = %e,
+                            "failed to load validity bitmap"
+                        );
+                        None
+                    }
+                };
+                Arc::new(ParquetSegment::new(
+                    seg_dir,
+                    Arc::clone(table_schema),
+                    star_tree_config.cloned(),
+                    bitmap,
+                )) as Arc<dyn Segment>
+            })
+            .collect()
+    }
+
+    /// Build segments for a non-upsert table using the segment cache.
+    ///
+    /// Uses two-phase locking: first checks with a read lock whether all
+    /// segments are cached (fast path for concurrent readers), only
+    /// escalates to a write lock when there are cache misses.
+    fn build_cached_segments(
+        &self,
+        table_name: &str,
+        segment_metas: &[crate::catalog::SegmentMetadata],
+        table_schema: &SchemaRef,
+        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+    ) -> Result<Vec<Arc<dyn Segment>>> {
+        let current_keys: HashSet<String> = segment_metas
+            .iter()
+            .map(|s| format!("{table_name}/{}", s.id))
+            .collect();
+
+        // Phase 1: read lock — check if all segments are cached.
+        let all_cached = {
+            let cache = self.segment_cache.read().map_err(|e| {
+                DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
+            })?;
+            current_keys.iter().all(|k| cache.contains_key(k))
+        };
+
+        if all_cached {
+            // Fast path: serve entirely from read lock, no write contention.
+            let cache = self.segment_cache.read().map_err(|e| {
+                DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
+            })?;
+            return Ok(segment_metas
+                .iter()
+                .map(|seg| {
+                    let key = format!("{table_name}/{}", seg.id);
+                    Arc::clone(&cache[&key]) as Arc<dyn Segment>
+                })
+                .collect());
+        }
+
+        // Slow path: write lock to populate cache misses and evict stale entries.
+        let mut cache = self.segment_cache.write().map_err(|e| {
+            DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
+        })?;
+
+        // Evict entries for THIS table that are no longer in the catalog
+        // (e.g., after compaction replaced segments). Keep other tables' entries.
+        let table_prefix = format!("{table_name}/");
+        cache.retain(|key, _| {
+            if key.starts_with(&table_prefix) {
+                current_keys.contains(key)
+            } else {
+                true
+            }
+        });
+
+        let segments: Vec<Arc<dyn Segment>> = segment_metas
+            .iter()
+            .map(|seg| {
+                let key = format!("{table_name}/{}", seg.id);
+                let entry = cache.entry(key).or_insert_with(|| {
+                    let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
+                    let bitmap = match ParquetSegment::load_bitmap(&seg_dir) {
+                        Ok(bm) => bm,
+                        Err(e) => {
+                            tracing::warn!(
+                                segment_id = %seg.id,
+                                error = %e,
+                                "failed to load validity bitmap"
+                            );
+                            None
+                        }
+                    };
+                    Arc::new(ParquetSegment::new(
+                        seg_dir,
+                        Arc::clone(table_schema),
+                        star_tree_config.cloned(),
+                        bitmap,
+                    ))
+                });
+                Arc::clone(entry) as Arc<dyn Segment>
+            })
+            .collect();
+
+        // Drop the write lock before returning to minimize hold time.
+        drop(cache);
+
+        Ok(segments)
     }
 }
 
@@ -801,7 +934,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(None); // Not our node — delegate to another planner.
         };
 
-        let (table_schema, star_tree_config, segment_metas) = {
+        let (table_schema, star_tree_config, segment_metas, is_upsert) = {
             let cat = self.catalog.read().map_err(|e| {
                 DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
             })?;
@@ -812,25 +945,25 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                 Arc::clone(table.schema()),
                 table.star_tree_config().cloned(),
                 table.segments().to_vec(),
+                table.upsert_config().is_some(),
             )
         };
 
-        let mut segments: Vec<Arc<dyn Segment>> = segment_metas
-            .iter()
-            .map(|seg| {
-                let seg_dir = self
-                    .data_dir
-                    .join("tables")
-                    .join(query_node.table_name())
-                    .join(&seg.id);
-                Arc::new(ParquetSegment::new(
-                    seg_dir,
-                    Arc::clone(&table_schema),
-                    star_tree_config.clone(),
-                    None,
-                )) as Arc<dyn Segment>
-            })
-            .collect();
+        let mut segments: Vec<Arc<dyn Segment>> = if is_upsert {
+            self.build_uncached_segments(
+                query_node.table_name(),
+                &segment_metas,
+                &table_schema,
+                star_tree_config.as_ref(),
+            )
+        } else {
+            self.build_cached_segments(
+                query_node.table_name(),
+                &segment_metas,
+                &table_schema,
+                star_tree_config.as_ref(),
+            )?
+        };
 
         // Also add mutable segments if available for this table.
         if let Some(ms_registry) = &self.mutable_segments
