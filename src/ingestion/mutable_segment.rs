@@ -253,7 +253,6 @@ impl ColumnBuilders {
 /// in-flight rows.
 ///
 /// **Lock ordering:** `buffer` before `valid_doc_ids`.
-#[derive(Debug)]
 pub struct MutableSegment {
     schema: SchemaRef,
     partition: i32,
@@ -263,6 +262,17 @@ pub struct MutableSegment {
     num_rows: AtomicUsize,
     latest_offset: AtomicI64,
     valid_doc_ids: Option<RwLock<RoaringBitmap>>,
+    query_ctx: std::sync::OnceLock<SessionContext>,
+}
+
+impl std::fmt::Debug for MutableSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MutableSegment")
+            .field("schema", &self.schema)
+            .field("partition", &self.partition)
+            .field("num_rows", &self.num_rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MutableSegment {
@@ -281,6 +291,7 @@ impl MutableSegment {
             num_rows: AtomicUsize::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: None,
+            query_ctx: std::sync::OnceLock::new(),
         }
     }
 
@@ -299,6 +310,7 @@ impl MutableSegment {
             num_rows: AtomicUsize::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: Some(RwLock::new(RoaringBitmap::new())),
+            query_ctx: std::sync::OnceLock::new(),
         }
     }
 
@@ -385,7 +397,12 @@ impl MutableSegment {
         self.snapshot_projected(None)
     }
 
-    pub fn snapshot_projected(&self, projection: Option<&[usize]>) -> Result<Vec<RecordBatch>> {
+    /// Projected snapshot: only cast the requested columns from dict→Utf8.
+    /// When `projection` is `None`, casts all columns (same as `snapshot()`).
+    pub(crate) fn snapshot_projected(
+        &self,
+        projection: Option<&[usize]>,
+    ) -> Result<Vec<RecordBatch>> {
         let raw_batches = {
             let guard = self
                 .buffer
@@ -601,17 +618,16 @@ impl MutableSegment {
         let memtable_us = t0.elapsed().as_micros();
 
         let t0 = Instant::now();
-        let ctx = SessionContext::new();
-        ctx.register_table("mutable_data", Arc::new(mem_table))
-            .context("failed to register MemTable in session context")?;
-        let ctx_us = t0.elapsed().as_micros();
-
-        let t0 = Instant::now();
+        let ctx = self.query_ctx.get_or_init(|| {
+            SessionContext::new_with_config(
+                datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+            )
+        });
         let mut df = ctx
-            .table("mutable_data")
-            .await
-            .context("failed to read MemTable as DataFrame")?;
-        let table_us = t0.elapsed().as_micros();
+            .read_table(Arc::new(mem_table))
+            .context("failed to create DataFrame from MemTable")?;
+        let ctx_us = t0.elapsed().as_micros();
+        let table_us = 0u128;
 
         let t0 = Instant::now();
         for predicate in &request.predicates {
@@ -1346,5 +1362,72 @@ mod tests {
             vec![10, 30, 50, 60],
             "only bitmap-valid rows should remain"
         );
+    }
+
+    #[test]
+    fn snapshot_projected_returns_subset_columns() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(make_city_batch(&schema, &["NYC", "LA"], &["US", "US"], &[8_000_000, 4_000_000]), 1)
+            .expect("append should succeed");
+
+        let batches = seg
+            .snapshot_projected(Some(&[0, 2]))
+            .expect("projected snapshot should succeed");
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_columns(), 2);
+        assert_eq!(batches[0].schema().field(0).name(), "city");
+        assert_eq!(batches[0].schema().field(1).name(), "population");
+        assert_eq!(batches[0].num_rows(), 2);
+    }
+
+    #[test]
+    fn snapshot_projected_with_bitmap_filters_correctly() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(&schema, &["NYC", "LA", "CHI"], &["US", "US", "US"], &[8_000_000, 4_000_000, 2_700_000]),
+            1,
+        )
+        .expect("append should succeed");
+
+        seg.valid_doc_ids
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .remove(1);
+
+        let batches = seg
+            .snapshot_projected(Some(&[0, 2]))
+            .expect("projected snapshot should succeed");
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_columns(), 2, "should have 2 projected columns");
+        assert_eq!(batches[0].num_rows(), 2, "should have 2 rows after bitmap filter");
+
+        let pops = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("should be Int64Array");
+        assert_eq!(pops.value(0), 8_000_000);
+        assert_eq!(pops.value(1), 2_700_000);
+    }
+
+    #[test]
+    fn snapshot_projected_none_returns_all_columns() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]), 1)
+            .expect("append should succeed");
+
+        let batches = seg
+            .snapshot_projected(None)
+            .expect("full snapshot should succeed");
+
+        assert_eq!(batches[0].num_columns(), 3, "None projection returns all columns");
     }
 }
