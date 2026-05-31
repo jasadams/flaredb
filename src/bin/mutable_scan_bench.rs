@@ -1,22 +1,20 @@
 // Benchmark: MutableSegment query_async with projected vs full snapshot.
 //
-// Builds a 17-column schema with 14K rows, then runs COUNT(*) WHERE
-// event_time > X through the Segment::query() path and reports latency.
+// Builds a 17-column schema with 14K rows, then runs COUNT(*) GROUP BY
+// through the Segment::query() path and reports latency.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use datafusion::arrow::array::{
-    Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
-};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::array::{Float64Array, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
 
 fn arcstream_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+        Field::new("event_time", DataType::Int64, false),
         Field::new("session_id", DataType::Utf8, true),
         Field::new("user_id", DataType::Utf8, true),
         Field::new("canonical_id", DataType::Utf8, true),
@@ -38,14 +36,24 @@ fn arcstream_schema() -> SchemaRef {
 
 fn make_batch(schema: &SchemaRef, n: usize, offset: i64) -> RecordBatch {
     let timestamps: Vec<i64> = (0..n).map(|i| offset + i as i64 * 1000).collect();
-    let strings: Vec<Option<&str>> = (0..n).map(|i| Some(if i % 3 == 0 { "a" } else if i % 3 == 1 { "b" } else { "c" })).collect();
+    let strings: Vec<Option<&str>> = (0..n)
+        .map(|i| {
+            Some(if i % 3 == 0 {
+                "alpha"
+            } else if i % 3 == 1 {
+                "beta"
+            } else {
+                "gamma"
+            })
+        })
+        .collect();
     let ints: Vec<Option<i64>> = (0..n).map(|i| Some(i as i64 * 100)).collect();
     let floats: Vec<Option<f64>> = (0..n).map(|i| Some(i as f64 * 1.5)).collect();
 
     RecordBatch::try_new(
         Arc::clone(schema),
         vec![
-            Arc::new(TimestampMillisecondArray::from(timestamps)),
+            Arc::new(Int64Array::from(timestamps)),
             Arc::new(StringArray::from(strings.clone())),
             Arc::new(StringArray::from(strings.clone())),
             Arc::new(StringArray::from(strings.clone())),
@@ -67,12 +75,19 @@ fn make_batch(schema: &SchemaRef, n: usize, offset: i64) -> RecordBatch {
     .unwrap()
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let schema = arcstream_schema();
     let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
 
     let batch = make_batch(&schema, 14_000, 1_700_000_000_000);
     seg.append(batch, 1).expect("append should succeed");
+
+    println!(
+        "MutableSegment: {} rows, {} columns",
+        seg.row_count(),
+        schema.fields().len()
+    );
 
     let request = AggregationRequest {
         group_by: vec!["country".to_string()],
@@ -101,7 +116,7 @@ fn main() {
     let min_us = times.iter().map(|d| d.as_micros()).min().unwrap();
     let max_us = times.iter().map(|d| d.as_micros()).max().unwrap();
 
-    println!("MutableSegment query (14K rows, 17 cols, projected snapshot):");
+    println!("Query: COUNT(*) GROUP BY country (projected snapshot)");
     println!("  avg: {avg_us}us  min: {min_us}us  max: {max_us}us");
     println!("  target: <2000us");
 
