@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::State;
@@ -28,6 +28,7 @@ pub struct AppState {
     pub(crate) catalog: Arc<RwLock<Catalog>>,
     pub(crate) start_time: Instant,
     pub(crate) ingestion_health: HealthRegistry,
+    pub(crate) query_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +61,7 @@ pub struct ErrorResponse {
 enum QueryError {
     Planning(datafusion::error::DataFusionError),
     Execution(datafusion::error::DataFusionError),
+    Timeout(Duration),
 }
 
 impl fmt::Display for QueryError {
@@ -67,6 +69,7 @@ impl fmt::Display for QueryError {
         match self {
             Self::Planning(e) => write!(f, "SQL planning failed: {e}"),
             Self::Execution(e) => write!(f, "SQL execution failed: {e}"),
+            Self::Timeout(d) => write!(f, "query timed out after {}s", d.as_secs()),
         }
     }
 }
@@ -427,7 +430,17 @@ async fn query_sql(
     State(state): State<AppState>,
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
-    match execute_query(&state.ctx, &req.sql).await {
+    let result = match tokio::time::timeout(
+        state.query_timeout,
+        execute_query(&state.ctx, &req.sql),
+    )
+    .await
+    {
+        Ok(inner) => inner,
+        Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
+    };
+
+    match result {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(QueryError::Planning(e)) => (
             StatusCode::BAD_REQUEST,
@@ -440,6 +453,13 @@ async fn query_sql(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
                 error: format!("SQL execution failed: {e}"),
+            }),
+        )
+            .into_response(),
+        Err(QueryError::Timeout(d)) => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(ErrorResponse {
+                error: format!("query timed out after {}s", d.as_secs()),
             }),
         )
             .into_response(),
@@ -491,6 +511,7 @@ mod tests {
             catalog: Arc::new(RwLock::new(catalog)),
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            query_timeout: Duration::from_secs(30),
         }
     }
 
@@ -706,6 +727,7 @@ mod tests {
             catalog: catalog_arc,
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            query_timeout: Duration::from_secs(30),
         };
         let router = create_router(state);
 
@@ -797,6 +819,68 @@ mod tests {
         assert!(
             health["ingestion"].is_object(),
             "ingestion should be a JSON object"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_timeout_returns_408() {
+        let ctx = SessionContext::new();
+        let state = AppState {
+            query_timeout: Duration::from_nanos(1),
+            ..test_state_with_ctx(ctx)
+        };
+        let router = create_router(state);
+
+        // generate_series produces enough work that 1ns is guaranteed to elapse.
+        let body = serde_json::json!({
+            "sql": "SELECT COUNT(*) FROM generate_series(1, 10000000)"
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::REQUEST_TIMEOUT,
+            "timed-out query should return 408"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let error_response: ErrorResponse =
+            serde_json::from_slice(&body_bytes).expect("deserialize ErrorResponse");
+        assert!(
+            error_response.error.contains("timed out"),
+            "error message should mention timeout, got: {}",
+            error_response.error
+        );
+    }
+
+    #[tokio::test]
+    async fn query_completes_within_timeout() {
+        let ctx = SessionContext::new();
+        let router = create_router(test_state_with_ctx(ctx));
+
+        let body = serde_json::json!({ "sql": "SELECT 1 AS num" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "fast query should complete within default 30s timeout"
         );
     }
 

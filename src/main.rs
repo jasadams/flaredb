@@ -6,7 +6,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -58,6 +58,10 @@ struct Cli {
     /// Directory of JSON table configs to load on startup
     #[arg(long)]
     load_tables: Option<PathBuf>,
+
+    /// Query timeout in seconds for the HTTP API (default: 30)
+    #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
+    query_timeout_secs: u64,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -206,6 +210,7 @@ async fn main() -> Result<()> {
                 catalog: Arc::clone(&catalog_arc),
                 start_time,
                 ingestion_health: Arc::clone(&health_registry),
+                query_timeout: Duration::from_secs(cli.query_timeout_secs),
             };
             tokio::spawn(async move {
                 if let Err(e) = http_api::start_http_server(addr, http_state).await {
@@ -294,6 +299,7 @@ async fn main() -> Result<()> {
                 catalog: Arc::clone(&catalog_arc),
                 start_time,
                 ingestion_health: Arc::clone(&health_registry),
+                query_timeout: Duration::from_secs(cli.query_timeout_secs),
             };
             tokio::spawn(async move {
                 if let Err(e) = http_api::start_http_server(addr, http_state).await {
@@ -3110,6 +3116,7 @@ mod tests {
             catalog: Arc::new(RwLock::new(catalog)),
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            query_timeout: Duration::from_secs(30),
         };
         let router = http_api::create_router(state);
         let server_handle = tokio::spawn(async move {
