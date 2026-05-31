@@ -420,13 +420,25 @@ impl MutableSegment {
             return Ok(raw_batches);
         }
 
-        let batches = if let Some(indices) = projection {
+        // Filter by validity bitmap BEFORE casting dict→Utf8 so dead rows
+        // are never materialized. Arrow's filter_record_batch handles
+        // Dictionary arrays natively.
+        let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let bitmap = bitmap_lock
+                .read()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
+            filter_batches_by_bitmap(&raw_batches, &bitmap)?
+        } else {
+            raw_batches
+        };
+
+        if let Some(indices) = projection {
             let projected_schema = Arc::new(
                 self.schema
                     .project(indices)
                     .context("failed to project schema")?,
             );
-            raw_batches
+            filtered_batches
                 .into_iter()
                 .map(|batch| {
                     let columns: Vec<ArrayRef> = indices
@@ -445,23 +457,13 @@ impl MutableSegment {
                     RecordBatch::try_new(Arc::clone(&projected_schema), columns)
                         .context("failed to project batch")
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()
         } else {
-            raw_batches
+            filtered_batches
                 .into_iter()
                 .map(|b| cast_to_table_schema(&b, &self.schema))
-                .collect::<Result<Vec<_>>>()?
-        };
-
-        let Some(ref bitmap_lock) = self.valid_doc_ids else {
-            return Ok(batches);
-        };
-
-        let bitmap = bitmap_lock
-            .read()
-            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
-
-        filter_batches_by_bitmap(&batches, &bitmap)
+                .collect::<Result<Vec<_>>>()
+        }
     }
 
     /// Freeze the segment: flush any in-flight builder rows, return all
@@ -503,22 +505,25 @@ impl MutableSegment {
             *ts = Instant::now();
         }
 
+        // Filter by validity bitmap BEFORE casting dict→Utf8 so dead rows
+        // are never materialized. Arrow's filter_record_batch handles
+        // Dictionary arrays natively.
+        let filtered = if let Some(ref bitmap) = bitmap_snapshot {
+            filter_batches_by_bitmap(&frozen, bitmap)?
+        } else {
+            frozen
+        };
+
         // Cast dictionary-encoded columns back to the table schema types
         // (e.g. Dictionary(Int32, Utf8) → Utf8) for Parquet writing. Parquet
         // handles its own dictionary encoding; the in-memory dictionary is
         // only for query performance.
-        let cast_batches = frozen
+        let cast_batches = filtered
             .into_iter()
             .map(|b| cast_to_table_schema(&b, &self.schema))
             .collect::<Result<Vec<_>>>()?;
 
-        let filtered = if let Some(ref bitmap) = bitmap_snapshot {
-            filter_batches_by_bitmap(&cast_batches, &bitmap)?
-        } else {
-            cast_batches
-        };
-
-        Ok((filtered, offset))
+        Ok((cast_batches, offset))
     }
 
     /// Current row count across all accumulated batches (relaxed read).
