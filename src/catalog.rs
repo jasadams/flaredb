@@ -482,6 +482,44 @@ impl Catalog {
             );
         }
 
+        // Clean up leftover .tmp files from incomplete flushes after a crash.
+        let tables_dir = data_dir.join("tables");
+        if tables_dir.is_dir()
+            && let Ok(table_entries) = std::fs::read_dir(&tables_dir)
+        {
+            for table_entry in table_entries.flatten() {
+                if !table_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let Ok(seg_entries) = std::fs::read_dir(table_entry.path()) else {
+                    continue;
+                };
+                for seg_entry in seg_entries.flatten() {
+                    if !seg_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                        continue;
+                    }
+                    let Ok(file_entries) = std::fs::read_dir(seg_entry.path()) else {
+                        continue;
+                    };
+                    for file_entry in file_entries.flatten() {
+                        let path = file_entry.path();
+                        if path.extension().is_some_and(|ext| ext == "tmp") {
+                            eprintln!(
+                                "Cleaning up incomplete flush artifact: {}",
+                                path.display()
+                            );
+                            if let Err(e) = std::fs::remove_file(&path) {
+                                eprintln!(
+                                    "Warning: failed to remove {}: {e}",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             tables,
             data_dir: data_dir.to_path_buf(),
@@ -4366,6 +4404,60 @@ mod tests {
         assert!(
             table.upsert_config().is_none(),
             "upsert_config should be None for old catalog format"
+        );
+    }
+
+    #[test]
+    fn load_cleans_up_orphaned_tmp_files() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Create a catalog with one table and one segment.
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+        catalog.save().expect("should save");
+
+        // Plant orphaned .tmp files in a segment directory.
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("fake_segment_01");
+        std::fs::create_dir_all(&seg_dir).expect("should create segment dir");
+
+        let tmp_parquet = seg_dir.join("data.parquet.tmp");
+        let tmp_index = seg_dir.join("startree.idx.tmp");
+        let tmp_cube = seg_dir.join("cube.parquet.tmp");
+        let real_file = seg_dir.join("data.parquet");
+
+        std::fs::write(&tmp_parquet, b"incomplete").expect("should write tmp parquet");
+        std::fs::write(&tmp_index, b"incomplete").expect("should write tmp index");
+        std::fs::write(&tmp_cube, b"incomplete").expect("should write tmp cube");
+        std::fs::write(&real_file, b"real data").expect("should write real file");
+
+        assert!(tmp_parquet.exists());
+        assert!(tmp_index.exists());
+        assert!(tmp_cube.exists());
+
+        // Reload catalog — should clean up .tmp files.
+        let _catalog = Catalog::load(data_dir).expect("should load");
+
+        assert!(
+            !tmp_parquet.exists(),
+            "data.parquet.tmp should be cleaned up"
+        );
+        assert!(
+            !tmp_index.exists(),
+            "startree.idx.tmp should be cleaned up"
+        );
+        assert!(
+            !tmp_cube.exists(),
+            "cube.parquet.tmp should be cleaned up"
+        );
+        assert!(
+            real_file.exists(),
+            "non-.tmp files should not be removed"
         );
     }
 }

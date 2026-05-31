@@ -99,10 +99,17 @@ pub async fn flush_batches_with_cube(
     // can pass bloom filter properties (DataFusion's write_parquet does not
     // expose per-column WriterProperties).
     let parquet_path = segment_dir.join("data.parquet");
+    let tmp_parquet_path = segment_dir.join("data.parquet.tmp");
     {
-        let file = std::fs::File::create(&parquet_path).with_context(|| {
-            format!("failed to create Parquet file: {}", parquet_path.display())
+        let file = std::fs::File::create(&tmp_parquet_path).with_context(|| {
+            format!(
+                "failed to create temp Parquet file: {}",
+                tmp_parquet_path.display()
+            )
         })?;
+        let file_for_sync = file
+            .try_clone()
+            .context("failed to clone file handle for fsync")?;
         let props = build_writer_properties(bloom_filter_columns);
         let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
             file,
@@ -116,6 +123,16 @@ pub async fn flush_batches_with_cube(
         writer
             .close()
             .context("failed to close ArrowWriter for flush")?;
+        file_for_sync
+            .sync_all()
+            .context("failed to fsync temp Parquet file")?;
+        std::fs::rename(&tmp_parquet_path, &parquet_path).with_context(|| {
+            format!(
+                "failed to rename Parquet file: {} -> {}",
+                tmp_parquet_path.display(),
+                parquet_path.display()
+            )
+        })?;
     }
 
     // Read back the file size from the written Parquet file.
@@ -152,6 +169,9 @@ pub async fn flush_batches_with_cube(
                 index
                     .write_to(&tmp_path)
                     .context("failed to write star-tree index temp file")?;
+                std::fs::File::open(&tmp_path)
+                    .and_then(|f| f.sync_all())
+                    .context("failed to fsync star-tree index temp file")?;
                 std::fs::rename(&tmp_path, &final_path).with_context(|| {
                     format!(
                         "failed to rename star-tree index: {} -> {}",
@@ -186,10 +206,14 @@ pub async fn flush_batches_with_cube(
             let cube_batch = CubeIndexBuilder::build(&[cube_batch], &cube_config)
                 .context("failed to build cube index during flush")?;
 
-            let cube_path = seg_dir.join(CUBE_INDEX_FILENAME);
-            let file = std::fs::File::create(&cube_path).with_context(|| {
-                format!("failed to create cube parquet: {}", cube_path.display())
+            let cube_final = seg_dir.join(CUBE_INDEX_FILENAME);
+            let cube_tmp = seg_dir.join(format!("{CUBE_INDEX_FILENAME}.tmp"));
+            let file = std::fs::File::create(&cube_tmp).with_context(|| {
+                format!("failed to create temp cube parquet: {}", cube_tmp.display())
             })?;
+            let file_for_sync = file
+                .try_clone()
+                .context("failed to clone file handle for cube fsync")?;
             let mut writer =
                 datafusion::parquet::arrow::ArrowWriter::try_new(file, cube_batch.schema(), None)
                     .context("failed to create ArrowWriter for cube index")?;
@@ -199,6 +223,16 @@ pub async fn flush_batches_with_cube(
             writer
                 .close()
                 .context("failed to close ArrowWriter for cube index")?;
+            file_for_sync
+                .sync_all()
+                .context("failed to fsync temp cube parquet")?;
+            std::fs::rename(&cube_tmp, &cube_final).with_context(|| {
+                format!(
+                    "failed to rename cube index: {} -> {}",
+                    cube_tmp.display(),
+                    cube_final.display()
+                )
+            })?;
             Ok(())
         })
         .await
