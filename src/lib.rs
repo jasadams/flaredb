@@ -22,3 +22,6 @@ pub mod table_config;
 pub mod table_provider;
 pub mod udaf;
 pub mod upsert;
+
+#[cfg(test)]
+pub mod test_utils;

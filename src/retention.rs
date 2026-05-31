@@ -489,6 +489,29 @@ mod tests {
         std::fs::write(data_dir.join("catalog.json"), old_json)
             .expect("should write old format catalog");
 
+        // Create a valid parquet file so segment passes startup validation.
+        let parquet_path = data_dir
+            .join("tables")
+            .join("legacy")
+            .join("seg1")
+            .join("data.parquet");
+        std::fs::create_dir_all(parquet_path.parent().expect("parent"))
+            .expect("should create segment dir");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                1,
+            ]))],
+        )
+        .expect("should create batch");
+        let file = std::fs::File::create(&parquet_path).expect("should create parquet file");
+        let mut writer =
+            datafusion::parquet::arrow::ArrowWriter::try_new(file, Arc::clone(&schema), None)
+                .expect("should create writer");
+        writer.write(&batch).expect("should write batch");
+        writer.close().expect("should close writer");
+
         let loaded = Catalog::load(data_dir).expect("should load old format catalog");
         let table = loaded.get_table("legacy").expect("table should exist");
         assert!(
