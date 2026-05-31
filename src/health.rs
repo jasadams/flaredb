@@ -10,7 +10,7 @@ use serde::Serialize;
 /// Per-table ingestion health snapshot, exposed via the `/health` endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct TableHealth {
-    /// Current ingestion status: "consuming", "paused", "stopped", or "error".
+    /// Current ingestion status: "connecting", "consuming", "paused", "stopped", or "error".
     pub status: String,
     /// Timestamp of the last successful flush, if any.
     #[serde(skip_serializing_if = "Option::is_none")]

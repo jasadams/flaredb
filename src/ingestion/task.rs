@@ -50,6 +50,15 @@ use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 /// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
 const MAX_FLUSH_RETRIES: u32 = 4;
 
+/// Maximum number of attempts when creating a Kafka consumer at startup.
+/// With exponential backoff (1s→60s cap), 10 attempts covers up to ~4 minutes
+/// of cumulative wait, which is long enough to ride out transient broker
+/// restarts without waiting indefinitely.
+const MAX_CONSUMER_RETRIES: u32 = 10;
+
+/// Maximum backoff duration between consumer creation retries.
+const MAX_CONSUMER_BACKOFF: Duration = Duration::from_mins(1);
+
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
 pub struct IngestionStats {
@@ -165,27 +174,12 @@ impl IngestionTask {
         existing_segment_dirs: &[(String, PathBuf)],
         health_registry: HealthRegistry,
     ) -> Result<Self> {
-        let consumer: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &config.kafka_brokers)
-            .set("group.id", &config.group_id)
-            .set("enable.auto.commit", "false")
-            .set("auto.offset.reset", "earliest")
-            .create()
-            .context("failed to create Kafka StreamConsumer")?;
-
-        // Assign the specific partition with the starting offset baked in.
-        // This avoids the race between assign() and seek() — rdkafka will
-        // start consuming from the specified offset immediately.
-        let mut tpl = TopicPartitionList::new();
-        tpl.add_partition(&config.topic, partition);
         let start_offset = checkpoint
             .get(partition)
             .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
-        tpl.set_partition_offset(&config.topic, partition, start_offset)
-            .with_context(|| format!("failed to set start offset for partition {partition}"))?;
-        consumer
-            .assign(&tpl)
-            .context("failed to assign Kafka partition")?;
+
+        let consumer =
+            Self::create_consumer_with_retry(&config, partition, start_offset, &health_registry)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(IngestionStats::new());
@@ -259,6 +253,155 @@ impl IngestionTask {
         self.shutdown.load(Ordering::Relaxed)
     }
 
+    /// Create a Kafka `StreamConsumer` and assign it to the given partition,
+    /// retrying with exponential backoff on transient failures.
+    ///
+    /// This covers both `ClientConfig::create()` (which validates broker
+    /// connectivity) and `consumer.assign()` (which can fail if the topic/
+    /// partition metadata is temporarily unavailable). Health status is updated
+    /// on each retry so the `/health` endpoint reflects the "connecting" state.
+    fn create_consumer_with_retry(
+        config: &IngestionConfig,
+        partition: i32,
+        start_offset: Offset,
+        health_registry: &HealthRegistry,
+    ) -> Result<StreamConsumer> {
+        let mut backoff = Duration::from_secs(1);
+        let mut attempt: u32 = 0;
+
+        loop {
+            attempt += 1;
+
+            let consumer_result: Result<StreamConsumer, KafkaError> = ClientConfig::new()
+                .set("bootstrap.servers", &config.kafka_brokers)
+                .set("group.id", &config.group_id)
+                .set("enable.auto.commit", "false")
+                .set("auto.offset.reset", "earliest")
+                .create();
+
+            let consumer = match consumer_result {
+                Ok(c) => c,
+                Err(e) => {
+                    if attempt >= MAX_CONSUMER_RETRIES {
+                        anyhow::bail!(
+                            "failed to create Kafka consumer after {MAX_CONSUMER_RETRIES} \
+                             attempts: {e}"
+                        );
+                    }
+                    Self::log_and_sleep_retry(
+                        "consumer creation",
+                        config,
+                        partition,
+                        attempt,
+                        backoff,
+                        health_registry,
+                        &e,
+                    );
+                    backoff = (backoff * 2).min(MAX_CONSUMER_BACKOFF);
+                    continue;
+                }
+            };
+
+            // Assign the specific partition with the starting offset baked in.
+            // This avoids the race between assign() and seek() — rdkafka will
+            // start consuming from the specified offset immediately.
+            let mut tpl = TopicPartitionList::new();
+            tpl.add_partition(&config.topic, partition);
+            if let Err(e) = tpl.set_partition_offset(&config.topic, partition, start_offset) {
+                if attempt >= MAX_CONSUMER_RETRIES {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to set start offset for partition {partition} \
+                             after {MAX_CONSUMER_RETRIES} attempts"
+                        )
+                    });
+                }
+                Self::log_and_sleep_retry(
+                    "partition offset",
+                    config,
+                    partition,
+                    attempt,
+                    backoff,
+                    health_registry,
+                    &e,
+                );
+                backoff = (backoff * 2).min(MAX_CONSUMER_BACKOFF);
+                continue;
+            }
+
+            match consumer.assign(&tpl) {
+                Ok(()) => {
+                    if attempt > 1 {
+                        tracing::info!(
+                            attempt,
+                            table = %config.table_name,
+                            partition,
+                            "Kafka consumer created successfully after retries",
+                        );
+                    }
+                    return Ok(consumer);
+                }
+                Err(e) => {
+                    if attempt >= MAX_CONSUMER_RETRIES {
+                        anyhow::bail!(
+                            "failed to assign Kafka partition after \
+                             {MAX_CONSUMER_RETRIES} attempts: {e}"
+                        );
+                    }
+                    Self::log_and_sleep_retry(
+                        "partition assignment",
+                        config,
+                        partition,
+                        attempt,
+                        backoff,
+                        health_registry,
+                        &e,
+                    );
+                    backoff = (backoff * 2).min(MAX_CONSUMER_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Log a retry warning, update health status to "connecting", and sleep for
+    /// the backoff duration. Used by [`create_consumer_with_retry`].
+    fn log_and_sleep_retry(
+        operation: &str,
+        config: &IngestionConfig,
+        partition: i32,
+        attempt: u32,
+        backoff: Duration,
+        health_registry: &HealthRegistry,
+        error: &dyn std::fmt::Display,
+    ) {
+        tracing::warn!(
+            attempt,
+            max_retries = MAX_CONSUMER_RETRIES,
+            backoff_secs = backoff.as_secs(),
+            table = %config.table_name,
+            partition,
+            "Kafka {operation} failed, retrying: {error}",
+        );
+
+        // Update health so /health endpoint reflects the connecting state.
+        if let Ok(mut registry) = health_registry.write() {
+            let entry = registry
+                .entry(config.table_name.clone())
+                .or_insert_with(|| crate::health::TableHealth {
+                    status: "connecting".to_owned(),
+                    last_flush_at: None,
+                    flush_count: 0,
+                    latest_offset: None,
+                    partition: Some(partition),
+                    error: None,
+                });
+            "connecting".clone_into(&mut entry.status);
+            entry.error = Some(format!("{error}"));
+        }
+
+        tokio::task::block_in_place(|| std::thread::sleep(backoff));
+    }
+
     /// Update the health registry entry for this table.
     fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut crate::health::TableHealth)) {
         if let Ok(mut registry) = ctx.health_registry.write() {
@@ -312,7 +455,14 @@ impl IngestionTask {
                     continue;
                 }
                 Ok(Err(e)) => {
-                    eprintln!("Kafka error: {e}");
+                    tracing::warn!(
+                        table = %ctx.config.table_name,
+                        partition = ctx.partition,
+                        "Kafka consumer error (librdkafka handles reconnection internally): {e}"
+                    );
+                    Self::update_health(&ctx, |h| {
+                        h.error = Some(format!("{e}"));
+                    });
                     continue;
                 }
             };
