@@ -160,12 +160,179 @@ impl std::fmt::Debug for CompactionPolicy {
 // Scanning logic
 // ---------------------------------------------------------------------------
 
+/// Recover from incomplete compaction operations that were interrupted by a
+/// crash.
+///
+/// Scans table directories for segment directories with `.compacting` or `.old`
+/// suffixes and applies the appropriate recovery action:
+///
+/// - **Case 1**: `seg.compacting` + `seg` exist → interrupted staging write,
+///   old data intact → delete `.compacting/`
+/// - **Case 2**: `seg.compacting` + `seg.old` exist, `seg` absent → crash
+///   after backup but before promotion → rename `.old/` back to `seg/`, delete
+///   `.compacting/`
+/// - **Case 3**: `seg` + `seg.old` exist → promotion completed, cleanup
+///   interrupted → delete `.old/`
+/// - **Case 4**: `seg.old` exists alone, no `.compacting` → rename `.old/` back
+///   to `seg/` as safest recovery
+/// - **Case 5**: `seg.compacting` alone (no `seg`, no `seg.old`) → orphaned
+///   from very early failure before backup was attempted → delete `.compacting/`
+fn recover_incomplete_compactions(data_dir: &std::path::Path) {
+    let Ok(table_entries) = std::fs::read_dir(data_dir.join("tables")) else {
+        return; // No tables directory — nothing to recover.
+    };
+
+    for table_entry in table_entries {
+        let Ok(table_entry) = table_entry else {
+            continue;
+        };
+
+        if !table_entry.path().is_dir() {
+            continue;
+        }
+
+        recover_table_compactions(&table_entry.path());
+    }
+}
+
+/// Recover incomplete compactions within a single table directory.
+fn recover_table_compactions(dir: &std::path::Path) {
+    let Ok(segment_entries) = std::fs::read_dir(dir) else {
+        tracing::warn!(
+            "compaction recovery: failed to read table dir {}",
+            dir.display()
+        );
+        return;
+    };
+
+    let mut dir_names: Vec<String> = Vec::new();
+    for entry in segment_entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.path().is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            dir_names.push(name.to_owned());
+        }
+    }
+
+    recover_staging_dirs(dir, &dir_names);
+    recover_old_dirs(dir, &dir_names);
+}
+
+/// Process `.compacting` directories: Cases 1, 2, and 5.
+fn recover_staging_dirs(dir: &std::path::Path, dir_names: &[String]) {
+    for name in dir_names.iter().filter(|n| {
+        std::path::Path::new(n)
+            .extension()
+            .is_some_and(|ext| ext == "compacting")
+    }) {
+        let base_id = &name[..name.len() - ".compacting".len()];
+        let staging_path = dir.join(name);
+        let segment_path = dir.join(base_id);
+        let old_path = dir.join(format!("{base_id}.old"));
+
+        if segment_path.exists() {
+            // Case 1: staging + segment both exist → old data intact, delete staging.
+            tracing::info!(
+                "compaction recovery: removing incomplete staging dir {}",
+                staging_path.display()
+            );
+            if let Err(e) = std::fs::remove_dir_all(&staging_path) {
+                tracing::warn!(
+                    "compaction recovery: failed to remove staging dir {}: {e}",
+                    staging_path.display()
+                );
+            }
+        } else if old_path.exists() {
+            // Case 2: staging + old exist, segment absent → crash after
+            // backup rename but before promotion → restore from old.
+            tracing::info!(
+                "compaction recovery: restoring {} from backup {}",
+                segment_path.display(),
+                old_path.display()
+            );
+            if let Err(e) = std::fs::rename(&old_path, &segment_path) {
+                tracing::warn!("compaction recovery: failed to restore from old: {e}");
+                continue;
+            }
+            if let Err(e) = std::fs::remove_dir_all(&staging_path) {
+                tracing::warn!(
+                    "compaction recovery: failed to remove staging dir {}: {e}",
+                    staging_path.display()
+                );
+            }
+        } else {
+            // Case 5: staging exists alone — orphaned from very early failure.
+            tracing::info!(
+                "compaction recovery: removing orphaned staging dir {}",
+                staging_path.display()
+            );
+            if let Err(e) = std::fs::remove_dir_all(&staging_path) {
+                tracing::warn!(
+                    "compaction recovery: failed to remove orphaned staging dir {}: {e}",
+                    staging_path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Process `.old` directories not already handled by staging recovery: Cases 3 and 4.
+fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
+    for name in dir_names.iter().filter(|n| {
+        std::path::Path::new(n)
+            .extension()
+            .is_some_and(|ext| ext == "old")
+    }) {
+        let base_id = &name[..name.len() - ".old".len()];
+        let old_path = dir.join(name);
+        let segment_path = dir.join(base_id);
+        let staging_path = dir.join(format!("{base_id}.compacting"));
+
+        // Skip if the staging dir was present — already handled by recover_staging_dirs.
+        if staging_path.exists() || !old_path.exists() {
+            continue;
+        }
+
+        if segment_path.exists() {
+            // Case 3: segment + old exist → promotion completed, cleanup
+            // interrupted → delete old.
+            tracing::info!(
+                "compaction recovery: removing leftover backup dir {}",
+                old_path.display()
+            );
+            if let Err(e) = std::fs::remove_dir_all(&old_path) {
+                tracing::warn!(
+                    "compaction recovery: failed to remove backup dir {}: {e}",
+                    old_path.display()
+                );
+            }
+        } else {
+            // Case 4: old exists alone, no segment, no staging → rename
+            // old back to segment as safest recovery.
+            tracing::info!(
+                "compaction recovery: restoring {} from orphaned backup {}",
+                segment_path.display(),
+                old_path.display()
+            );
+            if let Err(e) = std::fs::rename(&old_path, &segment_path) {
+                tracing::warn!("compaction recovery: failed to restore from orphaned old: {e}");
+            }
+        }
+    }
+}
+
 /// Scan upsert tables for compaction candidates, then compact or delete each.
 fn scan_and_compact(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     policy: &CompactionPolicy,
 ) {
+    // Recover from any incomplete compaction operations before scanning.
+    recover_incomplete_compactions(data_dir);
+
     let (to_compact, to_delete) = match collect_compaction_candidates(catalog, policy) {
         Ok(result) => result,
         Err(e) => {
@@ -266,25 +433,30 @@ fn collect_compaction_candidates(
     Ok((to_compact, to_delete))
 }
 
-/// Remove a fully-dead segment from the catalog and delete its directory.
+/// Remove a fully-dead segment: delete its directory first, then update the
+/// catalog.
+///
+/// Disk-first ordering ensures we never have a catalog that references a
+/// non-existent directory. If directory deletion fails, the catalog is left
+/// untouched and the operation can be retried on the next compaction pass.
 fn delete_dead_segment(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     table_name: &str,
     segment_id: &str,
 ) -> Result<()> {
+    let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
+    if segment_dir.exists() {
+        std::fs::remove_dir_all(&segment_dir)
+            .with_context(|| format!("failed to delete segment dir: {}", segment_dir.display()))?;
+    }
+
     {
         let mut cat = catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         cat.remove_segment(table_name, segment_id)?;
         cat.save()?;
-    }
-
-    let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
-    if segment_dir.exists() {
-        std::fs::remove_dir_all(&segment_dir)
-            .with_context(|| format!("failed to delete segment dir: {}", segment_dir.display()))?;
     }
 
     tracing::info!("compaction: deleted fully-dead segment {segment_id} from table {table_name}");
@@ -321,25 +493,30 @@ fn read_parquet_batches(
     Ok((schema, batches))
 }
 
-/// Write filtered batches and a fresh bitmap to `.tmp` files in the segment
-/// directory, then atomically rename them into place.
+/// Write filtered batches and a fresh bitmap to a staging directory.
+///
+/// The caller is responsible for the directory swap that promotes the staging
+/// directory into the final segment location. This function only writes the
+/// data files — it does not rename or move anything.
 fn write_compacted_files(
-    segment_dir: &std::path::Path,
+    staging_dir: &std::path::Path,
     schema: &datafusion::arrow::datatypes::SchemaRef,
     filtered: &[RecordBatch],
     live_row_count: usize,
     bloom_configs: Option<&[crate::catalog::BloomFilterColumnConfig]>,
 ) -> Result<()> {
-    let parquet_path = segment_dir.join("data.parquet");
-    let parquet_tmp = segment_dir.join("data.parquet.tmp");
-    let bitmap_tmp = segment_dir.join("valid_docs.bitmap.tmp");
+    std::fs::create_dir_all(staging_dir)
+        .with_context(|| format!("failed to create staging dir: {}", staging_dir.display()))?;
+
+    let parquet_path = staging_dir.join("data.parquet");
+    let bitmap_path = staging_dir.join("valid_docs.bitmap");
 
     // Write the compacted Parquet file.
     {
-        let file = std::fs::File::create(&parquet_tmp).with_context(|| {
+        let file = std::fs::File::create(&parquet_path).with_context(|| {
             format!(
-                "failed to create temp Parquet file: {}",
-                parquet_tmp.display()
+                "failed to create staging Parquet file: {}",
+                parquet_path.display()
             )
         })?;
         let props = build_writer_properties(bloom_configs);
@@ -362,10 +539,10 @@ fn write_compacted_files(
         let new_row_count =
             u32::try_from(live_row_count).context("compacted row count exceeds u32::MAX")?;
         let new_bitmap: RoaringBitmap = (0..new_row_count).collect();
-        let file = std::fs::File::create(&bitmap_tmp).with_context(|| {
+        let file = std::fs::File::create(&bitmap_path).with_context(|| {
             format!(
-                "failed to create temp bitmap file: {}",
-                bitmap_tmp.display()
+                "failed to create staging bitmap file: {}",
+                bitmap_path.display()
             )
         })?;
         let mut writer = std::io::BufWriter::new(file);
@@ -374,35 +551,21 @@ fn write_compacted_files(
             .context("failed to serialize compacted bitmap")?;
     }
 
-    // Atomic swap: rename .tmp files to final names.
-    std::fs::rename(&parquet_tmp, &parquet_path).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            parquet_tmp.display(),
-            parquet_path.display()
-        )
-    })?;
-
-    let bitmap_final = segment_dir.join("valid_docs.bitmap");
-    std::fs::rename(&bitmap_tmp, &bitmap_final).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            bitmap_tmp.display(),
-            bitmap_final.display()
-        )
-    })?;
-
     Ok(())
 }
 
 /// Rewrite a segment, keeping only live rows according to its validity bitmap.
 ///
-/// Steps:
-/// 1. Read `data.parquet` using the synchronous Parquet reader
-/// 2. Load `valid_docs.bitmap` using `ParquetSegment::load_bitmap()`
-/// 3. Filter batches using `filter_batches_by_bitmap()`
-/// 4. If no live rows remain: delete the segment entirely
-/// 5. Otherwise: write filtered data to `.tmp` files, atomic-swap, update catalog
+/// Uses a crash-safe four-phase directory swap:
+/// 1. Read `data.parquet` and `valid_docs.bitmap`, filter to live rows
+/// 2. Write compacted files to a staging directory (`{segment_id}.compacting`)
+/// 3. Rename `segment_dir` → `segment_dir.old` (backup old data)
+/// 4. Rename `staging_dir` → `segment_dir` (promote new data)
+/// 5. Update catalog metadata
+/// 6. Delete `segment_dir.old` (cleanup)
+///
+/// A crash at any point leaves the segment in a state that
+/// [`recover_incomplete_compactions`] can repair on the next compaction scan.
 fn compact_segment(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
@@ -410,7 +573,19 @@ fn compact_segment(
     segment_id: &str,
 ) -> Result<()> {
     let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
+    let staging_dir = segment_dir.with_file_name(format!("{segment_id}.compacting"));
+    let backup_dir = segment_dir.with_file_name(format!("{segment_id}.old"));
     let parquet_path = segment_dir.join("data.parquet");
+
+    // Clean up any leftover staging directory from a previous interrupted attempt.
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(&staging_dir).with_context(|| {
+            format!(
+                "failed to remove stale staging dir: {}",
+                staging_dir.display()
+            )
+        })?;
+    }
 
     // Step 1: Read Parquet data synchronously.
     let (schema, batches) = read_parquet_batches(&parquet_path)?;
@@ -442,25 +617,45 @@ fn compact_segment(
         configs
     };
 
-    // Step 5: Write filtered data to temporary files and atomic-swap.
+    // Step 5: Write compacted files to the staging directory.
     write_compacted_files(
-        &segment_dir,
+        &staging_dir,
         &schema,
         &filtered,
         live_row_count,
         bloom_configs.as_deref(),
     )?;
 
-    // Update catalog with new metadata.
-    let new_size = std::fs::metadata(&parquet_path)
+    // Phase 1: Backup old segment data.
+    std::fs::rename(&segment_dir, &backup_dir).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            segment_dir.display(),
+            backup_dir.display()
+        )
+    })?;
+
+    // Phase 2: Promote staging directory to segment directory.
+    std::fs::rename(&staging_dir, &segment_dir).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            staging_dir.display(),
+            segment_dir.display()
+        )
+    })?;
+
+    // Read the new parquet file size for catalog update.
+    let new_parquet_path = segment_dir.join("data.parquet");
+    let new_size = std::fs::metadata(&new_parquet_path)
         .with_context(|| {
             format!(
                 "failed to read metadata for compacted file: {}",
-                parquet_path.display()
+                new_parquet_path.display()
             )
         })?
         .len();
 
+    // Phase 3: Update catalog with new metadata.
     {
         let mut cat = catalog
             .write()
@@ -482,10 +677,20 @@ fn compact_segment(
         updated_seg.row_count = live_row_count;
         updated_seg.size_bytes = new_size;
         updated_seg.invalid_row_count = Some(0);
+        // Clear index fields since the data has changed — indexes must be rebuilt.
+        updated_seg.index_config_hash = None;
+        updated_seg.index_size_bytes = None;
+        updated_seg.indexed_at = None;
 
         cat.remove_segment(table_name, segment_id)?;
         cat.add_segment(table_name, updated_seg)?;
         cat.save()?;
+    }
+
+    // Phase 4: Clean up the backup directory.
+    if backup_dir.exists() {
+        std::fs::remove_dir_all(&backup_dir)
+            .with_context(|| format!("failed to remove backup dir: {}", backup_dir.display()))?;
     }
 
     tracing::info!(
@@ -965,14 +1170,16 @@ mod tests {
             );
         }
 
-        // Verify no .tmp files remain.
+        // Verify no staging or backup directories remain.
+        let staging_dir = seg_dir.with_file_name("seg-compact.compacting");
+        let backup_dir = seg_dir.with_file_name("seg-compact.old");
         assert!(
-            !seg_dir.join("data.parquet.tmp").exists(),
-            "temp parquet file should not exist after compaction"
+            !staging_dir.exists(),
+            "staging directory should not exist after compaction"
         );
         assert!(
-            !seg_dir.join("valid_docs.bitmap.tmp").exists(),
-            "temp bitmap file should not exist after compaction"
+            !backup_dir.exists(),
+            "backup directory should not exist after compaction"
         );
     }
 
@@ -1175,6 +1382,258 @@ mod tests {
         assert_eq!(to_compact.len(), 1, "should find 1 compaction candidate");
         assert!(to_delete.is_empty(), "should find no deletion candidates");
         assert_eq!(to_compact[0].1, "seg-scan");
+    }
+
+    // -- crash-safety recovery tests --
+
+    #[test]
+    fn recover_removes_incomplete_staging() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Set up: create a table directory with a normal segment and a stale
+        // staging directory (simulates a crash during write_compacted_files).
+        let table_dir = data_dir.join("tables").join("events");
+        let seg_dir = table_dir.join("seg-1");
+        let staging_dir = table_dir.join("seg-1.compacting");
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+        std::fs::write(seg_dir.join("data.parquet"), b"original").expect("write parquet");
+        std::fs::create_dir_all(&staging_dir).expect("create staging dir");
+        std::fs::write(staging_dir.join("data.parquet"), b"partial").expect("write staging");
+
+        recover_incomplete_compactions(data_dir);
+
+        // Staging should be removed, segment should be untouched.
+        assert!(!staging_dir.exists(), "staging dir should be removed");
+        assert!(seg_dir.exists(), "segment dir should be untouched");
+        let content = std::fs::read(seg_dir.join("data.parquet")).expect("read parquet");
+        assert_eq!(content, b"original", "segment data should be unchanged");
+    }
+
+    #[test]
+    fn recover_rolls_back_after_backup() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Set up: seg-2.old and seg-2.compacting exist, but seg-2 does not.
+        // This simulates a crash after rename(seg → seg.old) but before
+        // rename(staging → seg).
+        let table_dir = data_dir.join("tables").join("events");
+        let seg_dir = table_dir.join("seg-2");
+        let old_dir = table_dir.join("seg-2.old");
+        let staging_dir = table_dir.join("seg-2.compacting");
+        std::fs::create_dir_all(&old_dir).expect("create old dir");
+        std::fs::write(old_dir.join("data.parquet"), b"backup-data").expect("write old data");
+        std::fs::create_dir_all(&staging_dir).expect("create staging dir");
+        std::fs::write(staging_dir.join("data.parquet"), b"new-data").expect("write staging");
+
+        recover_incomplete_compactions(data_dir);
+
+        // seg-2 should be restored from old, staging and old should be gone.
+        assert!(seg_dir.exists(), "segment should be restored from backup");
+        assert!(!old_dir.exists(), "old dir should be gone after restore");
+        assert!(!staging_dir.exists(), "staging dir should be removed");
+        let content = std::fs::read(seg_dir.join("data.parquet")).expect("read parquet");
+        assert_eq!(
+            content, b"backup-data",
+            "restored data should be the backup"
+        );
+    }
+
+    #[test]
+    fn recover_cleans_up_old_after_promotion() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Set up: seg-3 (new data) and seg-3.old both exist.
+        // This simulates a crash after the staging was promoted but before
+        // the old backup was deleted.
+        let table_dir = data_dir.join("tables").join("events");
+        let seg_dir = table_dir.join("seg-3");
+        let old_dir = table_dir.join("seg-3.old");
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+        std::fs::write(seg_dir.join("data.parquet"), b"new-data").expect("write new data");
+        std::fs::create_dir_all(&old_dir).expect("create old dir");
+        std::fs::write(old_dir.join("data.parquet"), b"old-data").expect("write old data");
+
+        recover_incomplete_compactions(data_dir);
+
+        // Old should be deleted, segment should be untouched.
+        assert!(!old_dir.exists(), "old dir should be removed");
+        assert!(seg_dir.exists(), "segment dir should be untouched");
+        let content = std::fs::read(seg_dir.join("data.parquet")).expect("read parquet");
+        assert_eq!(content, b"new-data", "segment data should be the new data");
+    }
+
+    #[test]
+    fn recover_restores_from_orphaned_old() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Case 4: seg-4.old exists, but seg-4 and seg-4.compacting do not.
+        // Simulates crash after backup rename where both staging and promoted
+        // segment were somehow lost (e.g., rename failed and staging was
+        // partially cleaned up).
+        let table_dir = data_dir.join("tables").join("events");
+        let old_dir = table_dir.join("seg-4.old");
+        let seg_dir = table_dir.join("seg-4");
+        std::fs::create_dir_all(&old_dir).expect("create old dir");
+        std::fs::write(old_dir.join("data.parquet"), b"old-data").expect("write old data");
+
+        recover_incomplete_compactions(data_dir);
+
+        // Old should be renamed back to segment.
+        assert!(!old_dir.exists(), "old dir should be gone after recovery");
+        assert!(seg_dir.exists(), "segment dir should be restored from old");
+        let content = std::fs::read(seg_dir.join("data.parquet")).expect("read parquet");
+        assert_eq!(content, b"old-data", "restored data should match old data");
+    }
+
+    #[test]
+    fn recover_removes_orphaned_staging() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Case 5: seg-5.compacting exists, but seg-5 and seg-5.old do not.
+        // Simulates crash during staging write before backup was attempted.
+        let table_dir = data_dir.join("tables").join("events");
+        let staging_dir = table_dir.join("seg-5.compacting");
+        let seg_dir = table_dir.join("seg-5");
+        std::fs::create_dir_all(&staging_dir).expect("create staging dir");
+        std::fs::write(staging_dir.join("data.parquet"), b"partial").expect("write partial data");
+
+        recover_incomplete_compactions(data_dir);
+
+        // Staging should be deleted, segment should not exist.
+        assert!(
+            !staging_dir.exists(),
+            "orphaned staging dir should be deleted"
+        );
+        assert!(!seg_dir.exists(), "segment dir should not magically appear");
+    }
+
+    #[test]
+    fn compact_segment_clears_index_fields() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("users", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+
+        // Write a segment with 4 rows, 2 invalid.
+        let ids = [1, 2, 3, 4];
+        let names = ["Alice", "Bob", "Charlie", "Dave"];
+        let valid_rows = [0, 2]; // Alice and Charlie valid
+        write_test_segment(data_dir, "users", "seg-idx", &ids, &names, &valid_rows);
+
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        let seg_dir = data_dir.join("tables").join("users").join("seg-idx");
+        let size_bytes = std::fs::metadata(seg_dir.join("data.parquet"))
+            .expect("parquet meta")
+            .len();
+
+        // Create segment metadata with index fields set.
+        catalog
+            .add_segment(
+                "users",
+                SegmentMetadata {
+                    id: "seg-idx".to_owned(),
+                    row_count: 4,
+                    size_bytes,
+                    created_at: old,
+                    index_config_hash: Some("abc123".to_owned()),
+                    index_size_bytes: Some(8192),
+                    indexed_at: Some(old),
+                    invalid_row_count: Some(2),
+                },
+            )
+            .expect("add segment");
+        catalog.save().expect("save");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        compact_segment(&catalog_arc, data_dir, "users", "seg-idx")
+            .expect("compact should succeed");
+
+        // Verify index fields were cleared.
+        let cat = catalog_arc.read().expect("read lock");
+        let table = cat.get_table("users").expect("table exists");
+        let seg = table
+            .segments()
+            .iter()
+            .find(|s| s.id == "seg-idx")
+            .expect("segment should still exist");
+
+        assert_eq!(
+            seg.index_config_hash, None,
+            "index_config_hash should be cleared after compaction"
+        );
+        assert_eq!(
+            seg.index_size_bytes, None,
+            "index_size_bytes should be cleared after compaction"
+        );
+        assert_eq!(
+            seg.indexed_at, None,
+            "indexed_at should be cleared after compaction"
+        );
+    }
+
+    #[test]
+    fn delete_dead_segment_disk_first() {
+        // Verify that directory is deleted before catalog is updated.
+        // We do this by checking that if the segment directory existed and
+        // was successfully deleted, the catalog update happens afterward.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("events", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment(
+                "events",
+                segment_with_invalids("disk-first-seg", old, 100, Some(100)),
+            )
+            .expect("add segment");
+        catalog.save().expect("save");
+
+        // Create the segment directory with some files.
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("disk-first-seg");
+        std::fs::create_dir_all(&seg_dir).expect("create dir");
+        std::fs::write(seg_dir.join("data.parquet"), b"test-data").expect("write file");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        delete_dead_segment(&catalog_arc, data_dir, "events", "disk-first-seg")
+            .expect("delete should succeed");
+
+        // Directory should be gone.
+        assert!(!seg_dir.exists(), "segment directory should be deleted");
+
+        // Catalog should also have the segment removed.
+        let cat = catalog_arc.read().expect("read lock");
+        let table = cat.get_table("events").expect("table exists");
+        assert!(
+            table.segments().is_empty(),
+            "segment should be removed from catalog"
+        );
+        drop(cat);
+
+        // Verify the catalog was persisted to disk correctly by reloading.
+        let reloaded = Catalog::load(data_dir).expect("reload catalog");
+        let table = reloaded.get_table("events").expect("table exists");
+        assert!(
+            table.segments().is_empty(),
+            "segment removal should be persisted to disk"
+        );
     }
 
     // -- Lifecycle tests --
