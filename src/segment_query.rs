@@ -345,6 +345,7 @@ pub(crate) fn project_batches_for_hll(
         .collect()
 }
 
+
 /// Compute HLL sketches from raw data and splice them into a base batch
 /// that already contains non-HLL aggregates from `DataFusion`.
 ///

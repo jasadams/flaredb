@@ -341,6 +341,10 @@ pub async fn build_star_tree_for_segment(
         .write_to(&tmp_path)
         .with_context(|| format!("failed to write star-tree index: {}", tmp_path.display()))?;
 
+    std::fs::File::open(&tmp_path)
+        .and_then(|f| f.sync_all())
+        .context("failed to fsync star-tree index temp file")?;
+
     std::fs::rename(&tmp_path, &idx_path).with_context(|| {
         format!(
             "failed to rename temporary index {} → {}",

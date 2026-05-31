@@ -1,10 +1,9 @@
-use std::cell::RefCell;
 use std::fmt;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -14,7 +13,6 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::prelude::SessionContext;
-use rust_olap::query_exec::{QUERY_STATS, QueryStats};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -25,8 +23,6 @@ pub struct SqlRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryResponse {
     result_table: ResultTable,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    query_stats: Option<QueryStats>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,10 +56,7 @@ impl fmt::Display for QueryError {
     }
 }
 
-pub fn record_batches_to_response(
-    batches: &[RecordBatch],
-    query_stats: Option<QueryStats>,
-) -> QueryResponse {
+pub fn record_batches_to_response(batches: &[RecordBatch]) -> QueryResponse {
     let (column_names, column_data_types) = batches.first().map_or_else(
         || (Vec::new(), Vec::new()),
         |first| {
@@ -98,7 +91,6 @@ pub fn record_batches_to_response(
             },
             rows,
         },
-        query_stats,
     }
 }
 
@@ -362,21 +354,9 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
 
 async fn query_sql(
     State(ctx): State<SessionContext>,
-    headers: HeaderMap,
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
-    let include_stats = headers
-        .get("x-include-stats")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-
-    let result = if include_stats {
-        execute_query_with_stats(&ctx, &req.sql).await
-    } else {
-        execute_query(&ctx, &req.sql).await
-    };
-
-    match result {
+    match execute_query(&ctx, &req.sql).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(QueryError::Planning(e)) => (
             StatusCode::BAD_REQUEST,
@@ -398,119 +378,11 @@ async fn query_sql(
 async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse, QueryError> {
     let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
     let batches = df.collect().await.map_err(QueryError::Execution)?;
-    Ok(record_batches_to_response(&batches, None))
-}
-
-/// Execute a query inside a [`QUERY_STATS`] task-local scope so that
-/// [`SegmentQueryExec::execute()`] can deposit its stats for us to read.
-async fn execute_query_with_stats(
-    ctx: &SessionContext,
-    sql: &str,
-) -> Result<QueryResponse, QueryError> {
-    let query_start = std::time::Instant::now();
-    QUERY_STATS
-        .scope(RefCell::new(None), async {
-            let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
-            let batches = df.collect().await.map_err(QueryError::Execution)?;
-            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            let stats = QUERY_STATS.with(|slot| slot.borrow_mut().take());
-            let stats = Some(stats.unwrap_or_else(|| QueryStats {
-                elapsed_ms: u64::try_from(query_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                path: "DATASOURCE_SCAN".to_owned(),
-                segments_total: 0,
-                segments_indexed: 0,
-                rows_scanned: rows,
-            }));
-            Ok(record_batches_to_response(&batches, stats))
-        })
-        .await
-}
-
-async fn index() -> axum::response::Html<&'static str> {
-    axum::response::Html(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-<title>FlareDB</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-         background: #0a0a0a; color: #e0e0e0; padding: 2rem; }
-  h1 { font-size: 1.5rem; margin-bottom: 1.5rem; color: #ff6b35; }
-  h1 span { color: #666; font-weight: 400; font-size: 0.9rem; }
-  textarea { width: 100%; height: 80px; background: #1a1a2e; color: #e0e0e0;
-             border: 1px solid #333; border-radius: 6px; padding: 12px;
-             font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 14px;
-             resize: vertical; }
-  textarea:focus { outline: none; border-color: #ff6b35; }
-  button { background: #ff6b35; color: #fff; border: none; padding: 8px 24px;
-           border-radius: 6px; cursor: pointer; font-size: 14px; margin-top: 8px; }
-  button:hover { background: #ff8c5a; }
-  #result { margin-top: 1.5rem; overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; font-size: 13px;
-          font-family: 'JetBrains Mono', monospace; }
-  th { background: #1a1a2e; padding: 8px 12px; text-align: left; border-bottom: 2px solid #ff6b35;
-       color: #ff6b35; font-weight: 600; white-space: nowrap; }
-  td { padding: 6px 12px; border-bottom: 1px solid #222; white-space: nowrap; }
-  tr:hover td { background: #1a1a2e; }
-  .meta { color: #666; font-size: 12px; margin-top: 8px; }
-  .error { color: #ff4444; background: #2a1a1a; padding: 12px; border-radius: 6px;
-           font-family: monospace; font-size: 13px; }
-  .examples { margin-top: 2rem; }
-  .examples h2 { font-size: 0.9rem; color: #666; margin-bottom: 0.5rem; }
-  .examples code { display: block; background: #1a1a2e; padding: 8px 12px; margin: 4px 0;
-                   border-radius: 4px; cursor: pointer; font-size: 12px; color: #aaa; }
-  .examples code:hover { color: #ff6b35; border-left: 2px solid #ff6b35; }
-</style>
-</head>
-<body>
-<h1>FlareDB <span>columnar OLAP engine</span></h1>
-<textarea id="sql" placeholder="SELECT COUNT(*) FROM events">SELECT tenant_id, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as unique_users FROM events GROUP BY tenant_id</textarea>
-<button onclick="run()">Run Query</button>
-<div id="result"></div>
-<div class="examples">
-  <h2>Events <span style="color:#666;font-weight:400">(star-tree indexed, append-only)</span></h2>
-  <code onclick="q(this)">SELECT tenant_id, event_date, COUNT(*) as events FROM events GROUP BY tenant_id, event_date ORDER BY event_date DESC</code>
-  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as unique_users, DISTINCTCOUNTHLL(session_id) as unique_sessions FROM events GROUP BY tenant_id</code>
-  <code onclick="q(this)">SELECT event_type, country, COUNT(*) as cnt FROM events WHERE tenant_id = 'acme-corp' GROUP BY event_type, country ORDER BY cnt DESC LIMIT 20</code>
-  <code onclick="q(this)">SELECT country, COUNT(*) as events, DISTINCTCOUNTHLL(canonical_id) as users FROM events WHERE event_type = 'page_view' GROUP BY country ORDER BY events DESC</code>
-  <h2>Sessions <span style="color:#666;font-weight:400">(star-tree indexed, append-only)</span></h2>
-  <code onclick="q(this)">SELECT tenant_id, session_date, COUNT(*) as sessions, SUM(duration_sec) as total_sec, SUM(event_count) as total_events FROM sessions GROUP BY tenant_id, session_date ORDER BY session_date DESC</code>
-  <code onclick="q(this)">SELECT country, device_type, COUNT(*) as sessions, SUM(event_count) as events FROM sessions WHERE tenant_id = 'globex-inc' GROUP BY country, device_type ORDER BY sessions DESC LIMIT 15</code>
-  <h2>Profiles <span style="color:#666;font-weight:400">(upsert on tenant_id + canonical_id)</span></h2>
-  <code onclick="q(this)">SELECT tenant_id, COUNT(*) as total_rows, COUNT(DISTINCT canonical_id) as unique_users FROM profiles GROUP BY tenant_id</code>
-  <code onclick="q(this)">SELECT canonical_id, user_id, total_events, total_sessions, page_views, clicks, last_country, last_device FROM profiles WHERE tenant_id = 'acme-corp' ORDER BY total_events DESC LIMIT 10</code>
-  <code onclick="q(this)">SELECT last_country, COUNT(*) as users, SUM(total_events) as events, SUM(total_sessions) as sessions FROM profiles WHERE tenant_id = 'globex-inc' GROUP BY last_country ORDER BY users DESC</code>
-</div>
-<script>
-function q(el) { document.getElementById('sql').value = el.textContent; run(); }
-async function run() {
-  const sql = document.getElementById('sql').value.trim();
-  if (!sql) return;
-  const t0 = performance.now();
-  try {
-    const r = await fetch('/query/sql', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({sql})});
-    const d = await r.json();
-    const ms = (performance.now()-t0).toFixed(0);
-    if (d.error) { document.getElementById('result').innerHTML = `<div class="error">${d.error}</div>`; return; }
-    const cols = d.result_table.data_schema.column_names;
-    const rows = d.result_table.rows;
-    let h = `<table><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr>`;
-    rows.forEach(r => { h += `<tr>${r.map(v=>`<td>${v===null?'NULL':typeof v==='number'?v.toLocaleString():v}</td>`).join('')}</tr>`; });
-    h += `</table><div class="meta">${rows.length} row${rows.length!==1?'s':''} in ${ms}ms</div>`;
-    document.getElementById('result').innerHTML = h;
-  } catch(e) { document.getElementById('result').innerHTML = `<div class="error">${e}</div>`; }
-}
-document.getElementById('sql').addEventListener('keydown', e => { if ((e.metaKey||e.ctrlKey) && e.key==='Enter') run(); });
-</script>
-</body>
-</html>"#,
-    )
+    Ok(record_batches_to_response(&batches))
 }
 
 pub fn create_router(ctx: SessionContext) -> Router {
     Router::new()
-        .route("/", axum::routing::get(index))
         .route("/query/sql", post(query_sql))
         .with_state(ctx)
 }
@@ -566,7 +438,7 @@ mod tests {
     #[test]
     fn arrow_to_json_conversion() {
         let batch = build_test_batch();
-        let response = record_batches_to_response(&[batch], None);
+        let response = record_batches_to_response(&[batch]);
         let table = &response.result_table;
 
         assert_eq!(
@@ -605,7 +477,7 @@ mod tests {
 
     #[test]
     fn arrow_to_json_empty_batches() {
-        let response = record_batches_to_response(&[], None);
+        let response = record_batches_to_response(&[]);
         let table = &response.result_table;
 
         assert!(
@@ -654,10 +526,6 @@ mod tests {
         assert_eq!(
             query_response.result_table.rows[0][1],
             serde_json::json!("hello")
-        );
-        assert!(
-            query_response.query_stats.is_none(),
-            "query_stats should be absent when X-Include-Stats header is not set"
         );
     }
 
@@ -714,45 +582,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn query_stats_omitted_from_json_when_none() {
-        let response = record_batches_to_response(&[], None);
-        let json = serde_json::to_value(&response).expect("serialize");
-
-        assert!(
-            json.get("query_stats").is_none(),
-            "query_stats key should be absent from JSON when stats are None"
-        );
-    }
-
-    #[test]
-    fn query_stats_included_in_json_when_present() {
-        let stats = QueryStats {
-            elapsed_ms: 42,
-            path: "STAR_TREE".to_owned(),
-            segments_total: 10,
-            segments_indexed: 8,
-            rows_scanned: 50_000,
-        };
-        let response = record_batches_to_response(&[], Some(stats));
-        let json = serde_json::to_value(&response).expect("serialize");
-
-        let stats_json = json
-            .get("query_stats")
-            .expect("query_stats should be present");
-        assert_eq!(stats_json["elapsed_ms"], 42);
-        assert_eq!(stats_json["path"], "STAR_TREE");
-        assert_eq!(stats_json["segments_total"], 10);
-        assert_eq!(stats_json["segments_indexed"], 8);
-        assert_eq!(stats_json["rows_scanned"], 50_000);
-    }
-
     #[tokio::test]
-    async fn handler_omits_stats_without_header() {
-        let ctx = SessionContext::new();
+    async fn http_query_information_schema_tables() {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::SessionConfig;
+        use rust_olap::catalog::Catalog;
+        use rust_olap::schema_provider::OlapSchema;
+        use std::sync::RwLock;
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+
+        let mut catalog = Catalog::load(&data_dir).expect("load catalog");
+        catalog
+            .create_table("http_test_table", schema)
+            .expect("create table");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
+
+        let config = SessionConfig::new().with_information_schema(true);
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+
         let router = create_router(ctx);
 
-        let body = serde_json::json!({ "sql": "SELECT 1 AS n" });
+        let body = serde_json::json!({
+            "sql": "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+        });
         let request = Request::builder()
             .method("POST")
             .uri("/query/sql")
@@ -760,42 +630,12 @@ mod tests {
             .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
             .expect("build request");
 
-        let response = router.oneshot(request).await.expect("oneshot");
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = router.oneshot(request).await.expect("oneshot should work");
 
-        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read body");
-        let json: serde_json::Value = serde_json::from_slice(&body_bytes).expect("deserialize");
-
-        assert!(
-            json.get("query_stats").is_none(),
-            "query_stats should be absent from response without X-Include-Stats header"
-        );
-    }
-
-    #[tokio::test]
-    async fn handler_includes_stats_with_header() {
-        // For a plain DataFusion query (no SegmentQueryExec), the task-local
-        // will not be populated. The response should still succeed with stats
-        // as None because no segment executor ran to deposit stats.
-        let ctx = SessionContext::new();
-        let router = create_router(ctx);
-
-        let body = serde_json::json!({ "sql": "SELECT 1 AS n" });
-        let request = Request::builder()
-            .method("POST")
-            .uri("/query/sql")
-            .header("content-type", "application/json")
-            .header("x-include-stats", "true")
-            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
-            .expect("build request");
-
-        let response = router.oneshot(request).await.expect("oneshot");
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "query with X-Include-Stats header should succeed"
+            "information_schema query should return 200"
         );
 
         let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -804,10 +644,21 @@ mod tests {
         let query_response: QueryResponse =
             serde_json::from_slice(&body_bytes).expect("deserialize QueryResponse");
 
-        assert_eq!(query_response.result_table.rows.len(), 1);
+        assert_eq!(
+            query_response.result_table.data_schema.column_names,
+            vec!["table_name"],
+            "should return table_name column"
+        );
+
+        let table_names: Vec<&str> = query_response
+            .result_table
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|v| v.as_str()))
+            .collect();
         assert!(
-            query_response.query_stats.is_none(),
-            "plain DataFusion queries don't go through SegmentQueryExec, so stats should be None"
+            table_names.contains(&"http_test_table"),
+            "should contain 'http_test_table' in results, got: {table_names:?}"
         );
     }
 }

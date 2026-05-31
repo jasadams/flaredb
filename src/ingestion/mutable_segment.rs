@@ -382,6 +382,10 @@ impl MutableSegment {
     /// Dictionary-encoded columns are cast back to the table schema types
     /// so downstream consumers (DataFusion SQL, table providers) get Utf8.
     pub fn snapshot(&self) -> Result<Vec<RecordBatch>> {
+        self.snapshot_projected(None)
+    }
+
+    pub fn snapshot_projected(&self, projection: Option<&[usize]>) -> Result<Vec<RecordBatch>> {
         let raw_batches = {
             let guard = self
                 .buffer
@@ -399,10 +403,38 @@ impl MutableSegment {
             return Ok(raw_batches);
         }
 
-        let batches = raw_batches
-            .into_iter()
-            .map(|b| cast_to_table_schema(&b, &self.schema))
-            .collect::<Result<Vec<_>>>()?;
+        let batches = if let Some(indices) = projection {
+            let projected_schema = Arc::new(
+                self.schema
+                    .project(indices)
+                    .context("failed to project schema")?,
+            );
+            raw_batches
+                .into_iter()
+                .map(|batch| {
+                    let columns: Vec<ArrayRef> = indices
+                        .iter()
+                        .map(|&i| {
+                            let col = batch.column(i);
+                            let target_type = self.schema.field(i).data_type();
+                            if col.data_type() == target_type {
+                                Arc::clone(col)
+                            } else {
+                                datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                                    .unwrap_or_else(|_| Arc::clone(col))
+                            }
+                        })
+                        .collect();
+                    RecordBatch::try_new(Arc::clone(&projected_schema), columns)
+                        .context("failed to project batch")
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            raw_batches
+                .into_iter()
+                .map(|b| cast_to_table_schema(&b, &self.schema))
+                .collect::<Result<Vec<_>>>()?
+        };
 
         let Some(ref bitmap_lock) = self.valid_doc_ids else {
             return Ok(batches);
@@ -522,13 +554,23 @@ impl Segment for MutableSegment {
     }
 }
 
+
 impl MutableSegment {
     /// Async implementation of the in-memory aggregation query.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = Instant::now();
 
         let t0 = Instant::now();
-        let batches = self.snapshot()?;
+        let needed = crate::parquet_segment::needed_columns(request);
+        let indices: Vec<usize> = needed
+            .iter()
+            .filter_map(|name| self.schema.index_of(name).ok())
+            .collect();
+        let batches = if indices.is_empty() {
+            self.snapshot()?
+        } else {
+            self.snapshot_projected(Some(&indices))?
+        };
         let snapshot_us = t0.elapsed().as_micros();
 
         if batches.is_empty() {

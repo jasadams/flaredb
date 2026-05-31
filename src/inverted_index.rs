@@ -357,16 +357,26 @@ pub fn build_and_write(
     columns: &[String],
 ) -> Result<()> {
     let index = InvertedIndex::build(batches, columns)?;
-    let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-    let mut file = std::fs::File::create(&idx_path).with_context(|| {
+    let final_path = segment_dir.join(INVERTED_INDEX_FILENAME);
+    let tmp_path = segment_dir.join(format!("{INVERTED_INDEX_FILENAME}.tmp"));
+    let mut file = std::fs::File::create(&tmp_path).with_context(|| {
         format!(
-            "failed to create inverted index file: {}",
-            idx_path.display()
+            "failed to create temp inverted index file: {}",
+            tmp_path.display()
         )
     })?;
     index
         .write_to(&mut file)
         .context("failed to write inverted index")?;
+    file.sync_all()
+        .context("failed to fsync temp inverted index file")?;
+    std::fs::rename(&tmp_path, &final_path).with_context(|| {
+        format!(
+            "failed to rename inverted index: {} -> {}",
+            tmp_path.display(),
+            final_path.display()
+        )
+    })?;
     Ok(())
 }
 

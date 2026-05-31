@@ -1,8 +1,21 @@
 # FlareDB (rust-olap) Build & Test Procedures
 
 ## Worktree Setup
-- Not required for now -- FlareDB does not use worktrees for backlog work
-- Work directly in /home/jason/repos/rust-olap on a feature branch
+- Create a git worktree for each ticket to isolate sub-agent work from the main repo
+- Base directory: `/home/jason/repos/rust-olap-worktrees`
+- Setup:
+  ```bash
+  mkdir -p /home/jason/repos/rust-olap-worktrees
+  BRANCH="feature/fla-NN-short-name"
+  git -C /home/jason/repos/rust-olap branch "$BRANCH" feature/fla-1-http-query-api
+  git -C /home/jason/repos/rust-olap worktree add "/home/jason/repos/rust-olap-worktrees/$BRANCH" "$BRANCH"
+  ```
+- All sub-agent work runs in the worktree directory, NOT the main repo
+- Pass the worktree path to every sub-agent prompt
+
+## Worktree Cleanup
+- After merge: `git -C /home/jason/repos/rust-olap worktree remove "/home/jason/repos/rust-olap-worktrees/$BRANCH"`
+- Then: `git -C /home/jason/repos/rust-olap branch -d "$BRANCH"`
 
 ## Build Commands
 - Quick check: `cargo build`

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
@@ -43,6 +44,10 @@ use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
+/// Maximum number of attempts for `flush_batches()` (initial + retries).
+/// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
+const MAX_FLUSH_RETRIES: u32 = 4;
+
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
 pub struct IngestionStats {
@@ -52,6 +57,8 @@ pub struct IngestionStats {
     errors: AtomicU64,
     /// Number of flushes completed.
     flushes: AtomicU64,
+    /// Whether a flush failed after all retries, causing consumption to stop.
+    flush_failed: AtomicBool,
 }
 
 impl IngestionStats {
@@ -60,6 +67,7 @@ impl IngestionStats {
             rows_ingested: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
+            flush_failed: AtomicBool::new(false),
         }
     }
 
@@ -76,6 +84,11 @@ impl IngestionStats {
     /// Number of segment flushes completed (relaxed read).
     pub fn flushes(&self) -> u64 {
         self.flushes.load(Ordering::Relaxed)
+    }
+
+    /// Whether a flush failed after all retries, causing consumption to stop (relaxed read).
+    pub fn flush_failed(&self) -> bool {
+        self.flush_failed.load(Ordering::Relaxed)
     }
 }
 
@@ -340,7 +353,11 @@ impl IngestionTask {
                     .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d);
 
             if should_flush && let Err(e) = Self::flush_segment(&ctx).await {
-                eprintln!("Flush error: {e:#}");
+                tracing::error!(
+                    "flush failed for table '{}' after retries, stopping consumption: {e:#}",
+                    ctx.config.table_name,
+                );
+                break;
             }
         }
 
@@ -348,7 +365,10 @@ impl IngestionTask {
         if ctx.mutable_segment.row_count() > 0
             && let Err(e) = Self::flush_segment(&ctx).await
         {
-            eprintln!("Final flush error on shutdown: {e:#}");
+            tracing::error!(
+                "final flush on shutdown failed for table '{}': {e:#}",
+                ctx.config.table_name,
+            );
         }
     }
 
@@ -524,8 +544,8 @@ impl IngestionTask {
             (stc, inv, bloom)
         };
 
-        let segment_meta = flush_batches(
-            frozen,
+        let segment_meta = Self::flush_batches_with_retry(
+            &frozen,
             &ctx.config.table_name,
             &ctx.data_dir,
             Arc::clone(&ctx.schema),
@@ -533,8 +553,15 @@ impl IngestionTask {
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
         )
-        .await
-        .context("failed to flush batches to Parquet")?;
+        .await;
+
+        let segment_meta = match segment_meta {
+            Ok(meta) => meta,
+            Err(e) => {
+                ctx.stats.flush_failed.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
 
         if let Some(meta) = segment_meta {
             let new_segment_id = meta.id.clone();
@@ -604,6 +631,64 @@ impl IngestionTask {
 
         Ok(())
     }
+
+    /// Attempt to flush frozen batches with exponential backoff.
+    ///
+    /// Retries up to [`MAX_FLUSH_RETRIES`] times. On transient failures the
+    /// frozen data is retained (it is passed by reference), so each retry
+    /// operates on the same batches. Returns the last error wrapped with
+    /// context if all attempts fail.
+    async fn flush_batches_with_retry(
+        frozen: &[RecordBatch],
+        table_name: &str,
+        data_dir: &std::path::Path,
+        schema: SchemaRef,
+        star_tree_config: Option<&crate::star_tree::StarTreeConfig>,
+        inverted_index_columns: Option<&[String]>,
+        bloom_filter_columns: Option<&[crate::catalog::BloomFilterColumnConfig]>,
+    ) -> Result<Option<crate::catalog::SegmentMetadata>> {
+        let mut last_error = None;
+
+        for attempt in 0..MAX_FLUSH_RETRIES {
+            match flush_batches(
+                frozen.to_vec(),
+                table_name,
+                data_dir,
+                Arc::clone(&schema),
+                star_tree_config,
+                inverted_index_columns,
+                bloom_filter_columns,
+            )
+            .await
+            {
+                Ok(meta) => return Ok(meta),
+                Err(e) => {
+                    last_error = Some(e);
+                    if attempt + 1 < MAX_FLUSH_RETRIES {
+                        let delay = Duration::from_secs(1 << attempt);
+                        tracing::warn!(
+                            "flush attempt {}/{MAX_FLUSH_RETRIES} failed for table '{table_name}', \
+                             retrying in {delay:?}: {:#}",
+                            attempt + 1,
+                            last_error.as_ref().expect("just set"),
+                        );
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        tracing::warn!(
+                            "flush attempt {}/{MAX_FLUSH_RETRIES} failed for table '{table_name}' \
+                             (no more retries): {:#}",
+                            attempt + 1,
+                            last_error.as_ref().expect("just set"),
+                        );
+                    }
+                }
+            }
+        }
+
+        Err(last_error
+            .expect("loop ran at least once")
+            .context("flush failed after all retries"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +739,7 @@ mod tests {
         assert_eq!(stats.rows_ingested(), 0, "rows_ingested should start at 0");
         assert_eq!(stats.errors(), 0, "errors should start at 0");
         assert_eq!(stats.flushes(), 0, "flushes should start at 0");
+        assert!(!stats.flush_failed(), "flush_failed should start as false");
     }
 
     #[test]
@@ -698,5 +784,18 @@ mod tests {
             400,
             "4 threads x 100 increments = 400"
         );
+    }
+
+    #[test]
+    fn flush_failed_flag_default_is_false() {
+        let stats = IngestionStats::new();
+        assert!(!stats.flush_failed());
+    }
+
+    #[test]
+    fn flush_failed_flag_can_be_set() {
+        let stats = IngestionStats::new();
+        stats.flush_failed.store(true, Ordering::Relaxed);
+        assert!(stats.flush_failed());
     }
 }

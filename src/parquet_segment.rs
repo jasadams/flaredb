@@ -602,6 +602,65 @@ impl ParquetSegment {
 // ─── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+impl ParquetSegment {
+    /// Invalidate a row by clearing its bit in the validity bitmap.
+    ///
+    /// Called by the PK manager when a newer record supersedes this row.
+    /// Returns an error if the segment has no validity bitmap (append-only).
+    pub(crate) fn invalidate_row(&self, row_index: u32) -> Result<()> {
+        let bitmap_lock = self
+            .valid_doc_ids
+            .as_ref()
+            .context("cannot invalidate rows on an append-only segment (no validity bitmap)")?;
+        bitmap_lock
+            .write()
+            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}"))?
+            .remove(row_index);
+        Ok(())
+    }
+
+    /// Persist the validity bitmap to disk as `valid_docs.bitmap` in the
+    /// segment directory.
+    ///
+    /// Uses atomic write: writes to a `.tmp` file first, then renames to
+    /// the final path. This ensures readers never see a partial bitmap.
+    pub(crate) fn save_bitmap(&self) -> Result<()> {
+        let bitmap_lock = self
+            .valid_doc_ids
+            .as_ref()
+            .context("cannot save bitmap for an append-only segment")?;
+
+        let final_path = self.segment_dir.join(VALID_DOCS_FILENAME);
+        let tmp_path = self.segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
+
+        {
+            let bitmap = bitmap_lock
+                .read()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on save: {e}"))?;
+            let file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp bitmap file: {}", tmp_path.display())
+            })?;
+            let mut writer = std::io::BufWriter::new(file);
+            bitmap
+                .serialize_into(&mut writer)
+                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
+            // `bitmap` read lock and `writer` (file handle) are dropped here,
+            // releasing the lock and flushing the file before the rename.
+        }
+
+        std::fs::rename(&tmp_path, &final_path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                final_path.display()
+            )
+        })?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
