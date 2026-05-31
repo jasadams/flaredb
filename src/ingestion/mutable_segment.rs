@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -260,6 +260,7 @@ pub struct MutableSegment {
     created_at: std::sync::Mutex<Instant>,
     buffer: RwLock<SegmentBuffer>,
     num_rows: AtomicUsize,
+    estimated_bytes: AtomicU64,
     latest_offset: AtomicI64,
     valid_doc_ids: Option<RwLock<RoaringBitmap>>,
     query_ctx: std::sync::OnceLock<SessionContext>,
@@ -289,6 +290,7 @@ impl MutableSegment {
                 builders,
             }),
             num_rows: AtomicUsize::new(0),
+            estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: None,
             query_ctx: std::sync::OnceLock::new(),
@@ -308,6 +310,7 @@ impl MutableSegment {
                 builders,
             }),
             num_rows: AtomicUsize::new(0),
+            estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: Some(RwLock::new(RoaringBitmap::new())),
             query_ctx: std::sync::OnceLock::new(),
@@ -328,6 +331,13 @@ impl MutableSegment {
     pub fn append(&self, batch: RecordBatch, offset: i64) -> Result<u32> {
         let row_count = batch.num_rows();
 
+        // Estimate byte size of the batch from Arrow column memory sizes.
+        let batch_bytes: u64 = batch
+            .columns()
+            .iter()
+            .map(|col| col.get_array_memory_size() as u64)
+            .sum();
+
         // Lock ordering: buffer before bitmap.
         let start_row = {
             let mut guard = self
@@ -339,6 +349,8 @@ impl MutableSegment {
 
             guard.builders.append_batch(&batch)?;
             self.num_rows.fetch_add(row_count, Ordering::Relaxed);
+            self.estimated_bytes
+                .fetch_add(batch_bytes, Ordering::Relaxed);
 
             if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let mut bitmap = bitmap_lock
@@ -501,6 +513,7 @@ impl MutableSegment {
         };
 
         self.num_rows.store(0, Ordering::Relaxed);
+        self.estimated_bytes.store(0, Ordering::Relaxed);
         if let Ok(mut ts) = self.created_at.lock() {
             *ts = Instant::now();
         }
@@ -529,6 +542,17 @@ impl MutableSegment {
     /// Current row count across all accumulated batches (relaxed read).
     pub fn row_count(&self) -> usize {
         self.num_rows.load(Ordering::Relaxed)
+    }
+
+    /// Estimated byte size of data appended to this segment (relaxed read).
+    ///
+    /// Based on Arrow's `get_array_memory_size()` for each column in every
+    /// appended batch. This is an approximation — the actual in-memory
+    /// footprint may differ due to builder overhead, dictionary encoding, and
+    /// frozen batch compaction — but it is sufficient for backpressure
+    /// decisions.
+    pub fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes.load(Ordering::Relaxed)
     }
 
     /// Latest Kafka offset stored in this segment (relaxed read).
@@ -575,7 +599,6 @@ impl Segment for MutableSegment {
         tokio::task::block_in_place(|| handle.block_on(self.query_async(request)))
     }
 }
-
 
 impl MutableSegment {
     /// Async implementation of the in-memory aggregation query.
@@ -1373,8 +1396,16 @@ mod tests {
     fn snapshot_projected_returns_subset_columns() {
         let schema = segment_test_schema();
         let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
-        seg.append(make_city_batch(&schema, &["NYC", "LA"], &["US", "US"], &[8_000_000, 4_000_000]), 1)
-            .expect("append should succeed");
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA"],
+                &["US", "US"],
+                &[8_000_000, 4_000_000],
+            ),
+            1,
+        )
+        .expect("append should succeed");
 
         let batches = seg
             .snapshot_projected(Some(&[0, 2]))
@@ -1393,7 +1424,12 @@ mod tests {
         let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
 
         seg.append(
-            make_city_batch(&schema, &["NYC", "LA", "CHI"], &["US", "US", "US"], &[8_000_000, 4_000_000, 2_700_000]),
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "CHI"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
             1,
         )
         .expect("append should succeed");
@@ -1410,8 +1446,16 @@ mod tests {
             .expect("projected snapshot should succeed");
 
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_columns(), 2, "should have 2 projected columns");
-        assert_eq!(batches[0].num_rows(), 2, "should have 2 rows after bitmap filter");
+        assert_eq!(
+            batches[0].num_columns(),
+            2,
+            "should have 2 projected columns"
+        );
+        assert_eq!(
+            batches[0].num_rows(),
+            2,
+            "should have 2 rows after bitmap filter"
+        );
 
         let pops = batches[0]
             .column(1)
@@ -1433,7 +1477,11 @@ mod tests {
             .snapshot_projected(None)
             .expect("full snapshot should succeed");
 
-        assert_eq!(batches[0].num_columns(), 3, "None projection returns all columns");
+        assert_eq!(
+            batches[0].num_columns(),
+            3,
+            "None projection returns all columns"
+        );
     }
     // ─── Filter-before-cast performance test ─────────────────────────────
 
@@ -1471,13 +1519,10 @@ mod tests {
                 let countries: Vec<String> = (chunk_start..chunk_end)
                     .map(|i| format!("country_{}", i % 50))
                     .collect();
-                let populations: Vec<i64> =
-                    (chunk_start..chunk_end).map(i64::from).collect();
+                let populations: Vec<i64> = (chunk_start..chunk_end).map(i64::from).collect();
                 let city_refs: Vec<&str> = cities.iter().map(String::as_str).collect();
-                let country_refs: Vec<&str> =
-                    countries.iter().map(String::as_str).collect();
-                let batch =
-                    make_city_batch(&schema, &city_refs, &country_refs, &populations);
+                let country_refs: Vec<&str> = countries.iter().map(String::as_str).collect();
+                let batch = make_city_batch(&schema, &city_refs, &country_refs, &populations);
                 seg.append(batch, i64::from(chunk_end - 1))
                     .expect("append should succeed");
             }
@@ -1485,15 +1530,13 @@ mod tests {
 
         // ─── Baseline: 10,000 physical rows, ALL live ───────────────────
         // Represents the "worst case" — cast all 10,000 rows.
-        let baseline_seg =
-            MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        let baseline_seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
         populate(&baseline_seg);
 
         // ─── Amplified: 10,000 physical rows, only 1,000 live ───────────
         // Same internal layout (same frozen batches), but 9,000 rows
         // invalidated. With filter-before-cast, only 1,000 rows are cast.
-        let amplified_seg =
-            MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        let amplified_seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
         populate(&amplified_seg);
 
         let dead_count = physical_rows - live_rows;
@@ -1562,5 +1605,95 @@ mod tests {
              Expected < 0.95x — filter-before-cast should make the amplified case \
              faster since it casts 10x fewer rows."
         );
+    }
+
+    // ─── Estimated byte-size tracking tests ─────────────────────────────
+
+    #[test]
+    fn estimated_bytes_tracks_appended_data() {
+        let schema = test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        assert_eq!(
+            seg.estimated_bytes(),
+            0,
+            "estimated_bytes should start at 0"
+        );
+
+        seg.append(make_batch(&schema, &[1, 2, 3]), 10)
+            .expect("append should succeed");
+        assert!(
+            seg.estimated_bytes() > 0,
+            "estimated_bytes should be > 0 after appending data"
+        );
+
+        let after_first = seg.estimated_bytes();
+        seg.append(make_batch(&schema, &[4, 5]), 15)
+            .expect("append should succeed");
+        assert!(
+            seg.estimated_bytes() > after_first,
+            "estimated_bytes should increase after appending more data"
+        );
+    }
+
+    #[test]
+    fn estimated_bytes_resets_on_freeze() {
+        let schema = test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(make_batch(&schema, &[1, 2, 3, 4]), 10)
+            .expect("append should succeed");
+        assert!(
+            seg.estimated_bytes() > 0,
+            "estimated_bytes should be > 0 before freeze"
+        );
+
+        let (_frozen, _offset) = seg.freeze().expect("freeze should succeed");
+        assert_eq!(
+            seg.estimated_bytes(),
+            0,
+            "estimated_bytes should be 0 after freeze"
+        );
+    }
+
+    #[test]
+    fn byte_size_threshold_triggers_before_row_count() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        let max_rows: usize = 100_000;
+        let max_bytes: u64 = 1024;
+
+        for i in 0..max_rows {
+            let city = format!("city_with_a_long_name_to_inflate_size_{i}");
+            let batch = make_city_batch(
+                &schema,
+                &[&city],
+                &["country"],
+                &[i64::try_from(i).unwrap()],
+            );
+            seg.append(batch, i64::try_from(i).unwrap())
+                .expect("append should succeed");
+
+            let should_flush_rows = seg.row_count() >= max_rows;
+            let should_flush_bytes = seg.estimated_bytes() >= max_bytes;
+
+            if should_flush_rows || should_flush_bytes {
+                assert!(
+                    should_flush_bytes,
+                    "byte-size threshold ({} bytes >= {max_bytes}) should fire before \
+                     row-count threshold ({} rows < {max_rows})",
+                    seg.estimated_bytes(),
+                    seg.row_count(),
+                );
+                assert!(
+                    !should_flush_rows,
+                    "row-count threshold should NOT have fired yet — \
+                     byte-size should trigger first with wide rows"
+                );
+                return;
+            }
+        }
+        panic!("neither threshold triggered — test setup is wrong");
     }
 }
