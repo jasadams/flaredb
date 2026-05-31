@@ -27,6 +27,7 @@ use roaring::RoaringBitmap;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
+    project_batches_for_hll,
 };
 
 // ─── Column builders ────────────────────────────────────────────────
@@ -544,7 +545,11 @@ impl MutableSegment {
             .any(|a| a.function == AggFunction::DistinctCountHll);
 
         let t0 = Instant::now();
-        let raw_for_hll = if has_hll { Some(batches.clone()) } else { None };
+        let raw_for_hll = if has_hll {
+            Some(project_batches_for_hll(&batches, request)?)
+        } else {
+            None
+        };
         let hll_clone_us = t0.elapsed().as_micros();
 
         let t0 = Instant::now();
