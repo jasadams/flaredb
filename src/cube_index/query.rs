@@ -85,6 +85,10 @@ impl CubeQuerier {
 ///
 /// Start with all bits set (all dimensions rolled up). For each group-by
 /// dimension, clear its bit. For each predicate dimension, clear its bit.
+pub fn compute_agg_mask_public(request: &AggregationRequest, dimensions: &[String]) -> i32 {
+    compute_agg_mask(request, dimensions)
+}
+
 fn compute_agg_mask(request: &AggregationRequest, dimensions: &[String]) -> i32 {
     let num_dims = dimensions.len();
 

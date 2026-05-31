@@ -559,25 +559,120 @@ async fn main() {
     let mut all_cube_segments: Vec<Arc<dyn Segment>> = cube_segments;
     all_cube_segments.push(cube_active_seg);
 
+    // Collect cube parquet paths for batched querying.
+    let cube_parquet_paths: Vec<String> = all_cube_segments
+        .iter()
+        .filter_map(|s| {
+            let info = s.cube_index_info(&lifecycle_queries[0].1)?;
+            info.path.to_str().map(str::to_owned)
+        })
+        .collect();
+
+    println!("{} cube parquet files for batched queries\n", cube_parquet_paths.len());
+
     for (label, request) in &lifecycle_queries {
         let indexed = all_cube_segments
             .iter()
             .filter(|s| s.can_use_index(request))
             .count();
         let scanned = all_cube_segments.len() - indexed;
+
+        // Per-segment path (old way, for comparison label).
         println!("{label:<45} path: {indexed} indexed, {scanned} scanned");
 
-        let _ = query_all_segments(&all_cube_segments, request);
+        let cube_covers = all_cube_segments
+            .iter()
+            .any(|s| s.cube_index_info(request).is_some());
 
-        let mut times = Vec::with_capacity(samples);
-        for _ in 0..samples {
-            let start = Instant::now();
-            let _result =
-                query_all_segments(&all_cube_segments, request).expect("cube query failed");
-            times.push(start.elapsed().as_micros());
+        if cube_parquet_paths.is_empty() || !cube_covers {
+            // No cube files or cube can't serve this query — fall back.
+            let _ = query_all_segments(&all_cube_segments, request);
+            let mut times = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let start = Instant::now();
+                let _result = query_all_segments(&all_cube_segments, request)
+                    .expect("cube query failed");
+                times.push(start.elapsed().as_micros());
+            }
+            print_stats(label, &mut times);
+        } else {
+            // Batched cube query: build context once, query many times.
+            let cube_dims = &cube_config.dimensions_split_order;
+            let mask = rust_olap::cube_index::query::compute_agg_mask_public(request, cube_dims);
+
+            let ctx = SessionContext::new();
+            for (i, p) in cube_parquet_paths.iter().enumerate() {
+                ctx.register_parquet(&format!("_c{i}"), p, ParquetReadOptions::default())
+                    .await
+                    .expect("register cube parquet");
+            }
+
+            // Build UNION ALL view with _agg_mask filter (flattens column names).
+            let mut col_parts: Vec<String> = Vec::new();
+            for gb in &request.group_by {
+                col_parts.push(format!("\"{gb}\""));
+            }
+            for agg in &request.aggregates {
+                let func_name = match agg.function {
+                    rust_olap::segment_query::AggFunction::Sum => "SUM",
+                    rust_olap::segment_query::AggFunction::Count => "COUNT",
+                    rust_olap::segment_query::AggFunction::Min => "MIN",
+                    rust_olap::segment_query::AggFunction::Max => "MAX",
+                    rust_olap::segment_query::AggFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
+                };
+                col_parts.push(format!("\"{}_{func_name}\"", agg.column));
+            }
+            let col_list = col_parts.join(", ");
+
+            let union_parts: Vec<String> = (0..cube_parquet_paths.len())
+                .map(|i| format!("SELECT {col_list} FROM _c{i} WHERE _agg_mask = {mask}"))
+                .collect();
+            let view_sql = format!("CREATE VIEW _cube_all AS {}", union_parts.join(" UNION ALL "));
+            ctx.sql(&view_sql).await.unwrap().collect().await.unwrap();
+
+            // Build the aggregation query over the view.
+            let mut select_parts: Vec<String> = Vec::new();
+            let mut group_parts: Vec<String> = Vec::new();
+            for gb in &request.group_by {
+                select_parts.push(format!("\"{gb}\""));
+                group_parts.push(format!("\"{gb}\""));
+            }
+            for agg in &request.aggregates {
+                let func_name = match agg.function {
+                    rust_olap::segment_query::AggFunction::Sum => "SUM",
+                    rust_olap::segment_query::AggFunction::Count => "COUNT",
+                    rust_olap::segment_query::AggFunction::Min => "MIN",
+                    rust_olap::segment_query::AggFunction::Max => "MAX",
+                    rust_olap::segment_query::AggFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
+                };
+                let cube_col = format!("{}_{func_name}", agg.column);
+                let reagg = match agg.function {
+                    rust_olap::segment_query::AggFunction::Min => "MIN",
+                    rust_olap::segment_query::AggFunction::Max => "MAX",
+                    _ => "SUM",
+                };
+                select_parts.push(format!("{reagg}(\"{cube_col}\")"));
+            }
+            let agg_select = select_parts.join(", ");
+
+            let query_sql = if group_parts.is_empty() {
+                format!("SELECT {agg_select} FROM _cube_all")
+            } else {
+                let group_clause = group_parts.join(", ");
+                format!("SELECT {agg_select} FROM _cube_all GROUP BY {group_clause}")
+            };
+
+            // Warmup
+            let _ = ctx.sql(&query_sql).await.unwrap().collect().await.unwrap();
+
+            let mut times = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let start = Instant::now();
+                let _ = ctx.sql(&query_sql).await.unwrap().collect().await.unwrap();
+                times.push(start.elapsed().as_micros());
+            }
+            print_stats(label, &mut times);
         }
-
-        print_stats(label, &mut times);
     }
 
     if !serve_only {

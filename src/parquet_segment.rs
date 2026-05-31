@@ -253,62 +253,104 @@ impl ParquetSegment {
             .to_str()
             .context("segment parquet path is not valid UTF-8")?;
 
-        let t0 = std::time::Instant::now();
-        let ctx = SessionContext::new();
-        let ctx_us = t0.elapsed().as_micros();
-
-        // Read the raw Parquet data.
-        let t0 = std::time::Instant::now();
-        let raw_batches = ctx
-            .read_parquet(parquet_str, ParquetReadOptions::default())
-            .await
-            .with_context(|| format!("failed to read Parquet file: {}", parquet_path.display()))?
-            .collect()
-            .await
-            .context("failed to collect raw Parquet batches")?;
-        let read_us = t0.elapsed().as_micros();
-        let read_rows: usize = raw_batches.iter().map(|b| b.num_rows()).sum();
-
-        // Apply validity bitmap filtering if present.
-        let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let bitmap = bitmap_lock
-                .read()
-                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?;
-            filter_batches_by_bitmap(&raw_batches, &bitmap)?
-        } else {
-            raw_batches
-        };
-
-        if filtered_batches.is_empty() {
-            let schema = build_empty_result_schema(request, &self.schema)?;
-            return Ok(RecordBatch::new_empty(schema));
-        }
-
         let has_hll = request
             .aggregates
             .iter()
             .any(|a| a.function == AggFunction::DistinctCountHll);
+        let has_bitmap = self.valid_doc_ids.is_some();
 
-        // Keep a copy of the raw data for HLL sketch computation.
-        let raw_for_hll = if has_hll {
-            Some(filtered_batches.clone())
-        } else {
-            None
-        };
-
-        // Register filtered data as a MemTable for DataFusion aggregation.
         let t0 = std::time::Instant::now();
-        let batch_schema = filtered_batches[0].schema();
-        let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
-            .context("failed to create MemTable from filtered Parquet data")?;
+        let ctx = SessionContext::new();
+        let ctx_us = t0.elapsed().as_micros();
 
-        ctx.register_table("segment_data", std::sync::Arc::new(mem_table))
-            .context("failed to register MemTable in session context")?;
+        // Two paths:
+        // - No bitmap: register parquet as external table so DataFusion
+        //   pushes column projection + predicates into the parquet reader.
+        //   Only reads the columns needed for the query.
+        // - Bitmap present: register parquet, select only needed columns,
+        //   collect those, filter by bitmap, then register as MemTable.
+        let t0 = std::time::Instant::now();
+        let (mut df, raw_for_hll, read_rows) = if has_bitmap {
+            // Register parquet so DataFusion prunes columns during read.
+            ctx.register_parquet("raw_parquet", parquet_str, ParquetReadOptions::default())
+                .await
+                .with_context(|| {
+                    format!("failed to register Parquet file: {}", parquet_path.display())
+                })?;
 
-        let mut df = ctx
-            .table("segment_data")
-            .await
-            .context("failed to read MemTable as DataFrame")?;
+            // Select only the columns the query needs.
+            let needed = needed_columns(request);
+            let select_exprs: Vec<Expr> = needed.iter().map(|c| col(c.as_str())).collect();
+
+            let raw_batches = ctx
+                .table("raw_parquet")
+                .await?
+                .select(select_exprs)?
+                .collect()
+                .await
+                .context("failed to collect projected Parquet batches")?;
+            let rows: usize = raw_batches.iter().map(|b| b.num_rows()).sum();
+
+            let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
+                let bitmap = bitmap_lock
+                    .read()
+                    .map_err(|e| {
+                        anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}")
+                    })?;
+                filter_batches_by_bitmap(&raw_batches, &bitmap)?
+            } else {
+                raw_batches
+            };
+
+            if filtered_batches.is_empty() {
+                let schema = build_empty_result_schema(request, &self.schema)?;
+                return Ok(RecordBatch::new_empty(schema));
+            }
+
+            let hll_data = if has_hll {
+                Some(filtered_batches.clone())
+            } else {
+                None
+            };
+
+            let batch_schema = filtered_batches[0].schema();
+            let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
+                .context("failed to create MemTable from filtered Parquet data")?;
+            ctx.register_table("segment_data", std::sync::Arc::new(mem_table))
+                .context("failed to register MemTable in session context")?;
+            let df = ctx
+                .table("segment_data")
+                .await
+                .context("failed to read MemTable as DataFrame")?;
+            (df, hll_data, rows)
+        } else {
+            // Register parquet directly — DataFusion handles column pruning
+            // and predicate pushdown. Reads only the columns the query needs.
+            ctx.register_parquet("segment_data", parquet_str, ParquetReadOptions::default())
+                .await
+                .with_context(|| {
+                    format!("failed to register Parquet file: {}", parquet_path.display())
+                })?;
+
+            let hll_data = if has_hll {
+                let all = ctx
+                    .table("segment_data")
+                    .await?
+                    .collect()
+                    .await
+                    .context("failed to collect raw data for HLL")?;
+                Some(all)
+            } else {
+                None
+            };
+
+            let df = ctx
+                .table("segment_data")
+                .await
+                .context("failed to read registered Parquet table")?;
+            (df, hll_data, 0)
+        };
+        let read_us = t0.elapsed().as_micros();
 
         // Apply equality predicates as filters.
         for predicate in &request.predicates {
@@ -419,6 +461,27 @@ async fn build_group_keys_only(df: &DataFrame, group_by: &[String]) -> Result<Re
         .context("failed to concatenate group key batches")
 }
 
+/// Collect the set of column names a query needs (group-by + predicates + metrics).
+pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
+    let mut cols = Vec::new();
+    for gb in &request.group_by {
+        if !cols.contains(gb) {
+            cols.push(gb.clone());
+        }
+    }
+    for pred in &request.predicates {
+        if !cols.contains(&pred.column) {
+            cols.push(pred.column.clone());
+        }
+    }
+    for agg in &request.aggregates {
+        if agg.column != "*" && !cols.contains(&agg.column) {
+            cols.push(agg.column.clone());
+        }
+    }
+    cols
+}
+
 // ─── Coverage checking ──────────────────────────────────────────────────
 
 /// Check whether all aggregations in the request are covered by the config.
@@ -484,6 +547,20 @@ impl Segment for ParquetSegment {
             tracing::debug!(segment = %seg_name, "parquet scan");
             self.query_via_scan(request)
         }
+    }
+
+    fn parquet_path(&self) -> Option<std::path::PathBuf> {
+        let path = self.segment_dir.join("data.parquet");
+        if path.exists() { Some(path) } else { None }
+    }
+
+    fn cube_index_info(&self, request: &AggregationRequest) -> Option<crate::segment_query::CubeIndexInfo> {
+        if !self.can_use_cube_index(request) {
+            return None;
+        }
+        let path = self.segment_dir.join(CUBE_INDEX_FILENAME);
+        let dimensions = self.cube_index_config.as_ref()?.dimensions_split_order.clone();
+        Some(crate::segment_query::CubeIndexInfo { path, dimensions })
     }
 }
 

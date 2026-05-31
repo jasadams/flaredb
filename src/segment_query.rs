@@ -59,6 +59,27 @@ pub trait Segment: Send + Sync {
 
     /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;
+
+    /// Path to the backing parquet file, if this segment supports being
+    /// included in a batched DataFusion scan plan. Returns `None` for
+    /// in-memory segments (e.g. `MutableSegment`).
+    fn parquet_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Path to the cube index parquet file and its dimension list, if this
+    /// segment has a cube index that covers the request. Returns `None`
+    /// if no cube index exists or it can't serve this query.
+    fn cube_index_info(&self, _request: &AggregationRequest) -> Option<CubeIndexInfo> {
+        None
+    }
+}
+
+/// Info needed to include a segment's cube index in a batched query plan.
+#[derive(Debug, Clone)]
+pub struct CubeIndexInfo {
+    pub path: std::path::PathBuf,
+    pub dimensions: Vec<String>,
 }
 
 // ─── Shared helpers ─────────────────────────────────────────────────────
