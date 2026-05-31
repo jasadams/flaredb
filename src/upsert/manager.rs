@@ -122,21 +122,8 @@ impl PartitionUpsertManager {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn remove_segment(&mut self, segment_id: &str) {
-        self.pk_index.retain(|_, loc| {
-            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: id } if id == segment_id)
-        });
-    }
-
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.pk_index.len()
-    }
-
-    #[expect(dead_code, reason = "required by clippy::len_without_is_empty")]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.pk_index.is_empty()
     }
 
     /// Rebuild the PK index from existing immutable segments on disk.
@@ -357,6 +344,24 @@ fn append_timestamp(
             let arr = array.as_primitive::<TimestampNanosecondType>();
             buf.extend_from_slice(&arr.value(row).to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+impl PartitionUpsertManager {
+    /// Remove all entries pointing at a given immutable segment.
+    pub(crate) fn remove_segment(&mut self, segment_id: &str) {
+        self.pk_index.retain(|_, loc| {
+            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: id } if id == segment_id)
+        });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pk_index.is_empty()
+    }
+
+    pub(crate) fn primary_key_columns(&self) -> &[String] {
+        &self.primary_key_columns
     }
 }
 
