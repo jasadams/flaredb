@@ -13,7 +13,7 @@ use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
-use rust_olap::health::HealthRegistry;
+use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::compaction::BackgroundCompactionTask;
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
@@ -80,6 +80,10 @@ struct ReplState {
     compaction_task: BackgroundCompactionTask,
     mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     health_registry: HealthRegistry,
+    /// Keeps the `Arc` alive so task monitors and `AppState` share the same
+    /// registry. Not read directly from `ReplState`.
+    #[expect(dead_code, reason = "ownership anchor for Arc shared with AppState and task monitors")]
+    task_health: TaskHealthRegistry,
 }
 
 impl ReplState {
@@ -87,6 +91,7 @@ impl ReplState {
         catalog: Arc<RwLock<Catalog>>,
         data_dir: PathBuf,
         health_registry: HealthRegistry,
+        task_health: TaskHealthRegistry,
     ) -> Self {
         Self {
             active_ingestions: HashMap::new(),
@@ -95,8 +100,63 @@ impl ReplState {
             compaction_task: BackgroundCompactionTask::new(catalog, data_dir),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
+            task_health,
         }
     }
+}
+
+/// Spawn a monitoring task that awaits a background task's `JoinHandle` and
+/// updates the [`TaskHealthRegistry`] when the task completes (normally, via
+/// panic, or via cancellation).
+///
+/// The initial status is set to `"running"`. If the handle resolves with `Ok`,
+/// the status is updated to `"stopped"`. If it resolves with a `JoinError`,
+/// the status is set to `"panicked"` or `"error"` with the error message.
+fn spawn_task_monitor(
+    name: &str,
+    handle: tokio::task::JoinHandle<()>,
+    registry: &TaskHealthRegistry,
+) {
+    let name = name.to_owned();
+    let registry = Arc::clone(registry);
+
+    // Set initial "running" status.
+    {
+        let mut reg = registry.write().expect("task health registry lock poisoned");
+        reg.insert(
+            name.clone(),
+            BackgroundTaskHealth {
+                name: name.clone(),
+                status: "running".to_owned(),
+                error: None,
+            },
+        );
+    }
+
+    tokio::spawn(async move {
+        match handle.await {
+            Ok(()) => {
+                // Task completed normally (shutdown).
+                let mut reg = registry.write().expect("task health registry lock poisoned");
+                if let Some(entry) = reg.get_mut(&name) {
+                    "stopped".clone_into(&mut entry.status);
+                }
+            }
+            Err(e) => {
+                let (status, error_msg) = if e.is_panic() {
+                    ("panicked", format!("task panicked: {e}"))
+                } else {
+                    ("error", format!("task cancelled: {e}"))
+                };
+                tracing::error!(task = %name, "background task failed: {error_msg}");
+                let mut reg = registry.write().expect("task health registry lock poisoned");
+                if let Some(entry) = reg.get_mut(&name) {
+                    status.clone_into(&mut entry.status);
+                    entry.error = Some(error_msg);
+                }
+            }
+        }
+    });
 }
 
 #[tokio::main]
@@ -132,6 +192,8 @@ async fn main() -> Result<()> {
     let catalog_arc = Arc::new(RwLock::new(catalog));
     let health_registry: HealthRegistry =
         Arc::new(RwLock::new(HashMap::new()));
+    let task_health: TaskHealthRegistry =
+        Arc::new(RwLock::new(HashMap::new()));
 
     let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
 
@@ -139,6 +201,7 @@ async fn main() -> Result<()> {
         Arc::clone(&catalog_arc),
         data_dir.clone(),
         Arc::clone(&health_registry),
+        Arc::clone(&task_health),
     );
 
     // Build a custom SessionState with the star-tree optimizer rule and
@@ -170,6 +233,17 @@ async fn main() -> Result<()> {
     repl_state.indexer.start();
     repl_state.retention_task.start();
     repl_state.compaction_task.start();
+
+    // Monitor background tasks for panics and update the health registry.
+    if let Some(h) = repl_state.indexer.take_handle() {
+        spawn_task_monitor("indexer", h, &task_health);
+    }
+    if let Some(h) = repl_state.retention_task.take_handle() {
+        spawn_task_monitor("retention", h, &task_health);
+    }
+    if let Some(h) = repl_state.compaction_task.take_handle() {
+        spawn_task_monitor("compaction", h, &task_health);
+    }
 
     recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
 
@@ -210,6 +284,7 @@ async fn main() -> Result<()> {
                 catalog: Arc::clone(&catalog_arc),
                 start_time,
                 ingestion_health: Arc::clone(&health_registry),
+                task_health: Arc::clone(&task_health),
                 query_timeout: Duration::from_secs(cli.query_timeout_secs),
             };
             tokio::spawn(async move {
@@ -299,6 +374,7 @@ async fn main() -> Result<()> {
                 catalog: Arc::clone(&catalog_arc),
                 start_time,
                 ingestion_health: Arc::clone(&health_registry),
+                task_health: Arc::clone(&task_health),
                 query_timeout: Duration::from_secs(cli.query_timeout_secs),
             };
             tokio::spawn(async move {
@@ -2494,6 +2570,7 @@ mod tests {
             Arc::clone(catalog),
             data_dir.to_path_buf(),
             Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(HashMap::new())),
         );
         state.indexer.start();
         state
@@ -3116,6 +3193,7 @@ mod tests {
             catalog: Arc::new(RwLock::new(catalog)),
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            task_health: Arc::new(RwLock::new(HashMap::new())),
             query_timeout: Duration::from_secs(30),
         };
         let router = http_api::create_router(state);

@@ -31,3 +31,22 @@ pub struct TableHealth {
 /// Shared registry of per-table ingestion health, written by ingestion tasks
 /// and read by the health endpoint.
 pub type HealthRegistry = Arc<RwLock<HashMap<String, TableHealth>>>;
+
+/// Health snapshot for a single background task (indexer, retention, compaction).
+///
+/// Written by the task monitor spawned in `main.rs` and read by the `/health`
+/// endpoint.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundTaskHealth {
+    /// Human-readable task name (e.g. "indexer", "retention", "compaction").
+    pub name: String,
+    /// Current status: "running", "stopped", "panicked", or "error".
+    pub status: String,
+    /// Error or panic message, present only when status is "panicked" or "error".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Shared registry of background task health, written by task monitors and
+/// read by the health endpoint.
+pub type TaskHealthRegistry = Arc<RwLock<HashMap<String, BackgroundTaskHealth>>>;

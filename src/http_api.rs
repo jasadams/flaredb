@@ -19,7 +19,7 @@ use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 
 use rust_olap::catalog::Catalog;
-pub use rust_olap::health::{HealthRegistry, TableHealth};
+pub use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TableHealth, TaskHealthRegistry};
 
 /// Shared application state for all HTTP handlers.
 #[derive(Clone)]
@@ -28,6 +28,7 @@ pub struct AppState {
     pub(crate) catalog: Arc<RwLock<Catalog>>,
     pub(crate) start_time: Instant,
     pub(crate) ingestion_health: HealthRegistry,
+    pub(crate) task_health: TaskHealthRegistry,
     pub(crate) query_timeout: Duration,
 }
 
@@ -377,6 +378,7 @@ struct HealthResponse {
     tables: usize,
     total_segments: usize,
     ingestion: HashMap<String, TableHealth>,
+    background_tasks: HashMap<String, BackgroundTaskHealth>,
 }
 
 async fn health_check(
@@ -406,12 +408,24 @@ async fn health_check(
     let ingestion_snapshot = ingestion.clone();
     drop(ingestion);
 
-    // Derive overall status: "degraded" if any table has an error,
-    // "healthy" otherwise.
-    let has_error = ingestion_snapshot
+    let task_health = state.task_health.read().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "task health registry lock poisoned"})),
+        )
+    })?;
+    let task_health_snapshot = task_health.clone();
+    drop(task_health);
+
+    // Derive overall status: "degraded" if any ingestion has an error OR
+    // any background task has panicked/errored; "healthy" otherwise.
+    let has_ingestion_error = ingestion_snapshot
         .values()
         .any(|h| h.status == "error");
-    let status = if has_error {
+    let has_task_error = task_health_snapshot
+        .values()
+        .any(|h| h.status == "panicked" || h.status == "error");
+    let status = if has_ingestion_error || has_task_error {
         "degraded".to_owned()
     } else {
         "healthy".to_owned()
@@ -423,6 +437,7 @@ async fn health_check(
         tables,
         total_segments,
         ingestion: ingestion_snapshot,
+        background_tasks: task_health_snapshot,
     }))
 }
 
@@ -511,6 +526,7 @@ mod tests {
             catalog: Arc::new(RwLock::new(catalog)),
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            task_health: Arc::new(RwLock::new(HashMap::new())),
             query_timeout: Duration::from_secs(30),
         }
     }
@@ -727,6 +743,7 @@ mod tests {
             catalog: catalog_arc,
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            task_health: Arc::new(RwLock::new(HashMap::new())),
             query_timeout: Duration::from_secs(30),
         };
         let router = create_router(state);
@@ -819,6 +836,10 @@ mod tests {
         assert!(
             health["ingestion"].is_object(),
             "ingestion should be a JSON object"
+        );
+        assert!(
+            health["background_tasks"].is_object(),
+            "background_tasks should be a JSON object"
         );
     }
 
@@ -944,6 +965,117 @@ mod tests {
         assert_eq!(
             health["ingestion"]["broken_table"]["error"], "disk full",
             "error message should be present"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_reports_degraded_on_task_panic() {
+        let state = test_state_with_ctx(SessionContext::new());
+
+        // Insert a background task health entry with panicked status.
+        {
+            let mut registry = state.task_health.write().expect("write lock");
+            registry.insert(
+                "indexer".to_owned(),
+                BackgroundTaskHealth {
+                    name: "indexer".to_owned(),
+                    status: "panicked".to_owned(),
+                    error: Some("task panicked: thread panic".to_owned()),
+                },
+            );
+        }
+
+        let router = create_router(state);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "health endpoint should return 200 even when degraded"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read body");
+        let health: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize health response");
+
+        assert_eq!(
+            health["status"], "degraded",
+            "status should be 'degraded' when a background task has panicked"
+        );
+        assert!(
+            health["background_tasks"]["indexer"].is_object(),
+            "background_tasks should contain the indexer entry"
+        );
+        assert_eq!(
+            health["background_tasks"]["indexer"]["status"], "panicked",
+            "indexer status should be 'panicked'"
+        );
+        assert_eq!(
+            health["background_tasks"]["indexer"]["error"],
+            "task panicked: thread panic",
+            "error message should be present"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_shows_running_tasks() {
+        let state = test_state_with_ctx(SessionContext::new());
+
+        // Insert a running background task.
+        {
+            let mut registry = state.task_health.write().expect("write lock");
+            registry.insert(
+                "retention".to_owned(),
+                BackgroundTaskHealth {
+                    name: "retention".to_owned(),
+                    status: "running".to_owned(),
+                    error: None,
+                },
+            );
+        }
+
+        let router = create_router(state);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot should work");
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read body");
+        let health: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize health response");
+
+        assert_eq!(
+            health["status"], "healthy",
+            "status should be 'healthy' when all tasks are running"
+        );
+        assert_eq!(
+            health["background_tasks"]["retention"]["status"], "running",
+            "retention status should be 'running'"
+        );
+        assert!(
+            health["background_tasks"]["retention"]["error"].is_null(),
+            "error should be absent for running task"
         );
     }
 }

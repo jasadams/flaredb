@@ -164,6 +164,16 @@ impl BackgroundIndexer {
         }
     }
 
+    /// Take ownership of the background task's `JoinHandle`, if running.
+    ///
+    /// After calling this, the caller is responsible for awaiting the handle
+    /// (e.g. for health monitoring). [`shutdown`] will no longer be able to
+    /// await the task, so the caller must ensure the task is monitored
+    /// externally.
+    pub const fn take_handle(&mut self) -> Option<JoinHandle<()>> {
+        self.handle.take()
+    }
+
     /// Return a snapshot of the indexer's current progress.
     pub fn status(&self) -> IndexerStatus {
         let pending = self
