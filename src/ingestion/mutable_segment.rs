@@ -381,6 +381,10 @@ impl MutableSegment {
     /// Dictionary-encoded columns are cast back to the table schema types
     /// so downstream consumers (DataFusion SQL, table providers) get Utf8.
     pub fn snapshot(&self) -> Result<Vec<RecordBatch>> {
+        self.snapshot_projected(None)
+    }
+
+    pub fn snapshot_projected(&self, projection: Option<&[usize]>) -> Result<Vec<RecordBatch>> {
         let raw_batches = {
             let guard = self
                 .buffer
@@ -398,10 +402,38 @@ impl MutableSegment {
             return Ok(raw_batches);
         }
 
-        let batches = raw_batches
-            .into_iter()
-            .map(|b| cast_to_table_schema(&b, &self.schema))
-            .collect::<Result<Vec<_>>>()?;
+        let batches = if let Some(indices) = projection {
+            let projected_schema = Arc::new(
+                self.schema
+                    .project(indices)
+                    .context("failed to project schema")?,
+            );
+            raw_batches
+                .into_iter()
+                .map(|batch| {
+                    let columns: Vec<ArrayRef> = indices
+                        .iter()
+                        .map(|&i| {
+                            let col = batch.column(i);
+                            let target_type = self.schema.field(i).data_type();
+                            if col.data_type() == target_type {
+                                Arc::clone(col)
+                            } else {
+                                datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                                    .unwrap_or_else(|_| Arc::clone(col))
+                            }
+                        })
+                        .collect();
+                    RecordBatch::try_new(Arc::clone(&projected_schema), columns)
+                        .context("failed to project batch")
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            raw_batches
+                .into_iter()
+                .map(|b| cast_to_table_schema(&b, &self.schema))
+                .collect::<Result<Vec<_>>>()?
+        };
 
         let Some(ref bitmap_lock) = self.valid_doc_ids else {
             return Ok(batches);
@@ -521,13 +553,43 @@ impl Segment for MutableSegment {
     }
 }
 
+fn project_batches_by_name(
+    batches: &[RecordBatch],
+    col_names: &[&str],
+) -> Result<Vec<RecordBatch>> {
+    batches
+        .iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            let indices: Vec<usize> = col_names
+                .iter()
+                .filter_map(|name| schema.index_of(name).ok())
+                .collect();
+            let columns: Vec<ArrayRef> =
+                indices.iter().map(|&i| Arc::clone(batch.column(i))).collect();
+            let projected_schema = Arc::new(schema.project(&indices).context("schema project")?);
+            RecordBatch::try_new(projected_schema, columns)
+                .context("failed to project batch for HLL")
+        })
+        .collect()
+}
+
 impl MutableSegment {
     /// Async implementation of the in-memory aggregation query.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = Instant::now();
 
         let t0 = Instant::now();
-        let batches = self.snapshot()?;
+        let needed = crate::parquet_segment::needed_columns(request);
+        let indices: Vec<usize> = needed
+            .iter()
+            .filter_map(|name| self.schema.index_of(name).ok())
+            .collect();
+        let batches = if indices.is_empty() {
+            self.snapshot()?
+        } else {
+            self.snapshot_projected(Some(&indices))?
+        };
         let snapshot_us = t0.elapsed().as_micros();
 
         if batches.is_empty() {
@@ -544,7 +606,23 @@ impl MutableSegment {
             .any(|a| a.function == AggFunction::DistinctCountHll);
 
         let t0 = Instant::now();
-        let raw_for_hll = if has_hll { Some(batches.clone()) } else { None };
+        let raw_for_hll = if has_hll {
+            let hll_col_names: Vec<&str> = request
+                .group_by
+                .iter()
+                .map(|s| s.as_str())
+                .chain(
+                    request
+                        .aggregates
+                        .iter()
+                        .filter(|a| a.function == AggFunction::DistinctCountHll)
+                        .map(|a| a.column.as_str()),
+                )
+                .collect();
+            Some(project_batches_by_name(&batches, &hll_col_names)?)
+        } else {
+            None
+        };
         let hll_clone_us = t0.elapsed().as_micros();
 
         let t0 = Instant::now();
