@@ -82,9 +82,11 @@ pub async fn flush_batches_with_cube(
         return Ok(None);
     }
 
-    // Merge all batches into a single RecordBatch.
+    // Merge all batches into a single RecordBatch, then drop the source
+    // batches to free memory before sorting.
     let merged = concat_batches(&schema, &batches)
         .context("failed to concatenate record batches for flush")?;
+    drop(batches);
 
     // Sort by the configured column so Parquet row group stats enable pruning.
     let merged = if let Some(col_name) = sorted_column {

@@ -549,7 +549,6 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
 
 pub fn create_router(state: AppState) -> Router {
     Router::new()
-        .route("/health", axum::routing::get(|| async { "ok" }))
         .route("/query/sql", post(query_sql))
         .route("/health", get(health_check))
         .route("/metrics", get(metrics_handler))
