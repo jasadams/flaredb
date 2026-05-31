@@ -14,6 +14,7 @@ use crate::cube_index::query::CubeQuerier;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
+    hll_column_names, project_batches_for_hll,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -275,7 +276,10 @@ impl ParquetSegment {
             ctx.register_parquet("raw_parquet", parquet_str, ParquetReadOptions::default())
                 .await
                 .with_context(|| {
-                    format!("failed to register Parquet file: {}", parquet_path.display())
+                    format!(
+                        "failed to register Parquet file: {}",
+                        parquet_path.display()
+                    )
                 })?;
 
             // Select only the columns the query needs.
@@ -294,9 +298,7 @@ impl ParquetSegment {
             let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let bitmap = bitmap_lock
                     .read()
-                    .map_err(|e| {
-                        anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}")
-                    })?;
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?;
                 filter_batches_by_bitmap(&raw_batches, &bitmap)?
             } else {
                 raw_batches
@@ -308,7 +310,7 @@ impl ParquetSegment {
             }
 
             let hll_data = if has_hll {
-                Some(filtered_batches.clone())
+                Some(project_batches_for_hll(&filtered_batches, request)?)
             } else {
                 None
             };
@@ -329,16 +331,22 @@ impl ParquetSegment {
             ctx.register_parquet("segment_data", parquet_str, ParquetReadOptions::default())
                 .await
                 .with_context(|| {
-                    format!("failed to register Parquet file: {}", parquet_path.display())
+                    format!(
+                        "failed to register Parquet file: {}",
+                        parquet_path.display()
+                    )
                 })?;
 
             let hll_data = if has_hll {
+                let hll_col_names = hll_column_names(request);
+                let select_exprs: Vec<Expr> = hll_col_names.iter().map(|c| col(*c)).collect();
                 let all = ctx
                     .table("segment_data")
                     .await?
+                    .select(select_exprs)?
                     .collect()
                     .await
-                    .context("failed to collect raw data for HLL")?;
+                    .context("failed to collect projected data for HLL")?;
                 Some(all)
             } else {
                 None
@@ -554,12 +562,19 @@ impl Segment for ParquetSegment {
         if path.exists() { Some(path) } else { None }
     }
 
-    fn cube_index_info(&self, request: &AggregationRequest) -> Option<crate::segment_query::CubeIndexInfo> {
+    fn cube_index_info(
+        &self,
+        request: &AggregationRequest,
+    ) -> Option<crate::segment_query::CubeIndexInfo> {
         if !self.can_use_cube_index(request) {
             return None;
         }
         let path = self.segment_dir.join(CUBE_INDEX_FILENAME);
-        let dimensions = self.cube_index_config.as_ref()?.dimensions_split_order.clone();
+        let dimensions = self
+            .cube_index_config
+            .as_ref()?
+            .dimensions_split_order
+            .clone();
         Some(crate::segment_query::CubeIndexInfo { path, dimensions })
     }
 }

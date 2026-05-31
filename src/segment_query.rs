@@ -180,6 +180,27 @@ pub(crate) fn build_empty_result_schema(
     Ok(Arc::new(Schema::new(fields)))
 }
 
+/// Gather the column names needed for HLL computation: group-by columns
+/// plus all `DistinctCountHll` metric columns, deduplicated while
+/// preserving insertion order (in case a group-by column is also an HLL
+/// metric).
+pub(crate) fn hll_column_names(request: &AggregationRequest) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    request
+        .group_by
+        .iter()
+        .map(String::as_str)
+        .chain(
+            request
+                .aggregates
+                .iter()
+                .filter(|a| a.function == AggFunction::DistinctCountHll)
+                .map(|a| a.column.as_str()),
+        )
+        .filter(|name| seen.insert(*name))
+        .collect()
+}
+
 // ─── Re-aggregation ────────────────────────────────────────────────────
 
 /// Re-aggregate pre-aggregated batches from multiple segments into a single
@@ -290,6 +311,40 @@ pub fn finalize_hll_columns(
     let out_schema = Arc::new(Schema::new(fields));
     RecordBatch::try_new(out_schema, columns).context("failed to build finalized HLL batch")
 }
+
+/// Project record batches down to only the columns needed by HLL
+/// computation: group-by columns and `DistinctCountHll` metric columns.
+///
+/// This avoids cloning the entire batch (all columns) when only a subset
+/// is needed by [`compute_hll_sketches_for_scan`].
+pub(crate) fn project_batches_for_hll(
+    batches: &[RecordBatch],
+    request: &AggregationRequest,
+) -> Result<Vec<RecordBatch>> {
+    let hll_col_names = hll_column_names(request);
+
+    batches
+        .iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            let indices: Vec<usize> = hll_col_names
+                .iter()
+                .map(|name| {
+                    schema.index_of(name).with_context(|| {
+                        format!("HLL projection: column '{name}' not found in batch schema")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let cols: Vec<ArrayRef> = indices
+                .iter()
+                .map(|&i| Arc::clone(batch.column(i)))
+                .collect();
+            let projected_schema = Arc::new(schema.project(&indices)?);
+            RecordBatch::try_new(projected_schema, cols).context("failed to project batch for HLL")
+        })
+        .collect()
+}
+
 
 /// Compute HLL sketches from raw data and splice them into a base batch
 /// that already contains non-HLL aggregates from `DataFusion`.
@@ -1179,6 +1234,124 @@ mod tests {
             result.num_columns(),
             2,
             "empty result should still have the correct number of columns"
+        );
+    }
+
+    // ─── project_batches_for_hll tests ────────────────────────────────
+
+    fn hll_request(group_by: Vec<&str>, hll_columns: Vec<&str>) -> AggregationRequest {
+        AggregationRequest {
+            group_by: group_by.into_iter().map(String::from).collect(),
+            aggregates: hll_columns
+                .into_iter()
+                .map(|col| AggregateExpr {
+                    column: col.to_owned(),
+                    function: AggFunction::DistinctCountHll,
+                })
+                .collect(),
+            predicates: vec![],
+        }
+    }
+
+    #[test]
+    fn project_batches_for_hll_selects_correct_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("c", DataType::Utf8, false),
+            Field::new("d", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["x", "y"])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["p", "q"])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0])),
+            ],
+        )
+        .unwrap();
+
+        let request = hll_request(vec!["a"], vec!["c"]);
+        let projected = project_batches_for_hll(&[batch], &request).unwrap();
+
+        assert_eq!(projected.len(), 1, "should return one projected batch");
+        let proj = &projected[0];
+        assert_eq!(
+            proj.num_columns(),
+            2,
+            "projected batch should have 2 columns (a, c)"
+        );
+        assert_eq!(
+            proj.schema().field(0).name(),
+            "a",
+            "first projected column should be 'a'"
+        );
+        assert_eq!(
+            proj.schema().field(1).name(),
+            "c",
+            "second projected column should be 'c'"
+        );
+        assert_eq!(proj.num_rows(), 2, "row count should be preserved");
+    }
+
+    #[test]
+    fn project_batches_for_hll_empty_input_returns_empty() {
+        let request = hll_request(vec!["a"], vec!["c"]);
+        let projected = project_batches_for_hll(&[], &request).unwrap();
+        assert!(
+            projected.is_empty(),
+            "empty input batches should produce empty output"
+        );
+    }
+
+    #[test]
+    fn project_batches_for_hll_missing_column_returns_error() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["x"])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+
+        // Request column "c" which does not exist in the batch.
+        let request = hll_request(vec!["a"], vec!["c"]);
+        let result = project_batches_for_hll(&[batch], &request);
+
+        assert!(result.is_err(), "should return an error for missing column");
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(
+            err_msg.contains("HLL projection: column 'c' not found in batch schema"),
+            "error message should identify the missing column, got: {err_msg}"
+        );
+    }
+
+    // ─── hll_column_names tests ───────────────────────────────────────
+
+    #[test]
+    fn hll_column_names_deduplicates_overlap() {
+        // When a group-by column is also an HLL metric column, it should
+        // appear only once.
+        let request = AggregationRequest {
+            group_by: vec!["user_id".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "user_id".to_owned(),
+                function: AggFunction::DistinctCountHll,
+            }],
+            predicates: vec![],
+        };
+
+        let names = hll_column_names(&request);
+        assert_eq!(
+            names,
+            vec!["user_id"],
+            "duplicated column should appear only once"
         );
     }
 }

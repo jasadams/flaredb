@@ -27,6 +27,7 @@ use roaring::RoaringBitmap;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
+    project_batches_for_hll,
 };
 
 // ─── Column builders ────────────────────────────────────────────────
@@ -553,26 +554,6 @@ impl Segment for MutableSegment {
     }
 }
 
-fn project_batches_by_name(
-    batches: &[RecordBatch],
-    col_names: &[&str],
-) -> Result<Vec<RecordBatch>> {
-    batches
-        .iter()
-        .map(|batch| {
-            let schema = batch.schema();
-            let indices: Vec<usize> = col_names
-                .iter()
-                .filter_map(|name| schema.index_of(name).ok())
-                .collect();
-            let columns: Vec<ArrayRef> =
-                indices.iter().map(|&i| Arc::clone(batch.column(i))).collect();
-            let projected_schema = Arc::new(schema.project(&indices).context("schema project")?);
-            RecordBatch::try_new(projected_schema, columns)
-                .context("failed to project batch for HLL")
-        })
-        .collect()
-}
 
 impl MutableSegment {
     /// Async implementation of the in-memory aggregation query.
@@ -607,19 +588,7 @@ impl MutableSegment {
 
         let t0 = Instant::now();
         let raw_for_hll = if has_hll {
-            let hll_col_names: Vec<&str> = request
-                .group_by
-                .iter()
-                .map(|s| s.as_str())
-                .chain(
-                    request
-                        .aggregates
-                        .iter()
-                        .filter(|a| a.function == AggFunction::DistinctCountHll)
-                        .map(|a| a.column.as_str()),
-                )
-                .collect();
-            Some(project_batches_by_name(&batches, &hll_col_names)?)
+            Some(project_batches_for_hll(&batches, request)?)
         } else {
             None
         };
