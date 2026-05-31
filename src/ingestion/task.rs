@@ -258,6 +258,10 @@ impl IngestionTask {
     /// segment, and flushes when thresholds are exceeded. On shutdown, performs
     /// a final flush of any remaining data.
     async fn ingestion_loop(ctx: LoopContext, consumer: StreamConsumer) {
+        // Whether the consumer is currently paused due to a flush failure.
+        // Used for backpressure: pause on failure, resume after success.
+        let mut consumer_paused = false;
+
         loop {
             if ctx.shutdown.load(Ordering::Relaxed) {
                 break;
@@ -350,14 +354,64 @@ impl IngestionTask {
                 || ctx
                     .config
                     .max_segment_duration
-                    .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d);
+                    .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
+                || ctx
+                    .config
+                    .max_segment_bytes
+                    .is_some_and(|max| ctx.mutable_segment.estimated_bytes() >= max);
 
-            if should_flush && let Err(e) = Self::flush_segment(&ctx).await {
-                tracing::error!(
-                    "flush failed for table '{}' after retries, stopping consumption: {e:#}",
-                    ctx.config.table_name,
-                );
-                break;
+            if should_flush {
+                match Self::flush_segment(&ctx).await {
+                    Ok(()) => {
+                        // Flush succeeded — if consumer was previously paused
+                        // due to a flush failure, resume it.
+                        if consumer_paused {
+                            let mut resume_tpl = TopicPartitionList::new();
+                            resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                            if let Err(resume_err) = consumer.resume(&resume_tpl) {
+                                tracing::warn!(
+                                    "failed to resume consumer for table '{}' partition {}: {resume_err}",
+                                    ctx.config.table_name,
+                                    ctx.partition,
+                                );
+                            } else {
+                                tracing::info!(
+                                    "resumed consumer for table '{}' partition {} after successful flush",
+                                    ctx.config.table_name,
+                                    ctx.partition,
+                                );
+                                consumer_paused = false;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Flush failed after retries — pause the consumer to
+                        // apply backpressure so Kafka stops delivering messages
+                        // while the segment cannot be persisted. The loop
+                        // breaks after this, but pausing ensures the broker
+                        // knows to stop delivering messages for this partition.
+                        let mut pause_tpl = TopicPartitionList::new();
+                        pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                        if let Err(pause_err) = consumer.pause(&pause_tpl) {
+                            tracing::warn!(
+                                "failed to pause consumer for table '{}' partition {}: {pause_err}",
+                                ctx.config.table_name,
+                                ctx.partition,
+                            );
+                        } else {
+                            tracing::warn!(
+                                "paused consumer for table '{}' partition {} due to flush failure",
+                                ctx.config.table_name,
+                                ctx.partition,
+                            );
+                        }
+                        tracing::error!(
+                            "flush failed for table '{}' after retries, stopping consumption: {e:#}",
+                            ctx.config.table_name,
+                        );
+                        break;
+                    }
+                }
             }
         }
 
@@ -519,6 +573,9 @@ impl IngestionTask {
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
     /// write the offset checkpoint.
     async fn flush_segment(ctx: &LoopContext) -> Result<()> {
+        // Capture estimated bytes before freeze resets the counter.
+        let estimated_bytes = ctx.mutable_segment.estimated_bytes();
+
         let (frozen, latest_offset) = ctx
             .mutable_segment
             .freeze()
@@ -527,6 +584,15 @@ impl IngestionTask {
         if frozen.is_empty() {
             return Ok(());
         }
+
+        let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
+        tracing::info!(
+            table = ctx.config.table_name,
+            rows = flush_rows,
+            estimated_bytes,
+            estimated_mb = estimated_bytes / (1024 * 1024),
+            "flushing segment",
+        );
 
         // Look up the table's star-tree config, inverted index columns, and
         // bloom filter columns from the catalog so we can build indexes inline
@@ -564,71 +630,82 @@ impl IngestionTask {
         };
 
         if let Some(meta) = segment_meta {
-            let new_segment_id = meta.id.clone();
-
-            // Update catalog under a write lock.
-            {
-                let mut cat = ctx
-                    .catalog
-                    .write()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                cat.add_segment(&ctx.config.table_name, meta)
-                    .context("failed to add segment to catalog")?;
-                cat.save().context("failed to save catalog")?;
-            }
-
-            // For upsert tables: remap all PK index entries that pointed at the
-            // mutable segment to the newly-created immutable segment.
-            if let Some(ref upsert_mutex) = ctx.upsert_manager {
-                let mut mgr = upsert_mutex
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
-                mgr.remap_mutable_to_immutable(&new_segment_id);
-            }
-
-            // Write offset checkpoint.
-            let checkpoint_path = ctx
-                .data_dir
-                .join("tables")
-                .join(&ctx.config.table_name)
-                .join("offsets.json");
-            let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &ctx.config.topic)
-                .context("failed to load offset checkpoint during flush")?;
-            checkpoint.update(ctx.partition, latest_offset);
-            checkpoint
-                .save(&checkpoint_path)
-                .context("failed to save offset checkpoint")?;
-
-            // Rebuild the immutable SegmentTable from the updated catalog so
-            // queries see the newly flushed segment.
-            {
-                let cat = ctx
-                    .catalog
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                if let Some(table_meta) = cat.get_table(&ctx.config.table_name) {
-                    let segment_paths: Vec<std::path::PathBuf> = table_meta
-                        .segments()
-                        .iter()
-                        .map(|seg| {
-                            cat.data_dir()
-                                .join("tables")
-                                .join(&ctx.config.table_name)
-                                .join(&seg.id)
-                                .join("data.parquet")
-                        })
-                        .collect();
-                    let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
-                        Arc::clone(&ctx.schema),
-                        segment_paths,
-                    ));
-                    ctx.table_provider.swap_immutable(new_immutable);
-                }
-            }
-
-            ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
+            Self::post_flush_updates(ctx, meta, latest_offset)?;
         }
 
+        Ok(())
+    }
+
+    /// Update catalog, upsert index, offset checkpoint, and table provider
+    /// after a successful flush.
+    fn post_flush_updates(
+        ctx: &LoopContext,
+        meta: crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+    ) -> Result<()> {
+        let new_segment_id = meta.id.clone();
+
+        // Update catalog under a write lock.
+        {
+            let mut cat = ctx
+                .catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.add_segment(&ctx.config.table_name, meta)
+                .context("failed to add segment to catalog")?;
+            cat.save().context("failed to save catalog")?;
+        }
+
+        // For upsert tables: remap all PK index entries that pointed at the
+        // mutable segment to the newly-created immutable segment.
+        if let Some(ref upsert_mutex) = ctx.upsert_manager {
+            let mut mgr = upsert_mutex
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
+            mgr.remap_mutable_to_immutable(&new_segment_id);
+        }
+
+        // Write offset checkpoint.
+        let checkpoint_path = ctx
+            .data_dir
+            .join("tables")
+            .join(&ctx.config.table_name)
+            .join("offsets.json");
+        let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &ctx.config.topic)
+            .context("failed to load offset checkpoint during flush")?;
+        checkpoint.update(ctx.partition, latest_offset);
+        checkpoint
+            .save(&checkpoint_path)
+            .context("failed to save offset checkpoint")?;
+
+        // Rebuild the immutable SegmentTable from the updated catalog so
+        // queries see the newly flushed segment.
+        {
+            let cat = ctx
+                .catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            if let Some(table_meta) = cat.get_table(&ctx.config.table_name) {
+                let segment_paths: Vec<std::path::PathBuf> = table_meta
+                    .segments()
+                    .iter()
+                    .map(|seg| {
+                        cat.data_dir()
+                            .join("tables")
+                            .join(&ctx.config.table_name)
+                            .join(&seg.id)
+                            .join("data.parquet")
+                    })
+                    .collect();
+                let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+                    Arc::clone(&ctx.schema),
+                    segment_paths,
+                ));
+                ctx.table_provider.swap_immutable(new_immutable);
+            }
+        }
+
+        ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
