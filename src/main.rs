@@ -250,6 +250,22 @@ async fn main() -> Result<()> {
         bail!("stdin is not a terminal and --http was not specified. Nothing to do.");
     }
 
+    // Flush all active ingestions before shutting down background tasks.
+    // Each ingestion task's shutdown() performs a final flush of buffered
+    // data to Parquet and checkpoints the Kafka offset.
+    for (table_name, mut ingestion) in repl_state.active_ingestions.drain() {
+        if let Err(e) = ingestion.task.shutdown().await {
+            eprintln!("Warning: failed to flush ingestion for {table_name}: {e:#}");
+        }
+    }
+    // Clear the mutable segments registry. Any ingestion that flushed
+    // successfully has its data in Parquet; entries for failed flushes are
+    // removed here too, since the process is exiting regardless.
+    match repl_state.mutable_segments_registry.write() {
+        Ok(mut registry) => registry.clear(),
+        Err(e) => eprintln!("Warning: mutable segments registry lock poisoned on shutdown: {e}"),
+    }
+
     repl_state.indexer.shutdown().await;
     repl_state.retention_task.shutdown().await;
     repl_state.compaction_task.shutdown().await;
