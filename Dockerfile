@@ -1,27 +1,18 @@
 # Build stage
-FROM rust:1.87-bookworm AS builder
+FROM docker.io/library/rust:latest AS builder
 
 WORKDIR /usr/src/flaredb
 
 # Install build dependencies for rdkafka (cmake + libssl)
 RUN apt-get update && apt-get install -y cmake libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 
-# Copy manifests first for better caching
-COPY Cargo.toml Cargo.lock ./
+COPY . .
+RUN cargo build --release --bin rust-olap
 
-# Create a dummy main to cache dependencies
-RUN mkdir src && echo "fn main() {}" > src/main.rs && mkdir -p src/bin && echo "fn main() {}" > src/bin/clickgen.rs
-RUN cargo build --release || true
-RUN rm -rf src
+# Runtime stage — must match builder's glibc (rust:latest → Debian trixie)
+FROM debian:trixie-slim
 
-# Copy actual source and build
-COPY src/ src/
-RUN touch src/main.rs && cargo build --release
-
-# Runtime stage
-FROM debian:bookworm-slim
-
-RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y ca-certificates libssl3t64 && rm -rf /var/lib/apt/lists/* \
     && groupadd --system flaredb && useradd --system --gid flaredb flaredb \
     && mkdir -p /data /config && chown flaredb:flaredb /data
 
