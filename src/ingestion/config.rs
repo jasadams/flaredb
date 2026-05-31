@@ -17,6 +17,9 @@ const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 100_000;
 /// Default: no time-based flush — segments flush on row count only.
 const DEFAULT_MAX_SEGMENT_DURATION: Option<Duration> = None;
 
+/// Default maximum segment byte size before flush: 256 MB.
+const DEFAULT_MAX_SEGMENT_BYTES: Option<u64> = Some(256 * 1024 * 1024);
+
 /// The message format used for deserializing Kafka payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageFormat {
@@ -43,6 +46,9 @@ pub struct IngestionConfig {
     /// Maximum wall-clock time a mutable segment can remain open before flush.
     /// `None` means segments flush on row count only (no time-based trigger).
     pub max_segment_duration: Option<Duration>,
+    /// Maximum estimated byte size of a mutable segment before triggering a
+    /// flush. `None` disables byte-size–based flushing. Defaults to 256 MB.
+    pub max_segment_bytes: Option<u64>,
     /// Deserialization format for Kafka message payloads.
     pub format: MessageFormat,
 }
@@ -62,6 +68,7 @@ impl IngestionConfig {
             group_id,
             max_rows_per_segment: DEFAULT_MAX_ROWS_PER_SEGMENT,
             max_segment_duration: DEFAULT_MAX_SEGMENT_DURATION,
+            max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             format: MessageFormat::Json,
         }
     }

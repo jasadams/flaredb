@@ -61,6 +61,11 @@ struct IngestionConfigDef {
     max_rows_per_segment: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_segment_duration_secs: Option<u64>,
+    /// Maximum segment size in megabytes. Converted to/from bytes in the
+    /// runtime [`IngestionConfig`]. Uses `#[serde(default)]` for backward
+    /// compatibility with catalog files created before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_segment_bytes_mb: Option<u64>,
     format: String,
 }
 
@@ -76,6 +81,7 @@ impl IngestionConfigDef {
             group_id: config.group_id.clone(),
             max_rows_per_segment: config.max_rows_per_segment,
             max_segment_duration_secs: config.max_segment_duration.map(|d| d.as_secs()),
+            max_segment_bytes_mb: config.max_segment_bytes.map(|b| b / (1024 * 1024)),
             format,
         }
     }
@@ -99,6 +105,7 @@ impl IngestionConfigDef {
         config.max_segment_duration = self
             .max_segment_duration_secs
             .map(std::time::Duration::from_secs);
+        config.max_segment_bytes = self.max_segment_bytes_mb.map(|mb| mb * 1024 * 1024);
         config.format = format;
         Ok(config)
     }
@@ -2464,6 +2471,7 @@ mod tests {
             group_id: "my-group".to_owned(),
             max_rows_per_segment: 25_000,
             max_segment_duration_secs: Some(300),
+            max_segment_bytes_mb: Some(256),
             format: "json".to_owned(),
         };
 
