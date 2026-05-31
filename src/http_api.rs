@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -18,6 +19,7 @@ use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 
 use rust_olap::catalog::Catalog;
+pub use rust_olap::health::{HealthRegistry, TableHealth};
 
 /// Shared application state for all HTTP handlers.
 #[derive(Clone)]
@@ -25,6 +27,7 @@ pub struct AppState {
     pub(crate) ctx: SessionContext,
     pub(crate) catalog: Arc<RwLock<Catalog>>,
     pub(crate) start_time: Instant,
+    pub(crate) ingestion_health: HealthRegistry,
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,6 +373,7 @@ struct HealthResponse {
     uptime_seconds: u64,
     tables: usize,
     total_segments: usize,
+    ingestion: HashMap<String, TableHealth>,
 }
 
 async fn health_check(
@@ -390,11 +394,32 @@ async fn health_check(
     let tables = table_names.len();
     drop(cat);
 
+    let ingestion = state.ingestion_health.read().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "health registry lock poisoned"})),
+        )
+    })?;
+    let ingestion_snapshot = ingestion.clone();
+    drop(ingestion);
+
+    // Derive overall status: "degraded" if any table has an error,
+    // "healthy" otherwise.
+    let has_error = ingestion_snapshot
+        .values()
+        .any(|h| h.status == "error");
+    let status = if has_error {
+        "degraded".to_owned()
+    } else {
+        "healthy".to_owned()
+    };
+
     Ok(Json(HealthResponse {
-        status: "healthy".to_owned(),
+        status,
         uptime_seconds: state.start_time.elapsed().as_secs(),
         tables,
         total_segments,
+        ingestion: ingestion_snapshot,
     }))
 }
 
@@ -453,7 +478,6 @@ mod tests {
     use axum::http::Request;
     use datafusion::arrow::array::{BooleanArray, Float64Array, Int64Array, NullArray};
     use datafusion::arrow::datatypes::{Field, Schema};
-    use std::path::Path;
     use tower::ServiceExt;
 
     /// Create a minimal `AppState` with an empty catalog for tests that only
@@ -466,6 +490,7 @@ mod tests {
             ctx,
             catalog: Arc::new(RwLock::new(catalog)),
             start_time: Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -680,6 +705,7 @@ mod tests {
             ctx,
             catalog: catalog_arc,
             start_time: Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(HashMap::new())),
         };
         let router = create_router(state);
 
@@ -767,6 +793,73 @@ mod tests {
         assert!(
             health["total_segments"].as_u64().is_some(),
             "total_segments should be a valid number"
+        );
+        assert!(
+            health["ingestion"].is_object(),
+            "ingestion should be a JSON object"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_reports_degraded_on_error() {
+        let state = test_state_with_ctx(SessionContext::new());
+
+        // Insert a table health entry with error status.
+        {
+            let mut registry = state.ingestion_health.write().expect("write lock");
+            registry.insert(
+                "broken_table".to_owned(),
+                TableHealth {
+                    status: "error".to_owned(),
+                    last_flush_at: None,
+                    flush_count: 0,
+                    latest_offset: None,
+                    partition: Some(0),
+                    error: Some("disk full".to_owned()),
+                },
+            );
+        }
+
+        let router = create_router(state);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "health endpoint should return 200 even when degraded"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read body");
+        let health: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize health response");
+
+        assert_eq!(
+            health["status"], "degraded",
+            "status should be 'degraded' when a table has error status"
+        );
+        assert!(
+            health["ingestion"]["broken_table"].is_object(),
+            "ingestion should contain the broken_table entry"
+        );
+        assert_eq!(
+            health["ingestion"]["broken_table"]["status"], "error",
+            "broken_table status should be 'error'"
+        );
+        assert_eq!(
+            health["ingestion"]["broken_table"]["error"], "disk full",
+            "error message should be present"
         );
     }
 }
