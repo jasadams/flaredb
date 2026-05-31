@@ -37,6 +37,32 @@ use rust_olap::table_provider::SegmentTable;
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Write a minimal valid Parquet file at the given path.
+///
+/// Creates parent directories if they don't exist. Useful for tests that
+/// set up catalog JSON manually and need a real Parquet file on disk so
+/// that segment validation during `Catalog::load` doesn't quarantine it.
+fn write_valid_parquet(path: &Path) {
+    use datafusion::parquet::arrow::ArrowWriter;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("should create segment dir");
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+    )
+    .expect("should create record batch");
+
+    let file = std::fs::File::create(path).expect("should create parquet file");
+    let mut writer =
+        ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("should create writer");
+    writer.write(&batch).expect("should write batch");
+    writer.close().expect("should close writer");
+}
+
 fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, content).expect("failed to write CSV file");
@@ -855,6 +881,14 @@ fn old_catalog_without_index_fields_loads_cleanly() {
         }
     }"#;
     std::fs::write(data_dir.join("catalog.json"), old_json).unwrap();
+
+    // Create a valid parquet file so the segment passes startup validation.
+    let parquet_path = data_dir
+        .join("tables")
+        .join("legacy")
+        .join("seg_old")
+        .join("data.parquet");
+    write_valid_parquet(&parquet_path);
 
     let catalog = Catalog::load(data_dir).unwrap();
     let table = catalog.get_table("legacy").unwrap();

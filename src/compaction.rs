@@ -177,7 +177,7 @@ impl std::fmt::Debug for CompactionPolicy {
 ///   to `seg/` as safest recovery
 /// - **Case 5**: `seg.compacting` alone (no `seg`, no `seg.old`) → orphaned
 ///   from very early failure before backup was attempted → delete `.compacting/`
-fn recover_incomplete_compactions(data_dir: &std::path::Path) {
+pub(crate) fn recover_incomplete_compactions(data_dir: &std::path::Path) {
     let Ok(table_entries) = std::fs::read_dir(data_dir.join("tables")) else {
         return; // No tables directory — nothing to recover.
     };
