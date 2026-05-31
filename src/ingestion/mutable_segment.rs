@@ -1655,4 +1655,45 @@ mod tests {
             "estimated_bytes should be 0 after freeze"
         );
     }
+
+    #[test]
+    fn byte_size_threshold_triggers_before_row_count() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        let max_rows: usize = 100_000;
+        let max_bytes: u64 = 1024;
+
+        for i in 0..max_rows {
+            let city = format!("city_with_a_long_name_to_inflate_size_{i}");
+            let batch = make_city_batch(
+                &schema,
+                &[&city],
+                &["country"],
+                &[i64::try_from(i).unwrap()],
+            );
+            seg.append(batch, i64::try_from(i).unwrap())
+                .expect("append should succeed");
+
+            let should_flush_rows = seg.row_count() >= max_rows;
+            let should_flush_bytes = seg.estimated_bytes() >= max_bytes;
+
+            if should_flush_rows || should_flush_bytes {
+                assert!(
+                    should_flush_bytes,
+                    "byte-size threshold ({} bytes >= {max_bytes}) should fire before \
+                     row-count threshold ({} rows < {max_rows})",
+                    seg.estimated_bytes(),
+                    seg.row_count(),
+                );
+                assert!(
+                    !should_flush_rows,
+                    "row-count threshold should NOT have fired yet — \
+                     byte-size should trigger first with wide rows"
+                );
+                return;
+            }
+        }
+        panic!("neither threshold triggered — test setup is wrong");
+    }
 }

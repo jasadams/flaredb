@@ -375,7 +375,7 @@ impl IngestionTask {
                                     ctx.partition,
                                 );
                             } else {
-                                tracing::info!(
+                                tracing::warn!(
                                     "resumed consumer for table '{}' partition {} after successful flush",
                                     ctx.config.table_name,
                                     ctx.partition,
