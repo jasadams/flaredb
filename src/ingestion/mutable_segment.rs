@@ -14,61 +14,269 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
+use anyhow::{Context, Result, bail};
+use datafusion::arrow::array::{
+    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
+    Int64Builder, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::segment_query::{
-    AggregationRequest, Segment, build_datafusion_agg_expr, build_empty_result_schema,
-    filter_batches_by_bitmap,
+    AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
+    build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
 };
+
+// ─── Column builders ────────────────────────────────────────────────
+
+const INITIAL_BUILDER_CAPACITY: usize = 4096;
+
+fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
+    match dt {
+        DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(
+            INITIAL_BUILDER_CAPACITY,
+        ))),
+        DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(
+            INITIAL_BUILDER_CAPACITY,
+        ))),
+        DataType::Utf8 => Ok(Box::new(StringDictionaryBuilder::<Int32Type>::new())),
+        DataType::Boolean => Ok(Box::new(BooleanBuilder::with_capacity(
+            INITIAL_BUILDER_CAPACITY,
+        ))),
+        other => bail!("unsupported column type for builder: {other}"),
+    }
+}
+
+fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()> {
+    match array.data_type() {
+        DataType::Int64 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .context("expected Int64Array")?;
+            let b = builder
+                .as_any_mut()
+                .downcast_mut::<Int64Builder>()
+                .context("expected Int64Builder")?;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(arr.value(i));
+                }
+            }
+        }
+        DataType::Float64 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .context("expected Float64Array")?;
+            let b = builder
+                .as_any_mut()
+                .downcast_mut::<Float64Builder>()
+                .context("expected Float64Builder")?;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(arr.value(i));
+                }
+            }
+        }
+        DataType::Utf8 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("expected StringArray")?;
+            if let Some(b) = builder
+                .as_any_mut()
+                .downcast_mut::<StringDictionaryBuilder<Int32Type>>()
+            {
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        b.append_null();
+                    } else {
+                        b.append_value(arr.value(i));
+                    }
+                }
+            } else {
+                let b = builder
+                    .as_any_mut()
+                    .downcast_mut::<StringBuilder>()
+                    .context("expected StringBuilder or StringDictionaryBuilder")?;
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        b.append_null();
+                    } else {
+                        b.append_value(arr.value(i));
+                    }
+                }
+            }
+        }
+        DataType::Boolean => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+                .context("expected BooleanArray")?;
+            let b = builder
+                .as_any_mut()
+                .downcast_mut::<BooleanBuilder>()
+                .context("expected BooleanBuilder")?;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(arr.value(i));
+                }
+            }
+        }
+        other => bail!("unsupported column type for append: {other}"),
+    }
+    Ok(())
+}
+
+/// Per-column Arrow builders that accumulate rows incrementally.
+struct ColumnBuilders {
+    schema: SchemaRef,
+    builders: Vec<Box<dyn ArrayBuilder>>,
+}
+
+/// Combined buffer: frozen `RecordBatch`es produced by `finish()` plus
+/// active column builders for in-flight rows. Queries read both; the
+/// frozen part is cheap (Arc clones), the in-flight part is a small
+/// `finish_cloned()` of at most `BUILDER_FLUSH_THRESHOLD` rows.
+#[derive(Debug)]
+struct SegmentBuffer {
+    frozen: Vec<RecordBatch>,
+    builders: ColumnBuilders,
+}
+
+const BUILDER_FLUSH_THRESHOLD: usize = 10_000;
+
+fn cast_to_table_schema(batch: &RecordBatch, table_schema: &SchemaRef) -> Result<RecordBatch> {
+    let batch_schema = batch.schema();
+    if batch_schema.fields() == table_schema.fields() {
+        return Ok(batch.clone());
+    }
+    let columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            let target_type = table_schema.field(i).data_type();
+            if col.data_type() == target_type {
+                Arc::clone(col)
+            } else {
+                datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                    .unwrap_or_else(|_| Arc::clone(col))
+            }
+        })
+        .collect();
+    RecordBatch::try_new(Arc::clone(table_schema), columns)
+        .context("failed to cast batch to table schema")
+}
+
+impl std::fmt::Debug for ColumnBuilders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColumnBuilders")
+            .field("schema", &self.schema)
+            .field("rows", &self.builders.first().map_or(0, |b| b.len()))
+            .finish()
+    }
+}
+
+impl ColumnBuilders {
+    fn new(schema: &SchemaRef) -> Result<Self> {
+        let builders = schema
+            .fields()
+            .iter()
+            .map(|f| make_builder(f.data_type()))
+            .collect::<Result<Vec<_>>>()?;
+
+        let output_fields: Vec<Field> = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.data_type() == &DataType::Utf8 {
+                    Field::new(
+                        f.name(),
+                        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                        f.is_nullable(),
+                    )
+                } else {
+                    f.as_ref().clone()
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            schema: Arc::new(Schema::new(output_fields)),
+            builders,
+        })
+    }
+
+    fn append_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        for (i, builder) in self.builders.iter_mut().enumerate() {
+            append_array_to_builder(builder.as_mut(), batch.column(i).as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.builders.first().map_or(0, |b| b.len())
+    }
+
+    /// Non-destructive snapshot — builders keep their data.
+    fn snapshot(&self) -> Result<RecordBatch> {
+        let arrays: Vec<ArrayRef> = self.builders.iter().map(|b| b.finish_cloned()).collect();
+        RecordBatch::try_new(Arc::clone(&self.schema), arrays)
+            .context("failed to build RecordBatch from column builders")
+    }
+
+    /// Destructive finish — resets builders to empty.
+    fn finish(&mut self) -> Result<RecordBatch> {
+        let arrays: Vec<ArrayRef> = self.builders.iter_mut().map(|b| b.finish()).collect();
+        RecordBatch::try_new(Arc::clone(&self.schema), arrays)
+            .context("failed to finish column builders into RecordBatch")
+    }
+}
 
 /// An in-memory write buffer for a single Kafka partition's real-time data.
 ///
-/// `MutableSegment` accumulates `RecordBatch`es from the ingestion task and
-/// serves snapshot reads for queries. The concurrency model is single-writer
-/// (ingestion) / multiple-reader (query threads):
+/// Incoming rows are pushed onto per-column builders. Every
+/// `BUILDER_FLUSH_THRESHOLD` rows the builders are `finish()`ed into a
+/// frozen `RecordBatch`. Queries read the frozen batches (cheap Arc
+/// clones) plus a `finish_cloned()` of at most `BUILDER_FLUSH_THRESHOLD`
+/// in-flight rows.
 ///
-/// - The `RwLock<Vec<RecordBatch>>` guards the batch buffer — writers take an
-///   exclusive lock to append, readers take a shared lock to snapshot.
-/// - `num_rows` and `latest_offset` are atomics with relaxed ordering: the row
-///   count drives flush-threshold checks (exact accuracy is unnecessary) and
-///   the offset is read by the checkpoint writer.
-///
-/// Callers share a `MutableSegment` via `Arc<MutableSegment>` — the struct
-/// itself is not `Arc`-wrapped internally.
-///
-/// **Lock ordering invariant:** When both `batches` and `valid_doc_ids` locks
-/// are needed, always acquire `batches` first, then `valid_doc_ids`. This
-/// prevents deadlocks between `append()`, `freeze()`, and `snapshot()`.
+/// **Lock ordering:** `buffer` before `valid_doc_ids`.
 #[derive(Debug)]
 pub struct MutableSegment {
     schema: SchemaRef,
     partition: i32,
     start_offset: i64,
-    /// Protected by the same `RwLock` as `batches` — reset on `freeze()`.
     created_at: std::sync::Mutex<Instant>,
-    batches: RwLock<Vec<RecordBatch>>,
+    buffer: RwLock<SegmentBuffer>,
     num_rows: AtomicUsize,
     latest_offset: AtomicI64,
-    /// Validity bitmap for upsert tables. `None` for append-only tables.
-    /// When present, each bit corresponds to a global row index across all
-    /// batches. Bit set = row is live; bit cleared = row was superseded.
     valid_doc_ids: Option<RwLock<RoaringBitmap>>,
 }
 
 impl MutableSegment {
     /// Create a new, empty mutable segment for the given partition (append-only).
     pub fn new(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
+        let builders = ColumnBuilders::new(&schema).expect("failed to create column builders");
         Self {
             schema,
             partition,
             start_offset,
             created_at: std::sync::Mutex::new(Instant::now()),
-            batches: RwLock::new(Vec::with_capacity(32)),
+            buffer: RwLock::new(SegmentBuffer {
+                frozen: Vec::with_capacity(16),
+                builders,
+            }),
             num_rows: AtomicUsize::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: None,
@@ -77,12 +285,16 @@ impl MutableSegment {
 
     /// Create a new, empty mutable segment with upsert support (validity bitmap enabled).
     pub fn new_with_upsert(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
+        let builders = ColumnBuilders::new(&schema).expect("failed to create column builders");
         Self {
             schema,
             partition,
             start_offset,
             created_at: std::sync::Mutex::new(Instant::now()),
-            batches: RwLock::new(Vec::with_capacity(32)),
+            buffer: RwLock::new(SegmentBuffer {
+                frozen: Vec::with_capacity(16),
+                builders,
+            }),
             num_rows: AtomicUsize::new(0),
             latest_offset: AtomicI64::new(start_offset),
             valid_doc_ids: Some(RwLock::new(RoaringBitmap::new())),
@@ -96,27 +308,23 @@ impl MutableSegment {
 
     /// Append a `RecordBatch` to the segment.
     ///
-    /// Takes a write lock, pushes the batch, and updates the row count and
-    /// latest offset atomics. The `offset` parameter is the Kafka offset of
-    /// the last record in the batch.
-    ///
-    /// Returns the global row index of the first row in this batch (useful
-    /// for the upsert PK manager to track row locations).
+    /// Pushes values onto column builders. When builders reach
+    /// `BUILDER_FLUSH_THRESHOLD` rows, `finish()` them into a frozen
+    /// `RecordBatch` and start fresh builders.
     #[allow(clippy::significant_drop_tightening)]
     pub fn append(&self, batch: RecordBatch, offset: i64) -> Result<u32> {
         let row_count = batch.num_rows();
 
-        // Hold the batches lock for the entire operation so that freeze()
-        // cannot clear the bitmap between our push and our bitmap insert.
-        // Lock ordering: batches before bitmap (see struct doc).
+        // Lock ordering: buffer before bitmap.
         let start_row = {
             let mut guard = self
-                .batches
+                .buffer
                 .write()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on append: {e}"))?;
             let start = u32::try_from(self.num_rows.load(Ordering::Relaxed))
                 .context("row index overflow")?;
-            guard.push(batch);
+
+            guard.builders.append_batch(&batch)?;
             self.num_rows.fetch_add(row_count, Ordering::Relaxed);
 
             if let Some(ref bitmap_lock) = self.valid_doc_ids {
@@ -126,6 +334,11 @@ impl MutableSegment {
                 for i in 0..row_count {
                     bitmap.insert(start + u32::try_from(i).context("row index overflow")?);
                 }
+            }
+
+            if guard.builders.len() >= BUILDER_FLUSH_THRESHOLD {
+                let batch = guard.builders.finish()?;
+                guard.frozen.push(batch);
             }
 
             start
@@ -164,22 +377,31 @@ impl MutableSegment {
         Ok(())
     }
 
-    /// Return a snapshot of the current batches for query-time read access.
-    ///
-    /// For append-only segments, takes a read lock and clones the `Vec`.
-    /// For upsert segments, additionally filters out invalidated rows using
-    /// the validity bitmap.
-    ///
-    /// Because `RecordBatch` is internally `Arc`-backed, the clone is cheap
-    /// — it increments reference counts without copying data.
+    /// Return a snapshot: frozen batches plus in-flight builder rows.
+    /// Dictionary-encoded columns are cast back to the table schema types
+    /// so downstream consumers (DataFusion SQL, table providers) get Utf8.
     pub fn snapshot(&self) -> Result<Vec<RecordBatch>> {
-        let batches = {
+        let raw_batches = {
             let guard = self
-                .batches
+                .buffer
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
-            guard.clone()
+
+            let mut result = guard.frozen.clone();
+            if guard.builders.len() > 0 {
+                result.push(guard.builders.snapshot()?);
+            }
+            result
         };
+
+        if raw_batches.is_empty() {
+            return Ok(raw_batches);
+        }
+
+        let batches = raw_batches
+            .into_iter()
+            .map(|b| cast_to_table_schema(&b, &self.schema))
+            .collect::<Result<Vec<_>>>()?;
 
         let Some(ref bitmap_lock) = self.valid_doc_ids else {
             return Ok(batches);
@@ -192,25 +414,18 @@ impl MutableSegment {
         filter_batches_by_bitmap(&batches, &bitmap)
     }
 
-    /// Freeze the segment: swap out the internal buffer and return the owned
-    /// batches along with the latest offset, resetting the row count to zero.
+    /// Freeze the segment: flush any in-flight builder rows, return all
+    /// frozen batches, and reset to empty.
     ///
-    /// For upsert segments, only valid (non-superseded) rows are returned.
-    /// The bitmap is also reset so the segment starts fresh for new data.
-    ///
-    /// Both the batches lock and bitmap lock are held simultaneously to
-    /// prevent concurrent `append()` from inserting rows whose bitmap bits
-    /// would then be cleared. Lock ordering: batches before bitmap.
+    /// Lock ordering: buffer before bitmap.
     #[allow(clippy::significant_drop_tightening)]
     pub fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
         let (frozen, offset, bitmap_snapshot) = {
             let mut guard = self
-                .batches
+                .buffer
                 .write()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on freeze: {e}"))?;
 
-            // Acquire bitmap lock while still holding the batches lock so no
-            // concurrent append() can slip in between.
             let bitmap = if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let mut bm = bitmap_lock
                     .write()
@@ -222,23 +437,35 @@ impl MutableSegment {
                 None
             };
 
-            let batches = std::mem::take(&mut *guard);
+            if guard.builders.len() > 0 {
+                let batch = guard.builders.finish()?;
+                guard.frozen.push(batch);
+            }
+
+            let batches = std::mem::take(&mut guard.frozen);
             let offset = self.latest_offset.load(Ordering::Relaxed);
 
             (batches, offset, bitmap)
         };
 
         self.num_rows.store(0, Ordering::Relaxed);
-        // created_at is non-critical diagnostic metadata — silent recovery
-        // on lock poison is intentional (unlike batches/bitmap locks above).
         if let Ok(mut ts) = self.created_at.lock() {
             *ts = Instant::now();
         }
 
+        // Cast dictionary-encoded columns back to the table schema types
+        // (e.g. Dictionary(Int32, Utf8) → Utf8) for Parquet writing. Parquet
+        // handles its own dictionary encoding; the in-memory dictionary is
+        // only for query performance.
+        let cast_batches = frozen
+            .into_iter()
+            .map(|b| cast_to_table_schema(&b, &self.schema))
+            .collect::<Result<Vec<_>>>()?;
+
         let filtered = if let Some(ref bitmap) = bitmap_snapshot {
-            filter_batches_by_bitmap(&frozen, bitmap)?
+            filter_batches_by_bitmap(&cast_batches, &bitmap)?
         } else {
-            frozen
+            cast_batches
         };
 
         Ok((filtered, offset))
@@ -297,29 +524,49 @@ impl Segment for MutableSegment {
 impl MutableSegment {
     /// Async implementation of the in-memory aggregation query.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        let batches = self.snapshot()?;
+        let t_total = Instant::now();
 
-        // If the snapshot is empty, return an empty RecordBatch with the
-        // expected schema (group-by columns + aggregate columns).
+        let t0 = Instant::now();
+        let batches = self.snapshot()?;
+        let snapshot_us = t0.elapsed().as_micros();
+
         if batches.is_empty() {
             let schema = build_empty_result_schema(request, &self.schema)?;
             return Ok(RecordBatch::new_empty(schema));
         }
 
-        // Register the snapshot as a MemTable in a temporary SessionContext.
-        let mem_table = MemTable::try_new(Arc::clone(&self.schema), vec![batches])
-            .context("failed to create MemTable from mutable segment snapshot")?;
+        let batch_count = batches.len();
+        let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
 
+        let has_hll = request
+            .aggregates
+            .iter()
+            .any(|a| a.function == AggFunction::DistinctCountHll);
+
+        let t0 = Instant::now();
+        let raw_for_hll = if has_hll { Some(batches.clone()) } else { None };
+        let hll_clone_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
+        let batch_schema = batches[0].schema();
+        let mem_table = MemTable::try_new(batch_schema, vec![batches])
+            .context("failed to create MemTable from mutable segment snapshot")?;
+        let memtable_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
         let ctx = SessionContext::new();
         ctx.register_table("mutable_data", Arc::new(mem_table))
             .context("failed to register MemTable in session context")?;
+        let ctx_us = t0.elapsed().as_micros();
 
+        let t0 = Instant::now();
         let mut df = ctx
             .table("mutable_data")
             .await
             .context("failed to read MemTable as DataFrame")?;
+        let table_us = t0.elapsed().as_micros();
 
-        // Apply equality predicates as filters.
+        let t0 = Instant::now();
         for predicate in &request.predicates {
             df = df
                 .filter(col(&predicate.column).eq(lit(&predicate.value)))
@@ -330,40 +577,125 @@ impl MutableSegment {
                     )
                 })?;
         }
+        let filter_us = t0.elapsed().as_micros();
 
-        // Build GROUP BY and aggregate expressions.
-        let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
-        let agg_exprs: Vec<Expr> = request
+        let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
             .iter()
-            .map(build_datafusion_agg_expr)
+            .filter(|a| !has_hll || a.function != AggFunction::DistinctCountHll)
             .collect();
 
-        let df = df
-            .aggregate(group_exprs, agg_exprs)
-            .context("failed to run DataFrame aggregate")?;
+        let t0 = Instant::now();
+        let base_batch = if non_hll_aggs.is_empty() {
+            if request.group_by.is_empty() {
+                RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty()))
+            } else {
+                let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+                let df = df.select(group_exprs)?.distinct()?;
+                let batches = df
+                    .collect()
+                    .await
+                    .context("failed to collect distinct keys")?;
+                if batches.is_empty() {
+                    let fields: Vec<datafusion::arrow::datatypes::Field> = request
+                        .group_by
+                        .iter()
+                        .map(|n| {
+                            datafusion::arrow::datatypes::Field::new(
+                                n,
+                                datafusion::arrow::datatypes::DataType::Utf8,
+                                true,
+                            )
+                        })
+                        .collect();
+                    RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::new(
+                        fields,
+                    )))
+                } else if batches.len() == 1 {
+                    batches.into_iter().next().unwrap()
+                } else {
+                    let schema = batches[0].schema();
+                    datafusion::arrow::compute::concat_batches(&schema, &batches)
+                        .context("failed to concat group key batches")?
+                }
+            }
+        } else {
+            let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+            let agg_exprs: Vec<Expr> = non_hll_aggs
+                .iter()
+                .map(|a| build_datafusion_agg_expr(a))
+                .collect();
 
-        let result_batches = df
-            .collect()
-            .await
-            .context("failed to collect aggregation results")?;
+            let df = df
+                .aggregate(group_exprs, agg_exprs)
+                .context("failed to run DataFrame aggregate")?;
 
-        // Concatenate all result batches into a single RecordBatch.
-        if result_batches.is_empty() {
-            let schema = build_empty_result_schema(request, &self.schema)?;
-            return Ok(RecordBatch::new_empty(schema));
-        }
+            let result_batches = df
+                .collect()
+                .await
+                .context("failed to collect aggregation results")?;
 
-        if result_batches.len() == 1 {
-            return result_batches
-                .into_iter()
-                .next()
-                .context("internal error: batch count was 1 but iterator was empty");
-        }
+            if result_batches.is_empty() {
+                let schema = build_empty_result_schema(request, &self.schema)?;
+                RecordBatch::new_empty(schema)
+            } else if result_batches.len() == 1 {
+                result_batches
+                    .into_iter()
+                    .next()
+                    .context("internal error: batch count was 1 but iterator was empty")?
+            } else {
+                let result_schema = result_batches[0].schema();
+                datafusion::arrow::compute::concat_batches(&result_schema, &result_batches)
+                    .context("failed to concatenate result batches")?
+            }
+        };
+        let exec_us = t0.elapsed().as_micros();
 
-        let result_schema = result_batches[0].schema();
-        datafusion::arrow::compute::concat_batches(&result_schema, &result_batches)
-            .context("failed to concatenate result batches")
+        let hll_us = if has_hll {
+            let t0 = Instant::now();
+            let result = compute_hll_sketches_for_scan(
+                &raw_for_hll.expect("raw_for_hll set when has_hll is true"),
+                &base_batch,
+                request,
+            );
+            let elapsed = t0.elapsed().as_micros();
+
+            tracing::info!(
+                rows = row_count,
+                batches = batch_count,
+                snapshot_us,
+                hll_clone_us,
+                memtable_us,
+                ctx_us,
+                table_us,
+                filter_us,
+                exec_us,
+                hll_us = elapsed,
+                total_us = t_total.elapsed().as_micros(),
+                "mutable_segment query timing"
+            );
+
+            return result;
+        } else {
+            0u128
+        };
+
+        tracing::info!(
+            rows = row_count,
+            batches = batch_count,
+            snapshot_us,
+            hll_clone_us,
+            memtable_us,
+            ctx_us,
+            table_us,
+            filter_us,
+            exec_us,
+            hll_us,
+            total_us = t_total.elapsed().as_micros(),
+            "mutable_segment query timing"
+        );
+
+        Ok(base_batch)
     }
 }
 
@@ -422,7 +754,6 @@ mod tests {
             .expect("append should succeed");
 
         let snap = seg.snapshot().expect("snapshot should succeed");
-        assert_eq!(snap.len(), 2);
 
         let total_rows: usize = snap.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 3);
@@ -430,7 +761,8 @@ mod tests {
         assert_eq!(seg.row_count(), 3, "row count unchanged after snapshot");
 
         let snap2 = seg.snapshot().expect("snapshot should succeed");
-        assert_eq!(snap2.len(), 2, "second snapshot still has 2 batches");
+        let total_rows2: usize = snap2.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows2, 3, "second snapshot still has all rows");
     }
 
     #[test]
@@ -446,7 +778,6 @@ mod tests {
         assert_eq!(seg.row_count(), 6);
 
         let (frozen, offset) = seg.freeze().expect("freeze should succeed");
-        assert_eq!(frozen.len(), 2);
         assert_eq!(offset, 115, "frozen offset should match last append");
 
         let frozen_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
@@ -561,7 +892,7 @@ mod tests {
         .expect("failed to create test city RecordBatch")
     }
 
-    /// Extract string values from an Arrow array (handles both Utf8 and Utf8View).
+    /// Extract string values from an Arrow array (handles Utf8, Utf8View, and Dictionary).
     fn extract_string_values(array: &dyn Array) -> Vec<String> {
         match array.data_type() {
             DataType::Utf8 => {
@@ -572,7 +903,13 @@ mod tests {
                 let arr = array.as_string_view();
                 (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
             }
-            other => panic!("expected Utf8 or Utf8View string column, got {other}"),
+            DataType::Dictionary(_, _) => {
+                let cast = datafusion::arrow::compute::cast(array, &DataType::Utf8)
+                    .expect("failed to cast Dictionary to Utf8");
+                let arr = cast.as_string::<i32>();
+                (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
+            }
+            other => panic!("expected Utf8, Utf8View, or Dictionary string column, got {other}"),
         }
     }
 

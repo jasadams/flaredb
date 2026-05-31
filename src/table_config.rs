@@ -23,10 +23,15 @@ pub struct TableConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IngestionSource {
     pub topic: String,
     #[serde(default = "default_brokers")]
     pub brokers: String,
+    #[serde(default)]
+    pub max_rows_per_segment: Option<usize>,
+    #[serde(default)]
+    pub max_segment_duration_secs: Option<u64>,
 }
 
 fn default_brokers() -> String {

@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod compaction;
+pub mod cube_index;
 pub mod hll;
 pub mod indexer;
 pub mod ingestion;

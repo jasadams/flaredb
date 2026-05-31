@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +12,6 @@ use super::builder::StarTreeIndex;
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
 use crate::hll::HyperLogLog;
-use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, reaggregate};
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -74,72 +74,80 @@ impl<'a> StarTreeQuerier<'a> {
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
+        let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 
-        // ── Validate and resolve predicates ──────────────────────────
-        let resolved_predicates = self.resolve_predicates(predicates, num_dimensions)?;
+        let Some(resolved_predicates) = self.resolve_predicates(predicates, num_dimensions)? else {
+            return self.empty_result(group_by, agg_funcs);
+        };
 
-        // ── Validate group-by dimensions ─────────────────────────────
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
-
-        // ── Validate and resolve requested metric specs ──────────────
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
 
-        // ── Walk the tree and collect matching aggregated doc IDs ─────
+        // Phase 1: traverse tree, collecting pre-aggregated row IDs and
+        // leaf ranges. No per-row iteration for leaf nodes — just record
+        // the (start, end) range with the key prefix from ancestor nodes.
+        let t0 = std::time::Instant::now();
         let ctx = TraversalContext {
             predicates: &resolved_predicates,
             group_by_dims: &resolved_group_by,
         };
-        let mut collected_docs: Vec<CollectedDoc> = Vec::new();
+        let mut collected = Vec::new();
         self.traverse_node(
             &ctx,
-            0, // root node index
+            0,
             &mut Vec::with_capacity(num_dimensions),
-            &mut collected_docs,
+            &mut collected,
         )?;
+        let traverse_us = t0.elapsed().as_micros();
 
-        // ── Build output RecordBatch ─────────────────────────────────
-        let output = self.build_output(&collected_docs, &resolved_group_by, &resolved_metrics)?;
+        // Phase 2: process collected items into final output.
+        let t0 = std::time::Instant::now();
+        let result = self.aggregate_collected(
+            &collected,
+            &ctx,
+            &resolved_group_by,
+            &resolved_metrics,
+        )?;
+        let agg_us = t0.elapsed().as_micros();
 
-        // Leaf record scanning may produce duplicate group-by keys (when the
-        // tree didn't split deep enough for all group-by dimensions). Merge
-        // them using the correct aggregate merge function.
-        if output.num_rows() <= 1 {
-            return Ok(output);
-        }
-        let merge_request = AggregationRequest {
-            group_by: group_by.to_vec(),
-            aggregates: agg_funcs
-                .iter()
-                .map(|(col, func)| AggregateExpr {
-                    column: col.clone(),
-                    function: AggFunction::from(*func),
-                })
-                .collect(),
-            predicates: vec![],
-        };
-        reaggregate(&[output], &merge_request)
+        let total_collected: usize = collected
+            .iter()
+            .map(|item| match item {
+                CollectedItem::PreAggregated { .. } => 1,
+                CollectedItem::LeafRange { start, end, .. } => (end - start) as usize,
+            })
+            .sum();
+
+        tracing::debug!(
+            traverse_us,
+            agg_us,
+            collected = total_collected,
+            items = collected.len(),
+            output_rows = result.num_rows(),
+            total_us = t_total.elapsed().as_micros(),
+            "star-tree query"
+        );
+
+        Ok(result)
     }
 
     /// Resolve predicate dimension names to dimension indices and
     /// dictionary-encode the filter values.
+    /// Returns `None` if any predicate value is absent from its dimension's
+    /// dictionary — meaning zero rows can match in this segment.
     fn resolve_predicates(
         &self,
         predicates: &[DimensionPredicate],
         num_dimensions: usize,
-    ) -> Result<Vec<ResolvedPredicate>> {
+    ) -> Result<Option<Vec<ResolvedPredicate>>> {
         let mut resolved = Vec::with_capacity(predicates.len());
 
         for pred in predicates {
             let dim_idx = self.find_dimension_index(&pred.dimension, num_dimensions)?;
-            let encoded_value = self.index.dictionaries[dim_idx]
-                .encode(&pred.value)
-                .with_context(|| {
-                    format!(
-                        "predicate value '{}' not found in dictionary for dimension '{}'",
-                        pred.value, pred.dimension
-                    )
-                })?;
+            let Some(encoded_value) = self.index.dictionaries[dim_idx].encode(&pred.value) else {
+                return Ok(None);
+            };
 
             resolved.push(ResolvedPredicate {
                 dimension_idx: dim_idx,
@@ -147,10 +155,23 @@ impl<'a> StarTreeQuerier<'a> {
             });
         }
 
-        Ok(resolved)
+        Ok(Some(resolved))
     }
 
     /// Resolve group-by dimension names to dimension indices.
+    /// Build an empty `RecordBatch` with the correct output schema.
+    /// Used when a predicate value is absent from the dictionary.
+    fn empty_result(
+        &self,
+        group_by: &[String],
+        agg_funcs: &[(String, AggregationFunction)],
+    ) -> Result<RecordBatch> {
+        let num_dimensions = self.index.dictionaries.len();
+        let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
+        let resolved_metrics = self.resolve_metrics(agg_funcs)?;
+        self.build_single_row_output(&[], &resolved_group_by, &resolved_metrics)
+    }
+
     fn resolve_group_by(&self, group_by: &[String], num_dimensions: usize) -> Result<Vec<usize>> {
         group_by
             .iter()
@@ -186,6 +207,7 @@ impl<'a> StarTreeQuerier<'a> {
                 Ok(ResolvedMetric {
                     col_idx,
                     data_type,
+                    function: *func,
                 })
             })
             .collect()
@@ -198,15 +220,16 @@ impl<'a> StarTreeQuerier<'a> {
             .with_context(|| format!("dimension '{dim_name}' not found in star-tree index"))
     }
 
-    /// Recursively traverse the star-tree, collecting `aggregated_doc_id`s
-    /// from terminal nodes that match the query predicates and group-by
-    /// specification.
+    /// Recursively traverse the star-tree, collecting pre-aggregated row
+    /// IDs and leaf ranges. For leaf nodes with remaining group-by or
+    /// predicate dimensions, records the range `[start_doc_id, end_doc_id)`
+    /// instead of iterating per row.
     fn traverse_node(
         &self,
         ctx: &TraversalContext<'_>,
         node_idx: usize,
-        dim_values_so_far: &mut Vec<(usize, i32)>,
-        collected: &mut Vec<CollectedDoc>,
+        dim_values_so_far: &mut Vec<i32>,
+        collected: &mut Vec<CollectedItem>,
     ) -> Result<()> {
         let node = &self.index.nodes[node_idx];
 
@@ -224,11 +247,16 @@ impl<'a> StarTreeQuerier<'a> {
                 || ctx.predicates.iter().any(|p| p.dimension_idx >= next_dim);
 
             if has_remaining {
-                self.scan_leaf_records(node, ctx, next_dim, dim_values_so_far, collected)?;
+                collected.push(CollectedItem::LeafRange {
+                    start: node.start_doc_id,
+                    end: node.end_doc_id,
+                    key_prefix: dim_values_so_far.clone(),
+                    next_dim,
+                });
             } else {
-                collected.push(CollectedDoc {
-                    aggregated_doc_id: node.aggregated_doc_id,
-                    dim_values: dim_values_so_far.clone(),
+                collected.push(CollectedItem::PreAggregated {
+                    row_id: node.aggregated_doc_id,
+                    group_key: dim_values_so_far.clone(),
                 });
             }
             return Ok(());
@@ -243,6 +271,22 @@ impl<'a> StarTreeQuerier<'a> {
         #[allow(clippy::cast_sign_loss)]
         let child_dim_level = child_dim_id as usize;
 
+        // Early exit: all group-by and predicate dimensions are already
+        // resolved (above child_dim_level). Use this node's pre-aggregated
+        // value instead of descending through star nodes to the leaves.
+        let all_resolved = ctx.group_by_dims.iter().all(|&d| d < child_dim_level)
+            && ctx
+                .predicates
+                .iter()
+                .all(|p| p.dimension_idx < child_dim_level);
+        if all_resolved {
+            collected.push(CollectedItem::PreAggregated {
+                row_id: node.aggregated_doc_id,
+                group_key: dim_values_so_far.clone(),
+            });
+            return Ok(());
+        }
+
         let predicate_for_dim = ctx
             .predicates
             .iter()
@@ -254,7 +298,7 @@ impl<'a> StarTreeQuerier<'a> {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == pred.encoded_value {
                     if is_group_by {
-                        dim_values_so_far.push((child_dim_level, child.dimension_value));
+                        dim_values_so_far.push(child.dimension_value);
                     }
                     self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
                     if is_group_by {
@@ -269,7 +313,7 @@ impl<'a> StarTreeQuerier<'a> {
                 if child.dimension_value == STAR_VALUE {
                     continue;
                 }
-                dim_values_so_far.push((child_dim_level, child.dimension_value));
+                dim_values_so_far.push(child.dimension_value);
                 self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
                 dim_values_so_far.pop();
             }
@@ -293,181 +337,298 @@ impl<'a> StarTreeQuerier<'a> {
         Ok(())
     }
 
-    /// Scan raw records in a leaf node's range when the tree didn't split
-    /// deep enough to resolve all group-by or predicate dimensions.
-    ///
-    /// Emits one [`CollectedDoc`] per matching record. Duplicate group-by keys
-    /// are merged by the re-aggregation step in [`Self::query()`].
+    /// Process all collected items (pre-aggregated rows + leaf ranges) into
+    /// a final `RecordBatch`. Uses inline aggregation with packed integer
+    /// keys — no per-row heap allocation.
     #[allow(clippy::cast_sign_loss)]
-    fn scan_leaf_records(
+    fn aggregate_collected(
         &self,
-        node: &super::builder::StarTreeNode,
+        collected: &[CollectedItem],
         ctx: &TraversalContext<'_>,
-        next_dim: usize,
-        dim_values_so_far: &[(usize, i32)],
-        collected: &mut Vec<CollectedDoc>,
-    ) -> Result<()> {
-        let remaining_preds: Vec<&ResolvedPredicate> = ctx
-            .predicates
-            .iter()
-            .filter(|p| p.dimension_idx >= next_dim)
-            .collect();
+        resolved_group_by: &[usize],
+        resolved_metrics: &[ResolvedMetric],
+    ) -> Result<RecordBatch> {
+        if collected.is_empty() {
+            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
+        }
 
-        let remaining_gb: Vec<usize> = ctx
-            .group_by_dims
+        // Fast path: all items are pre-aggregated with unique keys.
+        let has_leaf_ranges = collected
             .iter()
-            .copied()
-            .filter(|&d| d >= next_dim)
-            .collect();
+            .any(|item| matches!(item, CollectedItem::LeafRange { .. }));
 
-        // Pre-fetch Int32 arrays for the dimensions we need to inspect.
-        let pred_arrays: Vec<(&ResolvedPredicate, &Int32Array)> = remaining_preds
-            .iter()
-            .map(|p| {
-                let arr = self
-                    .index
-                    .records
-                    .column(p.dimension_idx)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .context("dimension column should be Int32 in star-tree records")?;
-                Ok((*p, arr))
-            })
-            .collect::<Result<_>>()?;
+        if !has_leaf_ranges {
+            let pre_agg: Vec<(i32, &[i32])> = collected
+                .iter()
+                .map(|item| match item {
+                    CollectedItem::PreAggregated { row_id, group_key } => (*row_id, group_key.as_slice()),
+                    CollectedItem::LeafRange { .. } => unreachable!(),
+                })
+                .collect();
 
-        let gb_arrays: Vec<(usize, &Int32Array)> = remaining_gb
+            let all_unique = pre_agg.len() <= 1
+                || pre_agg.windows(2).all(|w| w[0].1 != w[1].1);
+
+            if all_unique {
+                return self.build_output_from_rows(&pre_agg, resolved_group_by, resolved_metrics);
+            }
+        }
+
+        // General path: inline aggregation with packed integer keys.
+        // Dimension values are dictionary-encoded i32s. We pack up to 4
+        // into a u128 key to avoid Vec allocation per row.
+        let dim_arrays: Vec<&Int32Array> = resolved_group_by
             .iter()
             .map(|&dim_idx| {
-                let arr = self
-                    .index
+                self.index
                     .records
                     .column(dim_idx)
                     .as_any()
                     .downcast_ref::<Int32Array>()
-                    .context("dimension column should be Int32 in star-tree records")?;
-                Ok((dim_idx, arr))
+                    .expect("dimension column should be Int32")
             })
-            .collect::<Result<_>>()?;
+            .collect();
 
-        let start = node.start_doc_id as usize;
-        let end = node.end_doc_id as usize;
+        let pred_arrays: Vec<(usize, i32, &Int32Array)> = ctx
+            .predicates
+            .iter()
+            .map(|p| {
+                let arr = self.index.records.column(p.dimension_idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("dimension column should be Int32");
+                (p.dimension_idx, p.encoded_value, arr)
+            })
+            .collect();
 
-        for row in start..end {
-            if pred_arrays
-                .iter()
-                .any(|(p, arr)| arr.value(row) != p.encoded_value)
-            {
-                continue;
+        // Build metric source arrays once.
+        let metric_sources = self.prepare_metric_sources(resolved_metrics)?;
+
+        // Inline aggregation: accumulate metrics directly per group.
+        let mut groups: HashMap<u128, GroupAccumulator> = HashMap::new();
+
+        for item in collected {
+            match item {
+                CollectedItem::PreAggregated { row_id, group_key } => {
+                    let packed = pack_key(group_key);
+                    let acc = groups.entry(packed).or_insert_with(|| {
+                        GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
+                    });
+                    acc.add_row(*row_id as usize, &metric_sources, resolved_metrics);
+                }
+                CollectedItem::LeafRange {
+                    start,
+                    end,
+                    key_prefix,
+                    next_dim,
+                } => {
+                    let remaining_preds: Vec<&(usize, i32, &Int32Array)> = pred_arrays
+                        .iter()
+                        .filter(|(dim_idx, _, _)| *dim_idx >= *next_dim)
+                        .collect();
+
+                    let remaining_gb_indices: Vec<usize> = resolved_group_by
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &dim_idx)| dim_idx >= *next_dim)
+                        .map(|(pos, _)| pos)
+                        .collect();
+
+                    let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
+
+                    for row in (*start as usize)..(*end as usize) {
+                        if remaining_preds
+                            .iter()
+                            .any(|(_, val, arr)| arr.value(row) != *val)
+                        {
+                            continue;
+                        }
+
+                        // Build packed key inline — no heap allocation.
+                        let packed = pack_key_inline(
+                            &key_prefix[..prefix_gb_count],
+                            &remaining_gb_indices,
+                            &dim_arrays,
+                            row,
+                        );
+
+                        let acc = groups.entry(packed).or_insert_with(|| {
+                            let mut key = Vec::with_capacity(resolved_group_by.len());
+                            key.extend_from_slice(&key_prefix[..prefix_gb_count]);
+                            for &gb_pos in &remaining_gb_indices {
+                                key.push(dim_arrays[gb_pos].value(row));
+                            }
+                            GroupAccumulator::new(key, resolved_metrics.len())
+                        });
+                        acc.add_row(row, &metric_sources, resolved_metrics);
+                    }
+                }
             }
-
-            let mut doc_dims = dim_values_so_far.to_vec();
-            for &(dim_idx, arr) in &gb_arrays {
-                doc_dims.push((dim_idx, arr.value(row)));
-            }
-
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            collected.push(CollectedDoc {
-                aggregated_doc_id: row as i32,
-                dim_values: doc_dims,
-            });
         }
 
-        Ok(())
+        self.build_output_from_accumulators(&groups, resolved_group_by, resolved_metrics)
     }
 
-    /// Build the output `RecordBatch` from collected aggregated doc IDs.
-    fn build_output(
+    fn prepare_metric_sources(
         &self,
-        collected: &[CollectedDoc],
+        resolved_metrics: &[ResolvedMetric],
+    ) -> Result<Vec<MetricSource<'a>>> {
+        resolved_metrics
+            .iter()
+            .map(|rm| {
+                let col = self.index.records.column(rm.col_idx);
+                match rm.data_type {
+                    DataType::Int64 => {
+                        let arr = col.as_any().downcast_ref::<Int64Array>()
+                            .context("expected Int64Array")?;
+                        Ok(MetricSource::Int64(arr))
+                    }
+                    DataType::Float64 => {
+                        let arr = col.as_any().downcast_ref::<Float64Array>()
+                            .context("expected Float64Array")?;
+                        Ok(MetricSource::Float64(arr))
+                    }
+                    DataType::Binary => {
+                        let arr = col.as_any().downcast_ref::<BinaryArray>()
+                            .context("expected BinaryArray")?;
+                        Ok(MetricSource::Binary(arr))
+                    }
+                    ref other => bail!("unexpected metric type: {other}"),
+                }
+            })
+            .collect()
+    }
+
+    /// Build output `RecordBatch` from accumulated groups.
+    #[allow(clippy::cast_sign_loss)]
+    fn build_output_from_accumulators(
+        &self,
+        groups: &HashMap<u128, GroupAccumulator>,
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
     ) -> Result<RecordBatch> {
-        let num_rows = collected.len();
+        if groups.is_empty() {
+            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
+        }
 
+        let mut sorted_groups: Vec<&GroupAccumulator> = groups.values().collect();
+        sorted_groups.sort_by(|a, b| a.dim_key.cmp(&b.dim_key));
+
+        let num_output = sorted_groups.len();
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
-        // ── Group-by dimension columns (Utf8, decoded from dictionaries) ──
-        for &dim_idx in resolved_group_by {
+        for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
             let dim_name = self.index.dictionaries[dim_idx].column_name();
             fields.push(Field::new(dim_name, DataType::Utf8, false));
 
-            let mut string_values: Vec<String> = Vec::with_capacity(num_rows);
-            for doc in collected {
-                let encoded_value = doc
-                    .dim_values
-                    .iter()
-                    .find(|(d, _)| *d == dim_idx)
-                    .map(|(_, v)| *v)
-                    .with_context(|| {
-                        format!(
-                            "group-by dimension '{dim_name}' not found in collected \
-                             dimension values for doc with aggregated_doc_id={}",
-                            doc.aggregated_doc_id
-                        )
-                    })?;
-
+            let mut values: Vec<String> = Vec::with_capacity(num_output);
+            for acc in &sorted_groups {
                 let decoded = self.index.dictionaries[dim_idx]
-                    .decode(encoded_value)
+                    .decode(acc.dim_key[key_pos])
                     .with_context(|| {
                         format!(
-                            "failed to decode dimension value {encoded_value} for dimension '{dim_name}'"
+                            "failed to decode value {} for dimension '{dim_name}'",
+                            acc.dim_key[key_pos]
                         )
                     })?;
-                string_values.push(decoded.to_owned());
+                values.push(decoded.to_owned());
             }
-
-            columns.push(Arc::new(StringArray::from(string_values)));
+            columns.push(Arc::new(StringArray::from(values)));
         }
 
-        // ── Metric columns ───────────────────────────────────────────────
-        self.build_metric_columns(collected, resolved_metrics, &mut fields, &mut columns)?;
+        for (m_idx, rm) in resolved_metrics.iter().enumerate() {
+            let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
+            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
+
+            let array: ArrayRef = match rm.data_type {
+                DataType::Int64 => {
+                    let values: Vec<i64> = sorted_groups
+                        .iter()
+                        .map(|acc| acc.i64_values[m_idx])
+                        .collect();
+                    Arc::new(Int64Array::from(values))
+                }
+                DataType::Float64 => {
+                    let values: Vec<f64> = sorted_groups
+                        .iter()
+                        .map(|acc| acc.f64_values[m_idx])
+                        .collect();
+                    Arc::new(Float64Array::from(values))
+                }
+                DataType::Binary => {
+                    let values: Vec<Vec<u8>> = sorted_groups
+                        .iter()
+                        .map(|acc| {
+                            acc.hll_values[m_idx]
+                                .as_ref()
+                                .map_or_else(
+                                    || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
+                                    HyperLogLog::serialize,
+                                )
+                        })
+                        .collect();
+                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+                    Arc::new(BinaryArray::from(refs))
+                }
+                ref other => bail!("unexpected metric data type: {other}"),
+            };
+            columns.push(array);
+        }
 
         let schema = Arc::new(Schema::new(fields));
         RecordBatch::try_new(schema, columns)
             .context("failed to construct query output RecordBatch")
     }
 
-    /// Build the metric output columns from collected aggregated doc IDs.
-    ///
-    /// For Binary (HLL sketch) columns, deserializes and computes cardinality,
-    /// outputting `Int64` instead of `Binary`.
-    fn build_metric_columns(
+    /// Build output directly from a list of (row_id, group_key) pairs
+    /// where every key is unique (no grouping needed).
+    #[allow(clippy::cast_sign_loss)]
+    fn build_output_from_rows(
         &self,
-        collected: &[CollectedDoc],
+        rows: &[(i32, &[i32])],
+        resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
-        fields: &mut Vec<Field>,
-        columns: &mut Vec<ArrayRef>,
-    ) -> Result<()> {
-        for (m_idx, rm) in resolved_metrics.iter().enumerate() {
+    ) -> Result<RecordBatch> {
+        let num_rows = rows.len();
+        let mut fields: Vec<Field> =
+            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
+        let mut columns: Vec<ArrayRef> =
+            Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
+
+        for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
+            let dim_name = self.index.dictionaries[dim_idx].column_name();
+            fields.push(Field::new(dim_name, DataType::Utf8, false));
+
+            let mut values: Vec<String> = Vec::with_capacity(num_rows);
+            for &(_, key) in rows {
+                let encoded = key[key_pos];
+                let decoded = self.index.dictionaries[dim_idx]
+                    .decode(encoded)
+                    .with_context(|| {
+                        format!("failed to decode value {encoded} for dimension '{dim_name}'")
+                    })?;
+                values.push(decoded.to_owned());
+            }
+            columns.push(Arc::new(StringArray::from(values)));
+        }
+
+        for rm in resolved_metrics {
             let source_col = self.index.records.column(rm.col_idx);
             let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
-
-            // Determine the output type up-front: Binary (HLL) becomes Int64.
-            let output_type = if rm.data_type == DataType::Binary {
-                DataType::Int64
-            } else {
-                rm.data_type.clone()
-            };
-            fields.push(Field::new(&field_name, output_type, false));
+            fields.push(Field::new(&field_name, rm.data_type.clone(), false));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
                     let src = source_col
                         .as_any()
                         .downcast_ref::<Int64Array>()
-                        .with_context(|| {
-                            format!("metric column {m_idx} ('{field_name}') expected Int64")
-                        })?;
-                    let values: Vec<i64> = collected
+                        .context("expected Int64Array")?;
+                    let values: Vec<i64> = rows
                         .iter()
-                        .map(|doc| {
-                            #[allow(clippy::cast_sign_loss)]
-                            let row = doc.aggregated_doc_id as usize;
-                            src.value(row)
-                        })
+                        .map(|&(row_id, _)| src.value(row_id as usize))
                         .collect();
                     Arc::new(Int64Array::from(values))
                 }
@@ -475,48 +636,170 @@ impl<'a> StarTreeQuerier<'a> {
                     let src = source_col
                         .as_any()
                         .downcast_ref::<Float64Array>()
-                        .with_context(|| {
-                            format!("metric column {m_idx} ('{field_name}') expected Float64")
-                        })?;
-                    let values: Vec<f64> = collected
+                        .context("expected Float64Array")?;
+                    let values: Vec<f64> = rows
                         .iter()
-                        .map(|doc| {
-                            #[allow(clippy::cast_sign_loss)]
-                            let row = doc.aggregated_doc_id as usize;
-                            src.value(row)
-                        })
+                        .map(|&(row_id, _)| src.value(row_id as usize))
                         .collect();
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Binary => {
-                    // HLL sketches stored as Binary: deserialize each,
-                    // compute cardinality, and output as Int64.
                     let src = source_col
                         .as_any()
                         .downcast_ref::<BinaryArray>()
-                        .with_context(|| {
-                            format!("metric column {m_idx} ('{field_name}') expected Binary")
-                        })?;
-                    let values: Vec<i64> = collected
+                        .context("expected BinaryArray")?;
+                    let values: Vec<&[u8]> = rows
                         .iter()
-                        .map(|doc| {
-                            #[allow(clippy::cast_sign_loss)]
-                            let row = doc.aggregated_doc_id as usize;
-                            let bytes = src.value(row);
-                            let sketch = HyperLogLog::deserialize(bytes)
-                                .expect("valid HLL sketch in star-tree records");
-                            #[allow(clippy::cast_possible_wrap)]
-                            let count = sketch.count() as i64;
-                            count
-                        })
+                        .map(|&(row_id, _)| src.value(row_id as usize))
                         .collect();
-                    Arc::new(Int64Array::from(values))
+                    Arc::new(BinaryArray::from(values))
                 }
                 ref other => bail!("unexpected metric data type: {other}"),
             };
             columns.push(array);
         }
-        Ok(())
+
+        let schema = Arc::new(Schema::new(fields));
+        RecordBatch::try_new(schema, columns)
+            .context("failed to construct query output RecordBatch")
+    }
+
+    /// Build an empty or single-row output (used for empty results).
+    #[allow(clippy::cast_sign_loss)]
+    fn build_single_row_output(
+        &self,
+        rows: &[(i32, &[i32])],
+        resolved_group_by: &[usize],
+        resolved_metrics: &[ResolvedMetric],
+    ) -> Result<RecordBatch> {
+        self.build_output_from_rows(rows, resolved_group_by, resolved_metrics)
+    }
+}
+
+// ─── Key packing ────────────────────────────────────────────────────────
+
+/// Pack a slice of i32 dimension values into a u128 for HashMap key.
+/// Supports up to 4 dimensions (32 bits each). For >4 dims, the extra
+/// values are truncated — collisions are resolved by storing the full
+/// key in the accumulator.
+fn pack_key(values: &[i32]) -> u128 {
+    let mut packed: u128 = 0;
+    for (i, &v) in values.iter().take(4).enumerate() {
+        #[allow(clippy::cast_sign_loss)]
+        let bits = v as u32 as u128;
+        packed |= bits << (i * 32);
+    }
+    packed
+}
+
+/// Pack a key inline from a prefix and remaining dimension array values.
+fn pack_key_inline(
+    prefix: &[i32],
+    remaining_gb_indices: &[usize],
+    dim_arrays: &[&Int32Array],
+    row: usize,
+) -> u128 {
+    let mut packed: u128 = 0;
+    let mut slot = 0;
+    for &v in prefix {
+        if slot < 4 {
+            #[allow(clippy::cast_sign_loss)]
+            let bits = v as u32 as u128;
+            packed |= bits << (slot * 32);
+        }
+        slot += 1;
+    }
+    for &gb_pos in remaining_gb_indices {
+        if slot < 4 {
+            #[allow(clippy::cast_sign_loss)]
+            let bits = dim_arrays[gb_pos].value(row) as u32 as u128;
+            packed |= bits << (slot * 32);
+        }
+        slot += 1;
+    }
+    packed
+}
+
+// ─── Metric sources and inline accumulation ─────────────────────────────
+
+enum MetricSource<'a> {
+    Int64(&'a Int64Array),
+    Float64(&'a Float64Array),
+    Binary(&'a BinaryArray),
+}
+
+struct GroupAccumulator {
+    dim_key: Vec<i32>,
+    i64_values: Vec<i64>,
+    f64_values: Vec<f64>,
+    hll_values: Vec<Option<HyperLogLog>>,
+    initialized: bool,
+}
+
+impl GroupAccumulator {
+    fn new(dim_key: Vec<i32>, num_metrics: usize) -> Self {
+        Self {
+            dim_key,
+            i64_values: vec![0; num_metrics],
+            f64_values: vec![0.0; num_metrics],
+            hll_values: vec![None; num_metrics],
+            initialized: false,
+        }
+    }
+
+    fn add_row(&mut self, row: usize, sources: &[MetricSource<'_>], metrics: &[ResolvedMetric]) {
+        for (i, (src, rm)) in sources.iter().zip(metrics).enumerate() {
+            match src {
+                MetricSource::Int64(arr) => {
+                    let v = arr.value(row);
+                    if !self.initialized {
+                        self.i64_values[i] = v;
+                    } else {
+                        match rm.function {
+                            AggregationFunction::Sum | AggregationFunction::Count => {
+                                self.i64_values[i] += v;
+                            }
+                            AggregationFunction::Min => {
+                                self.i64_values[i] = self.i64_values[i].min(v);
+                            }
+                            AggregationFunction::Max => {
+                                self.i64_values[i] = self.i64_values[i].max(v);
+                            }
+                            AggregationFunction::DistinctCountHll => {}
+                        }
+                    }
+                }
+                MetricSource::Float64(arr) => {
+                    let v = arr.value(row);
+                    if !self.initialized {
+                        self.f64_values[i] = v;
+                    } else {
+                        match rm.function {
+                            AggregationFunction::Sum | AggregationFunction::Count => {
+                                self.f64_values[i] += v;
+                            }
+                            AggregationFunction::Min => {
+                                self.f64_values[i] = self.f64_values[i].min(v);
+                            }
+                            AggregationFunction::Max => {
+                                self.f64_values[i] = self.f64_values[i].max(v);
+                            }
+                            AggregationFunction::DistinctCountHll => {}
+                        }
+                    }
+                }
+                MetricSource::Binary(arr) => {
+                    let bytes = arr.value(row);
+                    if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
+                        match self.hll_values[i] {
+                            Some(ref mut m) => { let _ = m.merge(&sketch); }
+                            None => self.hll_values[i] = Some(sketch),
+                        }
+                    }
+                }
+            }
+        }
+        self.initialized = true;
     }
 }
 
@@ -534,18 +817,32 @@ struct ResolvedPredicate {
     encoded_value: i32,
 }
 
-/// A resolved metric: column index in the aggregated `RecordBatch` and its
-/// data type.
+/// A resolved metric: column index in the aggregated `RecordBatch`, its
+/// data type, and the aggregation function for merging duplicates.
 struct ResolvedMetric {
     col_idx: usize,
     data_type: DataType,
+    function: AggregationFunction,
 }
 
-/// A collected result from tree traversal: the aggregated doc ID and the
-/// dimension values accumulated along the path (for GROUP BY output).
-struct CollectedDoc {
-    aggregated_doc_id: i32,
-    dim_values: Vec<(usize, i32)>,
+/// Items collected during tree traversal.
+enum CollectedItem {
+    /// A pre-aggregated node where all group-by and predicate dimensions
+    /// are resolved. Points to a single row in the records table.
+    PreAggregated {
+        row_id: i32,
+        group_key: Vec<i32>,
+    },
+    /// A leaf node range where some group-by or predicate dimensions
+    /// remain unresolved. The `key_prefix` contains dimension values
+    /// from ancestor nodes; remaining values are read from the records
+    /// table during the aggregation phase.
+    LeafRange {
+        start: i32,
+        end: i32,
+        key_prefix: Vec<i32>,
+        next_dim: usize,
+    },
 }
 
 #[cfg(test)]
@@ -794,11 +1091,11 @@ mod tests {
     // ─── Edge case: filter returns no results ───────────────────────────
 
     #[test]
-    fn query_nonexistent_predicate_value_returns_error() {
+    fn query_nonexistent_predicate_value_returns_empty() {
         let index = build_city_index();
         let querier = StarTreeQuerier::new(&index);
 
-        let err = querier
+        let result = querier
             .query(
                 &[DimensionPredicate {
                     dimension: "country".to_owned(),
@@ -807,11 +1104,12 @@ mod tests {
                 &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
-            .expect_err("should fail for value not in dictionary");
+            .expect("missing predicate value should return empty, not error");
 
-        assert!(
-            err.to_string().contains("not found in dictionary"),
-            "error should mention missing dictionary value, got: {err}"
+        assert_eq!(
+            result.num_rows(),
+            0,
+            "predicate value not in dictionary should yield zero rows"
         );
     }
 

@@ -14,8 +14,8 @@ use std::time::Duration;
 /// Parquet.
 const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 100_000;
 
-/// Default maximum wall-clock duration before a mutable segment is flushed.
-const DEFAULT_MAX_SEGMENT_DURATION: Duration = Duration::from_mins(1);
+/// Default: no time-based flush — segments flush on row count only.
+const DEFAULT_MAX_SEGMENT_DURATION: Option<Duration> = None;
 
 /// The message format used for deserializing Kafka payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,8 @@ pub struct IngestionConfig {
     /// Maximum number of rows per mutable segment before triggering a flush.
     pub max_rows_per_segment: usize,
     /// Maximum wall-clock time a mutable segment can remain open before flush.
-    pub max_segment_duration: Duration,
+    /// `None` means segments flush on row count only (no time-based trigger).
+    pub max_segment_duration: Option<Duration>,
     /// Deserialization format for Kafka message payloads.
     pub format: MessageFormat,
 }
@@ -99,9 +100,8 @@ mod tests {
         );
 
         assert_eq!(
-            config.max_segment_duration,
-            Duration::from_secs(60),
-            "default max_segment_duration should be 60 seconds"
+            config.max_segment_duration, None,
+            "default max_segment_duration should be None (row-count only)"
         );
     }
 
@@ -114,10 +114,10 @@ mod tests {
             "my-group".to_owned(),
         );
         config.max_rows_per_segment = 50_000;
-        config.max_segment_duration = Duration::from_secs(120);
+        config.max_segment_duration = Some(Duration::from_secs(120));
 
         assert_eq!(config.max_rows_per_segment, 50_000);
-        assert_eq!(config.max_segment_duration, Duration::from_secs(120));
+        assert_eq!(config.max_segment_duration, Some(Duration::from_secs(120)));
     }
 
     #[test]

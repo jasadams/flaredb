@@ -59,6 +59,27 @@ pub trait Segment: Send + Sync {
 
     /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;
+
+    /// Path to the backing parquet file, if this segment supports being
+    /// included in a batched DataFusion scan plan. Returns `None` for
+    /// in-memory segments (e.g. `MutableSegment`).
+    fn parquet_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Path to the cube index parquet file and its dimension list, if this
+    /// segment has a cube index that covers the request. Returns `None`
+    /// if no cube index exists or it can't serve this query.
+    fn cube_index_info(&self, _request: &AggregationRequest) -> Option<CubeIndexInfo> {
+        None
+    }
+}
+
+/// Info needed to include a segment's cube index in a batched query plan.
+#[derive(Debug, Clone)]
+pub struct CubeIndexInfo {
+    pub path: std::path::PathBuf,
+    pub dimensions: Vec<String>,
 }
 
 // ─── Shared helpers ─────────────────────────────────────────────────────
@@ -172,15 +193,14 @@ pub(crate) fn build_empty_result_schema(
 /// - `Max` → maximum of all values
 ///
 /// For grouped aggregations, rows with matching GROUP BY keys are merged.
-pub(crate) fn reaggregate(
-    batches: &[RecordBatch],
-    request: &AggregationRequest,
-) -> Result<RecordBatch> {
+pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Result<RecordBatch> {
     // Filter out empty batches.
     let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
 
     if non_empty.is_empty() {
-        let schema = build_reaggregate_schema(request);
+        let schema = batches
+            .first()
+            .map_or_else(|| build_reaggregate_schema(request), RecordBatch::schema);
         return Ok(RecordBatch::new_empty(schema));
     }
 
@@ -210,10 +230,189 @@ pub(crate) fn reaggregate(
     }
 }
 
+/// Convert intermediate HLL sketch columns (Binary) to final cardinality
+/// values (Int64).
+///
+/// All re-aggregation layers keep HLL metrics as serialized `Binary`
+/// sketches so they can be merged across segments. This function is the
+/// final evaluation step — called once at the end of the pipeline to
+/// produce the `Int64` cardinality that `DataFusion`'s plan expects.
+pub fn finalize_hll_columns(
+    batch: &RecordBatch,
+    request: &AggregationRequest,
+) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+    let has_hll = request
+        .aggregates
+        .iter()
+        .any(|a| a.function == AggFunction::DistinctCountHll);
+    if !has_hll {
+        return Ok(batch.clone());
+    }
+
+    let schema = batch.schema();
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+    let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
+
+    for i in 0..num_gb {
+        columns.push(Arc::clone(batch.column(i)));
+        fields.push(schema.field(i).clone());
+    }
+
+    for (m_idx, agg) in request.aggregates.iter().enumerate() {
+        let col_idx = num_gb + m_idx;
+        let col = batch.column(col_idx);
+
+        if agg.function == AggFunction::DistinctCountHll && col.data_type() == &DataType::Binary {
+            let bin_arr = col
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .context("expected BinaryArray for HLL finalization")?;
+            let mut cardinalities = Vec::with_capacity(bin_arr.len());
+            for row in 0..bin_arr.len() {
+                let sketch = HyperLogLog::deserialize(bin_arr.value(row))
+                    .context("failed to deserialize HLL sketch during finalization")?;
+                #[allow(clippy::cast_possible_wrap)]
+                cardinalities.push(sketch.count() as i64);
+            }
+            columns.push(Arc::new(Int64Array::from(cardinalities)));
+            fields.push(Field::new(
+                schema.field(col_idx).name(),
+                DataType::Int64,
+                schema.field(col_idx).is_nullable(),
+            ));
+        } else {
+            columns.push(Arc::clone(col));
+            fields.push(schema.field(col_idx).clone());
+        }
+    }
+
+    let out_schema = Arc::new(Schema::new(fields));
+    RecordBatch::try_new(out_schema, columns).context("failed to build finalized HLL batch")
+}
+
+/// Compute HLL sketches from raw data and splice them into a base batch
+/// that already contains non-HLL aggregates from `DataFusion`.
+///
+/// Used by scan-path segments (both `ParquetSegment` and `MutableSegment`)
+/// to produce `Binary` HLL sketch columns instead of `Int64` cardinalities.
+/// This ensures all segment query results use the same intermediate
+/// representation regardless of whether the star-tree or scan path is used.
+pub(crate) fn compute_hll_sketches_for_scan(
+    raw_batches: &[RecordBatch],
+    base_batch: &RecordBatch,
+    request: &AggregationRequest,
+) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+
+    let hll_aggs: Vec<(usize, &AggregateExpr)> = request
+        .aggregates
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.function == AggFunction::DistinctCountHll)
+        .collect();
+
+    let mut hll_maps: Vec<std::collections::HashMap<Vec<String>, HyperLogLog>> =
+        vec![std::collections::HashMap::new(); hll_aggs.len()];
+
+    for batch in raw_batches {
+        for row in 0..batch.num_rows() {
+            let key: Vec<String> = if num_gb == 0 {
+                vec![]
+            } else {
+                request
+                    .group_by
+                    .iter()
+                    .map(|gb_col| {
+                        let col = batch
+                            .column_by_name(gb_col)
+                            .with_context(|| format!("GROUP BY column '{gb_col}' not found"))?;
+                        extract_string_from_scan_column(col.as_ref(), row)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+
+            for (h_idx, (_, agg)) in hll_aggs.iter().enumerate() {
+                let col = batch.column_by_name(&agg.column).with_context(|| {
+                    format!("HLL column '{}' not found in raw data", agg.column)
+                })?;
+                let sketch = hll_maps[h_idx]
+                    .entry(key.clone())
+                    .or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
+                if !col.is_null(row) {
+                    let val = crate::hll::value_at_as_string(col.as_ref(), row);
+                    sketch.insert_value(&val);
+                }
+            }
+        }
+    }
+
+    let base_schema = base_batch.schema();
+    let mut out_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + request.aggregates.len());
+    let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + request.aggregates.len());
+
+    for i in 0..num_gb {
+        out_columns.push(Arc::clone(base_batch.column(i)));
+        out_fields.push(base_schema.field(i).clone());
+    }
+
+    let ordered_keys: Vec<Vec<String>> = if num_gb == 0 {
+        vec![vec![]]
+    } else {
+        (0..base_batch.num_rows())
+            .map(|row| {
+                (0..num_gb)
+                    .map(|g| extract_string_from_scan_column(base_batch.column(g).as_ref(), row))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let mut base_metric_idx = 0;
+    let mut hll_metric_idx = 0;
+    for agg in &request.aggregates {
+        if agg.function == AggFunction::DistinctCountHll {
+            let map = &hll_maps[hll_metric_idx];
+            let sketches: Vec<Vec<u8>> = ordered_keys
+                .iter()
+                .map(|key| {
+                    map.get(key).map_or_else(
+                        || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
+                        HyperLogLog::serialize,
+                    )
+                })
+                .collect();
+            let refs: Vec<&[u8]> = sketches.iter().map(Vec::as_slice).collect();
+            out_columns.push(Arc::new(BinaryArray::from(refs)));
+            let col_name = format!("distinctcounthll({})", agg.column);
+            out_fields.push(Field::new(col_name, DataType::Binary, true));
+            hll_metric_idx += 1;
+        } else {
+            let col_idx = num_gb + base_metric_idx;
+            out_columns.push(Arc::clone(base_batch.column(col_idx)));
+            out_fields.push(base_schema.field(col_idx).clone());
+            base_metric_idx += 1;
+        }
+    }
+
+    let out_schema = Arc::new(Schema::new(out_fields));
+    RecordBatch::try_new(out_schema, out_columns)
+        .context("failed to build scan result with HLL sketches")
+}
+
+fn extract_string_from_scan_column(col: &dyn Array, row: usize) -> Result<String> {
+    match col.data_type() {
+        DataType::Utf8 => Ok(col.as_string::<i32>().value(row).to_owned()),
+        DataType::Utf8View => Ok(col.as_string_view().value(row).to_owned()),
+        DataType::LargeUtf8 => Ok(col.as_string::<i64>().value(row).to_owned()),
+        other => bail!("expected string column for group-by, got {other}"),
+    }
+}
+
 /// Build the expected result schema for re-aggregation when there are no
 /// non-empty batches. Uses the request to determine column names and
 /// reasonable default types (Int64 for Count, Float64 for Sum/Min/Max).
-fn build_reaggregate_schema(request: &AggregationRequest) -> SchemaRef {
+pub(crate) fn build_reaggregate_schema(request: &AggregationRequest) -> SchemaRef {
     let mut fields: Vec<Field> =
         Vec::with_capacity(request.group_by.len() + request.aggregates.len());
 
@@ -254,18 +453,11 @@ fn reaggregate_total(batch: &RecordBatch, request: &AggregationRequest) -> Resul
         let col_idx = num_gb + m_idx;
         let col = batch.column(col_idx);
         let merged = merge_metric_column(col.as_ref(), agg.function)?;
-        // HLL Binary columns become Int64 in the output.
-        if col.data_type() == &DataType::Binary && agg.function == AggFunction::DistinctCountHll {
-            let batch_schema = batch.schema();
-            let source = batch_schema.field(col_idx);
-            fields.push(Field::new(
-                source.name(),
-                DataType::Int64,
-                source.is_nullable(),
-            ));
-        } else {
-            fields.push(batch.schema().field(col_idx).clone());
-        }
+        fields.push(Field::new(
+            batch.schema().field(col_idx).name(),
+            merged.data_type().clone(),
+            true,
+        ));
         columns.push(merged);
     }
 
@@ -277,6 +469,7 @@ fn reaggregate_total(batch: &RecordBatch, request: &AggregationRequest) -> Resul
 struct GroupedMetricAccumulators {
     int_accumulators: Vec<Vec<i64>>,
     float_accumulators: Vec<Vec<f64>>,
+    binary_accumulators: Vec<Vec<Vec<u8>>>,
     is_hll_metric: Vec<bool>,
 }
 
@@ -285,6 +478,7 @@ impl GroupedMetricAccumulators {
         Self {
             int_accumulators: vec![Vec::new(); num_metrics],
             float_accumulators: vec![Vec::new(); num_metrics],
+            binary_accumulators: vec![Vec::new(); num_metrics],
             is_hll_metric: vec![false; num_metrics],
         }
     }
@@ -303,7 +497,7 @@ impl GroupedMetricAccumulators {
             let dt = col.data_type();
 
             match dt {
-                DataType::Int64 => {
+                DataType::Int64 if agg.function != AggFunction::DistinctCountHll => {
                     let arr = col
                         .as_any()
                         .downcast_ref::<Int64Array>()
@@ -324,9 +518,12 @@ impl GroupedMetricAccumulators {
                         .as_any()
                         .downcast_ref::<BinaryArray>()
                         .context("expected BinaryArray for DistinctCountHll metric")?;
-                    let merged = merge_hll_values(arr, row_indices)?;
-                    self.int_accumulators[m_idx].push(merged);
+                    let merged_sketch = merge_hll_sketches(arr, row_indices)?;
+                    self.binary_accumulators[m_idx].push(merged_sketch);
                     self.is_hll_metric[m_idx] = true;
+                }
+                _ if agg.function == AggFunction::DistinctCountHll => {
+                    bail!("expected Binary column for DistinctCountHll metric, got {dt}");
                 }
                 other => {
                     bail!("unexpected metric type in re-aggregation: {other}");
@@ -337,6 +534,10 @@ impl GroupedMetricAccumulators {
     }
 
     /// Build the output metric columns and schema fields.
+    ///
+    /// HLL metrics are output as `Binary` (serialized sketches) so that
+    /// downstream re-aggregation can merge them. The final conversion
+    /// to `Int64` cardinality happens in `finalize_hll_columns`.
     fn into_columns_and_fields(
         self,
         batch: &RecordBatch,
@@ -352,12 +553,14 @@ impl GroupedMetricAccumulators {
             if is_hll {
                 fields.push(Field::new(
                     source_field.name(),
-                    DataType::Int64,
+                    DataType::Binary,
                     source_field.is_nullable(),
                 ));
-                columns.push(Arc::new(Int64Array::from(
-                    self.int_accumulators[m_idx].clone(),
-                )));
+                let refs: Vec<&[u8]> = self.binary_accumulators[m_idx]
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect();
+                columns.push(Arc::new(BinaryArray::from(refs)));
             } else {
                 let col_idx = num_gb + m_idx;
                 let dt = batch.column(col_idx).data_type();
@@ -491,8 +694,8 @@ fn merge_metric_column(col: &dyn Array, func: AggFunction) -> Result<ArrayRef> {
                 .downcast_ref::<BinaryArray>()
                 .context("expected BinaryArray for DistinctCountHll metric column")?;
             let indices: Vec<usize> = (0..arr.len()).collect();
-            let merged = merge_hll_values(arr, &indices)?;
-            Ok(Arc::new(Int64Array::from(vec![merged])))
+            let merged = merge_hll_sketches(arr, &indices)?;
+            Ok(Arc::new(BinaryArray::from(vec![merged.as_slice()])))
         }
         other => bail!("unexpected metric type in re-aggregation: {other}"),
     }
@@ -554,9 +757,12 @@ fn merge_f64_values(arr: &Float64Array, indices: &[usize], func: AggFunction) ->
     acc
 }
 
-/// Merge selected HLL sketches from a `BinaryArray` by deserializing,
-/// merging, and returning the cardinality estimate as `i64`.
-fn merge_hll_values(arr: &BinaryArray, indices: &[usize]) -> Result<i64> {
+/// Merge HLL sketches from selected rows into a single serialized sketch.
+///
+/// Returns serialized bytes so the result can be re-merged with sketches
+/// from other segments. Final cardinality evaluation happens in
+/// `finalize_hll_columns`.
+fn merge_hll_sketches(arr: &BinaryArray, indices: &[usize]) -> Result<Vec<u8>> {
     let first_idx = *indices
         .first()
         .context("cannot merge HLL with empty index list")?;
@@ -572,8 +778,7 @@ fn merge_hll_values(arr: &BinaryArray, indices: &[usize]) -> Result<i64> {
             .context("failed to merge HLL sketches")?;
     }
 
-    #[allow(clippy::cast_possible_wrap)]
-    Ok(merged.count() as i64)
+    Ok(merged.serialize())
 }
 
 // ─── Conversions ─────────────────────────────────────────────────────────

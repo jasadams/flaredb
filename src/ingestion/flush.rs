@@ -20,6 +20,8 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::SchemaRef;
 
 use crate::catalog::{BloomFilterColumnConfig, SegmentMetadata};
+use crate::cube_index::CUBE_INDEX_FILENAME;
+use crate::cube_index::builder::CubeIndexBuilder;
 use crate::inverted_index;
 use crate::segment::build_writer_properties;
 use crate::star_tree::StarTreeConfig;
@@ -31,16 +33,43 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// Returns `None` when the input contains zero rows (nothing to flush).
 /// Otherwise writes `{data_dir}/tables/{table_name}/{segment_id}/data.parquet`
 /// and returns the corresponding `SegmentMetadata` for catalog registration.
-#[expect(
-    clippy::too_many_lines,
-    reason = "flush orchestration is inherently sequential; splitting would scatter related logic"
-)]
 pub async fn flush_batches(
     batches: Vec<RecordBatch>,
     table_name: &str,
     data_dir: &Path,
     schema: SchemaRef,
     star_tree_config: Option<&StarTreeConfig>,
+    inverted_index_columns: Option<&[String]>,
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+) -> Result<Option<SegmentMetadata>> {
+    flush_batches_with_cube(
+        batches,
+        table_name,
+        data_dir,
+        schema,
+        star_tree_config,
+        None,
+        inverted_index_columns,
+        bloom_filter_columns,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "flush orchestration is inherently sequential; splitting would scatter related logic"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flush needs all these parameters; a config struct would add indirection for no benefit"
+)]
+pub async fn flush_batches_with_cube(
+    batches: Vec<RecordBatch>,
+    table_name: &str,
+    data_dir: &Path,
+    schema: SchemaRef,
+    star_tree_config: Option<&StarTreeConfig>,
+    cube_index_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
 ) -> Result<Option<SegmentMetadata>> {
@@ -100,10 +129,12 @@ pub async fn flush_batches(
         .len();
 
     // Prepare inverted index build input by zipping the two Options together.
-    // Clone the batch before the star-tree closure takes ownership.
+    // Clone the batch before the star-tree/cube closures take ownership.
     let inv_build_input = inverted_index_columns
         .filter(|c| !c.is_empty())
         .map(|cols| (cols.to_vec(), merged.clone()));
+
+    let cube_build_input = cube_index_config.map(|config| (config.clone(), merged.clone()));
 
     // Build star-tree index inline if the table has a star-tree config.
     // The build is CPU-intensive, so run it on a blocking thread to avoid
@@ -147,6 +178,33 @@ pub async fn flush_batches(
     } else {
         (None, None, None)
     };
+
+    // Build cube index if configured.
+    if let Some((cube_config, cube_batch)) = cube_build_input {
+        let seg_dir = segment_dir.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let cube_batch = CubeIndexBuilder::build(&[cube_batch], &cube_config)
+                .context("failed to build cube index during flush")?;
+
+            let cube_path = seg_dir.join(CUBE_INDEX_FILENAME);
+            let file = std::fs::File::create(&cube_path).with_context(|| {
+                format!("failed to create cube parquet: {}", cube_path.display())
+            })?;
+            let mut writer =
+                datafusion::parquet::arrow::ArrowWriter::try_new(file, cube_batch.schema(), None)
+                    .context("failed to create ArrowWriter for cube index")?;
+            writer
+                .write(&cube_batch)
+                .context("failed to write cube index to parquet")?;
+            writer
+                .close()
+                .context("failed to close ArrowWriter for cube index")?;
+            Ok(())
+        })
+        .await
+        .context("cube index build task panicked")?
+        .context("cube index build failed during flush")?;
+    }
 
     // Build inverted index if columns are configured.
     if let Some((inv_cols, batch)) = inv_build_input {

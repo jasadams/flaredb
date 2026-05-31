@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -6,6 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchemaRef, DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
@@ -16,10 +18,40 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
 };
 
+use rayon::prelude::*;
+
 use crate::catalog::Catalog;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
+
+// ─── QueryStats ───────────────────────────────────────────────────────
+
+/// Execution statistics for a single query, surfaced via the HTTP API
+/// when the `X-Include-Stats: true` request header is present.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QueryStats {
+    /// Wall-clock time for segment execution in milliseconds.
+    pub elapsed_ms: u64,
+    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, or `"PARTIAL"`.
+    pub path: String,
+    /// Total number of segments queried.
+    pub segments_total: usize,
+    /// Number of segments that used a star-tree index.
+    pub segments_indexed: usize,
+    /// Total rows scanned across all segments (pre-reaggregation).
+    pub rows_scanned: usize,
+}
+
+tokio::task_local! {
+    /// Task-local slot for passing [`QueryStats`] from the DataFusion
+    /// execution plan back to the HTTP handler without changing the
+    /// `ExecutionPlan::execute()` return type.
+    ///
+    /// Each tokio task gets its own independent slot, so concurrent
+    /// queries never interfere with each other.
+    pub static QUERY_STATS: RefCell<Option<QueryStats>>;
+}
 
 /// Shared registry mapping table names to their active mutable segments.
 ///
@@ -130,6 +162,17 @@ pub(crate) struct SegmentQueryExec {
     request: AggregationRequest,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    /// Cached SessionContext with scan-path parquet files pre-registered.
+    /// Built once in `new()`, reused on every `execute()` call.
+    scan_ctx: Option<Arc<ScanContext>>,
+    /// Cached SessionContext with cube index parquet files pre-registered.
+    cube_ctx: Option<Arc<ScanContext>>,
+}
+
+/// Pre-built DataFusion context for batched parquet scanning.
+struct ScanContext {
+    ctx: datafusion::prelude::SessionContext,
+    view_name: String,
 }
 
 impl fmt::Debug for SegmentQueryExec {
@@ -138,12 +181,16 @@ impl fmt::Debug for SegmentQueryExec {
             .field("segments_count", &self.segments.len())
             .field("request", &self.request)
             .field("schema", &self.schema)
+            .field("has_scan_ctx", &self.scan_ctx.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl SegmentQueryExec {
     /// Create a new `SegmentQueryExec`.
+    ///
+    /// Pre-registers scan-path parquet files into a cached
+    /// `SessionContext` so `execute()` doesn't pay setup cost per query.
     pub(crate) fn new(
         table_name: String,
         segments: Vec<Arc<dyn Segment>>,
@@ -157,13 +204,185 @@ impl SegmentQueryExec {
             Boundedness::Bounded,
         ));
 
+        // Collect cube index paths from segments that have cube indexes
+        // covering this query (but NOT star-tree — star-tree is faster
+        // and handled via rayon).
+        let mut cube_paths: Vec<String> = Vec::new();
+        let mut cube_dimensions: Option<Vec<String>> = None;
+        // Collect scan paths from segments that need full parquet scanning.
+        let mut scan_paths: Vec<String> = Vec::new();
+
+        for seg in &segments {
+            if seg.can_use_index(&request) {
+                // Check if it's cube-only (no star-tree). If can_use_index
+                // is true due to cube, and we can get cube_index_info,
+                // batch it. Otherwise it's star-tree → rayon.
+                if let Some(info) = seg.cube_index_info(&request) {
+                    if let Some(s) = info.path.to_str() {
+                        cube_paths.push(s.to_owned());
+                        if cube_dimensions.is_none() {
+                            cube_dimensions = Some(info.dimensions);
+                        }
+                        continue;
+                    }
+                }
+                // Star-tree indexed — handled via rayon in execute(), no setup needed.
+            } else if let Some(path) = seg.parquet_path() {
+                if let Some(s) = path.to_str() {
+                    scan_paths.push(s.to_owned());
+                }
+            }
+        }
+
+        let scan_ctx = if scan_paths.is_empty() {
+            None
+        } else {
+            match Self::build_scan_context(&scan_paths, &request) {
+                Ok(sc) => Some(Arc::new(sc)),
+                Err(e) => {
+                    tracing::warn!("failed to build scan context: {e}");
+                    None
+                }
+            }
+        };
+
+        let cube_ctx = if cube_paths.is_empty() {
+            None
+        } else {
+            match Self::build_cube_context(&cube_paths, &request, cube_dimensions.as_deref().unwrap_or(&[])) {
+                Ok(sc) => Some(Arc::new(sc)),
+                Err(e) => {
+                    tracing::warn!("failed to build cube context: {e}");
+                    None
+                }
+            }
+        };
+
         Self {
             table_name,
             segments,
             request,
             schema,
             properties,
+            scan_ctx,
+            cube_ctx,
         }
+    }
+
+    fn build_scan_context(
+        scan_paths: &[String],
+        request: &AggregationRequest,
+    ) -> anyhow::Result<ScanContext> {
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                let ctx = datafusion::prelude::SessionContext::new();
+                for (i, path) in scan_paths.iter().enumerate() {
+                    ctx.register_parquet(
+                        &format!("_seg{i}"),
+                        path,
+                        datafusion::prelude::ParquetReadOptions::default(),
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("register parquet {path}: {e}"))?;
+                }
+
+                let needed = crate::parquet_segment::needed_columns(request);
+                let col_list = needed.join(", ");
+                let union_parts: Vec<String> = (0..scan_paths.len())
+                    .map(|i| format!("SELECT {col_list} FROM _seg{i}"))
+                    .collect();
+                let view_sql =
+                    format!("CREATE VIEW _batched_scan AS {}", union_parts.join(" UNION ALL "));
+                ctx.sql(&view_sql)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("create view: {e}"))?
+                    .collect()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("execute view creation: {e}"))?;
+
+                Ok(ScanContext {
+                    ctx,
+                    view_name: "_batched_scan".to_owned(),
+                })
+            })
+        })
+    }
+
+    fn build_cube_context(
+        cube_paths: &[String],
+        request: &AggregationRequest,
+        dimensions: &[String],
+    ) -> anyhow::Result<ScanContext> {
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                let ctx = datafusion::prelude::SessionContext::new();
+                for (i, path) in cube_paths.iter().enumerate() {
+                    ctx.register_parquet(
+                        &format!("_cube{i}"),
+                        path,
+                        datafusion::prelude::ParquetReadOptions::default(),
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("register cube parquet {path}: {e}"))?;
+                }
+
+                // Compute the agg_mask for this query.
+                let mask = compute_agg_mask(request, dimensions);
+
+                // Build column list: group-by dims + re-aggregated metrics.
+                let mut select_parts: Vec<String> = Vec::new();
+                let mut group_parts: Vec<String> = Vec::new();
+
+                for gb in &request.group_by {
+                    select_parts.push(format!("\"{gb}\""));
+                    group_parts.push(format!("\"{gb}\""));
+                }
+
+                for agg in &request.aggregates {
+                    let cube_col = cube_metric_name(&agg.column, agg.function);
+                    if agg.function == crate::segment_query::AggFunction::DistinctCountHll {
+                        select_parts.push(format!("\"{cube_col}\""));
+                    } else {
+                        let reagg = reagg_sql(agg.function);
+                        select_parts.push(format!("{reagg}(\"{cube_col}\")"));
+                    }
+                }
+
+                let select_clause = select_parts.join(", ");
+
+                // UNION ALL over all cube files, pre-filtered by mask.
+                let union_parts: Vec<String> = (0..cube_paths.len())
+                    .map(|i| format!(
+                        "SELECT {select_clause} FROM _cube{i} WHERE _agg_mask = {mask}"
+                    ))
+                    .collect();
+
+                let view_body = if group_parts.is_empty() {
+                    union_parts.join(" UNION ALL ")
+                } else {
+                    let group_clause = group_parts.join(", ");
+                    format!(
+                        "SELECT {select_clause} FROM ({}) GROUP BY {group_clause}",
+                        union_parts.join(" UNION ALL ")
+                    )
+                };
+
+                let view_sql = format!("CREATE VIEW _batched_cube AS {view_body}");
+                ctx.sql(&view_sql)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("create cube view: {e}"))?
+                    .collect()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("execute cube view creation: {e}"))?;
+
+                Ok(ScanContext {
+                    ctx,
+                    view_name: "_batched_cube".to_owned(),
+                })
+            })
+        })
     }
 
     /// Count how many segments will use an index vs scan for this request.
@@ -225,33 +444,174 @@ impl ExecutionPlan for SegmentQueryExec {
     ) -> Result<SendableRecordBatchStream> {
         let query_start = std::time::Instant::now();
 
-        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
-        let mut index_segments: usize = 0;
-        let mut scan_segments: usize = 0;
+        // Split segments into three groups:
+        // 1. Star-tree indexed → query via rayon (sub-ms each)
+        // 2. Cube indexed → batched into one DataFusion plan (if cube_ctx exists)
+        // 3. Scan → batched into one DataFusion plan (if scan_ctx exists)
+        // 4. Fallback → individual query via rayon
+        let mut star_tree_segments: Vec<&Arc<dyn Segment>> = Vec::new();
+        let mut cube_count: usize = 0;
+        let mut scan_parquet_paths: Vec<String> = Vec::new();
+        let mut individual_segments: Vec<&Arc<dyn Segment>> = Vec::new();
 
-        for segment in &self.segments {
-            if segment.can_use_index(&self.request) {
-                index_segments += 1;
+        for seg in &self.segments {
+            if seg.cube_index_info(&self.request).is_some() && self.cube_ctx.is_some() {
+                cube_count += 1;
+            } else if seg.can_use_index(&self.request) {
+                star_tree_segments.push(seg);
+            } else if let Some(path) = seg.parquet_path() {
+                if self.scan_ctx.is_some() {
+                    // Handled by batched scan context.
+                    scan_parquet_paths.push(path.to_string_lossy().to_string());
+                } else {
+                    individual_segments.push(seg);
+                }
             } else {
-                scan_segments += 1;
+                individual_segments.push(seg);
             }
-            let batch = segment
-                .query(&self.request)
-                .map_err(|e| DataFusionError::Execution(format!("segment query failed: {e}")))?;
-            per_segment_batches.push(batch);
         }
 
-        let final_batch = crate::segment_query::reaggregate(&per_segment_batches, &self.request)
-            .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
+        let index_segments = star_tree_segments.len() + cube_count;
+        let scan_segments = scan_parquet_paths.len() + individual_segments.len();
+
+        let handle = tokio::runtime::Handle::current();
+        let request = &self.request;
+
+        // Query star-tree + individual segments in parallel via rayon.
+        let direct_segments: Vec<&Arc<dyn Segment>> = star_tree_segments
+            .into_iter()
+            .chain(individual_segments)
+            .collect();
+
+        let direct_results: Vec<std::result::Result<RecordBatch, String>> = direct_segments
+            .par_iter()
+            .map(|segment| {
+                let _guard = handle.enter();
+                segment
+                    .query(request)
+                    .map_err(|e| format!("segment query failed: {e}"))
+            })
+            .collect();
+
+        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
+        for result in direct_results {
+            per_segment_batches.push(result.map_err(|e| DataFusionError::Execution(e))?);
+        }
+
+        // Use the cached scan context for batched parquet scanning.
+        if !scan_parquet_paths.is_empty() {
+            let scan_batch = if let Some(ref sc) = self.scan_ctx {
+                tokio::task::block_in_place(|| {
+                    handle.block_on(execute_scan_query(&sc.ctx, &sc.view_name, request))
+                })
+                .map_err(|e| DataFusionError::Execution(format!("batched scan failed: {e}")))?
+            } else {
+                // Fallback: no cached context, run per-segment.
+                let fallback_segments: Vec<&Arc<dyn Segment>> = self
+                    .segments
+                    .iter()
+                    .filter(|s| !s.can_use_index(request))
+                    .filter(|s| s.parquet_path().is_some())
+                    .collect();
+                let results: Vec<_> = fallback_segments
+                    .par_iter()
+                    .map(|seg| {
+                        let _guard = handle.enter();
+                        seg.query(request)
+                            .map_err(|e| format!("segment query failed: {e}"))
+                    })
+                    .collect();
+                let mut batches = Vec::new();
+                for r in results {
+                    batches.push(r.map_err(|e| DataFusionError::Execution(e))?);
+                }
+                let merged = crate::segment_query::reaggregate(&batches, request)
+                    .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?;
+                merged
+            };
+            per_segment_batches.push(scan_batch);
+        }
+
+        // Use the cached cube context for batched cube index querying.
+        // The cube view already includes _agg_mask filtering and
+        // re-aggregation — just select from it directly.
+        if cube_count > 0 {
+            if let Some(ref cc) = self.cube_ctx {
+                let cube_batch = tokio::task::block_in_place(|| {
+                    handle.block_on(async {
+                        let batches = cc.ctx
+                            .sql(&format!("SELECT * FROM {}", cc.view_name))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("cube query failed: {e}"))?
+                            .collect()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("cube collect failed: {e}"))?;
+                        if batches.is_empty() {
+                            let schema = crate::segment_query::build_reaggregate_schema(request);
+                            Ok(RecordBatch::new_empty(schema))
+                        } else if batches.len() == 1 {
+                            Ok(batches.into_iter().next().unwrap())
+                        } else {
+                            let schema = batches[0].schema();
+                            datafusion::arrow::compute::concat_batches(&schema, &batches)
+                                .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
+                        }
+                    })
+                })
+                .map_err(|e| DataFusionError::Execution(format!("batched cube query failed: {e}")))?;
+                per_segment_batches.push(cube_batch);
+            }
+        }
+
+        let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();
+
+        // Normalize schemas: star-tree and scan paths produce identical
+        // columns in the same order but with different field names
+        // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
+        // string types (Utf8 vs Utf8View). Align all batches to the first
+        // non-empty schema so concat_batches in reaggregate succeeds.
+        if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
+            let canonical_schema = canonical.schema();
+            for batch in &mut per_segment_batches {
+                if batch.schema() != canonical_schema
+                    && batch.num_columns() == canonical_schema.fields().len()
+                {
+                    let columns: Vec<_> = batch
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            let target_type = canonical_schema.field(i).data_type();
+                            if col.data_type() == target_type {
+                                Arc::clone(col)
+                            } else {
+                                datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                                    .unwrap_or_else(|_| Arc::clone(col))
+                            }
+                        })
+                        .collect();
+                    *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns).map_err(
+                        |e| DataFusionError::Execution(format!("schema normalization failed: {e}")),
+                    )?;
+                }
+            }
+        }
+
+        let merged_batch =
+            crate::segment_query::reaggregate(&per_segment_batches, &self.request)
+                .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
+
+        let final_batch = crate::segment_query::finalize_hll_columns(&merged_batch, &self.request)
+            .map_err(|e| DataFusionError::Execution(format!("HLL finalization failed: {e}")))?;
 
         let elapsed = query_start.elapsed();
 
         let path_label = if scan_segments == 0 {
-            "STAR TREE"
+            "STAR_TREE"
         } else if index_segments == 0 {
-            "FULL SCAN"
+            "FULL_SCAN"
         } else {
-            "PARTIAL  "
+            "PARTIAL"
         };
 
         tracing::info!(
@@ -264,9 +624,128 @@ impl ExecutionPlan for SegmentQueryExec {
             rows = final_batch.num_rows(),
         );
 
+        // Store stats in the task-local if one is set by the HTTP handler.
+        // The `try_with` silently succeeds if no task-local scope is active
+        // (e.g. REPL queries), so this is zero-cost when stats are not requested.
+        let _ = QUERY_STATS.try_with(|slot| {
+            *slot.borrow_mut() = Some(QueryStats {
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                path: path_label.to_owned(),
+                segments_total: self.segments.len(),
+                segments_indexed: index_segments,
+                rows_scanned,
+            });
+        });
+
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
     }
+}
+
+// ─── Cube index helpers ─────────────────────────────────────────────────
+
+fn compute_agg_mask(request: &AggregationRequest, dimensions: &[String]) -> i32 {
+    let num_dims = dimensions.len();
+    #[allow(clippy::cast_possible_truncation)]
+    let mut mask: i32 = (1i32 << num_dims) - 1;
+
+    for gb in &request.group_by {
+        if let Some(pos) = dimensions.iter().position(|d| d == gb) {
+            mask &= !(1i32 << pos);
+        }
+    }
+    for pred in &request.predicates {
+        if let Some(pos) = dimensions.iter().position(|d| d == &pred.column) {
+            mask &= !(1i32 << pos);
+        }
+    }
+    mask
+}
+
+fn cube_metric_name(column: &str, function: crate::segment_query::AggFunction) -> String {
+    let func_name = match function {
+        crate::segment_query::AggFunction::Sum => "SUM",
+        crate::segment_query::AggFunction::Count => "COUNT",
+        crate::segment_query::AggFunction::Min => "MIN",
+        crate::segment_query::AggFunction::Max => "MAX",
+        crate::segment_query::AggFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
+    };
+    format!("{column}_{func_name}")
+}
+
+const fn reagg_sql(function: crate::segment_query::AggFunction) -> &'static str {
+    match function {
+        crate::segment_query::AggFunction::Sum
+        | crate::segment_query::AggFunction::Count
+        | crate::segment_query::AggFunction::DistinctCountHll => "SUM",
+        crate::segment_query::AggFunction::Min => "MIN",
+        crate::segment_query::AggFunction::Max => "MAX",
+    }
+}
+
+// ─── Batched scan execution ─────────────────────────────────────────────
+
+/// Public wrapper for benchmarking the cached scan query path.
+pub async fn execute_scan_query_public(
+    ctx: &datafusion::prelude::SessionContext,
+    view_name: &str,
+    request: &AggregationRequest,
+) -> anyhow::Result<RecordBatch> {
+    execute_scan_query(ctx, view_name, request).await
+}
+
+/// Execute a query against a pre-registered scan context.
+async fn execute_scan_query(
+    ctx: &datafusion::prelude::SessionContext,
+    view_name: &str,
+    request: &AggregationRequest,
+) -> anyhow::Result<RecordBatch> {
+    use datafusion::prelude::*;
+
+    let mut df = ctx
+        .table(view_name)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to read scan view: {e}"))?;
+
+    for pred in &request.predicates {
+        df = df
+            .filter(col(&pred.column).eq(lit(&pred.value)))
+            .map_err(|e| anyhow::anyhow!("filter failed: {e}"))?;
+    }
+
+    let non_hll_aggs: Vec<&crate::segment_query::AggregateExpr> = request
+        .aggregates
+        .iter()
+        .filter(|a| a.function != crate::segment_query::AggFunction::DistinctCountHll)
+        .collect();
+
+    let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
+    let agg_exprs: Vec<Expr> = non_hll_aggs
+        .iter()
+        .map(|a| crate::segment_query::build_datafusion_agg_expr(a))
+        .collect();
+
+    let df = df
+        .aggregate(group_exprs, agg_exprs)
+        .map_err(|e| anyhow::anyhow!("aggregate failed: {e}"))?;
+
+    let batches = df
+        .collect()
+        .await
+        .map_err(|e| anyhow::anyhow!("collect failed: {e}"))?;
+
+    if batches.is_empty() {
+        let schema = crate::segment_query::build_reaggregate_schema(request);
+        return Ok(RecordBatch::new_empty(schema));
+    }
+
+    if batches.len() == 1 {
+        return Ok(batches.into_iter().next().unwrap());
+    }
+
+    let schema = batches[0].schema();
+    datafusion::arrow::compute::concat_batches(&schema, &batches)
+        .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
 }
 
 // ─── SegmentQueryPlanner (ExtensionPlanner) ────────────────────────────
@@ -682,5 +1161,69 @@ mod tests {
             ],
             "re-aggregated results should include data from both fixed and mutable segments"
         );
+    }
+
+    // ─── QueryStats task-local tests ──────────────────────────────────
+
+    #[tokio::test]
+    async fn execute_populates_query_stats_in_task_local() {
+        let seg = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US"], &[100]),
+        }) as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg],
+            test_request(),
+            test_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let _batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let stats = stats.expect("stats should be populated after execution");
+        assert_eq!(stats.segments_total, 1, "should report 1 total segment");
+        assert_eq!(stats.segments_indexed, 0, "FixedSegment does not use index");
+        assert_eq!(stats.path, "FULL_SCAN", "path should be FULL_SCAN");
+        assert_eq!(
+            stats.rows_scanned, 1,
+            "should report 1 row scanned from the single segment batch"
+        );
+        assert!(
+            stats.elapsed_ms < 10_000,
+            "elapsed_ms should be reasonable, got {}",
+            stats.elapsed_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_without_task_local_does_not_panic() {
+        // When no QUERY_STATS scope is active (e.g. REPL usage), execute
+        // should still work without errors.
+        let seg = Arc::new(FixedSegment {
+            batch: make_test_batch(&["US"], &[100]),
+        }) as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg],
+            test_request(),
+            test_schema(),
+        ));
+
+        let ctx = Arc::new(TaskContext::default());
+        let batches = datafusion::physical_plan::collect(exec, ctx)
+            .await
+            .expect("collect should succeed without task-local scope");
+
+        assert_eq!(batches.len(), 1, "should produce one output batch");
+        assert_eq!(batches[0].num_rows(), 1, "should have 1 row in result");
     }
 }
