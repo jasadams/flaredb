@@ -9,6 +9,8 @@ use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
+use crate::cube_index::CUBE_INDEX_FILENAME;
+use crate::cube_index::query::CubeQuerier;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
@@ -44,6 +46,9 @@ pub struct ParquetSegment {
     /// Star-tree index loaded once at segment creation. Pinot does the
     /// same — the index lives in memory for the segment's lifetime.
     star_tree_index: Option<StarTreeIndex>,
+    /// Cube index config. When present with a cube.parquet file on disk,
+    /// the segment can answer queries via the cube index path.
+    cube_index_config: Option<StarTreeConfig>,
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
@@ -57,6 +62,8 @@ impl std::fmt::Debug for ParquetSegment {
             .field("schema", &self.schema)
             .field("star_tree_config", &self.star_tree_config)
             .field("has_star_tree_index", &self.star_tree_index.is_some())
+            .field("cube_index_config", &self.cube_index_config)
+            .field("has_cube_index", &self.has_cube_index_file())
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .finish()
     }
@@ -73,6 +80,17 @@ impl ParquetSegment {
         segment_dir: PathBuf,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
+        valid_doc_ids: Option<RoaringBitmap>,
+    ) -> Self {
+        Self::with_cube_config(segment_dir, schema, star_tree_config, None, valid_doc_ids)
+    }
+
+    #[must_use]
+    pub fn with_cube_config(
+        segment_dir: PathBuf,
+        schema: SchemaRef,
+        star_tree_config: Option<StarTreeConfig>,
+        cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
     ) -> Self {
         let star_tree_index = if star_tree_config.is_some() {
@@ -96,6 +114,7 @@ impl ParquetSegment {
             schema,
             star_tree_config,
             star_tree_index,
+            cube_index_config,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
         }
     }
@@ -148,6 +167,38 @@ impl ParquetSegment {
         })?;
 
         Ok(Some(bitmap))
+    }
+
+    fn has_cube_index_file(&self) -> bool {
+        self.segment_dir.join(CUBE_INDEX_FILENAME).exists()
+    }
+
+    fn can_use_cube_index(&self, request: &AggregationRequest) -> bool {
+        if self.has_invalidated_rows() {
+            return false;
+        }
+
+        let Some(config) = &self.cube_index_config else {
+            return false;
+        };
+
+        if !self.has_cube_index_file() {
+            return false;
+        }
+
+        all_aggs_covered(request, config)
+            && all_group_by_covered(request, config)
+            && all_predicates_covered(request, config)
+    }
+
+    fn query_via_cube(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        let config = self
+            .cube_index_config
+            .as_ref()
+            .context("cube index config not set")?;
+
+        let cube_path = self.segment_dir.join(CUBE_INDEX_FILENAME);
+        CubeQuerier::query(&cube_path, request, &config.dimensions_split_order)
     }
 
     /// Query via the star-tree pre-aggregation index.
@@ -414,6 +465,30 @@ fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig)
 
 impl Segment for ParquetSegment {
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
+        self.can_use_star_tree(request) || self.can_use_cube_index(request)
+    }
+
+    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        let seg_name = self
+            .segment_dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if self.can_use_star_tree(request) {
+            tracing::debug!(segment = %seg_name, "star-tree index");
+            self.query_star_tree(request)
+        } else if self.can_use_cube_index(request) {
+            tracing::debug!(segment = %seg_name, "cube index");
+            self.query_via_cube(request)
+        } else {
+            tracing::debug!(segment = %seg_name, "parquet scan");
+            self.query_via_scan(request)
+        }
+    }
+}
+
+impl ParquetSegment {
+    fn can_use_star_tree(&self, request: &AggregationRequest) -> bool {
         if self.has_invalidated_rows() {
             return false;
         }
@@ -429,16 +504,6 @@ impl Segment for ParquetSegment {
         all_aggs_covered(request, config)
             && all_group_by_covered(request, config)
             && all_predicates_covered(request, config)
-    }
-
-    fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        if self.can_use_index(request) {
-            tracing::debug!(segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(), "star-tree index");
-            self.query_star_tree(request)
-        } else {
-            tracing::debug!(segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(), "parquet scan");
-            self.query_via_scan(request)
-        }
     }
 }
 
@@ -1327,6 +1392,374 @@ mod tests {
                 ("US".to_owned(), 14_700_000),
             ],
             "scan with invalidated bitmap should exclude Berlin"
+        );
+    }
+
+    // ─── Cube index helper ─────────────────────────────────────────────
+
+    use crate::cube_index::builder::CubeIndexBuilder;
+
+    async fn build_cube_for_segment(segment_dir: &std::path::Path, config: &StarTreeConfig) {
+        let parquet_path = segment_dir.join("data.parquet");
+        let ctx = SessionContext::new();
+        let batches = ctx
+            .read_parquet(
+                parquet_path.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        let cube_batch = CubeIndexBuilder::build(&batches, config).unwrap();
+
+        let cube_path = segment_dir.join(crate::cube_index::CUBE_INDEX_FILENAME);
+        let file = std::fs::File::create(&cube_path).unwrap();
+        let mut writer =
+            datafusion::parquet::arrow::ArrowWriter::try_new(file, cube_batch.schema(), None)
+                .unwrap();
+        writer.write(&cube_batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    async fn setup_cube_segment() -> (TempDir, PathBuf, SchemaRef, StarTreeConfig) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv(&csv_dir);
+
+        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        let config = test_star_tree_config();
+
+        build_cube_for_segment(&segment_dir, &config).await;
+
+        (tmp, segment_dir, schema, config)
+    }
+
+    // ─── Cube index query tests ────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_can_use_index_returns_true_when_covered() {
+        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
+        let segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        assert!(
+            segment.can_use_index(&request),
+            "should use cube index when it covers the request"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_query_group_by_country() {
+        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
+        let segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        let result = segment.query(&request).expect("cube query should succeed");
+
+        assert_eq!(result.num_rows(), 3, "should return 3 countries");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let pops = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "cube query GROUP BY country should return correct results"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_query_with_predicate() {
+        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
+        let segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "country".to_owned(),
+                value: "US".to_owned(),
+            }],
+        };
+
+        let result = segment.query(&request).expect("cube query should succeed");
+
+        assert_eq!(result.num_rows(), 1, "should return a single row");
+        let pops = extract_i64_values(result.column(0).as_ref());
+        assert_eq!(
+            pops[0], 14_700_000,
+            "US total population should be 14,700,000"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_query_total() {
+        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
+        let segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "population".to_owned(),
+                    function: AggFunction::Sum,
+                },
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+            ],
+            predicates: vec![],
+        };
+
+        let result = segment.query(&request).expect("cube query should succeed");
+
+        assert_eq!(result.num_rows(), 1, "should return 1 row");
+        let pops = extract_i64_values(result.column(0).as_ref());
+        let counts = extract_i64_values(result.column(1).as_ref());
+
+        assert_eq!(pops[0], 33_900_000, "total population should be 33,900,000");
+        assert_eq!(counts[0], 6, "total count should be 6");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_count_star_group_by() {
+        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
+        let segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        let result = segment.query(&request).expect("cube query should succeed");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let counts = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(counts).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 2),
+                ("JP".to_owned(), 1),
+                ("US".to_owned(), 3),
+            ],
+            "cube COUNT(*) GROUP BY country should match"
+        );
+    }
+
+    // ─── Cube vs star-tree cross-validation ────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_and_star_tree_return_same_group_by_results() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        // Build cube index alongside the star-tree
+        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
+
+        let star_tree_segment = ParquetSegment::new(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config.clone(),
+            None,
+        );
+        let cube_segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        let star_result = star_tree_segment.query(&request).expect("star-tree query");
+        let cube_result = cube_segment.query(&request).expect("cube query");
+
+        let star_rows = extract_sorted_string_i64(&star_result);
+        let cube_rows = extract_sorted_string_i64(&cube_result);
+
+        assert_eq!(
+            star_rows, cube_rows,
+            "star-tree and cube should return identical GROUP BY results"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_and_star_tree_return_same_total() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
+
+        let star_tree_segment = ParquetSegment::new(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config.clone(),
+            None,
+        );
+        let cube_segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "population".to_owned(),
+                    function: AggFunction::Sum,
+                },
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+            ],
+            predicates: vec![],
+        };
+
+        let star_result = star_tree_segment.query(&request).expect("star-tree query");
+        let cube_result = cube_segment.query(&request).expect("cube query");
+
+        let star_pop = extract_i64_values(star_result.column(0).as_ref());
+        let cube_pop = extract_i64_values(cube_result.column(0).as_ref());
+        assert_eq!(
+            star_pop[0], cube_pop[0],
+            "total population should match between star-tree and cube"
+        );
+
+        let star_count = extract_i64_values(star_result.column(1).as_ref());
+        let cube_count = extract_i64_values(cube_result.column(1).as_ref());
+        assert_eq!(
+            star_count[0], cube_count[0],
+            "total count should match between star-tree and cube"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cube_and_star_tree_return_same_filtered_results() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
+
+        let star_tree_segment = ParquetSegment::new(
+            segment_dir.clone(),
+            Arc::clone(&schema),
+            config.clone(),
+            None,
+        );
+        let cube_segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec!["city".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "country".to_owned(),
+                value: "US".to_owned(),
+            }],
+        };
+
+        let star_result = star_tree_segment.query(&request).expect("star-tree query");
+        let cube_result = cube_segment.query(&request).expect("cube query");
+
+        let star_rows = extract_sorted_string_i64(&star_result);
+        let cube_rows = extract_sorted_string_i64(&cube_result);
+
+        assert_eq!(
+            star_rows, cube_rows,
+            "star-tree and cube should return identical filtered results"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn star_tree_preferred_over_cube_when_both_available() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
+
+        let segment =
+            ParquetSegment::with_cube_config(segment_dir, schema, config.clone(), config, None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+        };
+
+        assert!(
+            segment.can_use_star_tree(&request),
+            "star-tree should be available"
+        );
+        assert!(
+            segment.can_use_cube_index(&request),
+            "cube should be available"
+        );
+        assert!(
+            segment.can_use_index(&request),
+            "should be able to use index"
+        );
+
+        let result = segment.query(&request).expect("query should succeed");
+        let rows = extract_sorted_string_i64(&result);
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "should return correct results regardless of which index is used"
         );
     }
 }
