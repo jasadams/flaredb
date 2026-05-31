@@ -101,6 +101,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let start_time = Instant::now();
 
     std::fs::create_dir_all(&cli.data_dir).with_context(|| {
         format!(
@@ -187,9 +188,13 @@ async fn main() -> Result<()> {
         // Interactive mode — start HTTP server in the background if requested,
         // print help text, and run the REPL.
         if let Some(addr) = http_addr {
-            let http_ctx = ctx.clone();
+            let http_state = http_api::AppState {
+                ctx: ctx.clone(),
+                catalog: Arc::clone(&catalog_arc),
+                start_time,
+            };
             tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                if let Err(e) = http_api::start_http_server(addr, http_state).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
             });
@@ -270,9 +275,13 @@ async fn main() -> Result<()> {
         println!("Running in server mode (no REPL). Press Ctrl+C to stop.");
 
         if let Some(addr) = http_addr {
-            let http_ctx = ctx.clone();
+            let http_state = http_api::AppState {
+                ctx: ctx.clone(),
+                catalog: Arc::clone(&catalog_arc),
+                start_time,
+            };
             tokio::spawn(async move {
-                if let Err(e) = http_api::start_http_server(addr, http_ctx).await {
+                if let Err(e) = http_api::start_http_server(addr, http_state).await {
                     eprintln!("HTTP server error: {e:#}");
                 }
             });
@@ -3067,12 +3076,21 @@ mod tests {
 
     #[tokio::test]
     async fn http_server_stays_alive_and_serves_queries() {
+        use rust_olap::catalog::Catalog;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("should bind to ephemeral port");
         let addr = listener.local_addr().expect("should have local addr");
         let ctx = SessionContext::new();
-        let router = http_api::create_router(ctx);
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("load empty catalog");
+        let state = http_api::AppState {
+            ctx,
+            catalog: Arc::new(RwLock::new(catalog)),
+            start_time: Instant::now(),
+        };
+        let router = http_api::create_router(state);
         let server_handle = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await

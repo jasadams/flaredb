@@ -1,11 +1,13 @@
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use datafusion::arrow::array::{
     self, Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
@@ -14,6 +16,16 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::DataType;
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
+
+use rust_olap::catalog::Catalog;
+
+/// Shared application state for all HTTP handlers.
+#[derive(Clone)]
+pub struct AppState {
+    pub(crate) ctx: SessionContext,
+    pub(crate) catalog: Arc<RwLock<Catalog>>,
+    pub(crate) start_time: Instant,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SqlRequest {
@@ -352,11 +364,45 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: String,
+    uptime_seconds: u64,
+    tables: usize,
+    total_segments: usize,
+}
+
+async fn health_check(
+    State(state): State<AppState>,
+) -> Result<Json<HealthResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let cat = state.catalog.read().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "catalog lock poisoned"})),
+        )
+    })?;
+    let table_names = cat.list_tables();
+    let total_segments: usize = table_names
+        .iter()
+        .filter_map(|name| cat.get_table(name))
+        .map(|t| t.segments().len())
+        .sum();
+    let tables = table_names.len();
+    drop(cat);
+
+    Ok(Json(HealthResponse {
+        status: "healthy".to_owned(),
+        uptime_seconds: state.start_time.elapsed().as_secs(),
+        tables,
+        total_segments,
+    }))
+}
+
 async fn query_sql(
-    State(ctx): State<SessionContext>,
+    State(state): State<AppState>,
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
-    match execute_query(&ctx, &req.sql).await {
+    match execute_query(&state.ctx, &req.sql).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(QueryError::Planning(e)) => (
             StatusCode::BAD_REQUEST,
@@ -381,14 +427,15 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
     Ok(record_batches_to_response(&batches))
 }
 
-pub fn create_router(ctx: SessionContext) -> Router {
+pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/query/sql", post(query_sql))
-        .with_state(ctx)
+        .route("/health", get(health_check))
+        .with_state(state)
 }
 
-pub async fn start_http_server(addr: SocketAddr, ctx: SessionContext) -> Result<()> {
-    let router = create_router(ctx);
+pub async fn start_http_server(addr: SocketAddr, state: AppState) -> Result<()> {
+    let router = create_router(state);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind HTTP server to {addr}"))?;
@@ -406,8 +453,21 @@ mod tests {
     use axum::http::Request;
     use datafusion::arrow::array::{BooleanArray, Float64Array, Int64Array, NullArray};
     use datafusion::arrow::datatypes::{Field, Schema};
-    use std::sync::Arc;
+    use std::path::Path;
     use tower::ServiceExt;
+
+    /// Create a minimal `AppState` with an empty catalog for tests that only
+    /// need a `SessionContext` (e.g. SQL query tests).
+    fn test_state_with_ctx(ctx: SessionContext) -> AppState {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let catalog =
+            Catalog::load(tmp.path()).expect("load empty catalog");
+        AppState {
+            ctx,
+            catalog: Arc::new(RwLock::new(catalog)),
+            start_time: Instant::now(),
+        }
+    }
 
     fn build_test_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
@@ -493,7 +553,7 @@ mod tests {
     #[tokio::test]
     async fn handler_executes_sql_and_returns_result() {
         let ctx = SessionContext::new();
-        let router = create_router(ctx);
+        let router = create_router(test_state_with_ctx(ctx));
 
         let body = serde_json::json!({ "sql": "SELECT 1 AS num, 'hello' AS greeting" });
         let request = Request::builder()
@@ -532,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn handler_returns_400_for_invalid_sql() {
         let ctx = SessionContext::new();
-        let router = create_router(ctx);
+        let router = create_router(test_state_with_ctx(ctx));
 
         let body = serde_json::json!({ "sql": "SELECT FROM WHERE INVALID" });
         let request = Request::builder()
@@ -564,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn handler_returns_400_for_malformed_json() {
         let ctx = SessionContext::new();
-        let router = create_router(ctx);
+        let router = create_router(test_state_with_ctx(ctx));
 
         let request = Request::builder()
             .method("POST")
@@ -587,9 +647,7 @@ mod tests {
         use datafusion::arrow::datatypes::{Field, Schema};
         use datafusion::execution::SessionStateBuilder;
         use datafusion::prelude::SessionConfig;
-        use rust_olap::catalog::Catalog;
         use rust_olap::schema_provider::OlapSchema;
-        use std::sync::RwLock;
 
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -608,17 +666,22 @@ mod tests {
         let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
 
         let config = SessionConfig::new().with_information_schema(true);
-        let state = SessionStateBuilder::new()
+        let session_state = SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
             .build();
-        let ctx = SessionContext::new_with_state(state);
+        let ctx = SessionContext::new_with_state(session_state);
         ctx.catalog("datafusion")
             .expect("default catalog")
             .register_schema("public", Arc::new(olap_schema))
             .expect("register schema");
 
-        let router = create_router(ctx);
+        let state = AppState {
+            ctx,
+            catalog: catalog_arc,
+            start_time: Instant::now(),
+        };
+        let router = create_router(state);
 
         let body = serde_json::json!({
             "sql": "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
@@ -659,6 +722,51 @@ mod tests {
         assert!(
             table_names.contains(&"http_test_table"),
             "should contain 'http_test_table' in results, got: {table_names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_returns_status() {
+        let router = create_router(test_state_with_ctx(SessionContext::new()));
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "health endpoint should return 200"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("read body");
+        let health: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize health response");
+
+        assert_eq!(
+            health["status"], "healthy",
+            "status should be 'healthy'"
+        );
+        assert!(
+            health["uptime_seconds"].as_u64().is_some(),
+            "uptime_seconds should be a valid u64"
+        );
+        assert!(
+            health["tables"].as_u64().is_some(),
+            "tables should be a valid number"
+        );
+        assert!(
+            health["total_segments"].as_u64().is_some(),
+            "total_segments should be a valid number"
         );
     }
 }
