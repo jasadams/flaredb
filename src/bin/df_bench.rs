@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use rayon::prelude::*;
 
-use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::ingestion::flush::{flush_batches, flush_batches_with_cube};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{
@@ -481,6 +481,99 @@ async fn main() {
         for _ in 0..samples {
             let start = Instant::now();
             let _result = query_all_segments(&all_segments, request).expect("query failed");
+            times.push(start.elapsed().as_micros());
+        }
+
+        print_stats(label, &mut times);
+    }
+
+    // ── Test 5: Full lifecycle — Parquet segments + cube index (no star-tree) ──
+    println!("\n=== Test 5: Cube index — {total_rows} rows, flush every {flush_size} ===\n");
+
+    let cube_data_dir = PathBuf::from("/tmp/df_bench_cube_segments");
+    if cube_data_dir.exists() {
+        std::fs::remove_dir_all(&cube_data_dir).expect("failed to clean cube bench dir");
+    }
+    std::fs::create_dir_all(&cube_data_dir).expect("failed to create cube bench dir");
+
+    let cube_config = star_tree_config.clone();
+
+    let mut cube_segments: Vec<Arc<dyn Segment>> = Vec::new();
+    let cube_active_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+    let mut cube_total_ingested: usize = 0;
+    let mut cube_rows_in_active: usize = 0;
+
+    let t0 = Instant::now();
+    while cube_total_ingested < total_rows {
+        let row_batch = generate_batch(&schema, 1);
+        cube_active_seg
+            .append(row_batch, cube_total_ingested as i64)
+            .expect("append failed");
+        cube_total_ingested += 1;
+        cube_rows_in_active += 1;
+
+        if cube_rows_in_active >= flush_size {
+            let (frozen, _offset) = cube_active_seg.freeze().expect("freeze failed");
+            let meta = flush_batches_with_cube(
+                frozen,
+                "cube_bench_events",
+                &cube_data_dir,
+                Arc::clone(&schema),
+                None,
+                Some(&cube_config),
+                None,
+                None,
+            )
+            .await
+            .expect("cube flush failed");
+
+            if let Some(m) = meta {
+                let seg_dir = cube_data_dir
+                    .join("tables")
+                    .join("cube_bench_events")
+                    .join(&m.id);
+                let ps = ParquetSegment::with_cube_config(
+                    seg_dir,
+                    Arc::clone(&schema),
+                    None,
+                    Some(cube_config.clone()),
+                    None,
+                );
+                cube_segments.push(Arc::new(ps));
+            }
+            cube_rows_in_active = 0;
+        }
+    }
+    let cube_ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let cube_mutable_rows = cube_active_seg.row_count();
+    let cube_parquet_count = cube_segments.len();
+    let cube_parquet_rows = total_rows - cube_mutable_rows;
+    println!(
+        "Ingested {total_rows} rows in {cube_ingest_ms:.0}ms ({:.0} rows/sec)",
+        total_rows as f64 / (cube_ingest_ms / 1000.0)
+    );
+    println!("{cube_parquet_count} Parquet segments ({cube_parquet_rows} rows, cube indexed)");
+    println!("1 mutable segment ({cube_mutable_rows} rows in memory)\n");
+
+    let mut all_cube_segments: Vec<Arc<dyn Segment>> = cube_segments;
+    all_cube_segments.push(cube_active_seg);
+
+    for (label, request) in &lifecycle_queries {
+        let indexed = all_cube_segments
+            .iter()
+            .filter(|s| s.can_use_index(request))
+            .count();
+        let scanned = all_cube_segments.len() - indexed;
+        println!("{label:<45} path: {indexed} indexed, {scanned} scanned");
+
+        let _ = query_all_segments(&all_cube_segments, request);
+
+        let mut times = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let start = Instant::now();
+            let _result =
+                query_all_segments(&all_cube_segments, request).expect("cube query failed");
             times.push(start.elapsed().as_micros());
         }
 

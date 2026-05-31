@@ -1,0 +1,358 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::prelude::*;
+
+use crate::hll::HyperLogLog;
+use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest};
+
+const AGG_MASK_COLUMN: &str = "_agg_mask";
+
+#[derive(Debug)]
+pub struct CubeQuerier;
+
+impl CubeQuerier {
+    /// Query a cube index parquet file using the given aggregation request.
+    ///
+    /// Computes the correct `_agg_mask` value from the request's group-by and
+    /// predicate dimensions, builds an internal `DataFusion` query, and returns
+    /// a [`RecordBatch`] with the same interface as star-tree results (group-by
+    /// columns as `Utf8`, metric columns with standard names).
+    pub fn query(
+        cube_path: &Path,
+        request: &AggregationRequest,
+        dimensions: &[String],
+    ) -> Result<RecordBatch> {
+        let handle = tokio::runtime::Handle::try_current()
+            .context("CubeQuerier::query requires an active tokio runtime")?;
+        tokio::task::block_in_place(|| {
+            handle.block_on(Self::query_async(cube_path, request, dimensions))
+        })
+    }
+
+    async fn query_async(
+        cube_path: &Path,
+        request: &AggregationRequest,
+        dimensions: &[String],
+    ) -> Result<RecordBatch> {
+        let mask = compute_agg_mask(request, dimensions);
+
+        let cube_str = cube_path
+            .to_str()
+            .context("cube parquet path is not valid UTF-8")?;
+
+        let ctx = SessionContext::new();
+        ctx.register_parquet("cube", cube_str, ParquetReadOptions::default())
+            .await
+            .with_context(|| format!("failed to register cube parquet: {cube_str}"))?;
+
+        let has_hll = request
+            .aggregates
+            .iter()
+            .any(|a| a.function == AggFunction::DistinctCountHll);
+
+        let sql = build_cube_sql(request, dimensions, mask);
+
+        let batches = ctx
+            .sql(&sql)
+            .await
+            .with_context(|| format!("failed to execute cube SQL: {sql}"))?
+            .collect()
+            .await
+            .context("failed to collect cube query results")?;
+
+        if batches.is_empty() {
+            return Ok(build_empty_result(request));
+        }
+
+        let result = if batches.len() == 1 {
+            batches.into_iter().next().unwrap()
+        } else {
+            let schema = batches[0].schema();
+            datafusion::arrow::compute::concat_batches(&schema, &batches)
+                .context("failed to concatenate cube result batches")?
+        };
+
+        reshape_result(&result, request, has_hll)
+    }
+}
+
+/// Compute the `_agg_mask` value for a query.
+///
+/// Start with all bits set (all dimensions rolled up). For each group-by
+/// dimension, clear its bit. For each predicate dimension, clear its bit.
+fn compute_agg_mask(request: &AggregationRequest, dimensions: &[String]) -> i32 {
+    let num_dims = dimensions.len();
+
+    #[allow(clippy::cast_possible_truncation)]
+    let mut mask: i32 = (1i32 << num_dims) - 1;
+
+    for gb in &request.group_by {
+        if let Some(pos) = dimensions.iter().position(|d| d == gb) {
+            mask &= !(1i32 << pos);
+        }
+    }
+
+    for pred in &request.predicates {
+        if let Some(pos) = dimensions.iter().position(|d| d == &pred.column) {
+            mask &= !(1i32 << pos);
+        }
+    }
+
+    mask
+}
+
+fn cube_metric_name(column: &str, function: AggFunction) -> String {
+    let func_name = match function {
+        AggFunction::Sum => "SUM",
+        AggFunction::Count => "COUNT",
+        AggFunction::Min => "MIN",
+        AggFunction::Max => "MAX",
+        AggFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
+    };
+    format!("{column}_{func_name}")
+}
+
+/// Map a pre-aggregated metric function to its re-aggregation SQL function.
+const fn reagg_sql(function: AggFunction) -> &'static str {
+    match function {
+        AggFunction::Sum | AggFunction::Count | AggFunction::DistinctCountHll => "SUM",
+        AggFunction::Min => "MIN",
+        AggFunction::Max => "MAX",
+    }
+}
+
+fn build_cube_sql(request: &AggregationRequest, _dimensions: &[String], mask: i32) -> String {
+    let mut select_parts: Vec<String> = Vec::new();
+    let mut group_parts: Vec<String> = Vec::new();
+
+    for gb in &request.group_by {
+        select_parts.push(format!("\"{gb}\""));
+        group_parts.push(format!("\"{gb}\""));
+    }
+
+    for agg in &request.aggregates {
+        let cube_col = cube_metric_name(&agg.column, agg.function);
+        if agg.function == AggFunction::DistinctCountHll {
+            select_parts.push(format!("\"{cube_col}\""));
+        } else {
+            let reagg = reagg_sql(agg.function);
+            select_parts.push(format!("{reagg}(\"{cube_col}\")"));
+        }
+    }
+
+    let select_clause = select_parts.join(", ");
+
+    let mut where_parts: Vec<String> = vec![format!("{AGG_MASK_COLUMN} = {mask}")];
+    for pred in &request.predicates {
+        where_parts.push(format!("\"{}\" = '{}'", pred.column, pred.value));
+    }
+    let where_clause = where_parts.join(" AND ");
+
+    if group_parts.is_empty() {
+        format!("SELECT {select_clause} FROM cube WHERE {where_clause}")
+    } else {
+        let group_clause = group_parts.join(", ");
+        format!("SELECT {select_clause} FROM cube WHERE {where_clause} GROUP BY {group_clause}")
+    }
+}
+
+/// Reshape the `DataFusion` result to match the expected output schema.
+///
+/// `DataFusion` names aggregate columns like `sum(col)` — we need to rename
+/// them to match the standard output convention used by star-tree and scan
+/// paths (e.g. `sum(duration_ms)`, `count(Int64(1))`).
+fn reshape_result(
+    batch: &RecordBatch,
+    request: &AggregationRequest,
+    _has_hll: bool,
+) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + request.aggregates.len());
+    let mut fields: Vec<Field> = Vec::with_capacity(num_gb + request.aggregates.len());
+
+    for (i, gb) in request.group_by.iter().enumerate() {
+        let col = batch.column(i);
+        let string_col = ensure_utf8(col.as_ref())?;
+        columns.push(string_col);
+        fields.push(Field::new(gb, DataType::Utf8, true));
+    }
+
+    for (m_idx, agg) in request.aggregates.iter().enumerate() {
+        let col_idx = num_gb + m_idx;
+        let col = batch.column(col_idx);
+
+        if agg.function == AggFunction::DistinctCountHll {
+            let bin_col = col
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .context("expected Binary column for HLL metric in cube")?;
+
+            if request.group_by.is_empty() {
+                let mut merged = HyperLogLog::deserialize(bin_col.value(0))
+                    .context("failed to deserialize HLL sketch")?;
+                for row in 1..bin_col.len() {
+                    let sketch = HyperLogLog::deserialize(bin_col.value(row))
+                        .context("failed to deserialize HLL sketch")?;
+                    merged.merge(&sketch)?;
+                }
+                let serialized = merged.serialize();
+                columns.push(Arc::new(BinaryArray::from(vec![serialized.as_slice()])));
+            } else {
+                columns.push(Arc::clone(col));
+            }
+
+            let col_name = format!("distinctcounthll({})", agg.column);
+            fields.push(Field::new(col_name, DataType::Binary, true));
+        } else {
+            let (col_name, data_type) = output_column_spec(agg);
+            let cast_col = if col.data_type() == &data_type {
+                Arc::clone(col)
+            } else {
+                datafusion::arrow::compute::cast(col.as_ref(), &data_type)
+                    .unwrap_or_else(|_| Arc::clone(col))
+            };
+            columns.push(cast_col);
+            fields.push(Field::new(col_name, data_type, true));
+        }
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    RecordBatch::try_new(schema, columns).context("failed to build reshaped cube result")
+}
+
+fn output_column_spec(agg: &AggregateExpr) -> (String, DataType) {
+    match agg.function {
+        AggFunction::Count => {
+            let name = if agg.column == "*" {
+                "count(Int64(1))".to_owned()
+            } else {
+                format!("count({})", agg.column)
+            };
+            (name, DataType::Int64)
+        }
+        AggFunction::Sum => (format!("sum({})", agg.column), DataType::Int64),
+        AggFunction::Min => (format!("min({})", agg.column), DataType::Int64),
+        AggFunction::Max => (format!("max({})", agg.column), DataType::Int64),
+        AggFunction::DistinctCountHll => (
+            format!("distinctcounthll({})", agg.column),
+            DataType::Binary,
+        ),
+    }
+}
+
+fn ensure_utf8(col: &dyn Array) -> Result<ArrayRef> {
+    match col.data_type() {
+        DataType::Utf8 => Ok(Arc::new(
+            col.as_any()
+                .downcast_ref::<StringArray>()
+                .context("expected StringArray")?
+                .clone(),
+        )),
+        DataType::Utf8View => {
+            let view = col.as_string_view();
+            let strings: Vec<&str> = (0..view.len()).map(|i| view.value(i)).collect();
+            Ok(Arc::new(StringArray::from(strings)))
+        }
+        other => bail!("expected string column, got {other}"),
+    }
+}
+
+fn build_empty_result(request: &AggregationRequest) -> RecordBatch {
+    let mut fields = Vec::with_capacity(request.group_by.len() + request.aggregates.len());
+
+    for gb in &request.group_by {
+        fields.push(Field::new(gb, DataType::Utf8, true));
+    }
+
+    for agg in &request.aggregates {
+        let (name, dt) = output_column_spec(agg);
+        fields.push(Field::new(name, dt, true));
+    }
+
+    RecordBatch::new_empty(Arc::new(Schema::new(fields)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_agg_mask_total() {
+        let dims = vec!["country".to_owned(), "city".to_owned(), "device".to_owned()];
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        assert_eq!(compute_agg_mask(&request, &dims), 7);
+    }
+
+    #[test]
+    fn compute_agg_mask_group_by_country() {
+        let dims = vec!["country".to_owned(), "city".to_owned(), "device".to_owned()];
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        // country=bit0 cleared, city=bit1 set, device=bit2 set → 0b110 = 6
+        assert_eq!(compute_agg_mask(&request, &dims), 6);
+    }
+
+    #[test]
+    fn compute_agg_mask_with_predicate() {
+        let dims = vec!["country".to_owned(), "city".to_owned(), "device".to_owned()];
+        let request = AggregationRequest {
+            group_by: vec!["device".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![crate::segment_query::EqualityPredicate {
+                column: "country".to_owned(),
+                value: "US".to_owned(),
+            }],
+        };
+
+        // country=bit0 cleared (predicate), city=bit1 set, device=bit2 cleared (group by) → 0b010 = 2
+        assert_eq!(compute_agg_mask(&request, &dims), 2);
+    }
+
+    #[test]
+    fn compute_agg_mask_full_detail() {
+        let dims = vec!["country".to_owned(), "city".to_owned(), "device".to_owned()];
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned(), "city".to_owned(), "device".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+        };
+
+        assert_eq!(compute_agg_mask(&request, &dims), 0);
+    }
+
+    #[test]
+    fn cube_metric_name_format() {
+        assert_eq!(
+            cube_metric_name("duration_ms", AggFunction::Sum),
+            "duration_ms_SUM"
+        );
+        assert_eq!(cube_metric_name("*", AggFunction::Count), "*_COUNT");
+        assert_eq!(cube_metric_name("revenue", AggFunction::Min), "revenue_MIN");
+    }
+}
