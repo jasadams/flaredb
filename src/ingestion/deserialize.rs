@@ -15,9 +15,10 @@ use anyhow::{Context, Result};
 use datafusion::arrow::array::{
     ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
     Int32Builder, Int64Builder, LargeStringBuilder, ListBuilder, RecordBatch, StringBuilder,
-    UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder, new_empty_array,
+    TimestampMillisecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
+    new_empty_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
 use serde_json::Value;
 
 /// Deserialize a batch of raw JSON messages into an Arrow `RecordBatch`.
@@ -130,6 +131,7 @@ fn is_supported_type(dt: &DataType) -> bool {
                 | DataType::Float64
                 | DataType::Utf8
                 | DataType::LargeUtf8
+                | DataType::Timestamp(TimeUnit::Millisecond, _)
         ),
     }
 }
@@ -148,6 +150,7 @@ fn can_coerce(val: &Value, dt: &DataType) -> bool {
         | DataType::UInt64
         | DataType::Float32
         | DataType::Float64 => val.is_number(),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => val.is_number() || val.is_string(),
         DataType::Utf8 | DataType::LargeUtf8 => val.is_string(),
         DataType::List(field) => {
             // A JSON array where every non-null element matches the inner type.
@@ -183,6 +186,9 @@ fn build_column(
         DataType::Int16 => build_int16_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Int32 => build_int32_column(field_name, parsed_rows, row_valid, capacity),
         DataType::Int64 => build_int64_column(field_name, parsed_rows, row_valid, capacity),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            build_timestamp_millis_column(field_name, parsed_rows, row_valid, capacity)
+        }
         DataType::UInt8 => build_uint8_column(field_name, parsed_rows, row_valid, capacity),
         DataType::UInt16 => build_uint16_column(field_name, parsed_rows, row_valid, capacity),
         DataType::UInt32 => build_uint32_column(field_name, parsed_rows, row_valid, capacity),
@@ -318,6 +324,71 @@ build_uint_column!(build_uint8_column, UInt8Builder, u8);
 build_uint_column!(build_uint16_column, UInt16Builder, u16);
 build_uint_column!(build_uint32_column, UInt32Builder, u32);
 build_uint_column!(build_uint64_column, UInt64Builder, u64);
+
+/// Parse a timestamp string to epoch milliseconds.
+///
+/// Tries formats in the same order as Pinot's `TimestampUtils`:
+/// 1. SQL timestamp format: `"2025-05-30 14:23:01.000"`
+/// 2. Epoch millis as string: `"1748614981000"`
+/// 3. ISO 8601 with timezone: `"2025-05-30T14:23:01.000Z"` or `"2025-05-30T14:23:01+00:00"`
+fn parse_timestamp_string(s: &str) -> Option<i64> {
+    // SQL timestamp format (NaiveDateTime)
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
+        return Some(ndt.and_utc().timestamp_millis());
+    }
+    // Epoch millis as a plain integer string
+    if let Ok(millis) = s.parse::<i64>() {
+        return Some(millis);
+    }
+    // ISO 8601 with timezone via chrono's RFC 3339 (covers "Z" and "+HH:MM" suffixes)
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    // ISO 8601 without timezone — treat as UTC
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(ndt.and_utc().timestamp_millis());
+    }
+    None
+}
+
+fn build_timestamp_millis_column(
+    field_name: &str,
+    parsed_rows: &[Option<serde_json::Map<String, Value>>],
+    row_valid: &[bool],
+    capacity: usize,
+) -> Result<ArrayRef> {
+    let mut builder = TimestampMillisecondBuilder::with_capacity(capacity);
+    for (row, valid) in parsed_rows.iter().zip(row_valid) {
+        if !valid {
+            continue;
+        }
+        match extract_json_value(row.as_ref(), field_name) {
+            Some(Value::Number(n)) => {
+                let val = n
+                    .as_i64()
+                    .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+                    .or_else(|| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "spec requires truncating float to int for timestamp millis"
+                        )]
+                        n.as_f64().map(|f| f as i64)
+                    })
+                    .context("failed to coerce JSON number to i64 for timestamp")?;
+                builder.append_value(val);
+            }
+            Some(Value::String(s)) => {
+                if let Some(millis) = parse_timestamp_string(s) {
+                    builder.append_value(millis);
+                } else {
+                    builder.append_null();
+                }
+            }
+            _ => builder.append_null(),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
 
 fn build_float32_column(
     field_name: &str,
@@ -1211,5 +1282,198 @@ mod tests {
         assert_eq!(errors, 4, "all 4 rows should be errors");
         assert_eq!(batch.num_rows(), 0, "no valid rows");
         assert_eq!(batch.num_columns(), 2, "schema columns still present");
+    }
+
+    // -- Timestamp column tests --
+
+    #[test]
+    fn timestamp_from_epoch_millis_number() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"ts": 1748614981000}"#];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should parse epoch millis number");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+        assert_eq!(arr.value(0), 1_748_614_981_000);
+    }
+
+    #[test]
+    fn timestamp_from_iso8601_string() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"ts": "2025-05-30T14:23:01.000Z"}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should parse ISO 8601 string");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+        let expected = chrono::DateTime::parse_from_rfc3339("2025-05-30T14:23:01.000Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(arr.value(0), expected);
+    }
+
+    #[test]
+    fn timestamp_from_sql_format_string() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"ts": "2025-05-30 14:23:01.000"}"#];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should parse SQL timestamp string");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+        let expected = chrono::NaiveDateTime::parse_from_str("2025-05-30 14:23:01.000", "%Y-%m-%d %H:%M:%S%.f")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        assert_eq!(arr.value(0), expected);
+    }
+
+    #[test]
+    fn timestamp_from_epoch_millis_string() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"ts": "1748614981000"}"#];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should parse epoch millis as string");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+        assert_eq!(arr.value(0), 1_748_614_981_000);
+    }
+
+    #[test]
+    fn timestamp_mixed_formats_in_batch() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![
+            br#"{"ts": 1748614981000}"#,
+            br#"{"ts": "2025-05-30T14:23:01.000Z"}"#,
+            br#"{"ts": "2025-05-30 14:23:01.000"}"#,
+            br#"{"ts": "1748614981000"}"#,
+            br#"{"ts": null}"#,
+        ];
+
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should handle mixed timestamp formats");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 5);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+
+        assert_eq!(arr.value(0), 1_748_614_981_000);
+        assert_eq!(arr.value(1), arr.value(0), "ISO 8601 should match epoch millis");
+        assert!(!arr.is_null(2), "SQL format should parse");
+        assert_eq!(arr.value(3), 1_748_614_981_000, "epoch string should match");
+        assert!(arr.is_null(4), "null should be null");
+    }
+
+    #[test]
+    fn timestamp_unparseable_string_becomes_null() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"ts": "not-a-timestamp"}"#];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should handle unparseable timestamp string");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+        assert!(arr.is_null(0), "unparseable timestamp string should become null");
+    }
+
+    #[test]
+    fn timestamp_iso8601_with_offset() {
+        let schema = make_schema(&[(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+
+        let messages: Vec<&[u8]> = vec![br#"{"ts": "2025-05-30T14:23:01.000+10:00"}"#];
+
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should parse ISO 8601 with offset");
+
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+
+        let arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .expect("should be TimestampMillisecondArray");
+        let expected = chrono::DateTime::parse_from_rfc3339("2025-05-30T14:23:01.000+10:00")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(arr.value(0), expected);
     }
 }

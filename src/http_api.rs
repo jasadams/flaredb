@@ -285,6 +285,7 @@ fn fallback_column_to_json(col: &dyn Array) -> Vec<serde_json::Value> {
 
 /// Convert an entire Arrow column to a Vec of JSON values. Downcasts once per column
 /// and iterates all rows, following the columnar-first pattern.
+#[allow(clippy::too_many_lines)]
 fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
     let len = col.len();
     match col.data_type() {
@@ -365,6 +366,37 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
                         serde_json::Value::Null
                     } else {
                         serde_json::Value::from(arr.value(i))
+                    }
+                })
+                .collect()
+        }
+        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+                .expect("data_type matched Timestamp(Millisecond)");
+            (0..len)
+                .map(|i| {
+                    if col.is_null(i) {
+                        serde_json::Value::Null
+                    } else {
+                        let ms = arr.value(i);
+                        let secs = ms.div_euclid(1000);
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "rem_euclid(1000) is always 0..=999, fits in u32"
+                        )]
+                        let nanos = (ms.rem_euclid(1000) as u32) * 1_000_000;
+                        chrono::DateTime::from_timestamp(secs, nanos).map_or_else(
+                            || serde_json::Value::from(ms),
+                            |dt| {
+                                serde_json::Value::from(
+                                    dt.naive_utc()
+                                        .format("%Y-%m-%d %H:%M:%S%.3f")
+                                        .to_string(),
+                                )
+                            },
+                        )
                     }
                 })
                 .collect()
@@ -517,6 +549,7 @@ async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse,
 
 pub fn create_router(state: AppState) -> Router {
     Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
         .route("/query/sql", post(query_sql))
         .route("/health", get(health_check))
         .route("/metrics", get(metrics_handler))

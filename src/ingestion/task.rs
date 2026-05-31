@@ -110,6 +110,7 @@ struct LoopContext {
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
     schema: SchemaRef,
+    deser_schema: SchemaRef,
     mutable_segment: Arc<MutableSegment>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     data_dir: PathBuf,
@@ -202,11 +203,27 @@ impl IngestionTask {
             None => None,
         };
 
+        let deser_schema = transforms.as_ref().map_or_else(
+            || Arc::clone(&schema),
+            |tcs| {
+                let derived: std::collections::HashSet<&str> =
+                    tcs.iter().map(|tc| tc.derived_column.as_str()).collect();
+                let base: Vec<Arc<datafusion::arrow::datatypes::Field>> = schema
+                    .fields()
+                    .iter()
+                    .filter(|f| !derived.contains(f.name().as_str()))
+                    .cloned()
+                    .collect();
+                Arc::new(datafusion::arrow::datatypes::Schema::new(base))
+            },
+        );
+
         let ctx = LoopContext {
             shutdown: Arc::clone(&shutdown),
             stats: Arc::clone(&stats),
             config: config.clone(),
             schema: Arc::clone(&schema),
+            deser_schema,
             mutable_segment: Arc::clone(&mutable_segment),
             catalog: Arc::clone(&catalog),
             data_dir: data_dir.clone(),
@@ -475,7 +492,7 @@ impl IngestionTask {
             let payload = msg.payload().unwrap_or_default();
             let messages = &[payload];
 
-            match deserialize_json_batch(messages, &ctx.schema) {
+            match deserialize_json_batch(messages, &ctx.deser_schema) {
                 Ok((batch, error_count)) => {
                     if error_count > 0 {
                         // error_count is at most messages.len() which fits in u64.

@@ -39,6 +39,13 @@ fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
         DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
+        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => Ok(
+            Box::new(
+                datafusion::arrow::array::TimestampMillisecondBuilder::with_capacity(
+                    INITIAL_BUILDER_CAPACITY,
+                ),
+            ),
+        ),
         DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
@@ -61,6 +68,23 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
                 .as_any_mut()
                 .downcast_mut::<Int64Builder>()
                 .context("expected Int64Builder")?;
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    b.append_null();
+                } else {
+                    b.append_value(arr.value(i));
+                }
+            }
+        }
+        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+                .context("expected TimestampMillisecondArray")?;
+            let b = builder
+                .as_any_mut()
+                .downcast_mut::<datafusion::arrow::array::TimestampMillisecondBuilder>()
+                .context("expected TimestampMillisecondBuilder")?;
             for i in 0..arr.len() {
                 if arr.is_null(i) {
                     b.append_null();
