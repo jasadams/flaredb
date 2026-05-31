@@ -455,7 +455,14 @@ impl IngestionTask {
                     continue;
                 }
                 Ok(Err(e)) => {
-                    eprintln!("Kafka error: {e}");
+                    tracing::warn!(
+                        table = %ctx.config.table_name,
+                        partition = ctx.partition,
+                        "Kafka consumer error (librdkafka handles reconnection internally): {e}"
+                    );
+                    Self::update_health(&ctx, |h| {
+                        h.error = Some(format!("{e}"));
+                    });
                     continue;
                 }
             };
