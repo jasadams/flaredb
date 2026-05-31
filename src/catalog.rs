@@ -255,6 +255,9 @@ struct TableMetadataDef {
     /// Optional upsert config for primary-key deduplication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upsert_config: Option<UpsertConfig>,
+    /// Optional column name to sort by when flushing to Parquet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sorted_column: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +303,7 @@ pub struct TableMetadata {
     inverted_index_columns: Option<Vec<String>>,
     bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
     upsert_config: Option<UpsertConfig>,
+    sorted_column: Option<String>,
 }
 
 impl TableMetadata {
@@ -372,6 +376,11 @@ impl TableMetadata {
     /// The upsert (primary-key deduplication) config, if any.
     pub const fn upsert_config(&self) -> Option<&UpsertConfig> {
         self.upsert_config.as_ref()
+    }
+
+    /// The column to sort by when flushing to Parquet, if any.
+    pub fn sorted_column(&self) -> Option<&str> {
+        self.sorted_column.as_deref()
     }
 }
 
@@ -488,6 +497,7 @@ impl Catalog {
                     inverted_index_columns: def.inverted_index_columns,
                     bloom_filter_columns: def.bloom_filter_columns,
                     upsert_config: def.upsert_config,
+                    sorted_column: def.sorted_column,
                 },
             );
         }
@@ -754,6 +764,7 @@ impl Catalog {
                     inverted_index_columns: meta.inverted_index_columns.clone(),
                     bloom_filter_columns: meta.bloom_filter_columns.clone(),
                     upsert_config: meta.upsert_config.clone(),
+                    sorted_column: meta.sorted_column.clone(),
                 },
             );
         }
@@ -838,6 +849,7 @@ impl Catalog {
                 inverted_index_columns: None,
                 bloom_filter_columns: None,
                 upsert_config,
+                sorted_column: None,
             },
         );
 
@@ -1346,6 +1358,19 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.upsert_config = None;
+        Ok(())
+    }
+
+    pub fn set_sorted_column(&mut self, table_name: &str, column: String) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        anyhow::ensure!(
+            table.schema.column_with_name(&column).is_some(),
+            "column '{column}' not found in table '{table_name}'"
+        );
+        table.sorted_column = Some(column);
         Ok(())
     }
 

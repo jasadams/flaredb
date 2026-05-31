@@ -38,6 +38,7 @@
         {"column": "canonical_id", "functions": ["DISTINCT_COUNT_HLL"]}
       ],
       "max_leaf_records": 10000
-    }
+    },
+    "sortedColumn": "event_time"
   }
 }

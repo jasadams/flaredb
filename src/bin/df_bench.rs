@@ -431,6 +431,7 @@ async fn main() {
                 Some(&star_tree_config),
                 None,
                 None,
+                None,
             )
             .await
             .expect("flush failed");
@@ -521,6 +522,7 @@ async fn main() {
                 Arc::clone(&schema),
                 None,
                 Some(&cube_config),
+                None,
                 None,
                 None,
             )

@@ -41,6 +41,7 @@ pub async fn flush_batches(
     star_tree_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    sorted_column: Option<&str>,
 ) -> Result<Option<SegmentMetadata>> {
     flush_batches_with_cube(
         batches,
@@ -51,6 +52,7 @@ pub async fn flush_batches(
         None,
         inverted_index_columns,
         bloom_filter_columns,
+        sorted_column,
     )
     .await
 }
@@ -72,6 +74,7 @@ pub async fn flush_batches_with_cube(
     cube_index_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    sorted_column: Option<&str>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -82,6 +85,13 @@ pub async fn flush_batches_with_cube(
     // Merge all batches into a single RecordBatch.
     let merged = concat_batches(&schema, &batches)
         .context("failed to concatenate record batches for flush")?;
+
+    // Sort by the configured column so Parquet row group stats enable pruning.
+    let merged = if let Some(col_name) = sorted_column {
+        sort_batch_by_column(&merged, col_name)?
+    } else {
+        merged
+    };
 
     // Generate a ULID segment ID.
     let segment_id = ulid::Ulid::new().to_string();
@@ -263,6 +273,24 @@ pub async fn flush_batches_with_cube(
     }))
 }
 
+fn sort_batch_by_column(batch: &RecordBatch, column_name: &str) -> Result<RecordBatch> {
+    let col_idx = batch
+        .schema()
+        .index_of(column_name)
+        .with_context(|| format!("sorted column '{column_name}' not found in batch schema"))?;
+    let sort_col = batch.column(col_idx);
+    let indices = datafusion::arrow::compute::sort_to_indices(sort_col, None, None)
+        .context("failed to compute sort indices")?;
+    let sorted_columns: Vec<Arc<dyn datafusion::arrow::array::Array>> = batch
+        .columns()
+        .iter()
+        .map(|col| datafusion::arrow::compute::take(col.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("failed to reorder columns by sort indices")?;
+    RecordBatch::try_new(batch.schema(), sorted_columns)
+        .context("failed to construct sorted RecordBatch")
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -321,6 +349,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -369,6 +398,7 @@ mod tests {
             "scores",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -432,6 +462,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed for empty input");
@@ -444,6 +475,7 @@ mod tests {
             "empty_table",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -475,6 +507,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -498,6 +531,7 @@ mod tests {
             "single",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -526,5 +560,69 @@ mod tests {
             .expect("should read back Parquet file");
         let count = df.count().await.expect("should count rows");
         assert_eq!(count, 2, "re-read should contain 2 rows");
+    }
+
+    #[tokio::test]
+    async fn flush_with_sorted_column_produces_ordered_parquet() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let schema = test_schema();
+
+        // Insert rows out of order by id.
+        let batch = make_batch(&schema, &[30, 10, 20], &["c", "a", "b"], &[3.0, 1.0, 2.0]);
+
+        let metadata = flush_batches(
+            vec![batch],
+            "sorted_test",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            Some("id"),
+        )
+        .await
+        .expect("flush_batches should succeed")
+        .expect("should return Some");
+
+        assert_eq!(metadata.row_count, 3);
+
+        let parquet_path = tmp
+            .path()
+            .join("tables")
+            .join("sorted_test")
+            .join(&metadata.id)
+            .join("data.parquet");
+
+        let ctx = SessionContext::new();
+        let df = ctx
+            .read_parquet(
+                parquet_path.to_str().expect("valid UTF-8"),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .expect("should read Parquet");
+
+        let results = df.collect().await.expect("should collect");
+        assert_eq!(results.len(), 1);
+
+        let ids = results[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("should be Int64Array");
+        assert_eq!(ids.value(0), 10, "first row should be smallest id");
+        assert_eq!(ids.value(1), 20);
+        assert_eq!(ids.value(2), 30, "last row should be largest id");
+
+        let names_col = results[0].column(1);
+        let names = datafusion::arrow::compute::cast(names_col, &DataType::Utf8)
+            .expect("should cast to Utf8");
+        let names = names
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("should be StringArray");
+        assert_eq!(names.value(0), "a", "names should follow sort order");
+        assert_eq!(names.value(1), "b");
+        assert_eq!(names.value(2), "c");
     }
 }

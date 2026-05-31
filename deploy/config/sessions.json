@@ -30,6 +30,7 @@
         {"column": "*", "functions": ["COUNT"]}
       ],
       "max_leaf_records": 10000
-    }
+    },
+    "sortedColumn": "start_time"
   }
 }

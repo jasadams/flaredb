@@ -1090,6 +1090,15 @@ fn apply_parsed_table_config(
             println!("  Star-tree index: configured");
         }
 
+        // 6b. Set sorted column
+        if let Some(ref ic) = config.index_config {
+            if let Some(ref col) = ic.sorted_column {
+                cat.set_sorted_column(table_name, col.clone())
+                    .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
+                println!("  Sorted column: {col}");
+            }
+        }
+
         // 7. Set retention
         if let Some(ref rc) = config.retention_config {
             let duration = parse_duration(&rc.period)?;
@@ -2464,7 +2473,7 @@ async fn handle_flush(
         guard.clone()
     };
 
-    let (schema, star_tree_config, inverted_index_columns, bloom_filter_columns) = {
+    let (schema, star_tree_config, inverted_index_columns, bloom_filter_columns, sorted_column) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -2475,8 +2484,9 @@ async fn handle_flush(
         let stc = table_meta.star_tree_config().cloned();
         let inv = table_meta.inverted_index_columns().map(<[_]>::to_vec);
         let bloom = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
+        let sc = table_meta.sorted_column().map(String::from);
         drop(cat);
-        (s, stc, inv, bloom)
+        (s, stc, inv, bloom, sc)
     };
 
     let mut total_flushed: usize = 0;
@@ -2504,6 +2514,7 @@ async fn handle_flush(
             star_tree_config.as_ref(),
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
+            sorted_column.as_deref(),
         )
         .await
         .context("failed to flush batches to Parquet during manual flush")?;
