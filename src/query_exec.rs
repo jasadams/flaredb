@@ -889,6 +889,11 @@ impl SegmentQueryPlanner {
             .map(|seg| {
                 let key = format!("{table_name}/{}", seg.id);
                 let entry = cache.entry(key).or_insert_with(|| {
+                    tracing::debug!(
+                        table = %table_name,
+                        segment_id = %seg.id,
+                        "segment cache miss — loading star-tree index from disk"
+                    );
                     let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
                     let bitmap = match ParquetSegment::load_bitmap(&seg_dir) {
                         Ok(bm) => bm,
@@ -1358,5 +1363,105 @@ mod tests {
 
         assert_eq!(batches.len(), 1, "should produce one output batch");
         assert_eq!(batches[0].num_rows(), 1, "should have 1 row in result");
+    }
+
+    // ─── Segment cache tests ─────────────────────────────────────────
+
+    #[test]
+    fn segment_cache_reuses_parquet_segments() {
+        use crate::catalog::{Catalog, SegmentMetadata};
+
+        let tmp = tempfile::tempdir().expect("should create temp dir");
+        let data_dir = tmp.path().to_path_buf();
+
+        // Create a catalog with one table and one segment.
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let mut catalog = Catalog::load(&data_dir).expect("should load empty catalog");
+        catalog
+            .create_table("test_table", Arc::clone(&schema))
+            .expect("should create table");
+        catalog
+            .add_segment(
+                "test_table",
+                SegmentMetadata {
+                    id: "seg_001".to_owned(),
+                    row_count: 3,
+                    size_bytes: 100,
+                    created_at: chrono::Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                },
+            )
+            .expect("should add segment");
+        catalog.save().expect("should save catalog");
+
+        // Write a valid parquet file in the segment directory.
+        let seg_dir = data_dir.join("tables").join("test_table").join("seg_001");
+        crate::test_utils::write_valid_parquet(&seg_dir.join("data.parquet"));
+
+        // Create the planner with a fresh catalog load.
+        let catalog = Arc::new(std::sync::RwLock::new(
+            Catalog::load(&data_dir).expect("should reload catalog"),
+        ));
+        let planner = SegmentQueryPlanner::new(catalog, data_dir);
+
+        // Verify cache starts empty.
+        assert!(
+            planner
+                .segment_cache
+                .read()
+                .expect("read lock")
+                .is_empty(),
+            "cache should start empty"
+        );
+
+        // First call to build_cached_segments — triggers cache miss.
+        let segment_metas = vec![SegmentMetadata {
+            id: "seg_001".to_owned(),
+            row_count: 3,
+            size_bytes: 100,
+            created_at: chrono::Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+        }];
+        let first_segments = planner
+            .build_cached_segments("test_table", &segment_metas, &schema, None)
+            .expect("first build_cached_segments should succeed");
+        assert_eq!(first_segments.len(), 1, "should return one segment");
+
+        // Verify cache now has one entry.
+        assert_eq!(
+            planner
+                .segment_cache
+                .read()
+                .expect("read lock")
+                .len(),
+            1,
+            "cache should have one entry after first call"
+        );
+
+        // Second call — should be a cache hit (same Arc returned).
+        let second_segments = planner
+            .build_cached_segments("test_table", &segment_metas, &schema, None)
+            .expect("second build_cached_segments should succeed");
+        assert_eq!(second_segments.len(), 1, "should return one segment");
+
+        // Prove pointer equality — the second call reused the cached Arc.
+        let first_ptr = &first_segments[0] as *const Arc<dyn Segment> as *const u8;
+        let second_ptr = &second_segments[0] as *const Arc<dyn Segment> as *const u8;
+
+        // We can't use Arc::ptr_eq directly on Arc<dyn Segment> vs Arc<ParquetSegment>,
+        // but we can compare the data pointers via Arc::as_ptr on the trait object.
+        let first_data = Arc::as_ptr(&first_segments[0]);
+        let second_data = Arc::as_ptr(&second_segments[0]);
+        assert_eq!(
+            first_data, second_data,
+            "second call should return the same Arc (cache hit), \
+             but got different pointers: first={first_ptr:?}, second={second_ptr:?}"
+        );
     }
 }
