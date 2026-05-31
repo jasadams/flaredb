@@ -28,8 +28,8 @@
     {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_STRING"}
   ],
   "indexConfig": {
-    "invertedIndexColumns": ["tenant_id", "event_type", "device_type", "country"],
-    "bloomFilterColumns": ["canonical_id"],
+    "invertedIndexColumns": ["tenant_id", "event_type", "device_type", "country", "canonical_id", "event_id"],
+    "bloomFilterColumns": ["canonical_id", "event_id"],
     "starTreeConfig": {
       "dimensions_split_order": ["tenant_id", "event_date", "event_hour", "country", "event_type", "device_type", "browser", "page_url"],
       "metric_aggregations": [

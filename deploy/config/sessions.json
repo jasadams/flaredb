@@ -23,7 +23,7 @@
   "indexConfig": {
     "invertedIndexColumns": ["tenant_id", "canonical_id", "device_type", "country"],
     "starTreeConfig": {
-      "dimensions_split_order": ["tenant_id", "session_date", "country", "device_type"],
+      "dimensions_split_order": ["tenant_id", "session_date", "session_hour", "country", "device_type", "browser"],
       "metric_aggregations": [
         {"column": "duration_sec", "functions": ["SUM"]},
         {"column": "event_count", "functions": ["SUM"]},
