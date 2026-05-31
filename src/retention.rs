@@ -122,9 +122,32 @@ fn scan_and_delete_expired(catalog: &Arc<RwLock<Catalog>>, data_dir: &std::path:
         return;
     }
 
-    // Phase 2: Process deletions (write lock per deletion).
+    // Phase 2: Process deletions — delete files first, then update catalog.
+    //
+    // Ordering rationale: if we removed from the catalog first and then
+    // directory deletion failed, the segment files would become orphans
+    // (catalog no longer references them but they remain on disk). By
+    // deleting files first, a failure leaves the catalog entry intact so
+    // the next retention pass will retry.
     for (table_name, segment_id) in expired {
-        // Remove from catalog and save.
+        // Step 1: Delete segment files from disk.
+        let segment_dir = data_dir.join("tables").join(&table_name).join(&segment_id);
+        if segment_dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&segment_dir)
+        {
+            // Directory exists but could not be deleted (e.g. permissions).
+            // Skip this segment — catalog still references it, so the next
+            // retention pass will retry.
+            tracing::warn!(
+                "retention: failed to delete segment dir {}, skipping catalog removal: {e:#}",
+                segment_dir.display()
+            );
+            continue;
+        }
+        // If the directory doesn't exist, treat as already cleaned up and
+        // proceed to remove the stale catalog entry.
+
+        // Step 2: Remove from catalog and save (only after successful deletion).
         {
             let mut cat = match catalog.write() {
                 Ok(cat) => cat,
@@ -142,17 +165,6 @@ fn scan_and_delete_expired(catalog: &Arc<RwLock<Catalog>>, data_dir: &std::path:
                 tracing::error!("retention: failed to save catalog: {e:#}");
                 continue;
             }
-        }
-
-        // Delete files.
-        let segment_dir = data_dir.join("tables").join(&table_name).join(&segment_id);
-        if segment_dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(&segment_dir)
-        {
-            tracing::warn!(
-                "retention: failed to delete segment dir {}: {e:#}",
-                segment_dir.display()
-            );
         }
 
         tracing::info!("retention: deleted expired segment {segment_id} from table {table_name}");
@@ -414,6 +426,73 @@ mod tests {
         assert!(
             segments.is_empty(),
             "segment should be removed from catalog even if dir is missing"
+        );
+    }
+
+    #[test]
+    fn scan_and_delete_skips_segment_when_directory_deletion_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("should load");
+        catalog
+            .create_table("events", test_schema())
+            .expect("should create table");
+
+        let retention = chrono::Duration::try_hours(1).expect("valid duration");
+        catalog
+            .set_retention_period("events", retention)
+            .expect("should set retention");
+
+        // Add an expired segment and create its directory on disk.
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment("events", segment_at("undeletable-seg", old))
+            .expect("should add segment");
+
+        let table_dir = data_dir.join("tables").join("events");
+        let segment_dir = table_dir.join("undeletable-seg");
+        std::fs::create_dir_all(&segment_dir).expect("create segment dir");
+        std::fs::write(segment_dir.join("data.parquet"), b"fake parquet")
+            .expect("write fake parquet");
+
+        // Make the parent directory read-only so `remove_dir_all` will fail.
+        let original_perms = std::fs::metadata(&table_dir)
+            .expect("get metadata")
+            .permissions();
+        let mut readonly_perms = original_perms.clone();
+        readonly_perms.set_mode(0o555);
+        std::fs::set_permissions(&table_dir, readonly_perms).expect("set readonly");
+
+        catalog.save().expect("should save");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        // Run the scan-and-delete — directory deletion should fail.
+        scan_and_delete_expired(&catalog_arc, data_dir);
+
+        // Restore permissions so TempDir cleanup works.
+        std::fs::set_permissions(&table_dir, original_perms).expect("restore permissions");
+
+        // The segment should still be in the catalog because deletion failed.
+        let cat = catalog_arc.read().expect("read lock");
+        let segments = cat.get_table("events").expect("table exists").segments();
+        assert_eq!(
+            segments.len(),
+            1,
+            "segment should remain in catalog when directory deletion fails"
+        );
+        assert_eq!(
+            segments[0].id, "undeletable-seg",
+            "the undeletable segment should still be in catalog"
+        );
+
+        // The directory should still exist on disk.
+        assert!(
+            segment_dir.exists(),
+            "segment directory should still exist after failed deletion"
         );
     }
 
