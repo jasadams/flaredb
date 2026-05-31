@@ -24,8 +24,8 @@
     "brokers": "redpanda:9092"
   },
   "transformConfigs": [
-    {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"},
-    {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_STRING"}
+    {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_TIMESTAMP"},
+    {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_TIMESTAMP"}
   ],
   "indexConfig": {
     "invertedIndexColumns": ["tenant_id", "event_type", "device_type", "country", "canonical_id", "event_id"],
