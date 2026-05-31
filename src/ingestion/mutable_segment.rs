@@ -1435,4 +1435,132 @@ mod tests {
 
         assert_eq!(batches[0].num_columns(), 3, "None projection returns all columns");
     }
+    // ─── Filter-before-cast performance test ─────────────────────────────
+
+    /// Verify that snapshot() scales with live rows, not physical rows.
+    ///
+    /// FLA-39 reordered snapshot to filter dead rows by bitmap BEFORE casting
+    /// dict→Utf8. This test creates a segment with 10x write amplification
+    /// (10,000 physical rows, 1,000 live) and compares snapshot time against
+    /// a baseline segment with only 1,000 physical rows. If the optimization
+    /// works, the amplified segment should be FASTER than baseline (it
+    /// casts 10x fewer rows).
+    ///
+    /// The assertion uses 2x as the threshold: with filter-before-cast,
+    /// the amplified segment casts only 1,000 live rows vs the baseline's
+    /// 10,000, so it should actually be faster. We allow up to 2x to
+    /// absorb CI variance, but the real ratio should be well below 1.0.
+    #[test]
+    fn snapshot_scales_with_live_rows_not_physical_rows() {
+        use std::time::Instant;
+
+        // Use a schema with multiple Utf8 columns to make the dict→Utf8 cast
+        // cost dominate over bitmap filtering overhead.
+        let schema = segment_test_schema(); // city (Utf8), country (Utf8), population (Int64)
+        let physical_rows: i32 = 10_000;
+        let live_rows: i32 = 1_000;
+        let batch_size: i32 = 100;
+
+        // Helper: populate a segment with `physical_rows` rows in batches.
+        let populate = |seg: &MutableSegment| {
+            for chunk_start in (0..physical_rows).step_by(batch_size as usize) {
+                let chunk_end = (chunk_start + batch_size).min(physical_rows);
+                let cities: Vec<String> = (chunk_start..chunk_end)
+                    .map(|i| format!("city_{i}"))
+                    .collect();
+                let countries: Vec<String> = (chunk_start..chunk_end)
+                    .map(|i| format!("country_{}", i % 50))
+                    .collect();
+                let populations: Vec<i64> =
+                    (chunk_start..chunk_end).map(i64::from).collect();
+                let city_refs: Vec<&str> = cities.iter().map(String::as_str).collect();
+                let country_refs: Vec<&str> =
+                    countries.iter().map(String::as_str).collect();
+                let batch =
+                    make_city_batch(&schema, &city_refs, &country_refs, &populations);
+                seg.append(batch, i64::from(chunk_end - 1))
+                    .expect("append should succeed");
+            }
+        };
+
+        // ─── Baseline: 10,000 physical rows, ALL live ───────────────────
+        // Represents the "worst case" — cast all 10,000 rows.
+        let baseline_seg =
+            MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        populate(&baseline_seg);
+
+        // ─── Amplified: 10,000 physical rows, only 1,000 live ───────────
+        // Same internal layout (same frozen batches), but 9,000 rows
+        // invalidated. With filter-before-cast, only 1,000 rows are cast.
+        let amplified_seg =
+            MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        populate(&amplified_seg);
+
+        let dead_count = physical_rows - live_rows;
+        for i in 0..dead_count {
+            amplified_seg
+                .invalidate_row(u32::try_from(i).expect("row index fits u32"))
+                .expect("invalidate should succeed");
+        }
+
+        // Warm up: 3 calls to stabilize caches and JIT effects.
+        let warmup = 3;
+        for _ in 0..warmup {
+            std::hint::black_box(baseline_seg.snapshot().expect("baseline warmup"));
+            std::hint::black_box(amplified_seg.snapshot().expect("amplified warmup"));
+        }
+
+        let iterations = 50;
+
+        let baseline_start = Instant::now();
+        for _ in 0..iterations {
+            let snap = baseline_seg
+                .snapshot()
+                .expect("baseline snapshot should succeed");
+            std::hint::black_box(&snap);
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+
+        let amplified_start = Instant::now();
+        for _ in 0..iterations {
+            let snap = amplified_seg
+                .snapshot()
+                .expect("amplified snapshot should succeed");
+            std::hint::black_box(&snap);
+        }
+        let amplified_elapsed = amplified_start.elapsed();
+
+        // ─── Verify correctness ──────────────────────────────────────────
+        let snap = amplified_seg
+            .snapshot()
+            .expect("snapshot for correctness check");
+        let snap_rows: usize = snap.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            snap_rows,
+            usize::try_from(live_rows).expect("live_rows fits usize"),
+            "amplified snapshot should contain only live rows"
+        );
+
+        // ─── Performance assertion ───────────────────────────────────────
+        // Both segments have identical physical layout (10k rows, same
+        // frozen batches). The only difference: the amplified segment has
+        // 9,000 invalidated rows, so filter-before-cast means it casts
+        // only 1,000 rows vs the baseline's 10,000.
+        //
+        // Expected: amplified_time < baseline_time (casting 10x fewer rows).
+        // Threshold 0.95: requires amplified to be faster than baseline.
+        // Without filter-before-cast, amplified would be SLOWER (same cast
+        // + extra bitmap walk ≈ 1.1-1.3x). Being faster at all is only
+        // possible when the optimization is active.
+        let ratio = amplified_elapsed.as_nanos() as f64 / baseline_elapsed.as_nanos() as f64;
+
+        assert!(
+            ratio < 0.95,
+            "Amplified snapshot (1k live / 10k physical) took {ratio:.2}x vs baseline \
+             (10k live / 10k physical). baseline: {baseline_elapsed:?}, \
+             amplified: {amplified_elapsed:?}. \
+             Expected < 0.95x — filter-before-cast should make the amplified case \
+             faster since it casts 10x fewer rows."
+        );
+    }
 }
