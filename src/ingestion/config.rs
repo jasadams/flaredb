@@ -117,13 +117,14 @@ impl IngestionConfig {
         if let Some(rows) = max_rows {
             self.max_rows_per_segment = rows;
         } else if let Some(val) = env_max_rows {
-            match val.parse::<usize>() {
-                Ok(rows) => self.max_rows_per_segment = rows,
-                Err(_) => tracing::warn!(
+            if let Ok(rows) = val.parse::<usize>() {
+                self.max_rows_per_segment = rows;
+            } else {
+                tracing::warn!(
                     "FLAREDB_MAX_ROWS_PER_SEGMENT={val:?} is not a valid usize — \
                      ignoring, using default ({})",
                     self.max_rows_per_segment
-                ),
+                );
             }
         }
 
@@ -131,12 +132,13 @@ impl IngestionConfig {
         if let Some(bytes) = max_bytes {
             self.max_segment_bytes = Some(bytes);
         } else if let Some(val) = env_max_bytes {
-            match val.parse::<u64>() {
-                Ok(bytes) => self.max_segment_bytes = Some(bytes),
-                Err(_) => tracing::warn!(
+            if let Ok(bytes) = val.parse::<u64>() {
+                self.max_segment_bytes = Some(bytes);
+            } else {
+                tracing::warn!(
                     "FLAREDB_MAX_SEGMENT_BYTES={val:?} is not a valid u64 — \
                      ignoring, using default (disabled)"
-                ),
+                );
             }
         }
 
