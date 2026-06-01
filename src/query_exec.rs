@@ -466,8 +466,12 @@ impl ExecutionPlan for SegmentQueryExec {
             } else if seg.can_use_index(&self.request) {
                 star_tree_segments.push(seg);
             } else if let Some(path) = seg.parquet_path() {
-                if self.scan_ctx.is_some() {
-                    // Handled by batched scan context.
+                let has_hll = self
+                    .request
+                    .aggregates
+                    .iter()
+                    .any(|a| a.function == crate::segment_query::AggFunction::DistinctCountHll);
+                if self.scan_ctx.is_some() && !has_hll {
                     scan_parquet_paths.push(path.to_string_lossy().to_string());
                 } else {
                     individual_segments.push(seg);
