@@ -157,6 +157,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     function: AggFunction::Count,
                 }],
                 predicates: vec![],
+                range_predicates: vec![],
             },
         ),
         (
@@ -171,6 +172,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     column: "country".to_owned(),
                     value: "US".to_owned(),
                 }],
+                range_predicates: vec![],
             },
         ),
         (
@@ -182,6 +184,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     function: AggFunction::Count,
                 }],
                 predicates: vec![],
+                range_predicates: vec![],
             },
         ),
         (
@@ -193,6 +196,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     function: AggFunction::Count,
                 }],
                 predicates: vec![],
+                range_predicates: vec![],
             },
         ),
         (
@@ -207,6 +211,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     column: "country".to_owned(),
                     value: "US".to_owned(),
                 }],
+                range_predicates: vec![],
             },
         ),
         (
@@ -218,6 +223,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     function: AggFunction::Min,
                 }],
                 predicates: vec![],
+                range_predicates: vec![],
             },
         ),
     ]

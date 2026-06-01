@@ -295,6 +295,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert_eq!(compute_agg_mask(&request, &dims), 7);
@@ -310,6 +311,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         // country=bit0 cleared, city=bit1 set, device=bit2 set → 0b110 = 6
@@ -329,6 +331,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         // country=bit0 cleared (predicate), city=bit1 set, device=bit2 cleared (group by) → 0b010 = 2
@@ -345,6 +348,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert_eq!(compute_agg_mask(&request, &dims), 0);

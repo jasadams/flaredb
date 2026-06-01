@@ -108,6 +108,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         }
     }
 

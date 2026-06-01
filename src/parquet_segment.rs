@@ -179,6 +179,10 @@ impl ParquetSegment {
             return false;
         }
 
+        if !request.range_predicates.is_empty() {
+            return false;
+        }
+
         let Some(config) = &self.cube_index_config else {
             return false;
         };
@@ -372,6 +376,30 @@ impl ParquetSegment {
                 })?;
         }
 
+        // Apply range predicates as filters.
+        for rp in &request.range_predicates {
+            if let Some(ref lower) = rp.lower {
+                let bound_expr = if rp.lower_inclusive {
+                    col(&rp.column).gt_eq(lit(lower.as_str()))
+                } else {
+                    col(&rp.column).gt(lit(lower.as_str()))
+                };
+                df = df.filter(bound_expr).with_context(|| {
+                    format!("failed to apply lower bound filter on '{}'", rp.column)
+                })?;
+            }
+            if let Some(ref upper) = rp.upper {
+                let bound_expr = if rp.upper_inclusive {
+                    col(&rp.column).lt_eq(lit(upper.as_str()))
+                } else {
+                    col(&rp.column).lt(lit(upper.as_str()))
+                };
+                df = df.filter(bound_expr).with_context(|| {
+                    format!("failed to apply upper bound filter on '{}'", rp.column)
+                })?;
+            }
+        }
+
         let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
             .iter()
@@ -480,6 +508,11 @@ pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
     for pred in &request.predicates {
         if !cols.contains(&pred.column) {
             cols.push(pred.column.clone());
+        }
+    }
+    for rp in &request.range_predicates {
+        if !cols.contains(&rp.column) {
+            cols.push(rp.column.clone());
         }
     }
     for agg in &request.aggregates {
@@ -596,7 +629,15 @@ impl ParquetSegment {
         all_aggs_covered(request, config)
             && all_group_by_covered(request, config)
             && all_predicates_covered(request, config)
+            && all_range_predicates_covered(request, config)
     }
+}
+
+/// Temporary guard: reject any request with non-empty range predicates from
+/// the star-tree path. Task 3/4 will change this to accept range predicates
+/// on dimension columns; for now this prevents wrong results.
+const fn all_range_predicates_covered(request: &AggregationRequest, _config: &StarTreeConfig) -> bool {
+    request.range_predicates.is_empty()
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────
@@ -783,6 +824,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -804,6 +846,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -826,6 +869,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -846,6 +890,7 @@ mod tests {
                 function: AggFunction::Max, // Not in our config.
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -866,6 +911,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -889,6 +935,7 @@ mod tests {
                 column: "population".to_owned(), // Not a dimension.
                 value: "8000000".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -911,6 +958,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -964,6 +1012,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -991,6 +1040,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -1038,6 +1088,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1062,6 +1113,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1113,6 +1165,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -1172,6 +1225,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         let star_tree_result = star_tree_segment
@@ -1219,6 +1273,7 @@ mod tests {
                 },
             ],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let star_result = star_tree_segment
@@ -1343,6 +1398,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -1371,6 +1427,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -1408,6 +1465,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1453,6 +1511,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1487,6 +1546,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1516,6 +1576,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         // Should NOT use index because bitmap has invalidated rows.
@@ -1610,6 +1671,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -1631,6 +1693,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1670,6 +1733,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1701,6 +1765,7 @@ mod tests {
                 },
             ],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1726,6 +1791,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1772,6 +1838,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let star_result = star_tree_segment.query(&request).expect("star-tree query");
@@ -1813,6 +1880,7 @@ mod tests {
                 },
             ],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let star_result = star_tree_segment.query(&request).expect("star-tree query");
@@ -1857,6 +1925,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         let star_result = star_tree_segment.query(&request).expect("star-tree query");
@@ -1886,6 +1955,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(

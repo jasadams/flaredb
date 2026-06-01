@@ -37,6 +37,7 @@ async fn main() {
             function: AggFunction::Min,
         }],
         predicates: vec![],
+        range_predicates: vec![],
     };
 
     // Build segments

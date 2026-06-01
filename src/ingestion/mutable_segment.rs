@@ -692,6 +692,30 @@ impl MutableSegment {
                     )
                 })?;
         }
+
+        // Apply range predicates as filters.
+        for rp in &request.range_predicates {
+            if let Some(ref lower) = rp.lower {
+                let bound_expr = if rp.lower_inclusive {
+                    col(&rp.column).gt_eq(lit(lower.as_str()))
+                } else {
+                    col(&rp.column).gt(lit(lower.as_str()))
+                };
+                df = df.filter(bound_expr).with_context(|| {
+                    format!("failed to apply lower bound filter on '{}'", rp.column)
+                })?;
+            }
+            if let Some(ref upper) = rp.upper {
+                let bound_expr = if rp.upper_inclusive {
+                    col(&rp.column).lt_eq(lit(upper.as_str()))
+                } else {
+                    col(&rp.column).lt(lit(upper.as_str()))
+                };
+                df = df.filter(bound_expr).with_context(|| {
+                    format!("failed to apply upper bound filter on '{}'", rp.column)
+                })?;
+            }
+        }
         let filter_us = t0.elapsed().as_micros();
 
         let non_hll_aggs: Vec<&AggregateExpr> = request
@@ -1070,6 +1094,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -1124,6 +1149,7 @@ mod tests {
                 column: "country".to_owned(),
                 value: "US".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -1165,6 +1191,7 @@ mod tests {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -1207,6 +1234,7 @@ mod tests {
                 function: AggFunction::Sum,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(
@@ -1219,6 +1247,7 @@ mod tests {
             group_by: vec![],
             aggregates: vec![],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         assert!(

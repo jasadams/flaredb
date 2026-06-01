@@ -96,6 +96,7 @@ async fn main() {
             column: "*".to_string(),
         }],
         predicates: vec![],
+        range_predicates: vec![],
     };
 
     // Warmup

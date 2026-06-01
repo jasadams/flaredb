@@ -41,12 +41,26 @@ pub struct EqualityPredicate {
     pub value: String,
 }
 
+/// A range predicate on a dimension column with optional lower and upper bounds.
+///
+/// Either bound may be `None` (unbounded). The `inclusive` flags control
+/// whether each bound is inclusive (`>=`/`<=`) or exclusive (`>`/`<`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RangePredicate {
+    pub column: String,
+    pub lower: Option<String>,
+    pub lower_inclusive: bool,
+    pub upper: Option<String>,
+    pub upper_inclusive: bool,
+}
+
 /// A pushed-down aggregation request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AggregationRequest {
     pub group_by: Vec<String>,
     pub aggregates: Vec<AggregateExpr>,
     pub predicates: Vec<EqualityPredicate>,
+    pub range_predicates: Vec<RangePredicate>,
 }
 
 // ─── Segment trait ───────────────────────────────────────────────────────
@@ -934,6 +948,7 @@ mod tests {
                 column: "device".to_owned(),
                 value: "mobile".to_owned(),
             }],
+            range_predicates: vec![],
         };
 
         assert_eq!(
@@ -1098,6 +1113,7 @@ mod tests {
                 },
             ],
             predicates: vec![],
+            range_predicates: vec![],
         }
     }
 
@@ -1115,6 +1131,7 @@ mod tests {
                 },
             ],
             predicates: vec![],
+            range_predicates: vec![],
         }
     }
 
@@ -1250,6 +1267,7 @@ mod tests {
                 })
                 .collect(),
             predicates: vec![],
+            range_predicates: vec![],
         }
     }
 
@@ -1345,6 +1363,7 @@ mod tests {
                 function: AggFunction::DistinctCountHll,
             }],
             predicates: vec![],
+            range_predicates: vec![],
         };
 
         let names = hll_column_names(&request);

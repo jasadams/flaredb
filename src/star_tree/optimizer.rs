@@ -459,6 +459,7 @@ impl StarTreeOptimizer {
                     value: p.value.clone(),
                 })
                 .collect(),
+            range_predicates: vec![],
         };
 
         tracing::debug!(
