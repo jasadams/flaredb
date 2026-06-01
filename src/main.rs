@@ -885,8 +885,11 @@ fn start_ingestion_pipeline(
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
-    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
-        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths, bloom_filter_columns));
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+        Arc::clone(&schema),
+        segment_paths,
+        bloom_filter_columns,
+    ));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
@@ -1123,6 +1126,11 @@ fn apply_parsed_table_config(
             ingestion.topic.clone(),
             table_name.clone(),
             format!("rust-olap-{table_name}"),
+        )
+        .with_table_overrides(
+            ingestion.max_rows_per_segment,
+            ingestion.max_segment_bytes,
+            ingestion.max_segment_duration_secs,
         );
         ic.validate()
             .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
@@ -2343,7 +2351,8 @@ fn handle_ingest(
         topic.to_owned(),
         table_name.to_owned(),
         format!("rust-olap-{table_name}"),
-    );
+    )
+    .with_table_overrides(None, None, None);
     config
         .validate()
         .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;

@@ -32,6 +32,10 @@ pub struct IngestionSource {
     pub max_rows_per_segment: Option<usize>,
     #[serde(default)]
     pub max_segment_duration_secs: Option<u64>,
+    /// Maximum segment size in bytes before triggering a flush.
+    /// `None` means byte-size–based flushing is disabled for this table.
+    #[serde(default)]
+    pub max_segment_bytes: Option<u64>,
 }
 
 fn default_brokers() -> String {

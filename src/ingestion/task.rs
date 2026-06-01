@@ -569,15 +569,30 @@ impl IngestionTask {
                 .set(row_count_f64);
 
             // Check flush triggers.
+            //
+            // For the byte-size threshold we use a two-stage check:
+            // 1. Fast check: `estimated_bytes()` (atomic read, ~0 cost)
+            // 2. Accurate check: `estimate_builder_memory()` (calls
+            //    `finish_cloned()`, only when fast estimate >= half the
+            //    threshold). The fast estimate sums raw batch column sizes
+            //    which can be ~40x too large for dictionary-encoded columns,
+            //    so we always defer to the accurate measurement once within
+            //    range — never flush on the fast estimate alone.
+            let should_flush_bytes = ctx.config.max_segment_bytes.is_some_and(|max| {
+                let fast_estimate = ctx.mutable_segment.estimated_bytes();
+                if fast_estimate >= max / 2 {
+                    ctx.mutable_segment.estimate_builder_memory() >= max
+                } else {
+                    false
+                }
+            });
+
             let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
                     .max_segment_duration
                     .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
-                || ctx
-                    .config
-                    .max_segment_bytes
-                    .is_some_and(|max| ctx.mutable_segment.estimated_bytes() >= max);
+                || should_flush_bytes;
 
             if should_flush {
                 match Self::flush_segment(&ctx).await {

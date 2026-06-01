@@ -39,13 +39,13 @@ fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
         DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
-        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => Ok(
-            Box::new(
+        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => {
+            Ok(Box::new(
                 datafusion::arrow::array::TimestampMillisecondBuilder::with_capacity(
                     INITIAL_BUILDER_CAPACITY,
                 ),
-            ),
-        ),
+            ))
+        }
         DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
@@ -251,6 +251,20 @@ impl ColumnBuilders {
 
     fn len(&self) -> usize {
         self.builders.first().map_or(0, |b| b.len())
+    }
+
+    /// Estimate the actual in-memory size of builder contents by calling
+    /// `finish_cloned()` on each builder and summing `get_array_memory_size()`.
+    ///
+    /// This is more accurate than summing raw batch sizes (which can be ~40x
+    /// too large for dictionary-encoded columns) but more expensive since it
+    /// clones builder state. Call sparingly (e.g., only when the fast estimate
+    /// suggests we might be near a byte threshold).
+    fn estimate_memory_bytes(&self) -> u64 {
+        self.builders
+            .iter()
+            .map(|b| b.finish_cloned().get_array_memory_size() as u64)
+            .sum()
     }
 
     /// Non-destructive snapshot — builders keep their data.
@@ -577,6 +591,36 @@ impl MutableSegment {
     /// decisions.
     pub fn estimated_bytes(&self) -> u64 {
         self.estimated_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Accurate measurement of the segment's in-memory footprint.
+    ///
+    /// Sums the memory of frozen `RecordBatch`es plus a `finish_cloned()`
+    /// measurement of the active column builders. This is significantly more
+    /// accurate than [`estimated_bytes`](Self::estimated_bytes) for
+    /// dictionary-encoded columns (which can report ~40x too large via raw
+    /// batch sizes) but more expensive due to the `finish_cloned()` call.
+    ///
+    /// Use this for precise byte-threshold checks; use `estimated_bytes()` as
+    /// a fast pre-filter to avoid calling this on every batch.
+    pub fn estimate_builder_memory(&self) -> u64 {
+        let guard = self
+            .buffer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let frozen_bytes: u64 = guard
+            .frozen
+            .iter()
+            .flat_map(|b| b.columns().iter())
+            .map(|c| c.get_array_memory_size() as u64)
+            .sum();
+
+        let builder_bytes = guard.builders.estimate_memory_bytes();
+
+        drop(guard);
+
+        frozen_bytes + builder_bytes
     }
 
     /// Latest Kafka offset stored in this segment (relaxed read).
@@ -1753,5 +1797,74 @@ mod tests {
             }
         }
         panic!("neither threshold triggered — test setup is wrong");
+    }
+
+    // ─── Accurate builder memory estimation tests ───────────────────────
+
+    #[test]
+    fn estimate_builder_memory_returns_nonzero_after_append() {
+        let schema = test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        let baseline = seg.estimate_builder_memory();
+        // Empty builders may have some baseline overhead from Arrow array
+        // metadata structures, so we don't assert exactly 0.
+
+        seg.append(make_batch(&schema, &[1, 2, 3]), 10)
+            .expect("append should succeed");
+        assert!(
+            seg.estimate_builder_memory() > baseline,
+            "builder memory should increase after appending data"
+        );
+    }
+
+    #[test]
+    fn estimate_builder_memory_smaller_than_estimated_bytes_for_dict_columns() {
+        // Dictionary-encoded string columns should be much smaller when
+        // measured via finish_cloned() + get_array_memory_size() compared
+        // to the raw batch-level estimated_bytes() which sums individual
+        // batch column sizes (no dictionary sharing).
+        let schema = segment_test_schema(); // city (Utf8→Dict), country (Utf8→Dict), pop (Int64)
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        // Append many rows with repeated string values to maximize
+        // dictionary compression benefit.
+        for i in 0..500 {
+            let city = format!("city_{}", i % 10); // 10 unique cities
+            let country = format!("country_{}", i % 5); // 5 unique countries
+            let batch = make_city_batch(&schema, &[&city], &[&country], &[i64::from(i)]);
+            seg.append(batch, i64::from(i))
+                .expect("append should succeed");
+        }
+
+        let fast_estimate = seg.estimated_bytes();
+        let accurate_estimate = seg.estimate_builder_memory();
+
+        assert!(accurate_estimate > 0, "accurate estimate should be > 0");
+        assert!(
+            accurate_estimate < fast_estimate,
+            "accurate builder memory ({accurate_estimate}) should be smaller than \
+             raw estimated_bytes ({fast_estimate}) for dictionary-encoded columns"
+        );
+    }
+
+    #[test]
+    fn estimate_builder_memory_includes_frozen_and_active() {
+        let schema = test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        // Append enough rows to trigger a builder flush to frozen batches.
+        // BUILDER_FLUSH_THRESHOLD is 10,000.
+        let values: Vec<i64> = (0..10_001).collect();
+        seg.append(make_batch(&schema, &values), 10_000)
+            .expect("append should succeed");
+
+        // After appending 10,001 rows, the builder should have flushed
+        // at least once (10,000 rows → frozen) with 1 row in the builder.
+        let memory = seg.estimate_builder_memory();
+        assert!(
+            memory > 0,
+            "builder memory should include frozen batches + active builder"
+        );
     }
 }

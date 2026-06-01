@@ -74,6 +74,83 @@ impl IngestionConfig {
         }
     }
 
+    /// Apply per-table overrides with env var fallback.
+    ///
+    /// Resolution order for each threshold:
+    /// 1. Per-table config value (if `Some`)
+    /// 2. Environment variable (if set and parseable)
+    /// 3. Hardcoded default (already set by [`IngestionConfig::new`])
+    ///
+    /// Env vars:
+    /// - `FLAREDB_MAX_ROWS_PER_SEGMENT` — overrides the default row count
+    /// - `FLAREDB_MAX_SEGMENT_BYTES` — overrides the default byte threshold
+    #[must_use]
+    pub fn with_table_overrides(
+        self,
+        max_rows: Option<usize>,
+        max_bytes: Option<u64>,
+        max_duration_secs: Option<u64>,
+    ) -> Self {
+        self.apply_overrides(
+            max_rows,
+            max_bytes,
+            max_duration_secs,
+            std::env::var("FLAREDB_MAX_ROWS_PER_SEGMENT").ok(),
+            std::env::var("FLAREDB_MAX_SEGMENT_BYTES").ok(),
+        )
+    }
+
+    /// Pure resolution logic: per-table > env var string > default.
+    ///
+    /// Extracted from [`with_table_overrides`] so it can be tested without
+    /// mutating process-global environment variables.
+    #[must_use]
+    fn apply_overrides(
+        mut self,
+        max_rows: Option<usize>,
+        max_bytes: Option<u64>,
+        max_duration_secs: Option<u64>,
+        env_max_rows: Option<String>,
+        env_max_bytes: Option<String>,
+    ) -> Self {
+        // max_rows_per_segment: per-table > env var > default
+        if let Some(rows) = max_rows {
+            self.max_rows_per_segment = rows;
+        } else if let Some(val) = env_max_rows {
+            if let Ok(rows) = val.parse::<usize>() {
+                self.max_rows_per_segment = rows;
+            } else {
+                tracing::warn!(
+                    "FLAREDB_MAX_ROWS_PER_SEGMENT={val:?} is not a valid usize — \
+                     ignoring, using default ({})",
+                    self.max_rows_per_segment
+                );
+            }
+        }
+
+        // max_segment_bytes: per-table > env var > default (None)
+        if let Some(bytes) = max_bytes {
+            self.max_segment_bytes = Some(bytes);
+        } else if let Some(val) = env_max_bytes {
+            if let Ok(bytes) = val.parse::<u64>() {
+                self.max_segment_bytes = Some(bytes);
+            } else {
+                tracing::warn!(
+                    "FLAREDB_MAX_SEGMENT_BYTES={val:?} is not a valid u64 — \
+                     ignoring, using default (disabled)"
+                );
+            }
+        }
+
+        // max_segment_duration: per-table > default (None)
+        // No env var for duration — it's a less common tunable.
+        if let Some(secs) = max_duration_secs {
+            self.max_segment_duration = Some(Duration::from_secs(secs));
+        }
+
+        self
+    }
+
     /// Validate that all configuration values are within acceptable bounds.
     ///
     /// Checks:
@@ -432,6 +509,125 @@ mod tests {
         assert!(
             err.contains("group_id is empty"),
             "should reject empty group_id: {err}"
+        );
+    }
+
+    // -- apply_overrides() / with_table_overrides() tests --
+    //
+    // Tests use `apply_overrides()` directly to inject env var values without
+    // touching process-global state (which would require `unsafe` under
+    // Rust 2024 edition where `set_var`/`remove_var` are unsafe).
+
+    #[test]
+    fn overrides_per_table_rows_takes_priority_over_default() {
+        let config = valid_config().apply_overrides(Some(100_000), None, None, None, None);
+        assert_eq!(
+            config.max_rows_per_segment, 100_000,
+            "per-table max_rows should override the default"
+        );
+    }
+
+    #[test]
+    fn overrides_per_table_bytes_takes_priority_over_default() {
+        let config = valid_config().apply_overrides(None, Some(50 * 1024 * 1024), None, None, None);
+        assert_eq!(
+            config.max_segment_bytes,
+            Some(50 * 1024 * 1024),
+            "per-table max_bytes should override the default (None)"
+        );
+    }
+
+    #[test]
+    fn overrides_per_table_duration_takes_priority_over_default() {
+        let config = valid_config().apply_overrides(None, None, Some(300), None, None);
+        assert_eq!(
+            config.max_segment_duration,
+            Some(Duration::from_secs(300)),
+            "per-table max_duration should override the default (None)"
+        );
+    }
+
+    #[test]
+    fn overrides_env_var_rows_used_when_no_per_table_config() {
+        let config =
+            valid_config().apply_overrides(None, None, None, Some("200000".to_owned()), None);
+        assert_eq!(
+            config.max_rows_per_segment, 200_000,
+            "env var FLAREDB_MAX_ROWS_PER_SEGMENT should override the default"
+        );
+    }
+
+    #[test]
+    fn overrides_env_var_bytes_used_when_no_per_table_config() {
+        let config =
+            valid_config().apply_overrides(None, None, None, None, Some("104857600".to_owned()));
+        assert_eq!(
+            config.max_segment_bytes,
+            Some(104_857_600),
+            "env var FLAREDB_MAX_SEGMENT_BYTES should override the default"
+        );
+    }
+
+    #[test]
+    fn overrides_per_table_rows_beats_env_var() {
+        let config = valid_config().apply_overrides(
+            Some(50_000),
+            None,
+            None,
+            Some("200000".to_owned()),
+            None,
+        );
+        assert_eq!(
+            config.max_rows_per_segment, 50_000,
+            "per-table max_rows should override the env var"
+        );
+    }
+
+    #[test]
+    fn overrides_per_table_bytes_beats_env_var() {
+        let config = valid_config().apply_overrides(
+            None,
+            Some(50 * 1024 * 1024),
+            None,
+            None,
+            Some("104857600".to_owned()),
+        );
+        assert_eq!(
+            config.max_segment_bytes,
+            Some(50 * 1024 * 1024),
+            "per-table max_bytes should override the env var"
+        );
+    }
+
+    #[test]
+    fn overrides_no_env_var_uses_default() {
+        let config = valid_config().apply_overrides(None, None, None, None, None);
+        assert_eq!(
+            config.max_rows_per_segment, DEFAULT_MAX_ROWS_PER_SEGMENT,
+            "should use hardcoded default when no override or env var"
+        );
+        assert_eq!(
+            config.max_segment_bytes, DEFAULT_MAX_SEGMENT_BYTES,
+            "should use hardcoded default when no override or env var"
+        );
+    }
+
+    #[test]
+    fn overrides_invalid_env_var_falls_through_to_default() {
+        let config = valid_config().apply_overrides(
+            None,
+            None,
+            None,
+            Some("not_a_number".to_owned()),
+            Some("also_bad".to_owned()),
+        );
+        assert_eq!(
+            config.max_rows_per_segment, DEFAULT_MAX_ROWS_PER_SEGMENT,
+            "unparseable env var should fall through to default"
+        );
+        assert_eq!(
+            config.max_segment_bytes, DEFAULT_MAX_SEGMENT_BYTES,
+            "unparseable env var should fall through to default"
         );
     }
 }
