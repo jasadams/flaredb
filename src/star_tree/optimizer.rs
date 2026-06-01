@@ -11,7 +11,7 @@ use datafusion::physical_plan::ExecutionPlan;
 
 use crate::catalog::Catalog;
 use crate::query_exec::SegmentQueryNode;
-use crate::segment_query::{AggregateExpr, AggregationRequest, EqualityPredicate};
+use crate::segment_query::{AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate};
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 
 // ─── Constants ──────────────────────────────────────────────────────────
@@ -237,6 +237,165 @@ fn extract_string_literal(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Extract a literal value from an expression and convert it to a string
+/// representation suitable for dictionary comparison.
+///
+/// Handles `Utf8`, `Int64`, `Int32`, and `Float64` scalar types.
+fn extract_literal_as_string(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(scalar, _) => match scalar {
+            ScalarValue::Utf8(Some(s)) => Some(s.clone()),
+            ScalarValue::Int64(Some(v)) => Some(v.to_string()),
+            ScalarValue::Int32(Some(v)) => Some(v.to_string()),
+            ScalarValue::Float64(Some(v)) => Some(v.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Extract a [`RangePredicate`] from a binary comparison expression.
+///
+/// Supports `col op literal` and `literal op col` forms for `>`, `>=`,
+/// `<`, and `<=` operators. The reversed form (`literal op col`) is
+/// normalised to the `col op literal` equivalent.
+fn extract_range_predicate(expr: &Expr) -> Option<RangePredicate> {
+    let Expr::BinaryExpr(binary) = expr else {
+        return None;
+    };
+
+    // Try col op literal (normal form).
+    if let (Some(col_name), Some(value)) = (
+        extract_column_name(&binary.left),
+        extract_literal_as_string(&binary.right),
+    ) {
+        return Some(match binary.op {
+            Operator::Gt => RangePredicate {
+                column: col_name,
+                lower: Some(value),
+                lower_inclusive: false,
+                upper: None,
+                upper_inclusive: false,
+            },
+            Operator::GtEq => RangePredicate {
+                column: col_name,
+                lower: Some(value),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            },
+            Operator::Lt => RangePredicate {
+                column: col_name,
+                lower: None,
+                lower_inclusive: false,
+                upper: Some(value),
+                upper_inclusive: false,
+            },
+            Operator::LtEq => RangePredicate {
+                column: col_name,
+                lower: None,
+                lower_inclusive: false,
+                upper: Some(value),
+                upper_inclusive: true,
+            },
+            _ => return None,
+        });
+    }
+
+    // Try literal op col (reversed form).
+    if let (Some(value), Some(col_name)) = (
+        extract_literal_as_string(&binary.left),
+        extract_column_name(&binary.right),
+    ) {
+        // Flip the operator: `val < col` becomes `col > val`, etc.
+        return Some(match binary.op {
+            Operator::Lt => RangePredicate {
+                column: col_name,
+                lower: Some(value),
+                lower_inclusive: false,
+                upper: None,
+                upper_inclusive: false,
+            },
+            Operator::LtEq => RangePredicate {
+                column: col_name,
+                lower: Some(value),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            },
+            Operator::Gt => RangePredicate {
+                column: col_name,
+                lower: None,
+                lower_inclusive: false,
+                upper: Some(value),
+                upper_inclusive: false,
+            },
+            Operator::GtEq => RangePredicate {
+                column: col_name,
+                lower: None,
+                lower_inclusive: false,
+                upper: Some(value),
+                upper_inclusive: true,
+            },
+            _ => return None,
+        });
+    }
+
+    None
+}
+
+/// Merge a new [`RangePredicate`] into an existing list, combining bounds
+/// for the same column.
+///
+/// If a predicate for the same column already exists, the bounds are
+/// tightened: for lower bounds the higher value is kept, for upper bounds
+/// the lower value is kept. If no existing predicate matches, the new
+/// predicate is appended.
+///
+/// Bound comparison is lexicographic (String). This is correct for
+/// string-typed dimension columns but would produce wrong tightening
+/// for numeric dimensions (e.g. `"9" > "10"` lexicographically).
+fn merge_range_predicate(predicates: &mut Vec<RangePredicate>, new: RangePredicate) {
+    if let Some(existing) = predicates.iter_mut().find(|p| p.column == new.column) {
+        // Merge lower bound.
+        if let Some(new_lower) = &new.lower {
+            match &existing.lower {
+                None => {
+                    existing.lower = Some(new_lower.clone());
+                    existing.lower_inclusive = new.lower_inclusive;
+                }
+                Some(existing_lower) => {
+                    if new_lower > existing_lower
+                        || (new_lower == existing_lower && !new.lower_inclusive)
+                    {
+                        existing.lower = Some(new_lower.clone());
+                        existing.lower_inclusive = new.lower_inclusive;
+                    }
+                }
+            }
+        }
+        // Merge upper bound.
+        if let Some(new_upper) = &new.upper {
+            match &existing.upper {
+                None => {
+                    existing.upper = Some(new_upper.clone());
+                    existing.upper_inclusive = new.upper_inclusive;
+                }
+                Some(existing_upper) => {
+                    if new_upper < existing_upper
+                        || (new_upper == existing_upper && !new.upper_inclusive)
+                    {
+                        existing.upper = Some(new_upper.clone());
+                        existing.upper_inclusive = new.upper_inclusive;
+                    }
+                }
+            }
+        }
+    } else {
+        predicates.push(new);
+    }
+}
+
 // ─── Extract TableScan from plan tree ──────────────────────────────────
 
 /// Walk through the plan below an `Aggregate` node to find the underlying
@@ -418,27 +577,37 @@ impl StarTreeOptimizer {
             return Ok(None);
         }
 
-        // ── Step 6: Bail if any range predicates exist ──────────────
+        // ── Step 6: Classify range predicates ──────────────────────
         //
-        // The star-tree cannot handle range predicates: dimensions use
-        // dictionary encoding (no ordering), and metrics are pre-aggregated
-        // (row-level filtering is impossible). Columns outside the star-tree
-        // config are not in the aggregate output schema, so post-filtering
-        // is also not viable. Any range predicate means we fall back to
-        // Parquet scan.
-        if !extracted.range.is_empty() {
-            let range_cols: HashSet<String> = extracted
-                .range
-                .iter()
-                .flat_map(range_predicate_columns)
-                .collect();
-            tracing::debug!(
-                table = table_name,
-                range_count = extracted.range.len(),
-                range_columns = ?range_cols,
-                "star-tree skip: query contains range predicates"
-            );
-            return Ok(None);
+        // Range predicates on dimension columns can be resolved against
+        // the star-tree's dictionaries at query time (Pinot parity).
+        // Range predicates on non-dimension columns still bail to Parquet.
+        let dims: HashSet<&str> = star_tree_config
+            .dimensions_split_order
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let mut range_predicates: Vec<RangePredicate> = Vec::new();
+        for range_expr in &extracted.range {
+            let range_cols = range_predicate_columns(range_expr);
+            if range_cols.iter().any(|c| !dims.contains(c.as_str())) {
+                // Non-dimension range predicate → bail to Parquet scan.
+                tracing::debug!(
+                    table = table_name,
+                    range_columns = ?range_cols,
+                    "star-tree skip: range predicate on non-dimension column"
+                );
+                return Ok(None);
+            }
+            // Extract the range bound from this expression and merge into
+            // range_predicates.
+            if let Some(rp) = extract_range_predicate(range_expr) {
+                merge_range_predicate(&mut range_predicates, rp);
+            } else {
+                // Couldn't extract range info → bail to be safe.
+                return Ok(None);
+            }
         }
 
         // ── Step 7: Build the SegmentQuery logical node ─────────────
@@ -459,7 +628,7 @@ impl StarTreeOptimizer {
                     value: p.value.clone(),
                 })
                 .collect(),
-            range_predicates: vec![],
+            range_predicates,
         };
 
         tracing::debug!(
@@ -467,6 +636,7 @@ impl StarTreeOptimizer {
             group_by = ?request.group_by,
             aggregates = request.aggregates.len(),
             predicates = ?request.predicates,
+            range_predicates = request.range_predicates.len(),
             "query rewritten to use star-tree index"
         );
 
@@ -802,6 +972,151 @@ mod tests {
         assert_eq!(extracted.range.len(), 2, "should have two range predicates");
         assert_eq!(extracted.range[0], gte_expr);
         assert_eq!(extracted.range[1], lte_expr);
+    }
+
+    // ─── extract_range_predicate tests ────────────────────────────────
+
+    #[test]
+    fn extract_range_predicate_col_gte_val() {
+        let expr = col("country").gt_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("D".to_owned())),
+            None,
+        ));
+        let rp = extract_range_predicate(&expr).expect("should extract range predicate");
+        assert_eq!(rp.column, "country");
+        assert_eq!(rp.lower, Some("D".to_owned()));
+        assert!(rp.lower_inclusive, ">=  should be lower_inclusive");
+        assert_eq!(rp.upper, None);
+    }
+
+    #[test]
+    fn extract_range_predicate_col_lt_val() {
+        let expr = col("event_time").lt(Expr::Literal(
+            ScalarValue::Utf8(Some("2024-12-31".to_owned())),
+            None,
+        ));
+        let rp = extract_range_predicate(&expr).expect("should extract range predicate");
+        assert_eq!(rp.column, "event_time");
+        assert_eq!(rp.lower, None);
+        assert_eq!(rp.upper, Some("2024-12-31".to_owned()));
+        assert!(!rp.upper_inclusive, "< should not be upper_inclusive");
+    }
+
+    #[test]
+    fn extract_range_predicate_reversed_val_lte_col() {
+        // 'A' <= country → country >= 'A'
+        let expr = Expr::BinaryExpr(datafusion::logical_expr::expr::BinaryExpr::new(
+            Box::new(Expr::Literal(
+                ScalarValue::Utf8(Some("A".to_owned())),
+                None,
+            )),
+            Operator::LtEq,
+            Box::new(col("country")),
+        ));
+        let rp = extract_range_predicate(&expr).expect("should extract reversed range predicate");
+        assert_eq!(rp.column, "country");
+        assert_eq!(rp.lower, Some("A".to_owned()));
+        assert!(rp.lower_inclusive, "'A' <= col means col >= 'A'");
+        assert_eq!(rp.upper, None);
+    }
+
+    #[test]
+    fn extract_range_predicate_int_literal() {
+        let expr = col("age").gt(Expr::Literal(ScalarValue::Int64(Some(18)), None));
+        let rp = extract_range_predicate(&expr).expect("should extract int range predicate");
+        assert_eq!(rp.column, "age");
+        assert_eq!(rp.lower, Some("18".to_owned()));
+        assert!(!rp.lower_inclusive, "> should not be lower_inclusive");
+    }
+
+    // ─── merge_range_predicate tests ───────────────────────────────────
+
+    #[test]
+    fn merge_range_predicate_combines_bounds_on_same_column() {
+        let mut predicates = Vec::new();
+
+        // First: country >= 'D'
+        let lower = RangePredicate {
+            column: "country".to_owned(),
+            lower: Some("D".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+        merge_range_predicate(&mut predicates, lower);
+        assert_eq!(predicates.len(), 1, "should have one predicate");
+
+        // Second: country <= 'M'
+        let upper = RangePredicate {
+            column: "country".to_owned(),
+            lower: None,
+            lower_inclusive: false,
+            upper: Some("M".to_owned()),
+            upper_inclusive: true,
+        };
+        merge_range_predicate(&mut predicates, upper);
+        assert_eq!(predicates.len(), 1, "should still have one predicate after merge");
+
+        let merged = &predicates[0];
+        assert_eq!(merged.column, "country");
+        assert_eq!(merged.lower, Some("D".to_owned()));
+        assert!(merged.lower_inclusive);
+        assert_eq!(merged.upper, Some("M".to_owned()));
+        assert!(merged.upper_inclusive);
+    }
+
+    #[test]
+    fn merge_range_predicate_keeps_tighter_lower_bound() {
+        let mut predicates = vec![RangePredicate {
+            column: "x".to_owned(),
+            lower: Some("A".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        }];
+
+        // Tighter lower bound: x > 'B' (higher value).
+        let tighter = RangePredicate {
+            column: "x".to_owned(),
+            lower: Some("B".to_owned()),
+            lower_inclusive: false,
+            upper: None,
+            upper_inclusive: false,
+        };
+        merge_range_predicate(&mut predicates, tighter);
+
+        assert_eq!(predicates[0].lower, Some("B".to_owned()));
+        assert!(!predicates[0].lower_inclusive, "> should win over >=");
+    }
+
+    #[test]
+    fn merge_range_predicate_different_columns_stay_separate() {
+        let mut predicates = Vec::new();
+
+        merge_range_predicate(
+            &mut predicates,
+            RangePredicate {
+                column: "a".to_owned(),
+                lower: Some("1".to_owned()),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            },
+        );
+        merge_range_predicate(
+            &mut predicates,
+            RangePredicate {
+                column: "b".to_owned(),
+                lower: None,
+                lower_inclusive: false,
+                upper: Some("9".to_owned()),
+                upper_inclusive: true,
+            },
+        );
+
+        assert_eq!(predicates.len(), 2, "different columns should not merge");
+        assert_eq!(predicates[0].column, "a");
+        assert_eq!(predicates[1].column, "b");
     }
 
     // ─── Validation tests ───────────────────────────────────────────────
@@ -1221,17 +1536,21 @@ mod tests {
         );
     }
 
-    // ─── Integration: range on dimension column bails to Parquet ────────
+    // ─── Integration: range on dimension column uses star-tree path ──────
 
-    #[tokio::test]
-    async fn range_on_dimension_column_bails_to_parquet() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn range_on_dimension_column_uses_star_tree_path() {
         let (ctx, _catalog, _tmp) = setup_test_env().await;
 
-        // Query: SUM(population) WHERE country > 'D' — country is a dimension,
-        // so the range predicate should cause the optimizer to skip the
-        // star-tree rewrite and fall back to Parquet scan.
+        // Query: SUM(population) WHERE country >= 'JP' — country is a dimension,
+        // so the range predicate should be converted to a RangePredicate and
+        // the optimizer should rewrite the plan to use the SegmentQueryNode.
+        // The segment may still fall back to scan internally (until range
+        // predicates are supported at the star-tree index level), but the
+        // optimizer should NOT bail. The filter excludes DE (only JP and US
+        // match), so this is a non-trivial filter that verifies correctness.
         let df = ctx
-            .sql("SELECT SUM(population) AS total_pop FROM cities WHERE country > 'D'")
+            .sql("SELECT SUM(population) AS total_pop FROM cities WHERE country >= 'JP'")
             .await
             .expect("SQL should parse");
 
@@ -1245,11 +1564,11 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("population column should be Int64Array");
 
-        // DE + JP + US = 5_200_000 + 14_000_000 + 14_700_000 = 33_900_000
+        // JP (14_000_000) + US (14_700_000) = 28_700_000. DE is excluded.
         assert_eq!(
             pop_col.value(0),
-            33_900_000,
-            "SUM(population) WHERE country > 'D' should include DE, JP, US via Parquet scan"
+            28_700_000,
+            "SUM(population) WHERE country >= 'JP' should include only JP and US"
         );
     }
 

@@ -713,6 +713,29 @@ async fn execute_scan_query(
             .map_err(|e| anyhow::anyhow!("filter failed: {e}"))?;
     }
 
+    for rp in &request.range_predicates {
+        if let Some(ref lower) = rp.lower {
+            let bound_expr = if rp.lower_inclusive {
+                col(&rp.column).gt_eq(lit(lower.as_str()))
+            } else {
+                col(&rp.column).gt(lit(lower.as_str()))
+            };
+            df = df
+                .filter(bound_expr)
+                .map_err(|e| anyhow::anyhow!("range filter failed: {e}"))?;
+        }
+        if let Some(ref upper) = rp.upper {
+            let bound_expr = if rp.upper_inclusive {
+                col(&rp.column).lt_eq(lit(upper.as_str()))
+            } else {
+                col(&rp.column).lt(lit(upper.as_str()))
+            };
+            df = df
+                .filter(bound_expr)
+                .map_err(|e| anyhow::anyhow!("range filter failed: {e}"))?;
+        }
+    }
+
     let non_hll_aggs: Vec<&crate::segment_query::AggregateExpr> = request
         .aggregates
         .iter()

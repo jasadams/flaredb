@@ -389,10 +389,27 @@ async fn bypass_or_predicate() {
 }
 
 #[tokio::test]
-async fn bypass_range_predicate() {
+async fn bypass_range_predicate_on_metric_column() {
     let h = build_indexed_harness().await;
     h.assert_bypasses_optimizer("SELECT SUM(duration_ms) FROM t WHERE duration_ms > 100")
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dimension_range_predicate_uses_segment_query_path() {
+    let h = build_indexed_harness().await;
+    let info = h
+        .query_path("SELECT SUM(duration_ms) FROM t WHERE country >= 'JP'")
+        .await;
+    assert_eq!(
+        info.path,
+        rust_olap::query_path::QueryPath::SegmentQuery,
+        "dimension range predicate should route through SegmentQuery, not DataFusionScan"
+    );
+    assert!(
+        info.scan_segments > 0,
+        "segments should scan (no star-tree range support at segment level yet)"
+    );
 }
 
 #[tokio::test]
