@@ -496,11 +496,20 @@ impl Catalog {
         // directory names and won't be incorrectly quarantined.
         crate::compaction::recover_incomplete_compactions(data_dir);
         Self::validate_segments(&tables_dir, &mut tables);
+        let corrections = Self::reconcile_invalid_row_counts(data_dir, &mut tables);
 
-        Ok(Self {
+        let catalog = Self {
             tables,
             data_dir: data_dir.to_path_buf(),
-        })
+        };
+
+        if corrections > 0
+            && let Err(e) = catalog.save()
+        {
+            tracing::warn!("failed to save catalog after bitmap reconciliation: {e}");
+        }
+
+        Ok(catalog)
     }
 
     /// Clean up leftover `.tmp` files from incomplete flushes after a crash.
@@ -609,6 +618,95 @@ impl Catalog {
             "Validated {total_segments} segments across {table_count} tables, \
              quarantined {quarantined}"
         );
+    }
+
+    /// Reconcile `invalid_row_count` for all segments by checking their
+    /// on-disk validity bitmaps.
+    ///
+    /// After a crash between a bitmap write and a catalog update, the catalog's
+    /// `invalid_row_count` may be stale. This method reads the actual bitmap
+    /// files and corrects any mismatches. Returns the number of corrections
+    /// made so the caller can decide whether to persist the updated catalog.
+    fn reconcile_invalid_row_counts(
+        data_dir: &Path,
+        tables: &mut HashMap<String, TableMetadata>,
+    ) -> u32 {
+        let tables_dir = data_dir.join("tables");
+        let mut corrections = 0u32;
+
+        for (table_name, table_meta) in tables.iter_mut() {
+            for segment in &mut table_meta.segments {
+                let bitmap_path = tables_dir
+                    .join(table_name)
+                    .join(&segment.id)
+                    .join("valid_docs.bitmap");
+
+                if !bitmap_path.exists() {
+                    // No bitmap = append-only table or bitmap cleaned up by
+                    // compaction. Warn if the catalog claims invalid rows.
+                    if segment.invalid_row_count.is_some_and(|c| c > 0) {
+                        tracing::warn!(
+                            table = %table_name,
+                            segment_id = %segment.id,
+                            "segment has invalid_row_count but no bitmap file on disk"
+                        );
+                    }
+                    continue;
+                }
+
+                // Load bitmap and compute actual invalid count.
+                let bitmap = match std::fs::File::open(&bitmap_path) {
+                    Ok(file) => {
+                        let reader = std::io::BufReader::new(file);
+                        match roaring::RoaringBitmap::deserialize_from(reader) {
+                            Ok(bm) => bm,
+                            Err(e) => {
+                                tracing::warn!(
+                                    table = %table_name,
+                                    segment_id = %segment.id,
+                                    "failed to deserialize bitmap: {e}"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            table = %table_name,
+                            segment_id = %segment.id,
+                            "failed to open bitmap file: {e}"
+                        );
+                        continue;
+                    }
+                };
+
+                let valid_rows = usize::try_from(bitmap.len()).unwrap_or(usize::MAX);
+                let invalid_count = segment.row_count.saturating_sub(valid_rows);
+                let catalog_count = segment.invalid_row_count.unwrap_or(0);
+
+                if invalid_count != catalog_count {
+                    tracing::info!(
+                        table = %table_name,
+                        segment_id = %segment.id,
+                        catalog_count,
+                        actual_count = invalid_count,
+                        "corrected stale invalid_row_count"
+                    );
+                    segment.invalid_row_count = if invalid_count > 0 {
+                        Some(invalid_count)
+                    } else {
+                        None
+                    };
+                    corrections += 1;
+                }
+            }
+        }
+
+        if corrections > 0 {
+            tracing::info!(corrections, "reconciled invalid_row_count from on-disk bitmaps");
+        }
+
+        corrections
     }
 
     /// Save the catalog to `{data_dir}/catalog.json` atomically.
@@ -4702,5 +4800,277 @@ mod tests {
         assert!(!tmp_index.exists(), "startree.idx.tmp should be cleaned up");
         assert!(!tmp_cube.exists(), "cube.parquet.tmp should be cleaned up");
         assert!(real_file.exists(), "non-.tmp files should not be removed");
+    }
+
+    // -- Bitmap reconciliation tests --
+
+    /// Helper: write a `RoaringBitmap` to the given path using the same format
+    /// that `ParquetSegment::load_bitmap` reads.
+    fn write_bitmap(path: &Path, bitmap: &roaring::RoaringBitmap) {
+        std::fs::create_dir_all(path.parent().expect("bitmap path should have parent"))
+            .expect("should create parent dir");
+        let file = std::fs::File::create(path).expect("should create bitmap file");
+        let mut writer = std::io::BufWriter::new(file);
+        bitmap
+            .serialize_into(&mut writer)
+            .expect("should serialize bitmap");
+    }
+
+    #[test]
+    fn reconcile_corrects_stale_invalid_row_count() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Write a catalog with one segment: row_count=1000, invalid_row_count=0.
+        let catalog_json = r#"{
+            "version": 1,
+            "tables": {
+                "events": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false},
+                            {"name": "name", "data_type": "Utf8", "nullable": true},
+                            {"name": "amount", "data_type": "Float64", "nullable": false}
+                        ]
+                    },
+                    "segments": [
+                        {
+                            "id": "seg-upsert",
+                            "row_count": 1000,
+                            "size_bytes": 50000,
+                            "created_at": "2026-05-28T10:30:00Z",
+                            "invalid_row_count": 0
+                        }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), catalog_json)
+            .expect("should write catalog");
+
+        // Create a valid parquet file so segment passes validation.
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("seg-upsert");
+        write_valid_parquet(&seg_dir.join("data.parquet"));
+
+        // Write a bitmap where only 990 out of 1000 rows are valid
+        // (10 rows were invalidated by upserts).
+        let mut bitmap = roaring::RoaringBitmap::new();
+        for i in 0..990u32 {
+            bitmap.insert(i);
+        }
+        write_bitmap(&seg_dir.join("valid_docs.bitmap"), &bitmap);
+
+        // Load the catalog — reconciliation should correct the count.
+        let catalog = Catalog::load(data_dir).expect("should load catalog");
+        let table = catalog.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.segments().len(),
+            1,
+            "segment should survive validation"
+        );
+        assert_eq!(
+            table.segments()[0].invalid_row_count,
+            Some(10),
+            "invalid_row_count should be corrected from 0 to 10"
+        );
+
+        // Verify the correction was persisted to disk.
+        let reloaded = Catalog::load(data_dir).expect("should reload catalog");
+        let table = reloaded.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.segments()[0].invalid_row_count,
+            Some(10),
+            "corrected invalid_row_count should be persisted"
+        );
+    }
+
+    #[test]
+    fn reconcile_handles_missing_bitmap_gracefully() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Write a catalog with one segment that claims 5 invalid rows but has
+        // no bitmap file on disk (e.g. append-only table or bitmap cleaned up).
+        let catalog_json = r#"{
+            "version": 1,
+            "tables": {
+                "events": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false},
+                            {"name": "name", "data_type": "Utf8", "nullable": true},
+                            {"name": "amount", "data_type": "Float64", "nullable": false}
+                        ]
+                    },
+                    "segments": [
+                        {
+                            "id": "seg-no-bitmap",
+                            "row_count": 1000,
+                            "size_bytes": 50000,
+                            "created_at": "2026-05-28T10:30:00Z",
+                            "invalid_row_count": 5
+                        }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), catalog_json)
+            .expect("should write catalog");
+
+        // Create a valid parquet file so segment passes validation.
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("seg-no-bitmap");
+        write_valid_parquet(&seg_dir.join("data.parquet"));
+
+        // Do NOT create a bitmap file — the segment has no bitmap on disk.
+
+        // Load the catalog — should not crash and should keep the segment.
+        let catalog = Catalog::load(data_dir).expect("should load catalog");
+        let table = catalog.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.segments().len(),
+            1,
+            "segment should survive even without bitmap file"
+        );
+        // The invalid_row_count should remain unchanged since there's no bitmap
+        // to reconcile against.
+        assert_eq!(
+            table.segments()[0].invalid_row_count,
+            Some(5),
+            "invalid_row_count should remain unchanged when no bitmap exists"
+        );
+    }
+
+    #[test]
+    fn reconcile_sets_none_when_all_rows_valid() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Write a catalog with one segment: row_count=1000, invalid_row_count=5.
+        let catalog_json = r#"{
+            "version": 1,
+            "tables": {
+                "events": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false},
+                            {"name": "name", "data_type": "Utf8", "nullable": true},
+                            {"name": "amount", "data_type": "Float64", "nullable": false}
+                        ]
+                    },
+                    "segments": [
+                        {
+                            "id": "seg-all-valid",
+                            "row_count": 1000,
+                            "size_bytes": 50000,
+                            "created_at": "2026-05-28T10:30:00Z",
+                            "invalid_row_count": 5
+                        }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), catalog_json)
+            .expect("should write catalog");
+
+        // Create a valid parquet file.
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("seg-all-valid");
+        write_valid_parquet(&seg_dir.join("data.parquet"));
+
+        // Write a bitmap where all 1000 rows are valid.
+        let mut bitmap = roaring::RoaringBitmap::new();
+        for i in 0..1000u32 {
+            bitmap.insert(i);
+        }
+        write_bitmap(&seg_dir.join("valid_docs.bitmap"), &bitmap);
+
+        // Load the catalog — reconciliation should correct 5 to None (0).
+        let catalog = Catalog::load(data_dir).expect("should load catalog");
+        let table = catalog.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.segments()[0].invalid_row_count, None,
+            "invalid_row_count should be None when all rows are valid"
+        );
+    }
+
+    #[test]
+    fn reconcile_no_change_when_count_already_correct() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path();
+
+        // Write a catalog where the invalid_row_count already matches the bitmap.
+        let catalog_json = r#"{
+            "version": 1,
+            "tables": {
+                "events": {
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "data_type": "Int64", "nullable": false},
+                            {"name": "name", "data_type": "Utf8", "nullable": true},
+                            {"name": "amount", "data_type": "Float64", "nullable": false}
+                        ]
+                    },
+                    "segments": [
+                        {
+                            "id": "seg-correct",
+                            "row_count": 1000,
+                            "size_bytes": 50000,
+                            "created_at": "2026-05-28T10:30:00Z",
+                            "invalid_row_count": 10
+                        }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(data_dir.join("catalog.json"), catalog_json)
+            .expect("should write catalog");
+
+        // Create a valid parquet file.
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("seg-correct");
+        write_valid_parquet(&seg_dir.join("data.parquet"));
+
+        // Write a bitmap with 990 valid rows (10 invalid) — matches the catalog.
+        let mut bitmap = roaring::RoaringBitmap::new();
+        for i in 0..990u32 {
+            bitmap.insert(i);
+        }
+        write_bitmap(&seg_dir.join("valid_docs.bitmap"), &bitmap);
+
+        // Get the catalog.json modification time before reload.
+        let catalog_path = data_dir.join("catalog.json");
+        let mtime_before = std::fs::metadata(&catalog_path)
+            .expect("catalog.json should exist")
+            .modified()
+            .expect("should get mtime");
+
+        // Load the catalog — no corrections needed, catalog should not be re-saved.
+        let catalog = Catalog::load(data_dir).expect("should load catalog");
+        let table = catalog.get_table("events").expect("table should exist");
+        assert_eq!(
+            table.segments()[0].invalid_row_count,
+            Some(10),
+            "invalid_row_count should remain 10 when already correct"
+        );
+
+        // Verify the catalog was NOT re-saved (mtime should be unchanged).
+        let mtime_after = std::fs::metadata(&catalog_path)
+            .expect("catalog.json should exist")
+            .modified()
+            .expect("should get mtime");
+        assert_eq!(
+            mtime_before, mtime_after,
+            "catalog.json should not be re-saved when no corrections were needed"
+        );
     }
 }
