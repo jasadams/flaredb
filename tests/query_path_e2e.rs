@@ -548,7 +548,7 @@ async fn index_grouped_with_multiple_aggs() {
 // Tests: partial index coverage
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_index_one_of_two_segments() {
     let h = OptimizationTestHarness::builder()
         .table("t", CLICKSTREAM_CSV)
@@ -581,7 +581,7 @@ async fn no_config_optimizer_does_not_match() {
 // Tests: config exists but index file missing — optimizer matches, scan path
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_without_index_file_optimizer_matches_segments_scan() {
     use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
