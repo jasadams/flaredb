@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -8,6 +9,7 @@ use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
 
 use crate::catalog::Catalog;
+use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
 use crate::table_provider::SegmentTable;
 
 /// A `DataFusion` [`SchemaProvider`] backed by the OLAP catalog.
@@ -24,6 +26,11 @@ use crate::table_provider::SegmentTable;
 pub struct OlapSchema {
     catalog: Arc<RwLock<Catalog>>,
     overrides: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
+    /// Cache of deserialized inverted indexes keyed by `data.parquet` path.
+    ///
+    /// Indexes are loaded once on first access and reused for all subsequent
+    /// queries, avoiding repeated disk I/O of `inverted.idx` files.
+    inverted_cache: RwLock<HashMap<PathBuf, Arc<InvertedIndex>>>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -40,7 +47,68 @@ impl OlapSchema {
         Self {
             catalog,
             overrides: RwLock::new(HashMap::new()),
+            inverted_cache: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Load inverted indexes for the given segment paths, using the cache
+    /// to avoid re-reading indexes that were already deserialized.
+    ///
+    /// New indexes are read from disk and inserted into the cache. Returns
+    /// a map suitable for passing to [`SegmentTable::new`].
+    ///
+    /// Note: the cache reflects the index version at first-load time. If the
+    /// background indexer rebuilds an existing `inverted.idx`, the cached
+    /// entry will be stale until the next process restart. This is safe
+    /// (the old index is valid, just not reflecting the latest build) but
+    /// means post-rebuild queries won't benefit from the updated index
+    /// until restart.
+    fn load_inverted_indexes(
+        &self,
+        segment_paths: &[PathBuf],
+    ) -> Result<HashMap<PathBuf, Arc<InvertedIndex>>, DataFusionError> {
+        let mut cache = self
+            .inverted_cache
+            .write()
+            .map_err(|e| DataFusionError::Internal(format!("inverted_cache lock poisoned: {e}")))?;
+        let mut result = HashMap::with_capacity(segment_paths.len());
+
+        for path in segment_paths {
+            if let Some(idx) = cache.get(path) {
+                result.insert(path.clone(), Arc::clone(idx));
+                continue;
+            }
+
+            let Some(segment_dir) = path.parent() else {
+                continue;
+            };
+            let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
+            if !idx_path.exists() {
+                continue;
+            }
+
+            let idx = (|| -> anyhow::Result<InvertedIndex> {
+                let mut f = std::fs::File::open(&idx_path)?;
+                InvertedIndex::read_from(&mut f)
+            })();
+
+            match idx {
+                Ok(idx) => {
+                    let arc_idx = Arc::new(idx);
+                    cache.insert(path.clone(), Arc::clone(&arc_idx));
+                    result.insert(path.clone(), arc_idx);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to load inverted index from {}: {e:#}",
+                        idx_path.display()
+                    );
+                }
+            }
+        }
+
+        drop(cache);
+        Ok(result)
     }
 }
 
@@ -113,10 +181,13 @@ impl SchemaProvider for OlapSchema {
 
         drop(catalog);
 
+        let inverted_indexes = self.load_inverted_indexes(&segment_paths)?;
+
         Ok(Some(Arc::new(SegmentTable::new(
             schema,
             segment_paths,
             bloom_filter_columns,
+            inverted_indexes,
         ))))
     }
 

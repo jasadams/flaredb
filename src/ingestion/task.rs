@@ -991,10 +991,12 @@ impl IngestionTask {
                     })
                     .collect();
                 let bloom_filter_columns = table_meta.bloom_filter_column_names();
+                let inverted_indexes = crate::table_provider::load_inverted_indexes(&segment_paths);
                 let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
                     Arc::clone(&ctx.schema),
                     segment_paths,
                     bloom_filter_columns,
+                    inverted_indexes,
                 ));
                 ctx.table_provider.swap_immutable(new_immutable);
             }

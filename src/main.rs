@@ -885,10 +885,12 @@ fn start_ingestion_pipeline(
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
+    let inverted_indexes = rust_olap::table_provider::load_inverted_indexes(&segment_paths);
     let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
         Arc::clone(&schema),
         segment_paths,
         bloom_filter_columns,
+        inverted_indexes,
     ));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
@@ -2449,7 +2451,13 @@ async fn handle_stop(
     if let Err(e) = ctx.deregister_table(&table_ref) {
         eprintln!("Warning: failed to deregister table '{table_name}' during stop: {e:#}");
     }
-    let segment_table = SegmentTable::new(table_schema, segment_paths, bloom_filter_columns);
+    let inverted_indexes = rust_olap::table_provider::load_inverted_indexes(&segment_paths);
+    let segment_table = SegmentTable::new(
+        table_schema,
+        segment_paths,
+        bloom_filter_columns,
+        inverted_indexes,
+    );
     ctx.register_table(table_ref, Arc::new(segment_table))
         .context("failed to re-register SegmentTable after ingestion stop")?;
 
@@ -3113,7 +3121,12 @@ mod tests {
         let schema = Arc::clone(table_meta.schema());
         drop(cat);
 
-        let table = rust_olap::table_provider::SegmentTable::new(schema, seg_paths, vec![]);
+        let table = rust_olap::table_provider::SegmentTable::new(
+            schema,
+            seg_paths,
+            vec![],
+            std::collections::HashMap::new(),
+        );
         ctx.register_table("cities", Arc::new(table))
             .expect("register");
 
