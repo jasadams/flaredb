@@ -19,7 +19,9 @@ use crate::segment_query::{
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-use crate::star_tree::query::{DimensionPredicate, DimensionRangePredicate, StarTreeQuerier};
+use crate::star_tree::query::{
+    DimensionExclusionPredicate, DimensionPredicate, DimensionRangePredicate, StarTreeQuerier,
+};
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -236,6 +238,15 @@ impl ParquetSegment {
             })
             .collect();
 
+        let exclusion_predicates: Vec<DimensionExclusionPredicate> = request
+            .exclusion_predicates
+            .iter()
+            .map(|ep| DimensionExclusionPredicate {
+                dimension: ep.column.clone(),
+                values: ep.values.clone(),
+            })
+            .collect();
+
         let agg_funcs: Vec<(String, AggregationFunction)> = request
             .aggregates
             .iter()
@@ -243,7 +254,13 @@ impl ParquetSegment {
             .collect();
 
         querier
-            .query(&predicates, &range_predicates, &request.group_by, &agg_funcs)
+            .query(
+                &predicates,
+                &range_predicates,
+                &exclusion_predicates,
+                &request.group_by,
+                &agg_funcs,
+            )
             .context("star-tree query failed")
     }
 

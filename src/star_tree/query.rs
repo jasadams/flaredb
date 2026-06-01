@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +39,17 @@ pub struct DimensionRangePredicate {
     pub upper_inclusive: bool,
 }
 
+/// An exclusion predicate on a dimension for star-tree querying.
+///
+/// Contains the raw string values to exclude. The querier resolves
+/// these to a set of dict IDs and builds the "matching" set (all
+/// dict IDs minus the excluded ones).
+#[derive(Debug, Clone)]
+pub struct DimensionExclusionPredicate {
+    pub dimension: String,
+    pub values: Vec<String>,
+}
+
 /// Queries a deserialized [`StarTreeIndex`] using tree traversal to return
 /// pre-computed aggregation results.
 ///
@@ -64,6 +75,7 @@ impl<'a> StarTreeQuerier<'a> {
     ///
     /// - `predicates`: Equality filters on dimension columns (WHERE clauses).
     /// - `range_predicates`: Range filters on dimension columns.
+    /// - `exclusion_predicates`: Exclusion filters (NOT IN / !=) on dimension columns.
     /// - `group_by`: Dimension columns to group results by.
     /// - `agg_funcs`: `(column_name, function)` pairs specifying which
     ///   pre-computed metrics to extract. Each pair must match an entry in
@@ -87,6 +99,7 @@ impl<'a> StarTreeQuerier<'a> {
         &self,
         predicates: &[DimensionPredicate],
         range_predicates: &[DimensionRangePredicate],
+        exclusion_predicates: &[DimensionExclusionPredicate],
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
@@ -103,6 +116,17 @@ impl<'a> StarTreeQuerier<'a> {
             return self.empty_result(group_by, agg_funcs);
         }
 
+        let resolved_exclusions =
+            self.resolve_exclusion_predicates(exclusion_predicates, num_dimensions)?;
+        // If any exclusion predicate has zero matching dict IDs, the
+        // exclusion eliminates ALL values — query is unsatisfiable.
+        if resolved_exclusions
+            .iter()
+            .any(|ep| ep.matching_dict_ids.is_empty())
+        {
+            return self.empty_result(group_by, agg_funcs);
+        }
+
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
 
@@ -113,6 +137,7 @@ impl<'a> StarTreeQuerier<'a> {
         let ctx = TraversalContext {
             predicates: &resolved_predicates,
             range_predicates: &resolved_ranges,
+            exclusion_predicates: &resolved_exclusions,
             group_by_dims: &resolved_group_by,
         };
         let mut collected = Vec::new();
@@ -242,6 +267,45 @@ impl<'a> StarTreeQuerier<'a> {
                 dimension_idx: dim_idx,
                 start_dict_id: start as i32,
                 end_dict_id: end as i32,
+            });
+        }
+
+        Ok(resolved)
+    }
+
+    /// Resolve exclusion predicates to sets of matching dict IDs.
+    ///
+    /// For each exclusion predicate, builds the set of excluded dict IDs
+    /// from the dimension's dictionary, then computes the complement
+    /// (all dict IDs minus excluded ones) as the "matching" set.
+    fn resolve_exclusion_predicates(
+        &self,
+        exclusions: &[DimensionExclusionPredicate],
+        num_dimensions: usize,
+    ) -> Result<Vec<ResolvedExclusionPredicate>> {
+        let mut resolved = Vec::with_capacity(exclusions.len());
+
+        for ep in exclusions {
+            let dim_idx = self.find_dimension_index(&ep.dimension, num_dimensions)?;
+            let dict = &self.index.dictionaries[dim_idx];
+
+            // Build the set of excluded dict IDs.
+            let excluded_ids: HashSet<i32> = ep
+                .values
+                .iter()
+                .filter_map(|v| dict.encode(v))
+                .collect();
+
+            // Build matching set: all dict IDs NOT in the excluded set.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let matching_dict_ids: HashSet<i32> = (0..dict.len())
+                .map(|i| i as i32)
+                .filter(|id| !excluded_ids.contains(id))
+                .collect();
+
+            resolved.push(ResolvedExclusionPredicate {
+                dimension_idx: dim_idx,
+                matching_dict_ids,
             });
         }
 
@@ -388,7 +452,11 @@ impl<'a> StarTreeQuerier<'a> {
 
             let has_remaining = ctx.group_by_dims.iter().any(|&d| d >= next_dim)
                 || ctx.predicates.iter().any(|p| p.dimension_idx >= next_dim)
-                || ctx.range_predicates.iter().any(|rp| rp.dimension_idx >= next_dim);
+                || ctx.range_predicates.iter().any(|rp| rp.dimension_idx >= next_dim)
+                || ctx
+                    .exclusion_predicates
+                    .iter()
+                    .any(|ep| ep.dimension_idx >= next_dim);
 
             if has_remaining {
                 collected.push(CollectedItem::LeafRange {
@@ -426,7 +494,11 @@ impl<'a> StarTreeQuerier<'a> {
             && ctx
                 .range_predicates
                 .iter()
-                .all(|rp| rp.dimension_idx < child_dim_level);
+                .all(|rp| rp.dimension_idx < child_dim_level)
+            && ctx
+                .exclusion_predicates
+                .iter()
+                .all(|ep| ep.dimension_idx < child_dim_level);
         if all_resolved {
             collected.push(CollectedItem::PreAggregated {
                 row_id: node.aggregated_doc_id,
@@ -443,6 +515,10 @@ impl<'a> StarTreeQuerier<'a> {
             .range_predicates
             .iter()
             .find(|rp| rp.dimension_idx == child_dim_level);
+        let exclusion_for_dim = ctx
+            .exclusion_predicates
+            .iter()
+            .find(|ep| ep.dimension_idx == child_dim_level);
         let is_group_by = ctx.group_by_dims.contains(&child_dim_level);
 
         if let Some(pred) = predicate_for_dim {
@@ -470,6 +546,25 @@ impl<'a> StarTreeQuerier<'a> {
                 dim_values_so_far,
                 collected,
             )?;
+        } else if let Some(exclusion) = exclusion_for_dim {
+            // Exclusion: visit children whose dict ID is in the matching set.
+            // Skip star nodes — they aggregate across ALL values including
+            // excluded ones.
+            for idx in first_child..last_child {
+                let child = &self.index.nodes[idx];
+                if child.dimension_value == STAR_VALUE {
+                    continue;
+                }
+                if exclusion.matching_dict_ids.contains(&child.dimension_value) {
+                    if is_group_by {
+                        dim_values_so_far.push(child.dimension_value);
+                    }
+                    self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
+                    if is_group_by {
+                        dim_values_so_far.pop();
+                    }
+                }
+            }
         } else if is_group_by {
             // No predicate, is group-by — existing logic.
             for idx in first_child..last_child {
@@ -579,6 +674,19 @@ impl<'a> StarTreeQuerier<'a> {
             })
             .collect();
 
+        // Exclusion predicate arrays for leaf scanning: (dim_idx, matching_ids, array).
+        let exclusion_pred_arrays: Vec<(usize, &HashSet<i32>, &Int32Array)> = ctx
+            .exclusion_predicates
+            .iter()
+            .map(|ep| {
+                let arr = self.index.records.column(ep.dimension_idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("dimension column should be Int32");
+                (ep.dimension_idx, &ep.matching_dict_ids, arr)
+            })
+            .collect();
+
         // Build metric source arrays once.
         let metric_sources = self.prepare_metric_sources(resolved_metrics)?;
 
@@ -612,6 +720,13 @@ impl<'a> StarTreeQuerier<'a> {
                             .filter(|(dim_idx, _, _, _)| *dim_idx >= *next_dim)
                             .collect();
 
+                    // Exclusion predicate arrays for remaining dimensions.
+                    let remaining_exclusion_arrays: Vec<&(usize, &HashSet<i32>, &Int32Array)> =
+                        exclusion_pred_arrays
+                            .iter()
+                            .filter(|(dim_idx, _, _)| *dim_idx >= *next_dim)
+                            .collect();
+
                     let remaining_gb_indices: Vec<usize> = resolved_group_by
                         .iter()
                         .enumerate()
@@ -634,6 +749,16 @@ impl<'a> StarTreeQuerier<'a> {
                             let v = arr.value(row);
                             v < *start_id || v >= *end_id
                         }) {
+                            continue;
+                        }
+                        // Check exclusion predicates on remaining dimensions.
+                        if remaining_exclusion_arrays
+                            .iter()
+                            .any(|(_, matching_ids, arr)| {
+                                let v = arr.value(row);
+                                !matching_ids.contains(&v)
+                            })
+                        {
                             continue;
                         }
 
@@ -1002,6 +1127,7 @@ impl GroupAccumulator {
 struct TraversalContext<'a> {
     predicates: &'a [ResolvedPredicate],
     range_predicates: &'a [ResolvedRangePredicate],
+    exclusion_predicates: &'a [ResolvedExclusionPredicate],
     group_by_dims: &'a [usize],
 }
 
@@ -1020,6 +1146,17 @@ struct ResolvedRangePredicate {
     start_dict_id: i32,
     /// Exclusive end of matching dict ID range.
     end_dict_id: i32,
+}
+
+/// An exclusion predicate resolved to a set of matching dict IDs.
+///
+/// The "matching" set contains all dict IDs EXCEPT those corresponding
+/// to the excluded values. During traversal, only children whose dict
+/// ID is in this set are visited.
+struct ResolvedExclusionPredicate {
+    dimension_idx: usize,
+    /// Dict IDs that MATCH (i.e., all IDs minus excluded ones).
+    matching_dict_ids: HashSet<i32>,
 }
 
 /// A resolved metric: column index in the aggregated `RecordBatch`, its
@@ -1124,6 +1261,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1158,6 +1296,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &["country".to_owned()],
@@ -1211,6 +1350,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1262,6 +1402,7 @@ mod tests {
                     value: "JP".to_owned(),
                 }],
                 &[],
+                &[],
                 &["city".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -1312,6 +1453,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("missing predicate value should return empty, not error");
@@ -1338,6 +1480,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect_err("should fail for nonexistent dimension");
@@ -1357,6 +1500,7 @@ mod tests {
 
         let err = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1397,6 +1541,7 @@ mod tests {
         // then iterate non-star children at city level.
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &["city".to_owned()],
@@ -1477,6 +1622,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 &[
                     ("revenue".to_owned(), AggregationFunction::Sum),
                     ("revenue".to_owned(), AggregationFunction::Min),
@@ -1533,6 +1679,7 @@ mod tests {
                     dimension: "country".to_owned(),
                     value: "US".to_owned(),
                 }],
+                &[],
                 &[],
                 &["country".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
@@ -1592,7 +1739,7 @@ mod tests {
 
         // Total.
         let total = querier
-            .query(&[], &[], &[], &[("value".to_owned(), AggregationFunction::Sum)])
+            .query(&[], &[], &[], &[], &[("value".to_owned(), AggregationFunction::Sum)])
             .expect("total query should succeed");
         assert_eq!(total.num_rows(), 1);
         let total_val = total.column(0).as_primitive::<Int64Type>();
@@ -1601,6 +1748,7 @@ mod tests {
         // Group by country.
         let grouped = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &["country".to_owned()],
@@ -1636,6 +1784,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("filtered query should succeed");
@@ -1668,6 +1817,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &["country".to_owned(), "city".to_owned()],
@@ -1759,6 +1909,7 @@ mod tests {
                     value: "US".to_owned(),
                 }],
                 &[],
+                &[],
                 &["device".to_owned()],
                 &[("duration_ms".to_owned(), AggregationFunction::Sum)],
             )
@@ -1820,6 +1971,7 @@ mod tests {
         // GROUP BY device (no predicate) — follow star node, which is a leaf
         let result = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &["device".to_owned()],
@@ -1889,6 +2041,7 @@ mod tests {
                 }],
                 &[],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1921,6 +2074,7 @@ mod tests {
                     upper_inclusive: false,
                 }],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1947,6 +2101,7 @@ mod tests {
                     upper_inclusive: false,
                 }],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1971,6 +2126,7 @@ mod tests {
                     upper: None,
                     upper_inclusive: false,
                 }],
+                &[],
                 &["country".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -2015,6 +2171,7 @@ mod tests {
                     upper: None,
                     upper_inclusive: false,
                 }],
+                &[],
                 &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -2064,6 +2221,7 @@ mod tests {
                     upper: None,
                     upper_inclusive: false,
                 }],
+                &[],
                 &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -2115,6 +2273,7 @@ mod tests {
                     upper: Some("NYC".to_owned()),
                     upper_inclusive: false,
                 }],
+                &[],
                 &["city".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -2138,6 +2297,293 @@ mod tests {
             results,
             vec![("LA", 200), ("Munich", 400)],
             "leaf-level range should filter to LA and Munich only"
+        );
+    }
+
+    // ─── Exclusion predicate tests ────────────────────────────────────
+
+    #[test]
+    fn query_exclusion_not_eq_single_value() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE country != 'DE' → JP (14M) + US (14.7M) = 28.7M
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "country".to_owned(),
+                    values: vec!["DE".to_owned()],
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        assert_eq!(
+            pop.value(0),
+            28_700_000,
+            "excluding DE should give JP + US = 28,700,000"
+        );
+    }
+
+    #[test]
+    fn query_exclusion_not_eq_empty_string() {
+        // Build an index where one city is an empty string — the dashboard
+        // use case for filtering out "blank" dimension values.
+        let batch = make_batch(
+            &["US", "US", "DE"],
+            &["NYC", "", "Berlin"],
+            &[100, 200, 300],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE city != '' → NYC (100) + Berlin (300) = 400
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "city".to_owned(),
+                    values: vec![String::new()],
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        assert_eq!(
+            pop.value(0),
+            400,
+            "excluding empty-string city should give NYC + Berlin = 400"
+        );
+    }
+
+    #[test]
+    fn query_exclusion_with_group_by() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE country != 'DE' GROUP BY country → JP, US as separate rows
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "country".to_owned(),
+                    values: vec!["DE".to_owned()],
+                }],
+                &["country".to_owned()],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(
+            result.num_rows(),
+            2,
+            "excluding DE with GROUP BY country should return JP and US"
+        );
+
+        let country_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country column should be StringArray");
+        let pop_col = result.column(1).as_primitive::<Int64Type>();
+
+        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
+            .map(|i| (country_col.value(i), pop_col.value(i)))
+            .collect();
+        results.sort_by_key(|(c, _)| c.to_owned());
+
+        assert_eq!(
+            results,
+            vec![("JP", 14_000_000), ("US", 14_700_000)],
+            "each non-excluded country should have the correct population"
+        );
+    }
+
+    #[test]
+    fn query_exclusion_combined_with_equality() {
+        // WHERE country = 'US' AND city != 'NYC'
+        // US cities: NYC (8M), LA (4M), Chicago (2.7M)
+        // Excluding NYC → LA + Chicago = 6.7M
+        let batch = make_batch(
+            &["US", "US", "US", "DE", "DE", "JP"],
+            &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo"],
+            &[
+                8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000,
+            ],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "country".to_owned(),
+                    value: "US".to_owned(),
+                }],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "city".to_owned(),
+                    values: vec!["NYC".to_owned()],
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        assert_eq!(
+            pop.value(0),
+            6_700_000,
+            "US minus NYC should be LA + Chicago = 6,700,000"
+        );
+    }
+
+    #[test]
+    fn query_exclusion_not_in_multiple_values() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE country NOT IN ('DE', 'JP') → US only = 14.7M
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "country".to_owned(),
+                    values: vec!["DE".to_owned(), "JP".to_owned()],
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        assert_eq!(
+            pop.value(0),
+            14_700_000,
+            "excluding DE and JP should give US = 14,700,000"
+        );
+    }
+
+    #[test]
+    fn query_exclusion_all_values_excluded_returns_empty() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE country NOT IN ('DE', 'JP', 'US') → all excluded → empty
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "country".to_owned(),
+                    values: vec!["DE".to_owned(), "JP".to_owned(), "US".to_owned()],
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("excluding all values should return empty, not error");
+
+        assert_eq!(
+            result.num_rows(),
+            0,
+            "excluding every value in the dictionary should yield zero rows"
+        );
+    }
+
+    #[test]
+    fn query_exclusion_at_leaf_level() {
+        // Build a tree with high max_leaf_records so city-level nodes
+        // are never split — forcing exclusion predicates on city to be
+        // resolved in the aggregate_collected leaf scan path.
+        let batch = make_batch(
+            &["US", "US", "DE", "DE"],
+            &["NYC", "LA", "Berlin", "Munich"],
+            &[100, 200, 300, 400],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // Exclusion on city (deeper dimension at leaf level).
+        // city dict: Berlin=0, LA=1, Munich=2, NYC=3
+        // WHERE city != 'NYC' GROUP BY city → Berlin, LA, Munich
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[DimensionExclusionPredicate {
+                    dimension: "city".to_owned(),
+                    values: vec!["NYC".to_owned()],
+                }],
+                &["city".to_owned()],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(
+            result.num_rows(),
+            3,
+            "excluding NYC should leave Berlin, LA, Munich"
+        );
+
+        let city_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("city column should be StringArray");
+        let pop_col = result.column(1).as_primitive::<Int64Type>();
+
+        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
+            .map(|i| (city_col.value(i), pop_col.value(i)))
+            .collect();
+        results.sort_by_key(|(c, _)| c.to_owned());
+
+        assert_eq!(
+            results,
+            vec![("Berlin", 300), ("LA", 200), ("Munich", 400)],
+            "leaf-level exclusion should filter out NYC only"
         );
     }
 }
