@@ -16,6 +16,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
 
+use datafusion::parquet::bloom_filter::Sbbf;
+use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
 use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
 
 /// A `DataFusion` [`TableProvider`] backed by one or more Parquet segment files.
@@ -109,6 +112,18 @@ impl TableProvider for SegmentTable {
         } else {
             prune_segments_with_inverted_index(&self.segment_paths, &equality_predicates)
         };
+
+        // Apply bloom filter pruning on surviving segments.
+        let surviving_paths =
+            if !self.bloom_filter_columns.is_empty() && !equality_predicates.is_empty() {
+                prune_segments_with_bloom_filter(
+                    &surviving_paths,
+                    &equality_predicates,
+                    &self.bloom_filter_columns,
+                )
+            } else {
+                surviving_paths
+            };
 
         // All segments were pruned — no rows can match.
         if surviving_paths.is_empty() {
@@ -335,6 +350,167 @@ fn prune_segments_with_inverted_index(
     }
 
     surviving
+}
+
+// ---------------------------------------------------------------------------
+// Bloom filter helpers
+// ---------------------------------------------------------------------------
+
+/// Prune segment paths using Parquet bloom filters.
+///
+/// For each segment, opens the Parquet file and checks bloom filters on columns
+/// that are configured for bloom filtering. If ALL row groups in a segment
+/// report "definitely not present" for ANY predicate column's value, the segment
+/// is pruned from the result.
+///
+/// Only predicates whose column name appears in `bloom_filter_columns` are
+/// checked. Segments where the bloom filter cannot be read (missing file,
+/// no bloom filter for the column, I/O error) are always included — bloom
+/// filter pruning is strictly an optimization, never a correctness gate.
+fn prune_segments_with_bloom_filter(
+    segment_paths: &[PathBuf],
+    equality_predicates: &[(String, String)],
+    bloom_filter_columns: &[String],
+) -> Vec<PathBuf> {
+    let mut surviving = Vec::with_capacity(segment_paths.len());
+
+    // Pre-filter predicates to only those whose column has bloom filters.
+    let relevant_predicates: Vec<&(String, String)> = equality_predicates
+        .iter()
+        .filter(|(col, _)| bloom_filter_columns.contains(col))
+        .collect();
+
+    if relevant_predicates.is_empty() {
+        // No predicates target bloom-filter-enabled columns — include all.
+        return segment_paths.to_vec();
+    }
+
+    for path in segment_paths {
+        if should_prune_segment_via_bloom(path, &relevant_predicates) {
+            let segment_dir = path.parent().map_or_else(
+                || path.display().to_string(),
+                |d| d.display().to_string(),
+            );
+            tracing::debug!(
+                "bloom filter pruned segment {} (value definitely absent)",
+                segment_dir
+            );
+        } else {
+            surviving.push(path.clone());
+        }
+    }
+
+    surviving
+}
+
+/// Check whether a single segment can be pruned based on bloom filters.
+///
+/// Returns `true` if the segment should be pruned (i.e., at least one predicate
+/// column's value is definitively absent from ALL row groups). Returns `false`
+/// if the segment should be kept (value might be present, or an error occurred).
+fn should_prune_segment_via_bloom(
+    path: &std::path::Path,
+    relevant_predicates: &[&(String, String)],
+) -> bool {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::debug!(
+                "bloom filter: failed to open {} — including segment: {e}",
+                path.display()
+            );
+            return false;
+        }
+    };
+
+    let reader = match SerializedFileReader::new(file) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(
+                "bloom filter: failed to read Parquet metadata for {} — including segment: {e}",
+                path.display()
+            );
+            return false;
+        }
+    };
+
+    let metadata = reader.metadata();
+    let num_row_groups = metadata.num_row_groups();
+
+    if num_row_groups == 0 {
+        return false;
+    }
+
+    // Open a file handle once for bloom filter reads across all row groups.
+    let bloom_file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::debug!(
+                "bloom filter: failed to open {} for bloom reads: {e}",
+                path.display()
+            );
+            return false;
+        }
+    };
+
+    // For the segment to be pruned, we need at least one predicate column
+    // where the value is absent from ALL row groups.
+    for (col_name, value) in relevant_predicates {
+        if is_value_absent_from_all_row_groups(&bloom_file, path, metadata, col_name, value) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Check if a value is definitively absent from all row groups for a given column.
+///
+/// Returns `true` only if every row group's bloom filter reports the value as
+/// absent. If any row group lacks a bloom filter for the column, or if any
+/// error occurs reading a bloom filter, returns `false` (safe fallback).
+fn is_value_absent_from_all_row_groups(
+    file: &std::fs::File,
+    path: &std::path::Path,
+    metadata: &datafusion::parquet::file::metadata::ParquetMetaData,
+    col_name: &str,
+    value: &str,
+) -> bool {
+    for rg_idx in 0..metadata.num_row_groups() {
+        let rg_meta = metadata.row_group(rg_idx);
+
+        // Find the column index for the target column name.
+        let col_idx = (0..rg_meta.num_columns()).find(|&i| {
+            rg_meta.column(i).column_descr().name() == col_name
+        });
+
+        let Some(col_idx) = col_idx else {
+            return false;
+        };
+
+        let col_meta = rg_meta.column(col_idx);
+
+        let sbbf = match Sbbf::read_from_column_chunk(col_meta, file) {
+            Ok(Some(sbbf)) => sbbf,
+            Ok(None) => {
+                return false;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "bloom filter: error reading bloom filter for column '{}' in {} row group {rg_idx}: {e}",
+                    col_name,
+                    path.display()
+                );
+                return false;
+            }
+        };
+
+        if sbbf.check(value.as_bytes()) {
+            return false;
+        }
+    }
+
+    true
 }
 
 // ---------------------------------------------------------------------------
