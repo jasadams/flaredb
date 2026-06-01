@@ -61,7 +61,10 @@ impl TransformFunction {
 ///
 /// Returns `None` if the literal cannot be parsed or the function isn't
 /// range-translatable.
-pub fn translate_literal_to_dimension(literal: &str, function: TransformFunction) -> Option<String> {
+pub fn translate_literal_to_dimension(
+    literal: &str,
+    function: TransformFunction,
+) -> Option<String> {
     if !function.is_range_translatable() {
         return None;
     }
@@ -107,10 +110,10 @@ fn parse_literal_to_datetime(literal: &str) -> Option<chrono::NaiveDateTime> {
     // requires a time component. Date-only input is handled by the
     // NaiveDate fallback below.
     let formats = [
-        "%Y-%m-%d %H:%M:%S%.f",  // "2026-05-25 14:30:00.000"
-        "%Y-%m-%d %H:%M:%S",     // "2026-05-25 14:30:00"
-        "%Y-%m-%dT%H:%M:%S%.f",  // "2026-05-25T14:30:00.000"
-        "%Y-%m-%dT%H:%M:%S",     // "2026-05-25T14:30:00"
+        "%Y-%m-%d %H:%M:%S%.f", // "2026-05-25 14:30:00.000"
+        "%Y-%m-%d %H:%M:%S",    // "2026-05-25 14:30:00"
+        "%Y-%m-%dT%H:%M:%S%.f", // "2026-05-25T14:30:00.000"
+        "%Y-%m-%dT%H:%M:%S",    // "2026-05-25T14:30:00"
     ];
 
     for fmt in &formats {
@@ -928,10 +931,8 @@ mod tests {
     #[test]
     fn translate_epoch_millis_to_date() {
         // 2025-05-30T15:03:01Z = 1748617381000 ms
-        let result = translate_literal_to_dimension(
-            "1748617381000",
-            TransformFunction::DateFromTimestamp,
-        );
+        let result =
+            translate_literal_to_dimension("1748617381000", TransformFunction::DateFromTimestamp);
         assert_eq!(result, Some("2025-05-30".to_owned()));
     }
 
@@ -964,10 +965,8 @@ mod tests {
 
     #[test]
     fn translate_date_only_to_date() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25",
-            TransformFunction::DateFromTimestamp,
-        );
+        let result =
+            translate_literal_to_dimension("2026-05-25", TransformFunction::DateFromTimestamp);
         assert_eq!(result, Some("2026-05-25".to_owned()));
     }
 
@@ -1000,10 +999,7 @@ mod tests {
 
     #[test]
     fn translate_short_literal_for_date_from_string() {
-        let result = translate_literal_to_dimension(
-            "2026",
-            TransformFunction::DateFromString,
-        );
+        let result = translate_literal_to_dimension("2026", TransformFunction::DateFromString);
         assert_eq!(
             result,
             Some("2026".to_owned()),
@@ -1013,10 +1009,8 @@ mod tests {
 
     #[test]
     fn translate_unparseable_literal_returns_none() {
-        let result = translate_literal_to_dimension(
-            "not-a-timestamp",
-            TransformFunction::DateFromTimestamp,
-        );
+        let result =
+            translate_literal_to_dimension("not-a-timestamp", TransformFunction::DateFromTimestamp);
         assert_eq!(result, None);
     }
 }
