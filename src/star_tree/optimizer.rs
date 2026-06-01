@@ -12,7 +12,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use crate::catalog::Catalog;
 use crate::ingestion::transform::{TransformConfig, translate_literal_to_dimension};
 use crate::query_exec::SegmentQueryNode;
-use crate::segment_query::{AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate};
+use crate::segment_query::{
+    AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate, RangePredicate,
+};
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 
 // ─── Constants ──────────────────────────────────────────────────────────
@@ -117,6 +119,14 @@ struct ExtractedPredicate {
     value: String,
 }
 
+/// A single exclusion predicate extracted from a WHERE clause:
+/// `column != value` or `column NOT IN (v1, v2, ...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtractedExclusionPredicate {
+    column: String,
+    values: Vec<String>,
+}
+
 /// Result of extracting predicates from a WHERE clause.
 ///
 /// Equality predicates are used for star-tree traversal (dimension lookups).
@@ -128,6 +138,8 @@ struct ExtractedPredicates {
     /// Range predicates: `col > val`, `col >= val`, etc. — presence causes
     /// bail to Parquet scan.
     range: Vec<Expr>,
+    /// Exclusion predicates: `col != 'value'` or `col NOT IN (...)`.
+    exclusion: Vec<ExtractedExclusionPredicate>,
 }
 
 impl ExtractedPredicates {
@@ -135,18 +147,19 @@ impl ExtractedPredicates {
     fn merge(&mut self, other: Self) {
         self.equality.extend(other.equality);
         self.range.extend(other.range);
+        self.exclusion.extend(other.exclusion);
     }
 }
 
 /// Recursively extract equality-only predicates from a filter expression.
 ///
 /// Thin wrapper over [`extract_predicates`] that rejects expressions
-/// containing range predicates. Used in tests to verify backwards
-/// compatibility with the original strict equality-only extraction.
+/// containing range or exclusion predicates. Used in tests to verify
+/// backwards compatibility with the original strict equality-only extraction.
 #[cfg(test)]
 fn extract_eq_predicates(expr: &Expr) -> Option<Vec<ExtractedPredicate>> {
     let extracted = extract_predicates(expr)?;
-    if extracted.range.is_empty() {
+    if extracted.range.is_empty() && extracted.exclusion.is_empty() {
         Some(extracted.equality)
     } else {
         None
@@ -160,6 +173,8 @@ fn extract_eq_predicates(expr: &Expr) -> Option<Vec<ExtractedPredicate>> {
 /// Supports:
 ///   - `column = 'literal_string'` → equality predicate
 ///   - `col > val`, `col >= val`, `col < val`, `col <= val` → range predicate
+///   - `col != 'literal_string'` → exclusion predicate
+///   - `col NOT IN ('v1', 'v2', ...)` → exclusion predicate
 ///   - `AND` conjunctions → merge results from both sides
 ///
 /// Returns `None` for `OR` or unsupported expression types.
@@ -176,7 +191,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                         column: col_name,
                         value,
                     }],
-                    range: Vec::new(),
+                    ..ExtractedPredicates::default()
                 })
             } else if let (Some(col_name), Some(value)) = (
                 extract_column_name(&binary.right),
@@ -187,7 +202,35 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                         column: col_name,
                         value,
                     }],
-                    range: Vec::new(),
+                    ..ExtractedPredicates::default()
+                })
+            } else {
+                None
+            }
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::NotEq => {
+            // Try both orderings: `col != literal` and `literal != col`.
+            if let (Some(col_name), Some(value)) = (
+                extract_column_name(&binary.left),
+                extract_string_literal(&binary.right),
+            ) {
+                Some(ExtractedPredicates {
+                    exclusion: vec![ExtractedExclusionPredicate {
+                        column: col_name,
+                        values: vec![value],
+                    }],
+                    ..ExtractedPredicates::default()
+                })
+            } else if let (Some(col_name), Some(value)) = (
+                extract_column_name(&binary.right),
+                extract_string_literal(&binary.left),
+            ) {
+                Some(ExtractedPredicates {
+                    exclusion: vec![ExtractedExclusionPredicate {
+                        column: col_name,
+                        values: vec![value],
+                    }],
+                    ..ExtractedPredicates::default()
                 })
             } else {
                 None
@@ -200,8 +243,25 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
             ) =>
         {
             Some(ExtractedPredicates {
-                equality: Vec::new(),
                 range: vec![expr.clone()],
+                ..ExtractedPredicates::default()
+            })
+        }
+        Expr::InList(in_list) if in_list.negated => {
+            // NOT IN: extract column and all literal string values.
+            let col_name = extract_column_name(&in_list.expr)?;
+            let values: Option<Vec<String>> = in_list
+                .list
+                .iter()
+                .map(extract_string_literal)
+                .collect();
+            let values = values?;
+            Some(ExtractedPredicates {
+                exclusion: vec![ExtractedExclusionPredicate {
+                    column: col_name,
+                    values,
+                }],
+                ..ExtractedPredicates::default()
             })
         }
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
@@ -605,6 +665,20 @@ fn all_predicates_covered(predicates: &[ExtractedPredicate], config: &StarTreeCo
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
+/// Check whether all exclusion predicate columns are among the star-tree
+/// dimensions.
+fn all_exclusion_predicates_covered(
+    predicates: &[ExtractedExclusionPredicate],
+    config: &StarTreeConfig,
+) -> bool {
+    let dims: HashSet<&str> = config
+        .dimensions_split_order
+        .iter()
+        .map(String::as_str)
+        .collect();
+    predicates.iter().all(|p| dims.contains(p.column.as_str()))
+}
+
 // ─── StarTreeOptimizer (OptimizerRule) ──────────────────────────────────
 
 /// Optimizer rule that rewrites star-tree-eligible aggregation queries.
@@ -691,13 +765,11 @@ impl StarTreeOptimizer {
         };
 
         // ── Step 5: Check that the query is fully covered ───────────
-        if !all_aggs_covered(&agg_funcs, &star_tree_config) {
-            return Ok(None);
-        }
-        if !all_group_by_covered(&group_by, &star_tree_config) {
-            return Ok(None);
-        }
-        if !all_predicates_covered(&extracted.equality, &star_tree_config) {
+        if !all_aggs_covered(&agg_funcs, &star_tree_config)
+            || !all_group_by_covered(&group_by, &star_tree_config)
+            || !all_predicates_covered(&extracted.equality, &star_tree_config)
+            || !all_exclusion_predicates_covered(&extracted.exclusion, &star_tree_config)
+        {
             return Ok(None);
         }
 
@@ -731,6 +803,14 @@ impl StarTreeOptimizer {
                 })
                 .collect(),
             range_predicates,
+            exclusion_predicates: extracted
+                .exclusion
+                .iter()
+                .map(|p| ExclusionPredicate {
+                    column: p.column.clone(),
+                    values: p.values.clone(),
+                })
+                .collect(),
         };
 
         tracing::debug!(
@@ -739,6 +819,7 @@ impl StarTreeOptimizer {
             aggregates = request.aggregates.len(),
             predicates = ?request.predicates,
             range_predicates = request.range_predicates.len(),
+            exclusion_predicates = request.exclusion_predicates.len(),
             "query rewritten to use star-tree index"
         );
 
@@ -977,6 +1058,179 @@ mod tests {
         assert!(
             result.is_none(),
             "extract_eq_predicates should reject range predicates"
+        );
+    }
+
+    // ─── Exclusion predicate extraction tests ────────────────────────────
+
+    #[test]
+    fn extract_predicates_not_eq_single() {
+        let expr = col("country").not_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("US".to_owned())),
+            None,
+        ));
+        let result = extract_predicates(&expr);
+        assert!(result.is_some(), "!= predicate should be extractable");
+        let extracted = result.expect("checked above");
+        assert!(extracted.equality.is_empty(), "no equality predicates");
+        assert!(extracted.range.is_empty(), "no range predicates");
+        assert_eq!(extracted.exclusion.len(), 1, "one exclusion predicate");
+        assert_eq!(extracted.exclusion[0].column, "country");
+        assert_eq!(extracted.exclusion[0].values, vec!["US"]);
+    }
+
+    #[test]
+    fn extract_predicates_not_eq_reversed() {
+        // `'US' != country` should also work.
+        let expr = Expr::BinaryExpr(datafusion::logical_expr::expr::BinaryExpr::new(
+            Box::new(Expr::Literal(
+                ScalarValue::Utf8(Some("US".to_owned())),
+                None,
+            )),
+            Operator::NotEq,
+            Box::new(col("country")),
+        ));
+        let result = extract_predicates(&expr);
+        assert!(result.is_some(), "reversed != should be extractable");
+        let extracted = result.expect("checked above");
+        assert_eq!(extracted.exclusion.len(), 1);
+        assert_eq!(extracted.exclusion[0].column, "country");
+        assert_eq!(extracted.exclusion[0].values, vec!["US"]);
+    }
+
+    #[test]
+    fn extract_predicates_not_in() {
+        let expr = Expr::InList(datafusion::logical_expr::expr::InList::new(
+            Box::new(col("country")),
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some("US".to_owned())), None),
+                Expr::Literal(ScalarValue::Utf8(Some("DE".to_owned())), None),
+            ],
+            true, // negated = true → NOT IN
+        ));
+        let result = extract_predicates(&expr);
+        assert!(result.is_some(), "NOT IN should be extractable");
+        let extracted = result.expect("checked above");
+        assert_eq!(extracted.exclusion.len(), 1);
+        assert_eq!(extracted.exclusion[0].column, "country");
+        assert_eq!(extracted.exclusion[0].values, vec!["US", "DE"]);
+    }
+
+    #[test]
+    fn extract_predicates_not_in_with_non_string_returns_none() {
+        // NOT IN with an integer literal should bail.
+        let expr = Expr::InList(datafusion::logical_expr::expr::InList::new(
+            Box::new(col("country")),
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some("US".to_owned())), None),
+                Expr::Literal(ScalarValue::Int64(Some(42)), None),
+            ],
+            true,
+        ));
+        let result = extract_predicates(&expr);
+        assert!(
+            result.is_none(),
+            "NOT IN with non-string literal should return None"
+        );
+    }
+
+    #[test]
+    fn extract_predicates_in_non_negated_returns_none() {
+        // IN (not negated) is not supported — only NOT IN.
+        let expr = Expr::InList(datafusion::logical_expr::expr::InList::new(
+            Box::new(col("country")),
+            vec![
+                Expr::Literal(ScalarValue::Utf8(Some("US".to_owned())), None),
+                Expr::Literal(ScalarValue::Utf8(Some("DE".to_owned())), None),
+            ],
+            false, // not negated → IN, not NOT IN
+        ));
+        let result = extract_predicates(&expr);
+        assert!(result.is_none(), "IN (non-negated) should return None");
+    }
+
+    #[test]
+    fn extract_predicates_mixed_equality_and_exclusion() {
+        // WHERE country = 'US' AND device_type != ''
+        let eq_expr = col("country").eq(Expr::Literal(
+            ScalarValue::Utf8(Some("US".to_owned())),
+            None,
+        ));
+        let neq_expr = col("device_type").not_eq(Expr::Literal(
+            ScalarValue::Utf8(Some(String::new())),
+            None,
+        ));
+        let combined = eq_expr.and(neq_expr);
+
+        let result = extract_predicates(&combined);
+        assert!(
+            result.is_some(),
+            "mixed equality + exclusion should be extractable"
+        );
+        let extracted = result.expect("checked above");
+        assert_eq!(extracted.equality.len(), 1, "one equality predicate");
+        assert_eq!(extracted.equality[0].column, "country");
+        assert_eq!(extracted.equality[0].value, "US");
+        assert_eq!(extracted.exclusion.len(), 1, "one exclusion predicate");
+        assert_eq!(extracted.exclusion[0].column, "device_type");
+        assert_eq!(extracted.exclusion[0].values, vec![""]);
+    }
+
+    #[test]
+    fn extract_eq_predicates_rejects_exclusion() {
+        // The strict equality-only wrapper should reject exclusion predicates.
+        let expr = col("country").not_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("US".to_owned())),
+            None,
+        ));
+        let result = extract_eq_predicates(&expr);
+        assert!(
+            result.is_none(),
+            "extract_eq_predicates should reject exclusion predicates"
+        );
+    }
+
+    // ─── Exclusion predicate coverage tests ─────────────────────────────
+
+    #[test]
+    fn exclusion_coverage_check_dimension_covered() {
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let preds = vec![ExtractedExclusionPredicate {
+            column: "city".to_owned(),
+            values: vec!["".to_owned()],
+        }];
+        assert!(
+            all_exclusion_predicates_covered(&preds, &config),
+            "exclusion on dimension should be covered"
+        );
+    }
+
+    #[test]
+    fn exclusion_coverage_check_non_dimension_not_covered() {
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let preds = vec![ExtractedExclusionPredicate {
+            column: "status".to_owned(),
+            values: vec!["inactive".to_owned()],
+        }];
+        assert!(
+            !all_exclusion_predicates_covered(&preds, &config),
+            "exclusion on non-dimension should not be covered"
         );
     }
 

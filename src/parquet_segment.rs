@@ -843,6 +843,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -865,6 +866,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -888,6 +890,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -909,6 +912,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -930,6 +934,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -954,6 +959,7 @@ mod tests {
                 value: "8000000".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -981,6 +987,7 @@ mod tests {
                 upper: None,
                 upper_inclusive: false,
             }],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1008,6 +1015,7 @@ mod tests {
                 upper: None,
                 upper_inclusive: false,
             }],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1031,6 +1039,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1085,6 +1094,7 @@ mod tests {
                 value: "US".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1113,6 +1123,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1161,6 +1172,7 @@ mod tests {
                 value: "US".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1186,6 +1198,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1238,6 +1251,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1298,6 +1312,7 @@ mod tests {
                 value: "US".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let star_tree_result = star_tree_segment
@@ -1346,6 +1361,7 @@ mod tests {
             ],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let star_result = star_tree_segment
@@ -1471,6 +1487,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1500,6 +1517,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1538,6 +1556,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1584,6 +1603,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1619,6 +1639,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -1649,6 +1670,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         // Should NOT use index because bitmap has invalidated rows.
@@ -1744,6 +1766,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1766,6 +1789,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1806,6 +1830,7 @@ mod tests {
                 value: "US".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1838,6 +1863,7 @@ mod tests {
             ],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1864,6 +1890,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("cube query should succeed");
@@ -1911,6 +1938,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let star_result = star_tree_segment.query(&request).expect("star-tree query");
@@ -1953,6 +1981,7 @@ mod tests {
             ],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let star_result = star_tree_segment.query(&request).expect("star-tree query");
@@ -1998,6 +2027,7 @@ mod tests {
                 value: "US".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let star_result = star_tree_segment.query(&request).expect("star-tree query");
@@ -2028,6 +2058,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(

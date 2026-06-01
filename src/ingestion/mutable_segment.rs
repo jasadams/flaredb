@@ -1095,6 +1095,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -1150,6 +1151,7 @@ mod tests {
                 value: "US".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -1192,6 +1194,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let result = seg.query(&request).expect("query should succeed");
@@ -1235,6 +1238,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(
@@ -1248,6 +1252,7 @@ mod tests {
             aggregates: vec![],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert!(

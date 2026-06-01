@@ -158,6 +158,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                 }],
                 predicates: vec![],
                 range_predicates: vec![],
+                exclusion_predicates: vec![],
             },
         ),
         (
@@ -173,6 +174,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     value: "US".to_owned(),
                 }],
                 range_predicates: vec![],
+                exclusion_predicates: vec![],
             },
         ),
         (
@@ -185,6 +187,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                 }],
                 predicates: vec![],
                 range_predicates: vec![],
+                exclusion_predicates: vec![],
             },
         ),
         (
@@ -197,6 +200,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                 }],
                 predicates: vec![],
                 range_predicates: vec![],
+                exclusion_predicates: vec![],
             },
         ),
         (
@@ -212,6 +216,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                     value: "US".to_owned(),
                 }],
                 range_predicates: vec![],
+                exclusion_predicates: vec![],
             },
         ),
         (
@@ -224,6 +229,7 @@ fn build_segment_queries() -> Vec<(&'static str, AggregationRequest)> {
                 }],
                 predicates: vec![],
                 range_predicates: vec![],
+                exclusion_predicates: vec![],
             },
         ),
     ]

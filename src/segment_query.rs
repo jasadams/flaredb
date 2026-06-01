@@ -54,6 +54,13 @@ pub struct RangePredicate {
     pub upper_inclusive: bool,
 }
 
+/// An exclusion predicate: `column != value` or `column NOT IN (v1, v2, ...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExclusionPredicate {
+    pub column: String,
+    pub values: Vec<String>,
+}
+
 /// A pushed-down aggregation request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AggregationRequest {
@@ -61,6 +68,7 @@ pub struct AggregationRequest {
     pub aggregates: Vec<AggregateExpr>,
     pub predicates: Vec<EqualityPredicate>,
     pub range_predicates: Vec<RangePredicate>,
+    pub exclusion_predicates: Vec<ExclusionPredicate>,
 }
 
 // ─── Segment trait ───────────────────────────────────────────────────────
@@ -949,6 +957,7 @@ mod tests {
                 value: "mobile".to_owned(),
             }],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         assert_eq!(
@@ -1114,6 +1123,7 @@ mod tests {
             ],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         }
     }
 
@@ -1132,6 +1142,7 @@ mod tests {
             ],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         }
     }
 
@@ -1268,6 +1279,7 @@ mod tests {
                 .collect(),
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         }
     }
 
@@ -1364,6 +1376,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         };
 
         let names = hll_column_names(&request);

@@ -109,6 +109,7 @@ mod tests {
             }],
             predicates: vec![],
             range_predicates: vec![],
+            exclusion_predicates: vec![],
         }
     }
 
