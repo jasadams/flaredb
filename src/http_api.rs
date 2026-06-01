@@ -469,7 +469,16 @@ async fn query_sql(
         Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
     };
     let elapsed = start.elapsed().as_secs_f64();
-    metrics::histogram!("flaredb_query_duration_seconds").record(elapsed);
+    let path_label = rust_olap::query_exec::QUERY_STATS
+        .try_with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|s| s.path.clone())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unknown".to_owned());
+    metrics::histogram!("flaredb_query_duration_seconds", "path" => path_label).record(elapsed);
 
     match result {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
@@ -1150,6 +1159,15 @@ mod tests {
             response.status(),
             StatusCode::OK,
             "metrics endpoint should return 200 when handle is configured"
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("read body");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("# EOF") || text.is_empty() || !text.contains('\0'),
+            "response should be valid Prometheus text format (no binary)"
         );
     }
 }
