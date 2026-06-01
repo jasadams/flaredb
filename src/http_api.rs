@@ -1138,10 +1138,14 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_endpoint_returns_200_with_handle() {
-        // PrometheusBuilder::build_recorder() creates a recorder+handle pair
-        // without installing globally, avoiding conflicts with other tests.
+        use metrics::Recorder;
+
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
+
+        let key = metrics::Key::from_parts("flaredb_test_counter", vec![]);
+        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        recorder.register_counter(&key, &metadata).increment(1);
 
         let mut state = test_state_with_ctx(SessionContext::new());
         state.metrics_handle = Some(handle);
@@ -1169,8 +1173,8 @@ mod tests {
             .expect("read body");
         let text = String::from_utf8_lossy(&body);
         assert!(
-            text.is_empty() || text.contains("# EOF") || text.contains("# TYPE") || text.contains("# HELP"),
-            "response should be valid Prometheus text format, got: {text}"
+            text.contains("flaredb_test_counter"),
+            "response should contain registered metric name, got: {text}"
         );
     }
 }
