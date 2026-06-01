@@ -121,13 +121,14 @@ impl TableProvider for SegmentTable {
                 prune_segments_with_inverted_index(&self.segment_paths, &equality_predicates)
             };
 
+        // Preserve original segment ordering for deterministic query plans.
+        let surviving_paths: Vec<PathBuf> =
+            surviving_segments.iter().map(|(p, _)| p.clone()).collect();
+
         // Build a map from path to bitmap so we can look up bitmaps after
         // bloom filter pruning (which operates on paths only).
         let bitmap_map: HashMap<PathBuf, Option<RoaringBitmap>> =
             surviving_segments.into_iter().collect();
-
-        // Extract just the paths for bloom filter pruning.
-        let surviving_paths: Vec<PathBuf> = bitmap_map.keys().cloned().collect();
 
         // Apply bloom filter pruning on surviving segments.
         let surviving_paths =
@@ -431,7 +432,15 @@ fn build_access_plan_from_bitmap(
 
     for rg_idx in 0..num_row_groups {
         let rg_meta = metadata.row_group(rg_idx);
-        let rg_num_rows = rg_meta.num_rows().cast_unsigned();
+        let rg_num_rows_i64 = rg_meta.num_rows();
+        if rg_num_rows_i64 < 0 {
+            tracing::debug!(
+                "access plan: unexpected negative row count {} in {} row group {} — scanning all row groups",
+                rg_num_rows_i64, path.display(), rg_idx
+            );
+            return None;
+        }
+        let rg_num_rows = rg_num_rows_i64 as u64;
         let rg_end = row_offset + rg_num_rows;
 
         // RoaringBitmap stores u32 values, so cap at u32::MAX.

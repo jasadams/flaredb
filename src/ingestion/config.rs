@@ -48,7 +48,7 @@ pub struct IngestionConfig {
     /// `None` means segments flush on row count only (no time-based trigger).
     pub max_segment_duration: Option<Duration>,
     /// Maximum estimated byte size of a mutable segment before triggering a
-    /// flush. `None` disables byte-size–based flushing. Defaults to 256 MB.
+    /// flush. `None` disables byte-size–based flushing.
     pub max_segment_bytes: Option<u64>,
     /// Deserialization format for Kafka message payloads.
     pub format: MessageFormat,
@@ -102,14 +102,10 @@ impl IngestionConfig {
         if let Some(duration) = self.max_segment_duration {
             let secs = duration.as_secs();
             if secs < 10 {
-                anyhow::bail!(
-                    "max_segment_duration ({secs}s) is below minimum (10s)"
-                );
+                anyhow::bail!("max_segment_duration ({secs}s) is below minimum (10s)");
             }
             if secs > 86_400 {
-                anyhow::bail!(
-                    "max_segment_duration ({secs}s) exceeds maximum (86,400s / 1 day)"
-                );
+                anyhow::bail!("max_segment_duration ({secs}s) exceeds maximum (86,400s / 1 day)");
             }
         }
 
@@ -117,9 +113,7 @@ impl IngestionConfig {
         if let Some(bytes) = self.max_segment_bytes
             && bytes < 1_024 * 1_024
         {
-            anyhow::bail!(
-                "max_segment_bytes ({bytes}) is below minimum (1,048,576 / 1 MB)"
-            );
+            anyhow::bail!("max_segment_bytes ({bytes}) is below minimum (1,048,576 / 1 MB)");
         }
 
         // Kafka broker format: must contain at least one colon (host:port)
@@ -129,9 +123,7 @@ impl IngestionConfig {
         for broker in self.kafka_brokers.split(',') {
             let broker = broker.trim();
             if !broker.contains(':') {
-                anyhow::bail!(
-                    "kafka broker '{broker}' missing port — expected host:port format"
-                );
+                anyhow::bail!("kafka broker '{broker}' missing port — expected host:port format");
             }
         }
 
@@ -167,8 +159,8 @@ mod tests {
         );
 
         assert_eq!(
-            config.max_rows_per_segment, 100_000,
-            "default max_rows_per_segment should be 100,000"
+            config.max_rows_per_segment, 500_000,
+            "default max_rows_per_segment should be 500,000"
         );
     }
 
@@ -230,7 +222,7 @@ mod tests {
         cloned.max_rows_per_segment = 999;
 
         assert_eq!(
-            original.max_rows_per_segment, 100_000,
+            original.max_rows_per_segment, 500_000,
             "modifying clone should not affect original"
         );
         assert_eq!(cloned.max_rows_per_segment, 999);
