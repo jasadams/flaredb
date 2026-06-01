@@ -582,7 +582,10 @@ async fn main() {
         })
         .collect();
 
-    println!("{} cube parquet files for batched queries\n", cube_parquet_paths.len());
+    println!(
+        "{} cube parquet files for batched queries\n",
+        cube_parquet_paths.len()
+    );
 
     for (label, request) in &lifecycle_queries {
         let indexed = all_cube_segments
@@ -604,8 +607,8 @@ async fn main() {
             let mut times = Vec::with_capacity(samples);
             for _ in 0..samples {
                 let start = Instant::now();
-                let _result = query_all_segments(&all_cube_segments, request)
-                    .expect("cube query failed");
+                let _result =
+                    query_all_segments(&all_cube_segments, request).expect("cube query failed");
                 times.push(start.elapsed().as_micros());
             }
             print_stats(label, &mut times);
@@ -641,7 +644,10 @@ async fn main() {
             let union_parts: Vec<String> = (0..cube_parquet_paths.len())
                 .map(|i| format!("SELECT {col_list} FROM _c{i} WHERE _agg_mask = {mask}"))
                 .collect();
-            let view_sql = format!("CREATE VIEW _cube_all AS {}", union_parts.join(" UNION ALL "));
+            let view_sql = format!(
+                "CREATE VIEW _cube_all AS {}",
+                union_parts.join(" UNION ALL ")
+            );
             ctx.sql(&view_sql).await.unwrap().collect().await.unwrap();
 
             // Build the aggregation query over the view.

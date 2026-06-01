@@ -162,7 +162,6 @@ impl TableProvider for MutableTableProvider {
             .as_any()
             .downcast_ref::<EmptyExec>()
             .is_some();
-
         match (immutable_is_empty, mutable_plans.is_empty()) {
             // No mutable data — return the immutable plan as-is (may be
             // EmptyExec if there are no Parquet segments either).

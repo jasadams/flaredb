@@ -249,7 +249,11 @@ impl SegmentQueryExec {
         let cube_ctx = if cube_paths.is_empty() {
             None
         } else {
-            match Self::build_cube_context(&cube_paths, &request, cube_dimensions.as_deref().unwrap_or(&[])) {
+            match Self::build_cube_context(
+                &cube_paths,
+                &request,
+                cube_dimensions.as_deref().unwrap_or(&[]),
+            ) {
                 Ok(sc) => Some(Arc::new(sc)),
                 Err(e) => {
                     tracing::warn!("failed to build cube context: {e}");
@@ -292,8 +296,10 @@ impl SegmentQueryExec {
                 let union_parts: Vec<String> = (0..scan_paths.len())
                     .map(|i| format!("SELECT {col_list} FROM _seg{i}"))
                     .collect();
-                let view_sql =
-                    format!("CREATE VIEW _batched_scan AS {}", union_parts.join(" UNION ALL "));
+                let view_sql = format!(
+                    "CREATE VIEW _batched_scan AS {}",
+                    union_parts.join(" UNION ALL ")
+                );
                 ctx.sql(&view_sql)
                     .await
                     .map_err(|e| anyhow::anyhow!("create view: {e}"))?
@@ -354,9 +360,9 @@ impl SegmentQueryExec {
 
                 // UNION ALL over all cube files, pre-filtered by mask.
                 let union_parts: Vec<String> = (0..cube_paths.len())
-                    .map(|i| format!(
-                        "SELECT {select_clause} FROM _cube{i} WHERE _agg_mask = {mask}"
-                    ))
+                    .map(|i| {
+                        format!("SELECT {select_clause} FROM _cube{i} WHERE _agg_mask = {mask}")
+                    })
                     .collect();
 
                 let view_body = if group_parts.is_empty() {
@@ -539,7 +545,8 @@ impl ExecutionPlan for SegmentQueryExec {
             if let Some(ref cc) = self.cube_ctx {
                 let cube_batch = tokio::task::block_in_place(|| {
                     handle.block_on(async {
-                        let batches = cc.ctx
+                        let batches = cc
+                            .ctx
                             .sql(&format!("SELECT * FROM {}", cc.view_name))
                             .await
                             .map_err(|e| anyhow::anyhow!("cube query failed: {e}"))?
@@ -558,7 +565,9 @@ impl ExecutionPlan for SegmentQueryExec {
                         }
                     })
                 })
-                .map_err(|e| DataFusionError::Execution(format!("batched cube query failed: {e}")))?;
+                .map_err(|e| {
+                    DataFusionError::Execution(format!("batched cube query failed: {e}"))
+                })?;
                 per_segment_batches.push(cube_batch);
             }
         }
@@ -892,9 +901,10 @@ impl SegmentQueryPlanner {
         }
 
         // Slow path: write lock to populate cache misses and evict stale entries.
-        let mut cache = self.segment_cache.write().map_err(|e| {
-            DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
-        })?;
+        let mut cache = self
+            .segment_cache
+            .write()
+            .map_err(|e| DataFusionError::Internal(format!("segment cache lock poisoned: {e}")))?;
 
         // Evict entries for THIS table that are no longer in the catalog
         // (e.g., after compaction replaced segments). Keep other tables' entries.
@@ -1434,11 +1444,7 @@ mod tests {
 
         // Verify cache starts empty.
         assert!(
-            planner
-                .segment_cache
-                .read()
-                .expect("read lock")
-                .is_empty(),
+            planner.segment_cache.read().expect("read lock").is_empty(),
             "cache should start empty"
         );
 
@@ -1460,11 +1466,7 @@ mod tests {
 
         // Verify cache now has one entry.
         assert_eq!(
-            planner
-                .segment_cache
-                .read()
-                .expect("read lock")
-                .len(),
+            planner.segment_cache.read().expect("read lock").len(),
             1,
             "cache should have one entry after first call"
         );

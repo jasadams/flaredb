@@ -391,9 +391,7 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
                             || serde_json::Value::from(ms),
                             |dt| {
                                 serde_json::Value::from(
-                                    dt.naive_utc()
-                                        .format("%Y-%m-%d %H:%M:%S%.3f")
-                                        .to_string(),
+                                    dt.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                                 )
                             },
                         )
@@ -503,11 +501,7 @@ async fn query_sql(
                 Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
             };
             let path = rust_olap::query_exec::QUERY_STATS
-                .with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .map(|s| s.path.clone())
-                })
+                .with(|slot| slot.borrow().as_ref().map(|s| s.path.clone()))
                 .unwrap_or_else(|| "unknown".to_owned());
             (r, path)
         })

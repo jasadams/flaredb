@@ -976,8 +976,7 @@ mod tests {
         let column_total_size =
             i64::try_from(header_bytes.len() + page_data.len()).expect("total size fits in i64");
 
-        let footer =
-            build_int32_footer(values.len(), data_page_offset, column_total_size);
+        let footer = build_int32_footer(values.len(), data_page_offset, column_total_size);
         let footer_bytes = serialize_thrift(&footer);
         let footer_len = u32::try_from(footer_bytes.len()).expect("footer length fits in u32");
 
@@ -1024,8 +1023,7 @@ mod tests {
         // before final PAR1), then the footer, then subtract.
         let total_len = file_bytes.len();
         let footer_len_bytes = &file_bytes[total_len - 8..total_len - 4];
-        let footer_len =
-            u32::from_le_bytes(footer_len_bytes.try_into().expect("4 bytes")) as usize;
+        let footer_len = u32::from_le_bytes(footer_len_bytes.try_into().expect("4 bytes")) as usize;
         let page_data_end = total_len - 8 - footer_len; // end of page data
         let page_data_start = page_data_end - page_data_size;
 

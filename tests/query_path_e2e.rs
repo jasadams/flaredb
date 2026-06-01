@@ -224,15 +224,16 @@ async fn load_csv_segment_with_transforms(
             // write_segment returns the full schema (base + derived columns).
             // create_table needs the BASE schema; set_transform_configs will
             // then recompute the full schema from base + transforms.
-            let derived_names: std::collections::HashSet<&str> =
-                configs.iter().map(|tc| tc.derived_column.as_str()).collect();
-            let base_fields: Vec<std::sync::Arc<datafusion::arrow::datatypes::Field>> =
-                full_schema
-                    .fields()
-                    .iter()
-                    .filter(|f| !derived_names.contains(f.name().as_str()))
-                    .map(std::sync::Arc::clone)
-                    .collect();
+            let derived_names: std::collections::HashSet<&str> = configs
+                .iter()
+                .map(|tc| tc.derived_column.as_str())
+                .collect();
+            let base_fields: Vec<std::sync::Arc<datafusion::arrow::datatypes::Field>> = full_schema
+                .fields()
+                .iter()
+                .filter(|f| !derived_names.contains(f.name().as_str()))
+                .map(std::sync::Arc::clone)
+                .collect();
             let base_schema =
                 std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(base_fields));
             cat.create_table(table_name, base_schema)
@@ -472,10 +473,8 @@ async fn index_range_with_equality_predicate() {
 async fn bypass_range_on_non_dimension_column() {
     let h = build_indexed_harness().await;
     // page_url is not a dimension in the star-tree config.
-    h.assert_bypasses_optimizer(
-        "SELECT SUM(duration_ms) FROM t WHERE page_url >= '/home'",
-    )
-    .await;
+    h.assert_bypasses_optimizer("SELECT SUM(duration_ms) FROM t WHERE page_url >= '/home'")
+        .await;
 }
 
 #[tokio::test]
@@ -640,10 +639,7 @@ fn events_transform_configs() -> Vec<TransformConfig> {
 
 fn events_star_tree_config() -> StarTreeConfig {
     StarTreeConfig {
-        dimensions_split_order: vec![
-            "event_date".to_owned(),
-            "event_type".to_owned(),
-        ],
+        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
         metric_aggregations: vec![
             MetricAggregation {
                 column: "duration_ms".to_owned(),
@@ -719,10 +715,8 @@ async fn timestamp_range_both_bounds_translated() {
 async fn no_transform_for_column_bails_to_parquet() {
     let h = build_events_harness().await;
     // user_id has no transform config → should bail to Parquet.
-    h.assert_bypasses_optimizer(
-        "SELECT SUM(duration_ms) FROM events WHERE user_id >= '2'",
-    )
-    .await;
+    h.assert_bypasses_optimizer("SELECT SUM(duration_ms) FROM events WHERE user_id >= '2'")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -773,20 +767,16 @@ async fn index_not_eq_with_equality() {
 async fn bypass_not_eq_on_non_dimension() {
     let h = build_indexed_harness().await;
     // page_url is not a star-tree dimension — optimizer must bail.
-    h.assert_bypasses_optimizer(
-        "SELECT SUM(duration_ms) FROM t WHERE page_url != '/home'",
-    )
-    .await;
+    h.assert_bypasses_optimizer("SELECT SUM(duration_ms) FROM t WHERE page_url != '/home'")
+        .await;
 }
 
 #[tokio::test]
 async fn index_not_in_on_dimension() {
     let h = build_indexed_harness().await;
     // NOT IN on a dimension column should use the index.
-    h.assert_uses_index(
-        "SELECT SUM(duration_ms) FROM t WHERE country NOT IN ('BR', 'JP')",
-    )
-    .await;
+    h.assert_uses_index("SELECT SUM(duration_ms) FROM t WHERE country NOT IN ('BR', 'JP')")
+        .await;
 }
 
 #[tokio::test]

@@ -1318,9 +1318,7 @@ mod tests {
             false,
         )]);
 
-        let messages: Vec<&[u8]> = vec![
-            br#"{"ts": "2025-05-30T14:23:01.000Z"}"#,
-        ];
+        let messages: Vec<&[u8]> = vec![br#"{"ts": "2025-05-30T14:23:01.000Z"}"#];
 
         let (batch, errors) =
             deserialize_json_batch(&messages, &schema).expect("should parse ISO 8601 string");
@@ -1360,10 +1358,13 @@ mod tests {
             .as_any()
             .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
             .expect("should be TimestampMillisecondArray");
-        let expected = chrono::NaiveDateTime::parse_from_str("2025-05-30 14:23:01.000", "%Y-%m-%d %H:%M:%S%.f")
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let expected = chrono::NaiveDateTime::parse_from_str(
+            "2025-05-30 14:23:01.000",
+            "%Y-%m-%d %H:%M:%S%.f",
+        )
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
         assert_eq!(arr.value(0), expected);
     }
 
@@ -1393,11 +1394,7 @@ mod tests {
 
     #[test]
     fn timestamp_mixed_formats_in_batch() {
-        let schema = make_schema(&[(
-            "ts",
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            true,
-        )]);
+        let schema = make_schema(&[("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true)]);
 
         let messages: Vec<&[u8]> = vec![
             br#"{"ts": 1748614981000}"#,
@@ -1407,8 +1404,8 @@ mod tests {
             br#"{"ts": null}"#,
         ];
 
-        let (batch, errors) =
-            deserialize_json_batch(&messages, &schema).expect("should handle mixed timestamp formats");
+        let (batch, errors) = deserialize_json_batch(&messages, &schema)
+            .expect("should handle mixed timestamp formats");
 
         assert_eq!(errors, 0);
         assert_eq!(batch.num_rows(), 5);
@@ -1420,7 +1417,11 @@ mod tests {
             .expect("should be TimestampMillisecondArray");
 
         assert_eq!(arr.value(0), 1_748_614_981_000);
-        assert_eq!(arr.value(1), arr.value(0), "ISO 8601 should match epoch millis");
+        assert_eq!(
+            arr.value(1),
+            arr.value(0),
+            "ISO 8601 should match epoch millis"
+        );
         assert!(!arr.is_null(2), "SQL format should parse");
         assert_eq!(arr.value(3), 1_748_614_981_000, "epoch string should match");
         assert!(arr.is_null(4), "null should be null");
@@ -1428,11 +1429,7 @@ mod tests {
 
     #[test]
     fn timestamp_unparseable_string_becomes_null() {
-        let schema = make_schema(&[(
-            "ts",
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            true,
-        )]);
+        let schema = make_schema(&[("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true)]);
 
         let messages: Vec<&[u8]> = vec![br#"{"ts": "not-a-timestamp"}"#];
 
@@ -1447,7 +1444,10 @@ mod tests {
             .as_any()
             .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
             .expect("should be TimestampMillisecondArray");
-        assert!(arr.is_null(0), "unparseable timestamp string should become null");
+        assert!(
+            arr.is_null(0),
+            "unparseable timestamp string should become null"
+        );
     }
 
     #[test]
@@ -1460,8 +1460,8 @@ mod tests {
 
         let messages: Vec<&[u8]> = vec![br#"{"ts": "2025-05-30T14:23:01.000+10:00"}"#];
 
-        let (batch, errors) = deserialize_json_batch(&messages, &schema)
-            .expect("should parse ISO 8601 with offset");
+        let (batch, errors) =
+            deserialize_json_batch(&messages, &schema).expect("should parse ISO 8601 with offset");
 
         assert_eq!(errors, 0);
         assert_eq!(batch.num_rows(), 1);

@@ -1310,10 +1310,7 @@ async fn range_predicate_lower_bound_matches_scan() {
     // country >= 'JP' matches JP and US (lexicographic order).
     assert_eq!(
         baseline_rows,
-        vec![
-            ("JP".to_owned(), 16_700_000),
-            ("US".to_owned(), 15_000_000),
-        ],
+        vec![("JP".to_owned(), 16_700_000), ("US".to_owned(), 15_000_000),],
         "baseline scan: country >= 'JP' should match JP and US"
     );
 
@@ -1377,10 +1374,7 @@ async fn range_predicate_both_bounds_matches_scan() {
     // 'DE' <= country <= 'JP' matches DE and JP only.
     assert_eq!(
         baseline_rows,
-        vec![
-            ("DE".to_owned(), 5_100_000),
-            ("JP".to_owned(), 16_700_000),
-        ],
+        vec![("DE".to_owned(), 5_100_000), ("JP".to_owned(), 16_700_000),],
         "baseline scan: 'DE' <= country <= 'JP' should match DE and JP"
     );
 
@@ -1484,7 +1478,10 @@ async fn range_predicate_no_matching_rows() {
         // Empty result — correct.
     } else {
         let cnt = collect_scalar_i64(&results);
-        assert_eq!(cnt, 0, "range predicate matching no rows should return count 0");
+        assert_eq!(
+            cnt, 0,
+            "range predicate matching no rows should return count 0"
+        );
     }
 }
 

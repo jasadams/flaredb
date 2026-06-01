@@ -1187,10 +1187,7 @@ mod tests {
         );
         assert_eq!(
             star_tree_rows,
-            vec![
-                ("JP".to_owned(), 14_000_000),
-                ("US".to_owned(), 14_700_000),
-            ],
+            vec![("JP".to_owned(), 14_000_000), ("US".to_owned(), 14_700_000),],
             "exclusion of DE should leave only JP and US"
         );
     }

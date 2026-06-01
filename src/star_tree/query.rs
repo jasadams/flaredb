@@ -151,12 +151,8 @@ impl<'a> StarTreeQuerier<'a> {
 
         // Phase 2: process collected items into final output.
         let t0 = std::time::Instant::now();
-        let result = self.aggregate_collected(
-            &collected,
-            &ctx,
-            &resolved_group_by,
-            &resolved_metrics,
-        )?;
+        let result =
+            self.aggregate_collected(&collected, &ctx, &resolved_group_by, &resolved_metrics)?;
         let agg_us = t0.elapsed().as_micros();
 
         let total_collected: usize = collected
@@ -291,11 +287,8 @@ impl<'a> StarTreeQuerier<'a> {
             let dim_idx = self.find_dimension_index(&ep.dimension, num_dimensions)?;
             let dict = &self.index.dictionaries[dim_idx];
 
-            let excluded_ids: HashSet<i32> = ep
-                .values
-                .iter()
-                .filter_map(|v| dict.encode(v))
-                .collect();
+            let excluded_ids: HashSet<i32> =
+                ep.values.iter().filter_map(|v| dict.encode(v)).collect();
 
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let matching: HashSet<i32> = (0..dict.len())
@@ -313,10 +306,12 @@ impl<'a> StarTreeQuerier<'a> {
 
         Ok(by_dim
             .into_iter()
-            .map(|(dimension_idx, matching_dict_ids)| ResolvedExclusionPredicate {
-                dimension_idx,
-                matching_dict_ids,
-            })
+            .map(
+                |(dimension_idx, matching_dict_ids)| ResolvedExclusionPredicate {
+                    dimension_idx,
+                    matching_dict_ids,
+                },
+            )
             .collect())
     }
 
@@ -460,7 +455,10 @@ impl<'a> StarTreeQuerier<'a> {
 
             let has_remaining = ctx.group_by_dims.iter().any(|&d| d >= next_dim)
                 || ctx.predicates.iter().any(|p| p.dimension_idx >= next_dim)
-                || ctx.range_predicates.iter().any(|rp| rp.dimension_idx >= next_dim)
+                || ctx
+                    .range_predicates
+                    .iter()
+                    .any(|rp| rp.dimension_idx >= next_dim)
                 || ctx
                     .exclusion_predicates
                     .iter()
@@ -629,13 +627,14 @@ impl<'a> StarTreeQuerier<'a> {
             let pre_agg: Vec<(i32, &[i32])> = collected
                 .iter()
                 .map(|item| match item {
-                    CollectedItem::PreAggregated { row_id, group_key } => (*row_id, group_key.as_slice()),
+                    CollectedItem::PreAggregated { row_id, group_key } => {
+                        (*row_id, group_key.as_slice())
+                    }
                     CollectedItem::LeafRange { .. } => unreachable!(),
                 })
                 .collect();
 
-            let all_unique = pre_agg.len() <= 1
-                || pre_agg.windows(2).all(|w| w[0].1 != w[1].1);
+            let all_unique = pre_agg.len() <= 1 || pre_agg.windows(2).all(|w| w[0].1 != w[1].1);
 
             if all_unique {
                 return self.build_output_from_rows(&pre_agg, resolved_group_by, resolved_metrics);
@@ -661,7 +660,10 @@ impl<'a> StarTreeQuerier<'a> {
             .predicates
             .iter()
             .map(|p| {
-                let arr = self.index.records.column(p.dimension_idx)
+                let arr = self
+                    .index
+                    .records
+                    .column(p.dimension_idx)
                     .as_any()
                     .downcast_ref::<Int32Array>()
                     .expect("dimension column should be Int32");
@@ -674,7 +676,10 @@ impl<'a> StarTreeQuerier<'a> {
             .range_predicates
             .iter()
             .map(|rp| {
-                let arr = self.index.records.column(rp.dimension_idx)
+                let arr = self
+                    .index
+                    .records
+                    .column(rp.dimension_idx)
                     .as_any()
                     .downcast_ref::<Int32Array>()
                     .expect("dimension column should be Int32");
@@ -687,7 +692,10 @@ impl<'a> StarTreeQuerier<'a> {
             .exclusion_predicates
             .iter()
             .map(|ep| {
-                let arr = self.index.records.column(ep.dimension_idx)
+                let arr = self
+                    .index
+                    .records
+                    .column(ep.dimension_idx)
                     .as_any()
                     .downcast_ref::<Int32Array>()
                     .expect("dimension column should be Int32");
@@ -753,10 +761,13 @@ impl<'a> StarTreeQuerier<'a> {
                             continue;
                         }
                         // Check range predicates on remaining dimensions.
-                        if remaining_range_arrays.iter().any(|(_, start_id, end_id, arr)| {
-                            let v = arr.value(row);
-                            v < *start_id || v >= *end_id
-                        }) {
+                        if remaining_range_arrays
+                            .iter()
+                            .any(|(_, start_id, end_id, arr)| {
+                                let v = arr.value(row);
+                                v < *start_id || v >= *end_id
+                            })
+                        {
                             continue;
                         }
                         // Check exclusion predicates on remaining dimensions.
@@ -805,17 +816,23 @@ impl<'a> StarTreeQuerier<'a> {
                 let col = self.index.records.column(rm.col_idx);
                 match rm.data_type {
                     DataType::Int64 => {
-                        let arr = col.as_any().downcast_ref::<Int64Array>()
+                        let arr = col
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
                             .context("expected Int64Array")?;
                         Ok(MetricSource::Int64(arr))
                     }
                     DataType::Float64 => {
-                        let arr = col.as_any().downcast_ref::<Float64Array>()
+                        let arr = col
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
                             .context("expected Float64Array")?;
                         Ok(MetricSource::Float64(arr))
                     }
                     DataType::Binary => {
-                        let arr = col.as_any().downcast_ref::<BinaryArray>()
+                        let arr = col
+                            .as_any()
+                            .downcast_ref::<BinaryArray>()
                             .context("expected BinaryArray")?;
                         Ok(MetricSource::Binary(arr))
                     }
@@ -888,12 +905,10 @@ impl<'a> StarTreeQuerier<'a> {
                     let values: Vec<Vec<u8>> = sorted_groups
                         .iter()
                         .map(|acc| {
-                            acc.hll_values[m_idx]
-                                .as_ref()
-                                .map_or_else(
-                                    || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
-                                    HyperLogLog::serialize,
-                                )
+                            acc.hll_values[m_idx].as_ref().map_or_else(
+                                || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
+                                HyperLogLog::serialize,
+                            )
                         })
                         .collect();
                     let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
@@ -1118,7 +1133,9 @@ impl GroupAccumulator {
                     let bytes = arr.value(row);
                     if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
                         match self.hll_values[i] {
-                            Some(ref mut m) => { let _ = m.merge(&sketch); }
+                            Some(ref mut m) => {
+                                let _ = m.merge(&sketch);
+                            }
                             None => self.hll_values[i] = Some(sketch),
                         }
                     }
@@ -1179,10 +1196,7 @@ struct ResolvedMetric {
 enum CollectedItem {
     /// A pre-aggregated node where all group-by and predicate dimensions
     /// are resolved. Points to a single row in the records table.
-    PreAggregated {
-        row_id: i32,
-        group_key: Vec<i32>,
-    },
+    PreAggregated { row_id: i32, group_key: Vec<i32> },
     /// A leaf node range where some group-by or predicate dimensions
     /// remain unresolved. The `key_prefix` contains dimension values
     /// from ancestor nodes; remaining values are read from the records
@@ -1747,7 +1761,13 @@ mod tests {
 
         // Total.
         let total = querier
-            .query(&[], &[], &[], &[], &[("value".to_owned(), AggregationFunction::Sum)])
+            .query(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[("value".to_owned(), AggregationFunction::Sum)],
+            )
             .expect("total query should succeed");
         assert_eq!(total.num_rows(), 1);
         let total_val = total.column(0).as_primitive::<Int64Type>();

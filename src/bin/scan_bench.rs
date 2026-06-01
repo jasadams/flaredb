@@ -62,7 +62,11 @@ async fn main() {
         }
     }
     parquet_paths.sort();
-    println!("{} segments, {} parquet files\n", segments.len(), parquet_paths.len());
+    println!(
+        "{} segments, {} parquet files\n",
+        segments.len(),
+        parquet_paths.len()
+    );
 
     // Warmup all paths
     for seg in &segments {
@@ -71,15 +75,22 @@ async fn main() {
     {
         let ctx = SessionContext::new();
         for (i, p) in parquet_paths.iter().enumerate() {
-            ctx.register_parquet(&format!("t{i}"), p, ParquetReadOptions::default()).await.unwrap();
+            ctx.register_parquet(&format!("t{i}"), p, ParquetReadOptions::default())
+                .await
+                .unwrap();
         }
         let union_sql: Vec<String> = (0..parquet_paths.len())
             .map(|i| format!("SELECT country, duration_ms FROM t{i}"))
             .collect();
         let view = format!("CREATE VIEW events AS {}", union_sql.join(" UNION ALL "));
         ctx.sql(&view).await.unwrap().collect().await.unwrap();
-        let _ = ctx.sql("SELECT country, MIN(duration_ms) FROM events GROUP BY country")
-            .await.unwrap().collect().await.unwrap();
+        let _ = ctx
+            .sql("SELECT country, MIN(duration_ms) FROM events GROUP BY country")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
     }
 
     // ── Test A: FlareDB sequential (current behavior) ──
@@ -106,10 +117,13 @@ async fn main() {
         let handle = tokio::runtime::Handle::current();
         for _ in 0..samples {
             let start = Instant::now();
-            let _results: Vec<_> = segments.par_iter().map(|seg| {
-                let _guard = handle.enter();
-                seg.query(&request).unwrap()
-            }).collect();
+            let _results: Vec<_> = segments
+                .par_iter()
+                .map(|seg| {
+                    let _guard = handle.enter();
+                    seg.query(&request).unwrap()
+                })
+                .collect();
             times.push(start.elapsed().as_micros());
         }
         times.sort_unstable();
@@ -124,7 +138,9 @@ async fn main() {
     {
         let ctx = SessionContext::new();
         for (i, p) in parquet_paths.iter().enumerate() {
-            ctx.register_parquet(&format!("t{i}"), p, ParquetReadOptions::default()).await.unwrap();
+            ctx.register_parquet(&format!("t{i}"), p, ParquetReadOptions::default())
+                .await
+                .unwrap();
         }
         let union_sql: Vec<String> = (0..parquet_paths.len())
             .map(|i| format!("SELECT country, duration_ms FROM t{i}"))
@@ -158,7 +174,9 @@ async fn main() {
             let start = Instant::now();
             for p in &parquet_paths {
                 let ctx = SessionContext::new();
-                ctx.register_parquet("seg", p, ParquetReadOptions::default()).await.unwrap();
+                ctx.register_parquet("seg", p, ParquetReadOptions::default())
+                    .await
+                    .unwrap();
                 let _ = ctx.sql(sql).await.unwrap().collect().await.unwrap();
             }
             times.push(start.elapsed().as_micros());
@@ -177,16 +195,27 @@ async fn main() {
         let handle = tokio::runtime::Handle::current();
         for _ in 0..samples {
             let start = Instant::now();
-            let _results: Vec<_> = parquet_paths.par_iter().map(|p| {
-                let _guard = handle.enter();
-                let rt = tokio::runtime::Handle::current();
-                tokio::task::block_in_place(|| rt.block_on(async {
-                    let ctx = SessionContext::new();
-                    ctx.register_parquet("seg", p, ParquetReadOptions::default()).await.unwrap();
-                    ctx.sql("SELECT country, MIN(duration_ms) FROM seg GROUP BY country")
-                        .await.unwrap().collect().await.unwrap()
-                }))
-            }).collect();
+            let _results: Vec<_> = parquet_paths
+                .par_iter()
+                .map(|p| {
+                    let _guard = handle.enter();
+                    let rt = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| {
+                        rt.block_on(async {
+                            let ctx = SessionContext::new();
+                            ctx.register_parquet("seg", p, ParquetReadOptions::default())
+                                .await
+                                .unwrap();
+                            ctx.sql("SELECT country, MIN(duration_ms) FROM seg GROUP BY country")
+                                .await
+                                .unwrap()
+                                .collect()
+                                .await
+                                .unwrap()
+                        })
+                    })
+                })
+                .collect();
             times.push(start.elapsed().as_micros());
         }
         times.sort_unstable();
@@ -205,7 +234,9 @@ async fn main() {
             let start = Instant::now();
             for (i, p) in parquet_paths.iter().enumerate() {
                 let name = format!("seg_{i}");
-                ctx.register_parquet(&name, p, ParquetReadOptions::default()).await.unwrap();
+                ctx.register_parquet(&name, p, ParquetReadOptions::default())
+                    .await
+                    .unwrap();
                 let sql = format!("SELECT country, MIN(duration_ms) FROM {name} GROUP BY country");
                 let _ = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
             }
@@ -226,21 +257,34 @@ async fn main() {
         let needed = rust_olap::parquet_segment::needed_columns(&request);
         let col_list = needed.join(", ");
         for (i, p) in parquet_paths.iter().enumerate() {
-            scan_ctx.register_parquet(&format!("_seg{i}"), p, ParquetReadOptions::default()).await.unwrap();
+            scan_ctx
+                .register_parquet(&format!("_seg{i}"), p, ParquetReadOptions::default())
+                .await
+                .unwrap();
         }
         let union_parts: Vec<String> = (0..parquet_paths.len())
             .map(|i| format!("SELECT {col_list} FROM _seg{i}"))
             .collect();
         let view_sql = format!("CREATE VIEW _scan AS {}", union_parts.join(" UNION ALL "));
-        scan_ctx.sql(&view_sql).await.unwrap().collect().await.unwrap();
+        scan_ctx
+            .sql(&view_sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
 
         // Warmup query
-        let _ = rust_olap::query_exec::execute_scan_query_public(&scan_ctx, "_scan", &request).await.unwrap();
+        let _ = rust_olap::query_exec::execute_scan_query_public(&scan_ctx, "_scan", &request)
+            .await
+            .unwrap();
 
         let mut times = Vec::with_capacity(samples);
         for _ in 0..samples {
             let start = Instant::now();
-            let _ = rust_olap::query_exec::execute_scan_query_public(&scan_ctx, "_scan", &request).await.unwrap();
+            let _ = rust_olap::query_exec::execute_scan_query_public(&scan_ctx, "_scan", &request)
+                .await
+                .unwrap();
             times.push(start.elapsed().as_micros());
         }
         times.sort_unstable();

@@ -725,7 +725,10 @@ impl Catalog {
         }
 
         if corrections > 0 {
-            tracing::info!(corrections, "reconciled invalid_row_count from on-disk bitmaps");
+            tracing::info!(
+                corrections,
+                "reconciled invalid_row_count from on-disk bitmaps"
+            );
         }
 
         corrections
@@ -4882,14 +4885,10 @@ mod tests {
                 }
             }
         }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json)
-            .expect("should write catalog");
+        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
 
         // Create a valid parquet file so segment passes validation.
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-upsert");
+        let seg_dir = data_dir.join("tables").join("events").join("seg-upsert");
         write_valid_parquet(&seg_dir.join("data.parquet"));
 
         // Write a bitmap where only 990 out of 1000 rows are valid
@@ -4954,14 +4953,10 @@ mod tests {
                 }
             }
         }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json)
-            .expect("should write catalog");
+        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
 
         // Create a valid parquet file so segment passes validation.
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-no-bitmap");
+        let seg_dir = data_dir.join("tables").join("events").join("seg-no-bitmap");
         write_valid_parquet(&seg_dir.join("data.parquet"));
 
         // Do NOT create a bitmap file — the segment has no bitmap on disk.
@@ -5012,14 +5007,10 @@ mod tests {
                 }
             }
         }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json)
-            .expect("should write catalog");
+        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
 
         // Create a valid parquet file.
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-all-valid");
+        let seg_dir = data_dir.join("tables").join("events").join("seg-all-valid");
         write_valid_parquet(&seg_dir.join("data.parquet"));
 
         // Write a bitmap where all 1000 rows are valid.
@@ -5033,7 +5024,8 @@ mod tests {
         let catalog = Catalog::load(data_dir).expect("should load catalog");
         let table = catalog.get_table("events").expect("table should exist");
         assert_eq!(
-            table.segments()[0].invalid_row_count, None,
+            table.segments()[0].invalid_row_count,
+            None,
             "invalid_row_count should be None when all rows are valid"
         );
     }
@@ -5067,14 +5059,10 @@ mod tests {
                 }
             }
         }"#;
-        std::fs::write(data_dir.join("catalog.json"), catalog_json)
-            .expect("should write catalog");
+        std::fs::write(data_dir.join("catalog.json"), catalog_json).expect("should write catalog");
 
         // Create a valid parquet file.
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("seg-correct");
+        let seg_dir = data_dir.join("tables").join("events").join("seg-correct");
         write_valid_parquet(&seg_dir.join("data.parquet"));
 
         // Write a bitmap with 990 valid rows (10 invalid) — matches the catalog.
