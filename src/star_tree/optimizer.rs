@@ -1679,7 +1679,7 @@ mod tests {
             })
             .collect();
 
-        let table = crate::table_provider::SegmentTable::new(schema, seg_paths);
+        let table = crate::table_provider::SegmentTable::new(schema, seg_paths, vec![]);
         ctx.register_table("cities", Arc::new(table))
             .expect("register table");
 
@@ -2145,7 +2145,7 @@ mod tests {
                     .join("data.parquet")
             })
             .collect();
-        let table = crate::table_provider::SegmentTable::new(schema, seg_paths);
+        let table = crate::table_provider::SegmentTable::new(schema, seg_paths, vec![]);
         ctx.register_table(table_name, Arc::new(table))
             .expect("register table");
 

@@ -975,9 +975,11 @@ impl IngestionTask {
                             .join("data.parquet")
                     })
                     .collect();
+                let bloom_filter_columns = table_meta.bloom_filter_column_names();
                 let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
                     Arc::clone(&ctx.schema),
                     segment_paths,
+                    bloom_filter_columns,
                 ));
                 ctx.table_provider.swap_immutable(new_immutable);
             }

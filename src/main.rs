@@ -835,7 +835,7 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (schema, transform_configs, upsert_config, segment_dirs) = {
+    let (schema, transform_configs, upsert_config, segment_dirs, bloom_filter_columns) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -858,7 +858,8 @@ fn start_ingestion_pipeline(
                 )
             })
             .collect();
-        (schema, transforms, upsert, dirs)
+        let bf_cols = table_meta.bloom_filter_column_names();
+        (schema, transforms, upsert, dirs, bf_cols)
     };
 
     let segment_paths: Vec<PathBuf> = segment_dirs
@@ -885,7 +886,7 @@ fn start_ingestion_pipeline(
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
     let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
-        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths));
+        Arc::new(SegmentTable::new(Arc::clone(&schema), segment_paths, bloom_filter_columns));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
@@ -2410,7 +2411,7 @@ async fn handle_stop(
 
     // Re-register the table with a fresh SegmentTable built from the updated
     // catalog (which now includes any segments flushed during ingestion).
-    let (table_schema, segment_paths) = {
+    let (table_schema, segment_paths, bloom_filter_columns) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -2429,8 +2430,9 @@ async fn handle_stop(
             })
             .collect();
         let s = Arc::clone(table_meta.schema());
+        let bf_cols = table_meta.bloom_filter_column_names();
         drop(cat);
-        (s, segment_paths)
+        (s, segment_paths, bf_cols)
     };
 
     // Deregister the MutableTableProvider and register a fresh SegmentTable.
@@ -2438,7 +2440,7 @@ async fn handle_stop(
     if let Err(e) = ctx.deregister_table(&table_ref) {
         eprintln!("Warning: failed to deregister table '{table_name}' during stop: {e:#}");
     }
-    let segment_table = SegmentTable::new(table_schema, segment_paths);
+    let segment_table = SegmentTable::new(table_schema, segment_paths, bloom_filter_columns);
     ctx.register_table(table_ref, Arc::new(segment_table))
         .context("failed to re-register SegmentTable after ingestion stop")?;
 
@@ -3102,7 +3104,7 @@ mod tests {
         let schema = Arc::clone(table_meta.schema());
         drop(cat);
 
-        let table = rust_olap::table_provider::SegmentTable::new(schema, seg_paths);
+        let table = rust_olap::table_provider::SegmentTable::new(schema, seg_paths, vec![]);
         ctx.register_table("cities", Arc::new(table))
             .expect("register");
 

@@ -109,9 +109,15 @@ impl SchemaProvider for OlapSchema {
             })
             .collect();
 
+        let bloom_filter_columns = table_meta.bloom_filter_column_names();
+
         drop(catalog);
 
-        Ok(Some(Arc::new(SegmentTable::new(schema, segment_paths))))
+        Ok(Some(Arc::new(SegmentTable::new(
+            schema,
+            segment_paths,
+            bloom_filter_columns,
+        ))))
     }
 
     fn register_table(

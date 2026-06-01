@@ -27,6 +27,7 @@ use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
 pub struct SegmentTable {
     schema: SchemaRef,
     segment_paths: Vec<PathBuf>,
+    bloom_filter_columns: Vec<String>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -35,17 +36,24 @@ impl fmt::Debug for SegmentTable {
             .field("schema", &self.schema)
             .field("segment_count", &self.segment_paths.len())
             .field("segment_paths", &self.segment_paths)
+            .field("bloom_filter_columns", &self.bloom_filter_columns)
             .finish()
     }
 }
 
 impl SegmentTable {
-    /// Create a new `SegmentTable` from the table schema and paths to segment
-    /// Parquet files.
-    pub const fn new(schema: SchemaRef, segment_paths: Vec<PathBuf>) -> Self {
+    /// Create a new `SegmentTable` from the table schema, paths to segment
+    /// Parquet files, and the list of columns that have bloom filters for
+    /// segment-level pruning.
+    pub const fn new(
+        schema: SchemaRef,
+        segment_paths: Vec<PathBuf>,
+        bloom_filter_columns: Vec<String>,
+    ) -> Self {
         Self {
             schema,
             segment_paths,
+            bloom_filter_columns,
         }
     }
 }
@@ -393,7 +401,7 @@ mod tests {
             .join("data.parquet");
 
         // Create a SegmentTable and register it with DataFusion.
-        let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path]);
+        let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path], vec![]);
         let ctx = SessionContext::new();
         ctx.register_table("test_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -442,7 +450,7 @@ mod tests {
             .join(&meta.id)
             .join("data.parquet");
 
-        let segment_table = SegmentTable::new(schema, vec![seg_path]);
+        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
         let ctx = SessionContext::new();
         ctx.register_table("proj_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -494,7 +502,7 @@ mod tests {
             .join(&meta.id)
             .join("data.parquet");
 
-        let segment_table = SegmentTable::new(schema, vec![seg_path]);
+        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
         let ctx = SessionContext::new();
         ctx.register_table("filter_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -523,7 +531,7 @@ mod tests {
             ),
         ]));
 
-        let segment_table = SegmentTable::new(schema, vec![]);
+        let segment_table = SegmentTable::new(schema, vec![], vec![]);
         let ctx = SessionContext::new();
         ctx.register_table("empty_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -581,7 +589,7 @@ mod tests {
             .join(&meta2.id)
             .join("data.parquet");
 
-        let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path]);
+        let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path], vec![]);
         let ctx = SessionContext::new();
         ctx.register_table("multi_test", Arc::new(segment_table))
             .expect("register_table should succeed");
