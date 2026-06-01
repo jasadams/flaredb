@@ -459,25 +459,28 @@ async fn query_sql(
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
     let start = Instant::now();
-    let result = match tokio::time::timeout(
-        state.query_timeout,
-        execute_query(&state.ctx, &req.sql),
-    )
-    .await
-    {
-        Ok(inner) => inner,
-        Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
-    };
-    let elapsed = start.elapsed().as_secs_f64();
-    let path_label = rust_olap::query_exec::QUERY_STATS
-        .try_with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|s| s.path.clone())
+    let (result, path_label) = rust_olap::query_exec::QUERY_STATS
+        .scope(std::cell::RefCell::new(None), async {
+            let r = match tokio::time::timeout(
+                state.query_timeout,
+                execute_query(&state.ctx, &req.sql),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
+            };
+            let path = rust_olap::query_exec::QUERY_STATS
+                .with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|s| s.path.clone())
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            (r, path)
         })
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "unknown".to_owned());
+        .await;
+    let elapsed = start.elapsed().as_secs_f64();
     metrics::histogram!("flaredb_query_duration_seconds", "path" => path_label).record(elapsed);
 
     match result {
@@ -1166,8 +1169,8 @@ mod tests {
             .expect("read body");
         let text = String::from_utf8_lossy(&body);
         assert!(
-            text.contains("# EOF") || text.is_empty() || !text.contains('\0'),
-            "response should be valid Prometheus text format (no binary)"
+            text.is_empty() || text.contains("# EOF") || text.contains("# TYPE") || text.contains("# HELP"),
+            "response should be valid Prometheus text format, got: {text}"
         );
     }
 }
