@@ -18,8 +18,8 @@ const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 500_000;
 /// Default: no time-based flush — segments flush on row count only.
 const DEFAULT_MAX_SEGMENT_DURATION: Option<Duration> = None;
 
-/// Default maximum segment byte size before flush: 256 MB.
-const DEFAULT_MAX_SEGMENT_BYTES: Option<u64> = Some(256 * 1024 * 1024);
+/// Default: no byte-size flush trigger — segments flush on row count only.
+const DEFAULT_MAX_SEGMENT_BYTES: Option<u64> = None;
 
 /// The message format used for deserializing Kafka payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

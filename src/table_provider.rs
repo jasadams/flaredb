@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ToDFSchema;
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -15,6 +17,7 @@ use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, Tabl
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
+use roaring::RoaringBitmap;
 
 use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
@@ -106,12 +109,25 @@ impl TableProvider for SegmentTable {
         // for inverted index segment pruning.
         let equality_predicates = extract_equality_predicates(filters);
 
-        // Determine which segment paths survive inverted-index pruning.
-        let surviving_paths = if equality_predicates.is_empty() {
-            self.segment_paths.clone()
-        } else {
-            prune_segments_with_inverted_index(&self.segment_paths, &equality_predicates)
-        };
+        // Determine which segments survive inverted-index pruning.
+        // Each surviving segment carries an optional bitmap of matching row positions.
+        let surviving_segments: Vec<(PathBuf, Option<RoaringBitmap>)> =
+            if equality_predicates.is_empty() {
+                self.segment_paths
+                    .iter()
+                    .map(|p| (p.clone(), None))
+                    .collect()
+            } else {
+                prune_segments_with_inverted_index(&self.segment_paths, &equality_predicates)
+            };
+
+        // Build a map from path to bitmap so we can look up bitmaps after
+        // bloom filter pruning (which operates on paths only).
+        let bitmap_map: HashMap<PathBuf, Option<RoaringBitmap>> =
+            surviving_segments.into_iter().collect();
+
+        // Extract just the paths for bloom filter pruning.
+        let surviving_paths: Vec<PathBuf> = bitmap_map.keys().cloned().collect();
 
         // Apply bloom filter pruning on surviving segments.
         let surviving_paths =
@@ -183,7 +199,18 @@ impl TableProvider for SegmentTable {
                 })?
                 .len();
 
-            builder = builder.with_file(PartitionedFile::new(path_str, file_size));
+            let mut file = PartitionedFile::new(path_str, file_size);
+
+            // If the inverted index produced a match bitmap for this segment,
+            // use it to build a ParquetAccessPlan that skips row groups with
+            // zero matching rows.
+            if let Some(Some(bitmap)) = bitmap_map.get(path)
+                && let Some(access_plan) = build_access_plan_from_bitmap(path, bitmap)
+            {
+                file = file.with_extensions(Arc::new(access_plan));
+            }
+
+            builder = builder.with_file(file);
         }
 
         // Apply projection pushdown.
@@ -275,24 +302,29 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
 ///
 /// Segments without an inverted index file are always included (no pruning
 /// possible).
+///
+/// Returns `(path, Option<RoaringBitmap>)` pairs where the bitmap is:
+/// - `Some(bitmap)` when the inverted index produced a non-empty match bitmap
+/// - `None` when no inverted index is available, the predicates don't match
+///   indexed columns, or an error occurred (scan all row groups)
 fn prune_segments_with_inverted_index(
     segment_paths: &[PathBuf],
     equality_predicates: &[(String, String)],
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, Option<RoaringBitmap>)> {
     let mut surviving = Vec::with_capacity(segment_paths.len());
 
     for path in segment_paths {
         // The segment directory is the parent of `data.parquet`.
         let Some(segment_dir) = path.parent() else {
             // Cannot determine segment directory — include the segment.
-            surviving.push(path.clone());
+            surviving.push((path.clone(), None));
             continue;
         };
 
         let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
         if !idx_path.exists() {
             // No inverted index for this segment — include it.
-            surviving.push(path.clone());
+            surviving.push((path.clone(), None));
             continue;
         }
 
@@ -305,7 +337,7 @@ fn prune_segments_with_inverted_index(
                         "failed to read inverted index at {}: {e:#} — skipping pruning for this segment",
                         idx_path.display()
                     );
-                    surviving.push(path.clone());
+                    surviving.push((path.clone(), None));
                     continue;
                 }
             },
@@ -314,7 +346,7 @@ fn prune_segments_with_inverted_index(
                     "failed to open inverted index at {}: {e} — skipping pruning for this segment",
                     idx_path.display()
                 );
-                surviving.push(path.clone());
+                surviving.push((path.clone(), None));
                 continue;
             }
         };
@@ -339,17 +371,100 @@ fn prune_segments_with_inverted_index(
                     segment_dir.display(),
                     bitmap.len()
                 );
-                surviving.push(path.clone());
+                surviving.push((path.clone(), Some(bitmap)));
             }
             None => {
                 // Predicate references a column not in the index — cannot
                 // prune, include the segment.
-                surviving.push(path.clone());
+                surviving.push((path.clone(), None));
             }
         }
     }
 
     surviving
+}
+
+/// Build a [`ParquetAccessPlan`] from an inverted index match bitmap.
+///
+/// Reads the Parquet file's metadata to determine row group boundaries, then
+/// checks whether any bitmap positions fall within each row group. Row groups
+/// with zero matching rows are marked as skipped.
+///
+/// Returns `None` if the Parquet metadata cannot be read (safe fallback — the
+/// segment will be scanned in full).
+fn build_access_plan_from_bitmap(
+    path: &std::path::Path,
+    bitmap: &RoaringBitmap,
+) -> Option<ParquetAccessPlan> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::debug!(
+                "access plan: failed to open {} for row group metadata — scanning all row groups: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
+
+    let reader = match SerializedFileReader::new(file) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(
+                "access plan: failed to read Parquet metadata for {} — scanning all row groups: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
+
+    let metadata = reader.metadata();
+    let num_row_groups = metadata.num_row_groups();
+
+    if num_row_groups == 0 {
+        return None;
+    }
+
+    let mut access_plan = ParquetAccessPlan::new_all(num_row_groups);
+    let mut skipped_count: usize = 0;
+    let mut row_offset: u64 = 0;
+
+    for rg_idx in 0..num_row_groups {
+        let rg_meta = metadata.row_group(rg_idx);
+        let rg_num_rows = rg_meta.num_rows().cast_unsigned();
+        let rg_end = row_offset + rg_num_rows;
+
+        // RoaringBitmap stores u32 values, so cap at u32::MAX.
+        let start_u32 = u32::try_from(row_offset).unwrap_or(u32::MAX);
+        let end_u32 = u32::try_from(rg_end).unwrap_or(u32::MAX);
+
+        let has_match = if start_u32 < end_u32 {
+            bitmap.range_cardinality(start_u32..end_u32) > 0
+        } else {
+            // If both are u32::MAX (overflow), we cannot safely prune —
+            // conservatively assume there are matches.
+            true
+        };
+
+        if !has_match {
+            access_plan.skip(rg_idx);
+            skipped_count += 1;
+        }
+
+        row_offset = rg_end;
+    }
+
+    if skipped_count > 0 {
+        let segment_dir = path
+            .parent()
+            .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
+        tracing::debug!(
+            "inverted index access plan: skipping {skipped_count}/{num_row_groups} row groups for segment {}",
+            segment_dir
+        );
+    }
+
+    Some(access_plan)
 }
 
 // ---------------------------------------------------------------------------
