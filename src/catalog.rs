@@ -107,6 +107,9 @@ impl IngestionConfigDef {
             .map(std::time::Duration::from_secs);
         config.max_segment_bytes = self.max_segment_bytes_mb.map(|mb| mb * 1024 * 1024);
         config.format = format;
+        config
+            .validate()
+            .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
         Ok(config)
     }
 }

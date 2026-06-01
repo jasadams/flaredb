@@ -1114,6 +1114,8 @@ fn apply_parsed_table_config(
             table_name.clone(),
             format!("rust-olap-{table_name}"),
         );
+        ic.validate()
+            .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
 
         {
             let mut cat = catalog
@@ -2332,6 +2334,9 @@ fn handle_ingest(
         table_name.to_owned(),
         format!("rust-olap-{table_name}"),
     );
+    config
+        .validate()
+        .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
 
     // Persist the ingestion config before starting the task so a crash
     // between here and task startup doesn't lose recoverability.
