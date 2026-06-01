@@ -30,6 +30,12 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// Merges the bloom filter configs into the base writer properties (row group
 /// size). Each configured column gets SBBF enabled with its FPP and optional
 /// NDV hint.
+///
+/// Note on CRC checksums: the `parquet` crate's `crc` feature is enabled,
+/// which provides automatic CRC32 verification on reads for any Parquet files
+/// that contain page-level CRC checksums (e.g., files written by Spark,
+/// Impala, or Trino). Write-side CRC generation is not yet supported by the
+/// upstream parquet crate (tracked as a TODO in `CompressedPage::to_thrift_header`).
 pub(crate) fn build_writer_properties(
     bloom_configs: Option<&[BloomFilterColumnConfig]>,
 ) -> WriterProperties {
@@ -824,5 +830,313 @@ mod tests {
                 col_meta.column_descr().name()
             );
         }
+    }
+
+    /// Serialize a thrift struct to bytes using the compact protocol.
+    #[allow(deprecated)]
+    fn serialize_thrift<T: parquet::thrift::TSerializable>(value: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut protocol = parquet::thrift::TCompactOutputProtocol::new(&mut buf);
+        value
+            .write_to_out_protocol(&mut protocol)
+            .expect("thrift serialization should succeed");
+        buf
+    }
+
+    /// Build the thrift `FileMetaData` footer for a single INT32 column.
+    #[allow(deprecated)]
+    fn build_int32_footer(
+        num_values: usize,
+        data_page_offset: i64,
+        column_total_size: i64,
+    ) -> parquet::format::FileMetaData {
+        use parquet::format::{
+            self, ColumnChunk, ColumnMetaData, CompressionCodec, Encoding, FieldRepetitionType,
+            FileMetaData, RowGroup, SchemaElement, Type,
+        };
+
+        let num_values_i64 = i64::try_from(num_values).expect("num values fits in i64");
+
+        let schema = vec![
+            SchemaElement::new(
+                None::<Type>,
+                None::<i32>,
+                None::<FieldRepetitionType>,
+                "schema".to_owned(),
+                1_i32,
+                None::<format::ConvertedType>,
+                None::<i32>,
+                None::<i32>,
+                None::<i32>,
+                None::<format::LogicalType>,
+            ),
+            SchemaElement::new(
+                Type::INT32,
+                None::<i32>,
+                FieldRepetitionType::REQUIRED,
+                "value".to_owned(),
+                None::<i32>,
+                None::<format::ConvertedType>,
+                None::<i32>,
+                None::<i32>,
+                None::<i32>,
+                None::<format::LogicalType>,
+            ),
+        ];
+
+        let col_metadata = ColumnMetaData::new(
+            Type::INT32,
+            vec![Encoding::PLAIN],
+            vec!["value".to_owned()],
+            CompressionCodec::UNCOMPRESSED,
+            num_values_i64,
+            column_total_size,
+            column_total_size,
+            None::<Vec<format::KeyValue>>,
+            data_page_offset,
+            None::<i64>,
+            None::<i64>,
+            None::<format::Statistics>,
+            None::<Vec<format::PageEncodingStats>>,
+            None::<i64>,
+            None::<i32>,
+            None::<format::SizeStatistics>,
+            None::<format::GeospatialStatistics>,
+        );
+
+        let column_chunk = ColumnChunk::new(
+            None::<String>,
+            0_i64,
+            col_metadata,
+            None::<i64>,
+            None::<i32>,
+            None::<i64>,
+            None::<i32>,
+            None::<format::ColumnCryptoMetaData>,
+            None::<Vec<u8>>,
+        );
+
+        let row_group = RowGroup::new(
+            vec![column_chunk],
+            column_total_size,
+            num_values_i64,
+            None::<Vec<format::SortingColumn>>,
+            data_page_offset,
+            column_total_size,
+            None::<i16>,
+        );
+
+        FileMetaData::new(
+            1,
+            schema,
+            num_values_i64,
+            vec![row_group],
+            None::<Vec<format::KeyValue>>,
+            "rust-olap test".to_owned(),
+            None::<Vec<format::ColumnOrder>>,
+            None::<format::EncryptionAlgorithm>,
+            None::<Vec<u8>>,
+        )
+    }
+
+    /// Build a minimal valid Parquet file from scratch with CRC32 checksums
+    /// in every page header.
+    ///
+    /// The file contains a single column of INT32 PLAIN-encoded values with
+    /// no compression, no dictionary, and no repetition/definition levels.
+    #[allow(deprecated)]
+    fn build_parquet_with_crc(values: &[i32]) -> Vec<u8> {
+        use parquet::format::{self, DataPageHeader, Encoding, PageHeader, PageType};
+
+        let page_data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let page_size = i32::try_from(page_data.len()).expect("page data fits in i32");
+        let crc = crc32fast::hash(&page_data);
+
+        let page_header = PageHeader::new(
+            PageType::DATA_PAGE,
+            page_size,
+            page_size,
+            crc.cast_signed(),
+            DataPageHeader::new(
+                i32::try_from(values.len()).expect("value count fits in i32"),
+                Encoding::PLAIN,
+                Encoding::PLAIN,
+                Encoding::PLAIN,
+                None::<format::Statistics>,
+            ),
+            None::<format::IndexPageHeader>,
+            None::<format::DictionaryPageHeader>,
+            None::<format::DataPageHeaderV2>,
+        );
+
+        let header_bytes = serialize_thrift(&page_header);
+
+        let magic = b"PAR1";
+        let data_page_offset = i64::try_from(magic.len()).expect("offset fits in i64");
+        let column_total_size =
+            i64::try_from(header_bytes.len() + page_data.len()).expect("total size fits in i64");
+
+        let footer =
+            build_int32_footer(values.len(), data_page_offset, column_total_size);
+        let footer_bytes = serialize_thrift(&footer);
+        let footer_len = u32::try_from(footer_bytes.len()).expect("footer length fits in u32");
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(magic);
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&page_data);
+        file_bytes.extend_from_slice(&footer_bytes);
+        file_bytes.extend_from_slice(&footer_len.to_le_bytes());
+        file_bytes.extend_from_slice(magic);
+        file_bytes
+    }
+
+    #[test]
+    fn parquet_checksum_detects_corruption() {
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let values: Vec<i32> = (1..=10).collect();
+        let mut file_bytes = build_parquet_with_crc(&values);
+
+        // Sanity: the uncorrupted file should read successfully.
+        let reader = SerializedFileReader::new(bytes::Bytes::from(file_bytes.clone()))
+            .expect("should create reader for uncorrupted file");
+        assert_eq!(
+            reader.metadata().file_metadata().num_rows(),
+            10,
+            "uncorrupted file should report 10 rows"
+        );
+
+        // Corrupt a byte in the page data section. The page data starts after
+        // the PAR1 magic (4 bytes) + serialized page header. Find the page
+        // header size by subtracting the known page data size (10 * 4 = 40
+        // bytes) and footer from the total.
+        let page_data_size = values.len() * 4;
+        let magic_len = 4;
+
+        // The page data starts at: magic + header_size. We know magic = 4 and
+        // the footer is at the end. We can calculate header size by looking at
+        // the data_page_offset metadata which points to the start of the page
+        // header (offset 4 = right after magic). The page data follows the
+        // header immediately.
+        //
+        // To find where the page data starts: read the footer_len (last 8 bytes
+        // before final PAR1), then the footer, then subtract.
+        let total_len = file_bytes.len();
+        let footer_len_bytes = &file_bytes[total_len - 8..total_len - 4];
+        let footer_len =
+            u32::from_le_bytes(footer_len_bytes.try_into().expect("4 bytes")) as usize;
+        let page_data_end = total_len - 8 - footer_len; // end of page data
+        let page_data_start = page_data_end - page_data_size;
+
+        assert!(
+            page_data_start > magic_len,
+            "page data should start after magic + header, got offset {page_data_start}"
+        );
+
+        // Flip a byte in the middle of the page data.
+        let corrupt_offset = page_data_start + page_data_size / 2;
+        file_bytes[corrupt_offset] ^= 0xFF;
+
+        // Try to read the corrupted file. The CRC verification in decode_page
+        // should catch the mismatch when iterating over pages.
+        let corrupted_reader = SerializedFileReader::new(bytes::Bytes::from(file_bytes))
+            .expect("should create reader (corruption is in page data, not footer)");
+
+        let row_group_reader = corrupted_reader
+            .get_row_group(0)
+            .expect("should get row group reader");
+
+        let mut page_reader = row_group_reader
+            .get_column_page_reader(0)
+            .expect("should get column page reader");
+
+        // Reading the page should trigger CRC verification and fail.
+        let page_result = page_reader.get_next_page();
+        assert!(
+            page_result.is_err(),
+            "reading a corrupted page with CRC checksum should return an error, \
+             but got: {page_result:?}"
+        );
+
+        let err_msg = format!("{}", page_result.unwrap_err());
+        assert!(
+            err_msg.contains("CRC") || err_msg.contains("crc") || err_msg.contains("checksum"),
+            "error message should mention CRC/checksum, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn parquet_checksum_valid_file_reads_successfully() {
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let values: Vec<i32> = (1..=10).collect();
+        let file_bytes = build_parquet_with_crc(&values);
+
+        // Open the file and read it end-to-end.
+        let reader = SerializedFileReader::new(bytes::Bytes::from(file_bytes))
+            .expect("should create reader for valid CRC file");
+
+        assert_eq!(
+            reader.metadata().file_metadata().num_rows(),
+            10,
+            "file should report 10 rows"
+        );
+
+        // Iterate through all pages to ensure CRC verification passes.
+        let row_group_reader = reader
+            .get_row_group(0)
+            .expect("should get row group reader");
+
+        let mut page_reader = row_group_reader
+            .get_column_page_reader(0)
+            .expect("should get column page reader");
+
+        // Read all pages — CRC verification happens automatically in
+        // decode_page when the crc feature is enabled.
+        let mut page_count = 0;
+        while let Some(_page) = page_reader
+            .get_next_page()
+            .expect("reading a valid page with correct CRC should succeed")
+        {
+            page_count += 1;
+        }
+        assert!(
+            page_count > 0,
+            "should have read at least one page from the file"
+        );
+
+        // Also verify data correctness via the Arrow reader path.
+        let file_bytes_again = build_parquet_with_crc(&values);
+        let arrow_reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            bytes::Bytes::from(file_bytes_again),
+        )
+        .expect("should build Arrow reader")
+        .build()
+        .expect("should create record batch reader");
+
+        let batches: Vec<_> = arrow_reader
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("reading valid CRC file via Arrow should succeed");
+
+        let total_rows: usize = batches
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
+        assert_eq!(total_rows, 10, "Arrow reader should return all 10 rows");
+
+        // Verify actual values are correct.
+        let batch = &batches[0];
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int32Array>()
+            .expect("column should be Int32Array");
+
+        let read_values: Vec<i32> = (0..col.len()).map(|i| col.value(i)).collect();
+        assert_eq!(
+            read_values, values,
+            "values read back should match values written"
+        );
     }
 }
