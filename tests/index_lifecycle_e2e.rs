@@ -955,7 +955,7 @@ async fn inverted_index_prunes_segments_during_query() {
     let seg1_path = seg1_dir.join("data.parquet");
     let seg2_path = seg2_dir.join("data.parquet");
 
-    let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path]);
+    let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path], vec![]);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1023,7 +1023,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
     );
 
     let seg_path = seg_dir.join("data.parquet");
-    let segment_table = SegmentTable::new(schema, vec![seg_path]);
+    let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1078,7 +1078,7 @@ async fn query_works_without_inverted_index() {
     );
 
     let seg_path = seg_dir.join("data.parquet");
-    let segment_table = SegmentTable::new(schema, vec![seg_path]);
+    let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1168,7 +1168,7 @@ async fn flush_with_inverted_index_then_query() {
     // Register with DataFusion and query.
     let seg1_path = seg1_dir.join("data.parquet");
     let seg2_path = seg2_dir.join("data.parquet");
-    let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path]);
+    let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path], vec![]);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");

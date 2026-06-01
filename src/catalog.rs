@@ -373,6 +373,15 @@ impl TableMetadata {
         self.bloom_filter_columns.as_deref()
     }
 
+    /// The bloom filter column names as a plain `Vec<String>`.
+    pub fn bloom_filter_column_names(&self) -> Vec<String> {
+        self.bloom_filter_columns
+            .as_deref()
+            .map_or_else(Vec::new, |configs| {
+                configs.iter().map(|c| c.column.clone()).collect()
+            })
+    }
+
     /// The upsert (primary-key deduplication) config, if any.
     pub const fn upsert_config(&self) -> Option<&UpsertConfig> {
         self.upsert_config.as_ref()
