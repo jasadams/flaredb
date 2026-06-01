@@ -25,6 +25,20 @@ pub struct DimensionPredicate {
     pub value: String,
 }
 
+/// A range predicate on a dimension for star-tree querying.
+///
+/// Bounds are string values that will be compared against the dimension's
+/// sorted dictionary. The querier resolves these to a contiguous range
+/// of dictionary IDs using binary search.
+#[derive(Debug, Clone)]
+pub struct DimensionRangePredicate {
+    pub dimension: String,
+    pub lower: Option<String>,
+    pub lower_inclusive: bool,
+    pub upper: Option<String>,
+    pub upper_inclusive: bool,
+}
+
 /// Queries a deserialized [`StarTreeIndex`] using tree traversal to return
 /// pre-computed aggregation results.
 ///
@@ -49,6 +63,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// # Arguments
     ///
     /// - `predicates`: Equality filters on dimension columns (WHERE clauses).
+    /// - `range_predicates`: Range filters on dimension columns.
     /// - `group_by`: Dimension columns to group results by.
     /// - `agg_funcs`: `(column_name, function)` pairs specifying which
     ///   pre-computed metrics to extract. Each pair must match an entry in
@@ -71,6 +86,7 @@ impl<'a> StarTreeQuerier<'a> {
     pub fn query(
         &self,
         predicates: &[DimensionPredicate],
+        range_predicates: &[DimensionRangePredicate],
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
@@ -81,6 +97,12 @@ impl<'a> StarTreeQuerier<'a> {
             return self.empty_result(group_by, agg_funcs);
         };
 
+        let resolved_ranges = self.resolve_range_predicates(range_predicates, num_dimensions)?;
+        // If resolve returned empty vec for a non-empty input, range is unsatisfiable.
+        if !range_predicates.is_empty() && resolved_ranges.is_empty() {
+            return self.empty_result(group_by, agg_funcs);
+        }
+
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
 
@@ -90,6 +112,7 @@ impl<'a> StarTreeQuerier<'a> {
         let t0 = std::time::Instant::now();
         let ctx = TraversalContext {
             predicates: &resolved_predicates,
+            range_predicates: &resolved_ranges,
             group_by_dims: &resolved_group_by,
         };
         let mut collected = Vec::new();
@@ -158,6 +181,73 @@ impl<'a> StarTreeQuerier<'a> {
         Ok(Some(resolved))
     }
 
+    /// Resolve range predicates to contiguous dictionary ID ranges using
+    /// binary search on the sorted dimension dictionaries.
+    ///
+    /// Returns an empty `Vec` if any range predicate resolves to an empty
+    /// range (no values match), signalling the query is unsatisfiable.
+    fn resolve_range_predicates(
+        &self,
+        range_predicates: &[DimensionRangePredicate],
+        num_dimensions: usize,
+    ) -> Result<Vec<ResolvedRangePredicate>> {
+        let mut resolved = Vec::with_capacity(range_predicates.len());
+
+        for rp in range_predicates {
+            let dim_idx = self.find_dimension_index(&rp.dimension, num_dimensions)?;
+            let dict = &self.index.dictionaries[dim_idx];
+            let values = dict.values();
+
+            // Binary search for lower bound.
+            let start = match &rp.lower {
+                Some(lower) => {
+                    let pos = values.partition_point(|v| v.as_str() < lower.as_str());
+                    if rp.lower_inclusive {
+                        pos
+                    } else {
+                        // Exclusive: skip the exact match if present.
+                        if pos < values.len() && values[pos] == *lower {
+                            pos + 1
+                        } else {
+                            pos
+                        }
+                    }
+                }
+                None => 0,
+            };
+
+            // Binary search for upper bound.
+            let end = match &rp.upper {
+                Some(upper) => {
+                    if rp.upper_inclusive {
+                        // partition_point gives first > upper, which is our exclusive end.
+                        values.partition_point(|v| v.as_str() <= upper.as_str())
+                    } else {
+                        // Exclusive: stop before the exact match.
+                        values.partition_point(|v| v.as_str() < upper.as_str())
+                    }
+                }
+                None => values.len(),
+            };
+
+            if start >= end {
+                // Empty range — no values match. Return empty vec which
+                // will produce an empty result (same as equality predicate
+                // not found in dictionary).
+                return Ok(vec![]);
+            }
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            resolved.push(ResolvedRangePredicate {
+                dimension_idx: dim_idx,
+                start_dict_id: start as i32,
+                end_dict_id: end as i32,
+            });
+        }
+
+        Ok(resolved)
+    }
+
     /// Resolve group-by dimension names to dimension indices.
     /// Build an empty `RecordBatch` with the correct output schema.
     /// Used when a predicate value is absent from the dictionary.
@@ -220,6 +310,59 @@ impl<'a> StarTreeQuerier<'a> {
             .with_context(|| format!("dimension '{dim_name}' not found in star-tree index"))
     }
 
+    /// Handle traversal for a dimension with a range predicate: visit only
+    /// children whose dict ID falls in `[start, end)`. Uses the star node
+    /// when the range covers all non-star children (Pinot optimization).
+    fn traverse_range_children(
+        &self,
+        ctx: &TraversalContext<'_>,
+        range: &ResolvedRangePredicate,
+        first_child: usize,
+        last_child: usize,
+        is_group_by: bool,
+        dim_values_so_far: &mut Vec<i32>,
+        collected: &mut Vec<CollectedItem>,
+    ) -> Result<()> {
+        let non_star_count = (first_child..last_child)
+            .filter(|&idx| self.index.nodes[idx].dimension_value != STAR_VALUE)
+            .count();
+        let matching_count = (first_child..last_child)
+            .filter(|&idx| {
+                let dv = self.index.nodes[idx].dimension_value;
+                dv != STAR_VALUE && dv >= range.start_dict_id && dv < range.end_dict_id
+            })
+            .count();
+
+        // If range covers all non-star children, use star node (Pinot optimization).
+        if matching_count == non_star_count && non_star_count > 0 && !is_group_by {
+            let star_idx = (first_child..last_child)
+                .find(|&idx| self.index.nodes[idx].dimension_value == STAR_VALUE);
+            if let Some(star) = star_idx {
+                self.traverse_node(ctx, star, dim_values_so_far, collected)?;
+                return Ok(());
+            }
+        }
+
+        for idx in first_child..last_child {
+            let child = &self.index.nodes[idx];
+            if child.dimension_value == STAR_VALUE {
+                continue;
+            }
+            if child.dimension_value >= range.start_dict_id
+                && child.dimension_value < range.end_dict_id
+            {
+                if is_group_by {
+                    dim_values_so_far.push(child.dimension_value);
+                }
+                self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
+                if is_group_by {
+                    dim_values_so_far.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Recursively traverse the star-tree, collecting pre-aggregated row
     /// IDs and leaf ranges. For leaf nodes with remaining group-by or
     /// predicate dimensions, records the range `[start_doc_id, end_doc_id)`
@@ -244,7 +387,8 @@ impl<'a> StarTreeQuerier<'a> {
             };
 
             let has_remaining = ctx.group_by_dims.iter().any(|&d| d >= next_dim)
-                || ctx.predicates.iter().any(|p| p.dimension_idx >= next_dim);
+                || ctx.predicates.iter().any(|p| p.dimension_idx >= next_dim)
+                || ctx.range_predicates.iter().any(|rp| rp.dimension_idx >= next_dim);
 
             if has_remaining {
                 collected.push(CollectedItem::LeafRange {
@@ -278,7 +422,11 @@ impl<'a> StarTreeQuerier<'a> {
             && ctx
                 .predicates
                 .iter()
-                .all(|p| p.dimension_idx < child_dim_level);
+                .all(|p| p.dimension_idx < child_dim_level)
+            && ctx
+                .range_predicates
+                .iter()
+                .all(|rp| rp.dimension_idx < child_dim_level);
         if all_resolved {
             collected.push(CollectedItem::PreAggregated {
                 row_id: node.aggregated_doc_id,
@@ -291,9 +439,14 @@ impl<'a> StarTreeQuerier<'a> {
             .predicates
             .iter()
             .find(|p| p.dimension_idx == child_dim_level);
+        let range_for_dim = ctx
+            .range_predicates
+            .iter()
+            .find(|rp| rp.dimension_idx == child_dim_level);
         let is_group_by = ctx.group_by_dims.contains(&child_dim_level);
 
         if let Some(pred) = predicate_for_dim {
+            // Equality predicate — existing logic.
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == pred.encoded_value {
@@ -307,7 +460,18 @@ impl<'a> StarTreeQuerier<'a> {
                     return Ok(());
                 }
             }
+        } else if let Some(range) = range_for_dim {
+            self.traverse_range_children(
+                ctx,
+                range,
+                first_child,
+                last_child,
+                is_group_by,
+                dim_values_so_far,
+                collected,
+            )?;
         } else if is_group_by {
+            // No predicate, is group-by — existing logic.
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == STAR_VALUE {
@@ -318,6 +482,7 @@ impl<'a> StarTreeQuerier<'a> {
                 dim_values_so_far.pop();
             }
         } else {
+            // No predicate, not group-by — follow star node.
             for idx in first_child..last_child {
                 let child = &self.index.nodes[idx];
                 if child.dimension_value == STAR_VALUE {
@@ -401,6 +566,19 @@ impl<'a> StarTreeQuerier<'a> {
             })
             .collect();
 
+        // Range predicate arrays for leaf scanning: (dim_idx, start_id, end_id, array).
+        let range_pred_arrays: Vec<(usize, i32, i32, &Int32Array)> = ctx
+            .range_predicates
+            .iter()
+            .map(|rp| {
+                let arr = self.index.records.column(rp.dimension_idx)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("dimension column should be Int32");
+                (rp.dimension_idx, rp.start_dict_id, rp.end_dict_id, arr)
+            })
+            .collect();
+
         // Build metric source arrays once.
         let metric_sources = self.prepare_metric_sources(resolved_metrics)?;
 
@@ -427,6 +605,13 @@ impl<'a> StarTreeQuerier<'a> {
                         .filter(|(dim_idx, _, _)| *dim_idx >= *next_dim)
                         .collect();
 
+                    // Range predicate arrays for remaining dimensions.
+                    let remaining_range_arrays: Vec<&(usize, i32, i32, &Int32Array)> =
+                        range_pred_arrays
+                            .iter()
+                            .filter(|(dim_idx, _, _, _)| *dim_idx >= *next_dim)
+                            .collect();
+
                     let remaining_gb_indices: Vec<usize> = resolved_group_by
                         .iter()
                         .enumerate()
@@ -437,10 +622,18 @@ impl<'a> StarTreeQuerier<'a> {
                     let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
 
                     for row in (*start as usize)..(*end as usize) {
+                        // Check equality predicates.
                         if remaining_preds
                             .iter()
                             .any(|(_, val, arr)| arr.value(row) != *val)
                         {
+                            continue;
+                        }
+                        // Check range predicates on remaining dimensions.
+                        if remaining_range_arrays.iter().any(|(_, start_id, end_id, arr)| {
+                            let v = arr.value(row);
+                            v < *start_id || v >= *end_id
+                        }) {
                             continue;
                         }
 
@@ -808,6 +1001,7 @@ impl GroupAccumulator {
 /// Immutable context for tree traversal, avoiding parameter threading.
 struct TraversalContext<'a> {
     predicates: &'a [ResolvedPredicate],
+    range_predicates: &'a [ResolvedRangePredicate],
     group_by_dims: &'a [usize],
 }
 
@@ -815,6 +1009,17 @@ struct TraversalContext<'a> {
 struct ResolvedPredicate {
     dimension_idx: usize,
     encoded_value: i32,
+}
+
+/// A range predicate resolved to a contiguous range of dictionary IDs.
+/// Because dictionaries are sorted, a string range always maps to a
+/// contiguous range of IDs.
+struct ResolvedRangePredicate {
+    dimension_idx: usize,
+    /// Inclusive start of matching dict ID range.
+    start_dict_id: i32,
+    /// Exclusive end of matching dict ID range.
+    end_dict_id: i32,
 }
 
 /// A resolved metric: column index in the aggregated `RecordBatch`, its
@@ -918,6 +1123,7 @@ mod tests {
             .query(
                 &[],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -952,6 +1158,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &["country".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
@@ -1003,6 +1210,7 @@ mod tests {
                     value: "JP".to_owned(),
                 }],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1053,6 +1261,7 @@ mod tests {
                     dimension: "country".to_owned(),
                     value: "JP".to_owned(),
                 }],
+                &[],
                 &["city".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -1102,6 +1311,7 @@ mod tests {
                     value: "FR".to_owned(),
                 }],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("missing predicate value should return empty, not error");
@@ -1127,6 +1337,7 @@ mod tests {
                     value: "APAC".to_owned(),
                 }],
                 &[],
+                &[],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect_err("should fail for nonexistent dimension");
@@ -1146,6 +1357,7 @@ mod tests {
 
         let err = querier
             .query(
+                &[],
                 &[],
                 &[],
                 &[("population".to_owned(), AggregationFunction::Max)],
@@ -1185,6 +1397,7 @@ mod tests {
         // then iterate non-star children at city level.
         let result = querier
             .query(
+                &[],
                 &[],
                 &["city".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
@@ -1263,6 +1476,7 @@ mod tests {
             .query(
                 &[],
                 &[],
+                &[],
                 &[
                     ("revenue".to_owned(), AggregationFunction::Sum),
                     ("revenue".to_owned(), AggregationFunction::Min),
@@ -1319,6 +1533,7 @@ mod tests {
                     dimension: "country".to_owned(),
                     value: "US".to_owned(),
                 }],
+                &[],
                 &["country".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
@@ -1377,7 +1592,7 @@ mod tests {
 
         // Total.
         let total = querier
-            .query(&[], &[], &[("value".to_owned(), AggregationFunction::Sum)])
+            .query(&[], &[], &[], &[("value".to_owned(), AggregationFunction::Sum)])
             .expect("total query should succeed");
         assert_eq!(total.num_rows(), 1);
         let total_val = total.column(0).as_primitive::<Int64Type>();
@@ -1386,6 +1601,7 @@ mod tests {
         // Group by country.
         let grouped = querier
             .query(
+                &[],
                 &[],
                 &["country".to_owned()],
                 &[("value".to_owned(), AggregationFunction::Sum)],
@@ -1419,6 +1635,7 @@ mod tests {
                     value: "DE".to_owned(),
                 }],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("filtered query should succeed");
@@ -1451,6 +1668,7 @@ mod tests {
 
         let result = querier
             .query(
+                &[],
                 &[],
                 &["country".to_owned(), "city".to_owned()],
                 &[("population".to_owned(), AggregationFunction::Sum)],
@@ -1540,6 +1758,7 @@ mod tests {
                     dimension: "country".to_owned(),
                     value: "US".to_owned(),
                 }],
+                &[],
                 &["device".to_owned()],
                 &[("duration_ms".to_owned(), AggregationFunction::Sum)],
             )
@@ -1601,6 +1820,7 @@ mod tests {
         // GROUP BY device (no predicate) — follow star node, which is a leaf
         let result = querier
             .query(
+                &[],
                 &[],
                 &["device".to_owned()],
                 &[("value".to_owned(), AggregationFunction::Sum)],
@@ -1668,6 +1888,7 @@ mod tests {
                     value: "mobile".to_owned(),
                 }],
                 &[],
+                &[],
                 &[("value".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
@@ -1678,6 +1899,245 @@ mod tests {
             val_col.value(0),
             40,
             "SUM for mobile across all countries should be 10 + 30 = 40"
+        );
+    }
+
+    // ─── Range predicate tests ─────────────────────────────────────────
+
+    #[test]
+    fn query_range_predicate_lower_bound() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+        // WHERE country >= 'JP' → JP and US (DE excluded)
+        // Dictionary: DE=0, JP=1, US=2
+        let result = querier
+            .query(
+                &[],
+                &[DimensionRangePredicate {
+                    dimension: "country".to_owned(),
+                    lower: Some("JP".to_owned()),
+                    lower_inclusive: true,
+                    upper: None,
+                    upper_inclusive: false,
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        // JP (14M) + US (14.7M) = 28.7M
+        assert_eq!(pop.value(0), 28_700_000);
+    }
+
+    #[test]
+    fn query_range_predicate_both_bounds() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+        // WHERE country >= 'DE' AND country < 'US' → DE and JP
+        // Dictionary: DE=0, JP=1, US=2
+        let result = querier
+            .query(
+                &[],
+                &[DimensionRangePredicate {
+                    dimension: "country".to_owned(),
+                    lower: Some("DE".to_owned()),
+                    lower_inclusive: true,
+                    upper: Some("US".to_owned()),
+                    upper_inclusive: false,
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        // DE (5.2M) + JP (14M) = 19.2M
+        assert_eq!(pop.value(0), 19_200_000);
+    }
+
+    #[test]
+    fn query_range_predicate_with_group_by() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+        // WHERE country >= 'JP' GROUP BY country → JP, US as separate rows
+        let result = querier
+            .query(
+                &[],
+                &[DimensionRangePredicate {
+                    dimension: "country".to_owned(),
+                    lower: Some("JP".to_owned()),
+                    lower_inclusive: true,
+                    upper: None,
+                    upper_inclusive: false,
+                }],
+                &["country".to_owned()],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+        assert_eq!(
+            result.num_rows(),
+            2,
+            "range >= 'JP' GROUP BY country should return JP and US"
+        );
+
+        let country_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country column should be StringArray");
+        let pop_col = result.column(1).as_primitive::<Int64Type>();
+
+        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
+            .map(|i| (country_col.value(i), pop_col.value(i)))
+            .collect();
+        results.sort_by_key(|(country, _)| country.to_owned());
+
+        assert_eq!(
+            results,
+            vec![("JP", 14_000_000), ("US", 14_700_000)],
+            "each country in range should have correct population"
+        );
+    }
+
+    #[test]
+    fn query_range_predicate_no_match_returns_empty() {
+        let index = build_city_index();
+        let querier = StarTreeQuerier::new(&index);
+        // WHERE country > 'ZZ' → no values above ZZ in dictionary
+        let result = querier
+            .query(
+                &[],
+                &[DimensionRangePredicate {
+                    dimension: "country".to_owned(),
+                    lower: Some("ZZ".to_owned()),
+                    lower_inclusive: false,
+                    upper: None,
+                    upper_inclusive: false,
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("empty range should return empty result, not error");
+        assert_eq!(
+            result.num_rows(),
+            0,
+            "range with no matching values should yield zero rows"
+        );
+    }
+
+    #[test]
+    fn query_range_predicate_combined_with_equality() {
+        // Range on country, equality on city — different dimensions.
+        let batch = make_batch(
+            &["US", "US", "US", "DE", "DE", "JP", "JP"],
+            &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo", "Osaka"],
+            &[
+                8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000, 2_000_000,
+            ],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // WHERE country >= 'JP' AND city = 'Tokyo'
+        // Range resolves to JP, US; equality filters to Tokyo only (which is in JP).
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "city".to_owned(),
+                    value: "Tokyo".to_owned(),
+                }],
+                &[DimensionRangePredicate {
+                    dimension: "country".to_owned(),
+                    lower: Some("JP".to_owned()),
+                    lower_inclusive: true,
+                    upper: None,
+                    upper_inclusive: false,
+                }],
+                &[],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+        assert_eq!(result.num_rows(), 1);
+        let pop = result.column(0).as_primitive::<Int64Type>();
+        assert_eq!(
+            pop.value(0),
+            14_000_000,
+            "only Tokyo in JP/US range should match"
+        );
+    }
+
+    // ─── Range predicate at leaf level (aggregate_collected path) ───────
+
+    #[test]
+    fn query_range_predicate_at_leaf_level() {
+        // Build a tree with high max_leaf_records so city-level nodes
+        // are never split — forcing range predicates on city to be
+        // resolved in the aggregate_collected leaf scan path.
+        let batch = make_batch(
+            &["US", "US", "DE", "DE"],
+            &["NYC", "LA", "Berlin", "Munich"],
+            &[100, 200, 300, 400],
+        );
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        let querier = StarTreeQuerier::new(&index);
+
+        // Range on city (deeper dimension at leaf level).
+        // city dict: Berlin=0, LA=1, Munich=2, NYC=3
+        // WHERE city >= 'LA' AND city < 'NYC' → LA and Munich
+        let result = querier
+            .query(
+                &[],
+                &[DimensionRangePredicate {
+                    dimension: "city".to_owned(),
+                    lower: Some("LA".to_owned()),
+                    lower_inclusive: true,
+                    upper: Some("NYC".to_owned()),
+                    upper_inclusive: false,
+                }],
+                &["city".to_owned()],
+                &[("population".to_owned(), AggregationFunction::Sum)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 2, "should have LA and Munich");
+
+        let city_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("city column should be StringArray");
+        let pop_col = result.column(1).as_primitive::<Int64Type>();
+
+        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
+            .map(|i| (city_col.value(i), pop_col.value(i)))
+            .collect();
+        results.sort_by_key(|(c, _)| c.to_owned());
+
+        assert_eq!(
+            results,
+            vec![("LA", 200), ("Munich", 400)],
+            "leaf-level range should filter to LA and Munich only"
         );
     }
 }

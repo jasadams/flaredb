@@ -231,7 +231,7 @@ impl ParquetSegment {
             .collect();
 
         querier
-            .query(&predicates, &request.group_by, &agg_funcs)
+            .query(&predicates, &[], &request.group_by, &agg_funcs)
             .context("star-tree query failed")
     }
 
