@@ -4,8 +4,8 @@
     {"name": "session_id", "type": "Utf8", "nullable": false},
     {"name": "canonical_id", "type": "Utf8", "nullable": false},
     {"name": "tenant_id", "type": "Utf8", "nullable": false},
-    {"name": "start_time", "type": "Utf8", "nullable": false},
-    {"name": "end_time", "type": "Utf8", "nullable": true},
+    {"name": "start_time", "type": "Timestamp(Millisecond, None)", "nullable": false},
+    {"name": "end_time", "type": "Timestamp(Millisecond, None)", "nullable": true},
     {"name": "duration_sec", "type": "Int64", "nullable": true},
     {"name": "event_count", "type": "Int64", "nullable": true},
     {"name": "device_type", "type": "Utf8", "nullable": true},
@@ -17,8 +17,8 @@
     "brokers": "redpanda:9092"
   },
   "transformConfigs": [
-    {"source_column": "start_time", "derived_column": "session_date", "function": "DATE_FROM_STRING"},
-    {"source_column": "start_time", "derived_column": "session_hour", "function": "HOUR_FROM_STRING"}
+    {"source_column": "start_time", "derived_column": "session_date", "function": "DATE_FROM_TIMESTAMP"},
+    {"source_column": "start_time", "derived_column": "session_hour", "function": "HOUR_FROM_TIMESTAMP"}
   ],
   "indexConfig": {
     "invertedIndexColumns": ["tenant_id", "canonical_id", "device_type", "country"],

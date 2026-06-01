@@ -27,7 +27,7 @@
     {"name": "last_device", "type": "Utf8", "nullable": true},
     {"name": "last_browser", "type": "Utf8", "nullable": true},
     {"name": "action", "type": "Utf8", "nullable": true},
-    {"name": "timestamp", "type": "Utf8", "nullable": true},
+    {"name": "timestamp", "type": "Timestamp(Millisecond, None)", "nullable": true},
     {"name": "trigger", "type": "Utf8", "nullable": true}
   ],
   "upsertConfig": {
