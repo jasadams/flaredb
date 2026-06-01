@@ -185,6 +185,10 @@ impl ParquetSegment {
             return false;
         }
 
+        if !request.exclusion_predicates.is_empty() {
+            return false;
+        }
+
         let Some(config) = &self.cube_index_config else {
             return false;
         };
@@ -429,6 +433,20 @@ impl ParquetSegment {
             }
         }
 
+        // Apply exclusion predicates as filters.
+        for ep in &request.exclusion_predicates {
+            for value in &ep.values {
+                df = df
+                    .filter(col(&ep.column).not_eq(lit(value.as_str())))
+                    .with_context(|| {
+                        format!(
+                            "failed to apply exclusion filter: {} != '{}'",
+                            ep.column, value
+                        )
+                    })?;
+            }
+        }
+
         let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
             .iter()
@@ -542,6 +560,11 @@ pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
     for rp in &request.range_predicates {
         if !cols.contains(&rp.column) {
             cols.push(rp.column.clone());
+        }
+    }
+    for ep in &request.exclusion_predicates {
+        if !cols.contains(&ep.column) {
+            cols.push(ep.column.clone());
         }
     }
     for agg in &request.aggregates {
@@ -659,6 +682,7 @@ impl ParquetSegment {
             && all_group_by_covered(request, config)
             && all_predicates_covered(request, config)
             && all_range_predicates_covered(request, config)
+            && all_exclusion_predicates_covered(request, config)
     }
 }
 
@@ -673,6 +697,19 @@ fn all_range_predicates_covered(request: &AggregationRequest, config: &StarTreeC
         .range_predicates
         .iter()
         .all(|rp| dims.contains(rp.column.as_str()))
+}
+
+/// Check whether all exclusion predicate columns are among the star-tree dimensions.
+fn all_exclusion_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
+    let dims: HashSet<&str> = config
+        .dimensions_split_order
+        .iter()
+        .map(String::as_str)
+        .collect();
+    request
+        .exclusion_predicates
+        .iter()
+        .all(|ep| dims.contains(ep.column.as_str()))
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────
@@ -748,6 +785,7 @@ mod tests {
     use crate::segment::build_star_tree_for_segment;
     use crate::segment::write_segment;
     use crate::segment_query::EqualityPredicate;
+    use crate::segment_query::ExclusionPredicate;
     use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -1038,6 +1076,163 @@ mod tests {
         assert!(
             !segment.can_use_index(&request),
             "range predicate on non-dimension column must not use star-tree"
+        );
+    }
+
+    // ─── Exclusion predicate tests ─────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_returns_true_for_dimension_exclusion_predicate() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![ExclusionPredicate {
+                column: "country".to_owned(),
+                values: vec!["DE".to_owned()],
+            }],
+        };
+
+        assert!(
+            segment.can_use_index(&request),
+            "exclusion predicate on dimension column should allow star-tree"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_returns_false_for_non_dimension_exclusion_predicate() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![ExclusionPredicate {
+                column: "population".to_owned(),
+                values: vec!["8000000".to_owned()],
+            }],
+        };
+
+        assert!(
+            !segment.can_use_index(&request),
+            "exclusion predicate on non-dimension column must not use star-tree"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn star_tree_and_scan_return_same_results_with_exclusion() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        let star_tree_segment =
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
+
+        // Exclude DE — the dashboard use case of filtering out empty strings
+        // or specific values.
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![ExclusionPredicate {
+                column: "country".to_owned(),
+                values: vec!["DE".to_owned()],
+            }],
+        };
+
+        assert!(
+            star_tree_segment.can_use_index(&request),
+            "star-tree segment should use index for dimension exclusion"
+        );
+        assert!(
+            !scan_segment.can_use_index(&request),
+            "scan segment should not use index"
+        );
+
+        let star_tree_result = star_tree_segment
+            .query(&request)
+            .expect("star-tree query should succeed");
+        let scan_result = scan_segment
+            .query(&request)
+            .expect("scan query should succeed");
+
+        assert_eq!(
+            star_tree_result.num_rows(),
+            scan_result.num_rows(),
+            "both paths should return the same number of rows"
+        );
+
+        let star_tree_rows = extract_sorted_string_i64(&star_tree_result);
+        let scan_rows = extract_sorted_string_i64(&scan_result);
+
+        // DE excluded: only JP (14,000,000) and US (14,700,000) remain.
+        assert_eq!(
+            star_tree_rows, scan_rows,
+            "star-tree and scan paths should return identical data with exclusion"
+        );
+        assert_eq!(
+            star_tree_rows,
+            vec![
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "exclusion of DE should leave only JP and US"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_via_scan_with_exclusion_predicate() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        // No star-tree config — forces scan path.
+        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![ExclusionPredicate {
+                column: "country".to_owned(),
+                values: vec!["US".to_owned(), "JP".to_owned()],
+            }],
+        };
+
+        assert!(
+            !segment.can_use_index(&request),
+            "scan segment should not use index"
+        );
+
+        let result = segment.query(&request).expect("query should succeed");
+
+        let countries = extract_string_values(result.column(0).as_ref());
+        let pops = extract_i64_values(result.column(1).as_ref());
+
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // US and JP excluded: only DE (5,200,000) remains.
+        assert_eq!(
+            rows,
+            vec![("DE".to_owned(), 5_200_000)],
+            "exclusion of US and JP should leave only DE via scan path"
         );
     }
 
