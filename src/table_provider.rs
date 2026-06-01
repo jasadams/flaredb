@@ -436,7 +436,9 @@ fn build_access_plan_from_bitmap(
         if rg_num_rows_i64 < 0 {
             tracing::debug!(
                 "access plan: unexpected negative row count {} in {} row group {} — scanning all row groups",
-                rg_num_rows_i64, path.display(), rg_idx
+                rg_num_rows_i64,
+                path.display(),
+                rg_idx
             );
             return None;
         }
@@ -511,10 +513,9 @@ fn prune_segments_with_bloom_filter(
 
     for path in segment_paths {
         if should_prune_segment_via_bloom(path, &relevant_predicates) {
-            let segment_dir = path.parent().map_or_else(
-                || path.display().to_string(),
-                |d| d.display().to_string(),
-            );
+            let segment_dir = path
+                .parent()
+                .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
             tracing::debug!(
                 "bloom filter pruned segment {} (value definitely absent)",
                 segment_dir
@@ -604,9 +605,8 @@ fn is_value_absent_from_all_row_groups(
         let rg_meta = metadata.row_group(rg_idx);
 
         // Find the column index for the target column name.
-        let col_idx = (0..rg_meta.num_columns()).find(|&i| {
-            rg_meta.column(i).column_descr().name() == col_name
-        });
+        let col_idx = (0..rg_meta.num_columns())
+            .find(|&i| rg_meta.column(i).column_descr().name() == col_name);
 
         let Some(col_idx) = col_idx else {
             return false;
