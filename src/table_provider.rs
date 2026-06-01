@@ -442,7 +442,7 @@ fn build_access_plan_from_bitmap(
             );
             return None;
         }
-        let rg_num_rows = rg_num_rows_i64 as u64;
+        let rg_num_rows = rg_num_rows_i64.cast_unsigned();
         let rg_end = row_offset + rg_num_rows;
 
         // RoaringBitmap stores u32 values, so cap at u32::MAX.
