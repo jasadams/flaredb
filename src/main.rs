@@ -13,8 +13,8 @@ use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
-use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::compaction::BackgroundCompactionTask;
+use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
@@ -82,7 +82,10 @@ struct ReplState {
     health_registry: HealthRegistry,
     /// Keeps the `Arc` alive so task monitors and `AppState` share the same
     /// registry. Not read directly from `ReplState`.
-    #[expect(dead_code, reason = "ownership anchor for Arc shared with AppState and task monitors")]
+    #[expect(
+        dead_code,
+        reason = "ownership anchor for Arc shared with AppState and task monitors"
+    )]
     task_health: TaskHealthRegistry,
 }
 
@@ -122,7 +125,9 @@ fn spawn_task_monitor(
 
     // Set initial "running" status.
     {
-        let mut reg = registry.write().expect("task health registry lock poisoned");
+        let mut reg = registry
+            .write()
+            .expect("task health registry lock poisoned");
         reg.insert(
             name.clone(),
             BackgroundTaskHealth {
@@ -137,7 +142,9 @@ fn spawn_task_monitor(
         match handle.await {
             Ok(()) => {
                 // Task completed normally (shutdown).
-                let mut reg = registry.write().expect("task health registry lock poisoned");
+                let mut reg = registry
+                    .write()
+                    .expect("task health registry lock poisoned");
                 if let Some(entry) = reg.get_mut(&name) {
                     "stopped".clone_into(&mut entry.status);
                 }
@@ -149,7 +156,9 @@ fn spawn_task_monitor(
                     ("error", format!("task cancelled: {e}"))
                 };
                 tracing::error!(task = %name, "background task failed: {error_msg}");
-                let mut reg = registry.write().expect("task health registry lock poisoned");
+                let mut reg = registry
+                    .write()
+                    .expect("task health registry lock poisoned");
                 if let Some(entry) = reg.get_mut(&name) {
                     status.clone_into(&mut entry.status);
                     entry.error = Some(error_msg);
@@ -174,6 +183,17 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let start_time = Instant::now();
 
+    let metrics_handle = {
+        let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
+        match builder.install_recorder() {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                tracing::warn!("failed to install Prometheus recorder: {e}");
+                None
+            }
+        }
+    };
+
     std::fs::create_dir_all(&cli.data_dir).with_context(|| {
         format!(
             "failed to create data directory: {}",
@@ -190,10 +210,8 @@ async fn main() -> Result<()> {
 
     let catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let health_registry: HealthRegistry =
-        Arc::new(RwLock::new(HashMap::new()));
-    let task_health: TaskHealthRegistry =
-        Arc::new(RwLock::new(HashMap::new()));
+    let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
+    let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
 
     let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
 
@@ -286,6 +304,7 @@ async fn main() -> Result<()> {
                 ingestion_health: Arc::clone(&health_registry),
                 task_health: Arc::clone(&task_health),
                 query_timeout: Duration::from_secs(cli.query_timeout_secs),
+                metrics_handle: metrics_handle.clone(),
             };
             tokio::spawn(async move {
                 if let Err(e) = http_api::start_http_server(addr, http_state).await {
@@ -376,6 +395,7 @@ async fn main() -> Result<()> {
                 ingestion_health: Arc::clone(&health_registry),
                 task_health: Arc::clone(&task_health),
                 query_timeout: Duration::from_secs(cli.query_timeout_secs),
+                metrics_handle: metrics_handle.clone(),
             };
             tokio::spawn(async move {
                 if let Err(e) = http_api::start_http_server(addr, http_state).await {
@@ -3195,6 +3215,7 @@ mod tests {
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
             query_timeout: Duration::from_secs(30),
+            metrics_handle: None,
         };
         let router = http_api::create_router(state);
         let server_handle = tokio::spawn(async move {

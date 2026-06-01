@@ -15,6 +15,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive", "env"] }
 datafusion = "53"
 futures = "0.3"
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
 prost = "0.14"
 rand = "0.9"
 rayon = "1"
