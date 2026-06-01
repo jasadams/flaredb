@@ -19,7 +19,7 @@ use crate::segment_query::{
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-use crate::star_tree::query::{DimensionPredicate, StarTreeQuerier};
+use crate::star_tree::query::{DimensionPredicate, DimensionRangePredicate, StarTreeQuerier};
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -224,6 +224,18 @@ impl ParquetSegment {
             })
             .collect();
 
+        let range_predicates: Vec<DimensionRangePredicate> = request
+            .range_predicates
+            .iter()
+            .map(|rp| DimensionRangePredicate {
+                dimension: rp.column.clone(),
+                lower: rp.lower.clone(),
+                lower_inclusive: rp.lower_inclusive,
+                upper: rp.upper.clone(),
+                upper_inclusive: rp.upper_inclusive,
+            })
+            .collect();
+
         let agg_funcs: Vec<(String, AggregationFunction)> = request
             .aggregates
             .iter()
@@ -231,7 +243,7 @@ impl ParquetSegment {
             .collect();
 
         querier
-            .query(&predicates, &[], &request.group_by, &agg_funcs)
+            .query(&predicates, &range_predicates, &request.group_by, &agg_funcs)
             .context("star-tree query failed")
     }
 
@@ -633,11 +645,17 @@ impl ParquetSegment {
     }
 }
 
-/// Temporary guard: reject any request with non-empty range predicates from
-/// the star-tree path. Task 3/4 will change this to accept range predicates
-/// on dimension columns; for now this prevents wrong results.
-const fn all_range_predicates_covered(request: &AggregationRequest, _config: &StarTreeConfig) -> bool {
-    request.range_predicates.is_empty()
+/// Check whether all range predicate columns are among the star-tree dimensions.
+fn all_range_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
+    let dims: HashSet<&str> = config
+        .dimensions_split_order
+        .iter()
+        .map(String::as_str)
+        .collect();
+    request
+        .range_predicates
+        .iter()
+        .all(|rp| dims.contains(rp.column.as_str()))
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────
@@ -713,7 +731,7 @@ mod tests {
     use crate::segment::build_star_tree_for_segment;
     use crate::segment::write_segment;
     use crate::segment_query::EqualityPredicate;
-    use crate::segment_query::{AggFunction, AggregateExpr};
+    use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
     // ─── Test helpers ───────────────────────────────────────────────────
@@ -941,6 +959,60 @@ mod tests {
         assert!(
             !segment.can_use_index(&request),
             "should return false when predicate column is not a dimension"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_returns_true_for_dimension_range_predicate() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![RangePredicate {
+                column: "country".to_owned(),
+                lower: Some("DE".to_owned()),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            }],
+        };
+
+        assert!(
+            segment.can_use_index(&request),
+            "range predicate on dimension column should allow star-tree"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_returns_false_for_non_dimension_range_predicate() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![RangePredicate {
+                column: "population".to_owned(),
+                lower: Some("1000000".to_owned()),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            }],
+        };
+
+        assert!(
+            !segment.can_use_index(&request),
+            "range predicate on non-dimension column must not use star-tree"
         );
     }
 
