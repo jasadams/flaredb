@@ -402,6 +402,44 @@ async fn dimension_range_predicate_uses_star_tree_index() {
         .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_range_predicate_both_bounds() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index(
+        "SELECT country, SUM(duration_ms) FROM t WHERE country >= 'DE' AND country <= 'JP' GROUP BY country",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_range_with_equality_predicate() {
+    let h = build_indexed_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM t WHERE country >= 'JP' AND device = 'mobile'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bypass_range_on_non_dimension_column() {
+    let h = build_indexed_harness().await;
+    // page_url is not a dimension in the star-tree config.
+    h.assert_bypasses_optimizer(
+        "SELECT SUM(duration_ms) FROM t WHERE page_url >= '/home'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bypass_mixed_dimension_and_non_dimension_range() {
+    let h = build_indexed_harness().await;
+    // country is a dimension but duration_ms is a metric — any non-dimension range bails.
+    h.assert_bypasses_optimizer(
+        "SELECT SUM(duration_ms) FROM t WHERE country >= 'JP' AND duration_ms > 100",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn bypass_mixed_agg_one_uncovered() {
     let h = build_indexed_harness().await;

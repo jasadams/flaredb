@@ -1275,6 +1275,219 @@ async fn hll_partial_index_coverage() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Range predicate correctness tests
+// ---------------------------------------------------------------------------
+
+/// Range predicate with a single lower bound on a dimension column.
+/// Results must match a Parquet scan without the star-tree index.
+#[tokio::test]
+async fn range_predicate_lower_bound_matches_scan() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
+    let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
+    let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
+
+    let query = "SELECT country, SUM(population) AS total FROM cities WHERE country >= 'JP' GROUP BY country ORDER BY country";
+
+    // Baseline: query without star-tree.
+    let ctx_no_index = create_session(&catalog, &data_dir);
+    let baseline = ctx_no_index
+        .sql(query)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let baseline_rows = collect_grouped_results(&baseline);
+    // country >= 'JP' matches JP and US (lexicographic order).
+    assert_eq!(
+        baseline_rows,
+        vec![
+            ("JP".to_owned(), 16_700_000),
+            ("US".to_owned(), 15_000_000),
+        ],
+        "baseline scan: country >= 'JP' should match JP and US"
+    );
+
+    // Build star-tree and query.
+    let config = test_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+    for seg_id in [&seg1_id, &seg2_id] {
+        let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
+        build_star_tree_for_segment(&seg_dir, &config, None)
+            .await
+            .unwrap();
+    }
+
+    let ctx_with_index = create_session(&catalog, &data_dir);
+    let results = ctx_with_index
+        .sql(query)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let result_rows = collect_grouped_results(&results);
+    assert_eq!(
+        result_rows, baseline_rows,
+        "star-tree range predicate (country >= 'JP') must match Parquet scan"
+    );
+}
+
+/// Range predicate with both lower and upper bounds on a dimension column.
+/// Tests the classic BETWEEN-style pattern: country >= 'DE' AND country <= 'JP'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_predicate_both_bounds_matches_scan() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "batch1.csv", BATCH_1);
+    let csv2 = write_csv(&csv_dir, "batch2.csv", BATCH_2);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "cities").await;
+    let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2, "cities").await;
+
+    let query = "SELECT country, SUM(population) AS total FROM cities WHERE country >= 'DE' AND country <= 'JP' GROUP BY country ORDER BY country";
+
+    // Baseline without star-tree.
+    let ctx_no_index = create_session(&catalog, &data_dir);
+    let baseline = ctx_no_index
+        .sql(query)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let baseline_rows = collect_grouped_results(&baseline);
+    // 'DE' <= country <= 'JP' matches DE and JP only.
+    assert_eq!(
+        baseline_rows,
+        vec![
+            ("DE".to_owned(), 5_100_000),
+            ("JP".to_owned(), 16_700_000),
+        ],
+        "baseline scan: 'DE' <= country <= 'JP' should match DE and JP"
+    );
+
+    // Build star-tree and query.
+    let config = test_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+    for seg_id in [&seg1_id, &seg2_id] {
+        let seg_dir = data_dir.join("tables").join("cities").join(seg_id);
+        build_star_tree_for_segment(&seg_dir, &config, None)
+            .await
+            .unwrap();
+    }
+
+    let ctx_with_index = create_session(&catalog, &data_dir);
+    let results = ctx_with_index
+        .sql(query)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let result_rows = collect_grouped_results(&results);
+    assert_eq!(
+        result_rows, baseline_rows,
+        "star-tree range predicate (DE..=JP) must match Parquet scan"
+    );
+}
+
+/// Range predicate combined with equality predicate on a different dimension.
+/// country >= 'JP' AND event_type = 'click' — tests that both filter types
+/// compose correctly in a single star-tree query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_with_equality_predicate_matches_scan() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let sql = "SELECT country, SUM(revenue) AS total FROM events \
+               WHERE country >= 'JP' AND event_type = 'click' \
+               GROUP BY country ORDER BY country";
+    assert_matches_scan(&catalog, &data_dir, &ctx, sql).await;
+}
+
+/// Upper-bound-only range predicate on the events table.
+/// country < 'JP' should match DE and FR.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_predicate_upper_bound_matches_scan() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let sql = "SELECT country, COUNT(*) AS cnt FROM events \
+               WHERE country < 'JP' GROUP BY country ORDER BY country";
+    assert_matches_scan(&catalog, &data_dir, &ctx, sql).await;
+}
+
+/// Range predicate total aggregation (no GROUP BY).
+/// SUM(revenue) WHERE country >= 'US' should only include US rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_predicate_total_aggregation() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    let results = ctx
+        .sql("SELECT SUM(revenue) AS total FROM events WHERE country >= 'US'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    // EVENTS_1 US rows: page_view 0, page_view 0, click 5 = 5
+    // EVENTS_2 US rows: purchase 200, page_view 0, click 3 = 203
+    // total = 208
+    let total = collect_scalar_i64(&results);
+    assert_eq!(
+        total, 208,
+        "SUM(revenue) WHERE country >= 'US' should be 208"
+    );
+}
+
+/// Range predicate that matches no rows — should return empty or count 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_predicate_no_matching_rows() {
+    let tmp = TempDir::new().unwrap();
+    let (_catalog, _data_dir, ctx) = setup_events_env(&tmp).await;
+
+    // country > 'ZZ' — no country is lexicographically after 'ZZ'.
+    let results = ctx
+        .sql("SELECT COUNT(*) AS cnt FROM events WHERE country > 'ZZ'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let total_rows: usize = results.iter().map(|b| b.num_rows()).sum();
+    if total_rows == 0 {
+        // Empty result — correct.
+    } else {
+        let cnt = collect_scalar_i64(&results);
+        assert_eq!(cnt, 0, "range predicate matching no rows should return count 0");
+    }
+}
+
 /// WHERE filter that eliminates all rows — should return empty, not error.
 #[tokio::test]
 async fn where_filter_no_matching_rows() {
