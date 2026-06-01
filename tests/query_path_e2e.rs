@@ -736,3 +736,65 @@ async fn translated_range_without_group_by_match_still_uses_index() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Tests: exclusion predicates (NOT_EQ and NOT_IN) — FLA-44
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn index_not_eq_on_dimension() {
+    let h = build_indexed_harness().await;
+    // device is a star-tree dimension — NOT_EQ should use the index.
+    h.assert_uses_index(
+        "SELECT device, SUM(duration_ms) FROM t WHERE device != '' GROUP BY device",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_not_eq_filter_only() {
+    let h = build_indexed_harness().await;
+    // country is a star-tree dimension — exclusion filter should use the index.
+    h.assert_uses_index("SELECT SUM(duration_ms) FROM t WHERE country != 'BR'")
+        .await;
+}
+
+#[tokio::test]
+async fn index_not_eq_with_equality() {
+    let h = build_indexed_harness().await;
+    // Mixed equality + exclusion on dimension columns should use the index.
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM t WHERE country = 'US' AND device != 'tablet'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bypass_not_eq_on_non_dimension() {
+    let h = build_indexed_harness().await;
+    // page_url is not a star-tree dimension — optimizer must bail.
+    h.assert_bypasses_optimizer(
+        "SELECT SUM(duration_ms) FROM t WHERE page_url != '/home'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_not_in_on_dimension() {
+    let h = build_indexed_harness().await;
+    // NOT IN on a dimension column should use the index.
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM t WHERE country NOT IN ('BR', 'JP')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn index_not_eq_with_range_predicate() {
+    let h = build_indexed_harness().await;
+    // Combined range predicate + exclusion predicate on dimension columns.
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM t WHERE country >= 'DE' AND device != 'tablet'",
+    )
+    .await;
+}

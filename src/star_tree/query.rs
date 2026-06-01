@@ -278,38 +278,46 @@ impl<'a> StarTreeQuerier<'a> {
     /// For each exclusion predicate, builds the set of excluded dict IDs
     /// from the dimension's dictionary, then computes the complement
     /// (all dict IDs minus excluded ones) as the "matching" set.
+    /// Multiple predicates on the same dimension are merged by
+    /// intersecting their matching sets (AND semantics).
     fn resolve_exclusion_predicates(
         &self,
         exclusions: &[DimensionExclusionPredicate],
         num_dimensions: usize,
     ) -> Result<Vec<ResolvedExclusionPredicate>> {
-        let mut resolved = Vec::with_capacity(exclusions.len());
+        let mut by_dim: HashMap<usize, HashSet<i32>> = HashMap::new();
 
         for ep in exclusions {
             let dim_idx = self.find_dimension_index(&ep.dimension, num_dimensions)?;
             let dict = &self.index.dictionaries[dim_idx];
 
-            // Build the set of excluded dict IDs.
             let excluded_ids: HashSet<i32> = ep
                 .values
                 .iter()
                 .filter_map(|v| dict.encode(v))
                 .collect();
 
-            // Build matching set: all dict IDs NOT in the excluded set.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let matching_dict_ids: HashSet<i32> = (0..dict.len())
+            let matching: HashSet<i32> = (0..dict.len())
                 .map(|i| i as i32)
                 .filter(|id| !excluded_ids.contains(id))
                 .collect();
 
-            resolved.push(ResolvedExclusionPredicate {
-                dimension_idx: dim_idx,
-                matching_dict_ids,
-            });
+            by_dim
+                .entry(dim_idx)
+                .and_modify(|existing| {
+                    *existing = existing.intersection(&matching).copied().collect();
+                })
+                .or_insert(matching);
         }
 
-        Ok(resolved)
+        Ok(by_dim
+            .into_iter()
+            .map(|(dimension_idx, matching_dict_ids)| ResolvedExclusionPredicate {
+                dimension_idx,
+                matching_dict_ids,
+            })
+            .collect())
     }
 
     /// Resolve group-by dimension names to dimension indices.

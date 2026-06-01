@@ -1511,6 +1511,239 @@ async fn where_filter_no_matching_rows() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Exclusion predicate correctness tests (NOT_EQ and NOT_IN) — FLA-44
+// ---------------------------------------------------------------------------
+
+const CLICKSTREAM_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/home,100
+US,desktop,Firefox,/about,200
+US,mobile,Safari,/home,300
+US,tablet,Chrome,/cart,150
+DE,desktop,Chrome,/home,400
+DE,mobile,Firefox,/about,500
+DE,tablet,Safari,/cart,250
+JP,mobile,Chrome,/home,600
+JP,desktop,Edge,/about,700
+BR,mobile,Safari,/cart,800
+";
+
+fn clickstream_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "country".to_owned(),
+            "device".to_owned(),
+            "browser".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Count,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 10,
+    }
+}
+
+/// Set up the clickstream test environment with one indexed segment.
+async fn setup_clickstream_env(tmp: &TempDir) -> SessionContext {
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    let csv1 = write_csv(&csv_dir, "click.csv", CLICKSTREAM_CSV);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "clicks").await;
+
+    let config = clickstream_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("clicks", config.clone()).unwrap();
+        cat.save().unwrap();
+    }
+    let seg_dir = data_dir.join("tables").join("clicks").join(&seg1_id);
+    build_star_tree_for_segment(&seg_dir, &config, None)
+        .await
+        .unwrap();
+
+    create_session(&catalog, &data_dir)
+}
+
+/// `country != 'BR'` should exclude BR and return US, DE, JP only.
+///
+/// US: 100+200+300+150 = 750
+/// DE: 400+500+250 = 1150
+/// JP: 600+700 = 1300
+#[tokio::test]
+async fn not_eq_filter_returns_correct_results() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = setup_clickstream_env(&tmp).await;
+
+    let results = ctx
+        .sql(
+            "SELECT country, SUM(duration_ms) AS total FROM clicks \
+             WHERE country != 'BR' GROUP BY country ORDER BY country",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&results);
+    assert_eq!(
+        rows,
+        vec![
+            ("DE".to_owned(), 1150),
+            ("JP".to_owned(), 1300),
+            ("US".to_owned(), 750),
+        ],
+        "country != 'BR' should exclude BR and return correct sums for DE, JP, US"
+    );
+}
+
+/// Dashboard use case: filter out a sentinel browser value.
+///
+/// Simulates the common analytics pattern where some rows have a
+/// placeholder value (e.g. "unknown") for a dimension column, and
+/// the dashboard wants to exclude them from grouped results.
+#[tokio::test]
+async fn not_eq_sentinel_value_filter() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    // Custom CSV: some rows have browser = "unknown" (a sentinel value).
+    let csv_with_sentinel = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/home,100
+US,desktop,unknown,/about,200
+DE,mobile,Firefox,/home,300
+DE,tablet,unknown,/cart,400
+JP,mobile,Safari,/home,500
+";
+    let csv1 = write_csv(&csv_dir, "sentinel_browser.csv", csv_with_sentinel);
+    let seg1_id = load_csv_segment(&catalog, &data_dir, &csv1, "clicks_sentinel").await;
+
+    let config = clickstream_star_tree_config();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("clicks_sentinel", config.clone())
+            .unwrap();
+        cat.save().unwrap();
+    }
+    let seg_dir = data_dir
+        .join("tables")
+        .join("clicks_sentinel")
+        .join(&seg1_id);
+    build_star_tree_for_segment(&seg_dir, &config, None)
+        .await
+        .unwrap();
+
+    let ctx = create_session(&catalog, &data_dir);
+
+    let results = ctx
+        .sql(
+            "SELECT browser, COUNT(*) AS cnt FROM clicks_sentinel \
+             WHERE browser != 'unknown' GROUP BY browser ORDER BY browser",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&results);
+    // Only Chrome (1), Firefox (1), Safari (1) — "unknown" rows excluded.
+    assert_eq!(
+        rows,
+        vec![
+            ("Chrome".to_owned(), 1),
+            ("Firefox".to_owned(), 1),
+            ("Safari".to_owned(), 1),
+        ],
+        "browser != 'unknown' should exclude rows with sentinel browser values"
+    );
+}
+
+/// `country NOT IN ('US')` should return DE, JP, and BR.
+///
+/// Note: DataFusion's `ShortenInListSimplifier` rewrites small NOT IN
+/// lists (<=3 elements) into individual `!= AND !=` chains before our
+/// optimizer sees them. A single-value NOT IN is equivalent to `!=`
+/// at the SQL level, and tests the NOT IN SQL syntax end-to-end.
+///
+/// DE: 400+500+250 = 1150
+/// JP: 600+700 = 1300
+/// BR: 800
+#[tokio::test]
+async fn not_in_returns_correct_results() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = setup_clickstream_env(&tmp).await;
+
+    let results = ctx
+        .sql(
+            "SELECT country, SUM(duration_ms) AS total FROM clicks \
+             WHERE country NOT IN ('US', 'DE') GROUP BY country ORDER BY country",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&results);
+    assert_eq!(
+        rows,
+        vec![("BR".to_owned(), 800), ("JP".to_owned(), 1300)],
+        "country NOT IN ('US', 'DE') should return only BR and JP"
+    );
+}
+
+/// Mixed equality + exclusion: `country = 'US' AND device != 'tablet'`.
+///
+/// US rows: mobile/Chrome/100, desktop/Firefox/200, mobile/Safari/300, tablet/Chrome/150
+/// Excluding tablet: mobile/Chrome/100, desktop/Firefox/200, mobile/Safari/300
+/// Remaining devices: mobile (100+300=400), desktop (200)
+#[tokio::test]
+async fn exclusion_with_equality_returns_correct_results() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = setup_clickstream_env(&tmp).await;
+
+    let results = ctx
+        .sql(
+            "SELECT device, SUM(duration_ms) AS total FROM clicks \
+             WHERE country = 'US' AND device != 'tablet' \
+             GROUP BY device ORDER BY device",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let rows = collect_grouped_results(&results);
+    assert_eq!(
+        rows,
+        vec![("desktop".to_owned(), 200), ("mobile".to_owned(), 400),],
+        "country='US' AND device!='tablet' should return desktop and mobile only"
+    );
+}
+
 /// Verify the star-tree index file is actually used — the same query
 /// with and without the index should produce identical results.
 #[tokio::test]
