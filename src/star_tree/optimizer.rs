@@ -10,6 +10,7 @@ use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRul
 use datafusion::physical_plan::ExecutionPlan;
 
 use crate::catalog::Catalog;
+use crate::ingestion::transform::{TransformConfig, translate_literal_to_dimension};
 use crate::query_exec::SegmentQueryNode;
 use crate::segment_query::{AggregateExpr, AggregationRequest, EqualityPredicate, RangePredicate};
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -213,14 +214,6 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
     }
 }
 
-/// Collect all column names referenced by a range predicate expression.
-fn range_predicate_columns(expr: &Expr) -> HashSet<String> {
-    expr.column_refs()
-        .into_iter()
-        .map(|col| col.name.clone())
-        .collect()
-}
-
 /// Extract a column name from an expression, if it is a simple column reference.
 fn extract_column_name(expr: &Expr) -> Option<String> {
     match expr {
@@ -240,7 +233,8 @@ fn extract_string_literal(expr: &Expr) -> Option<String> {
 /// Extract a literal value from an expression and convert it to a string
 /// representation suitable for dictionary comparison.
 ///
-/// Handles `Utf8`, `Int64`, `Int32`, and `Float64` scalar types.
+/// Handles `Utf8`, `Int64`, `Int32`, `Float64`, and all `Timestamp*`
+/// scalar types (converted to epoch-millisecond strings).
 fn extract_literal_as_string(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Literal(scalar, _) => match scalar {
@@ -248,6 +242,10 @@ fn extract_literal_as_string(expr: &Expr) -> Option<String> {
             ScalarValue::Int64(Some(v)) => Some(v.to_string()),
             ScalarValue::Int32(Some(v)) => Some(v.to_string()),
             ScalarValue::Float64(Some(v)) => Some(v.to_string()),
+            ScalarValue::TimestampMillisecond(Some(ms), _) => Some(ms.to_string()),
+            ScalarValue::TimestampMicrosecond(Some(us), _) => Some((us / 1000).to_string()),
+            ScalarValue::TimestampSecond(Some(s), _) => Some((s * 1000).to_string()),
+            ScalarValue::TimestampNanosecond(Some(ns), _) => Some((ns / 1_000_000).to_string()),
             _ => None,
         },
         _ => None,
@@ -394,6 +392,129 @@ fn merge_range_predicate(predicates: &mut Vec<RangePredicate>, new: RangePredica
     } else {
         predicates.push(new);
     }
+}
+
+/// Classify range predicate expressions into [`RangePredicate`] values,
+/// translating non-dimension predicates to derived dimensions when possible.
+///
+/// Range predicates on dimension columns are resolved directly. For
+/// non-dimension columns, the function looks for a suitable transform
+/// config that derives a dimension from the predicate's source column
+/// (e.g., `event_time >= '...'` → `event_date >= '...'`).
+///
+/// Returns `None` if any range predicate cannot be classified, signalling
+/// that the optimizer should bail to Parquet scan.
+fn classify_range_predicates(
+    table_name: &str,
+    range_exprs: &[Expr],
+    config: &StarTreeConfig,
+    transform_configs: Option<&[TransformConfig]>,
+    group_by: &[String],
+) -> Option<Vec<RangePredicate>> {
+    let dims: HashSet<&str> = config
+        .dimensions_split_order
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut range_predicates: Vec<RangePredicate> = Vec::new();
+
+    for range_expr in range_exprs {
+        let rp = extract_range_predicate(range_expr)?;
+        let is_non_dimension = !dims.contains(rp.column.as_str());
+
+        if is_non_dimension {
+            // Attempt to translate via transform configs.
+            if let Some(translated) = try_translate_range_predicate(
+                &rp,
+                &dims,
+                transform_configs.unwrap_or(&[]),
+                group_by,
+            )
+            {
+                tracing::debug!(
+                    table = table_name,
+                    source_column = %rp.column,
+                    derived_column = %translated.column,
+                    "translated non-dimension range predicate to derived dimension"
+                );
+                merge_range_predicate(&mut range_predicates, translated);
+            } else {
+                // No valid transform found → bail to Parquet scan.
+                tracing::debug!(
+                    table = table_name,
+                    column = %rp.column,
+                    "star-tree skip: range predicate on non-dimension column \
+                     with no translatable transform"
+                );
+                return None;
+            }
+        } else {
+            // Dimension range predicate — merge directly.
+            merge_range_predicate(&mut range_predicates, rp);
+        }
+    }
+
+    Some(range_predicates)
+}
+
+/// Attempt to translate a non-dimension range predicate to a derived
+/// dimension by looking up matching transform configs.
+///
+/// For each candidate transform where:
+///   - `source_column` matches the range predicate's column
+///   - `derived_column` is a star-tree dimension
+///   - `function` is range-translatable
+///
+/// the function translates the literal bound values to the derived
+/// dimension's format. If multiple candidates match, the one whose
+/// `derived_column` appears in the query's GROUP BY is preferred.
+///
+/// Returns `None` if no valid translation is possible.
+fn try_translate_range_predicate(
+    rp: &RangePredicate,
+    dims: &HashSet<&str>,
+    transform_configs: &[TransformConfig],
+    group_by: &[String],
+) -> Option<RangePredicate> {
+    // Find candidate transforms: source matches, derived is a dimension,
+    // and function supports range translation.
+    let candidates: Vec<&TransformConfig> = transform_configs
+        .iter()
+        .filter(|tc| {
+            tc.source_column == rp.column
+                && dims.contains(tc.derived_column.as_str())
+                && tc.function.is_range_translatable()
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer the candidate whose derived_column is in the GROUP BY.
+    let chosen = candidates
+        .iter()
+        .find(|tc| group_by.iter().any(|gb| gb == &tc.derived_column))
+        .or_else(|| candidates.first())?;
+
+    // Translate bound values.
+    let translated_lower = match &rp.lower {
+        Some(val) => Some(translate_literal_to_dimension(val, chosen.function)?),
+        None => None,
+    };
+    let translated_upper = match &rp.upper {
+        Some(val) => Some(translate_literal_to_dimension(val, chosen.function)?),
+        None => None,
+    };
+
+    Some(RangePredicate {
+        column: chosen.derived_column.clone(),
+        lower: translated_lower,
+        lower_inclusive: rp.lower_inclusive,
+        upper: translated_upper,
+        upper_inclusive: rp.upper_inclusive,
+    })
 }
 
 // ─── Extract TableScan from plan tree ──────────────────────────────────
@@ -549,7 +670,7 @@ impl StarTreeOptimizer {
         // ── Step 4: Look up the table's star-tree config ────────────
         let table_name = table_scan.table_name.table();
 
-        let star_tree_config = {
+        let (star_tree_config, transform_configs) = {
             let catalog = self.catalog.read().map_err(|_| {
                 DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
             })?;
@@ -562,8 +683,11 @@ impl StarTreeOptimizer {
                 Some(c) => c.clone(),
                 None => return Ok(None), // No star-tree config for this table.
             };
+            let transforms = table_meta
+                .transform_configs()
+                .map(<[TransformConfig]>::to_vec);
             drop(catalog);
-            config
+            (config, transforms)
         };
 
         // ── Step 5: Check that the query is fully covered ───────────
@@ -578,37 +702,15 @@ impl StarTreeOptimizer {
         }
 
         // ── Step 6: Classify range predicates ──────────────────────
-        //
-        // Range predicates on dimension columns can be resolved against
-        // the star-tree's dictionaries at query time (Pinot parity).
-        // Range predicates on non-dimension columns still bail to Parquet.
-        let dims: HashSet<&str> = star_tree_config
-            .dimensions_split_order
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        let mut range_predicates: Vec<RangePredicate> = Vec::new();
-        for range_expr in &extracted.range {
-            let range_cols = range_predicate_columns(range_expr);
-            if range_cols.iter().any(|c| !dims.contains(c.as_str())) {
-                // Non-dimension range predicate → bail to Parquet scan.
-                tracing::debug!(
-                    table = table_name,
-                    range_columns = ?range_cols,
-                    "star-tree skip: range predicate on non-dimension column"
-                );
-                return Ok(None);
-            }
-            // Extract the range bound from this expression and merge into
-            // range_predicates.
-            if let Some(rp) = extract_range_predicate(range_expr) {
-                merge_range_predicate(&mut range_predicates, rp);
-            } else {
-                // Couldn't extract range info → bail to be safe.
-                return Ok(None);
-            }
-        }
+        let Some(range_predicates) = classify_range_predicates(
+            table_name,
+            &extracted.range,
+            &star_tree_config,
+            transform_configs.as_deref(),
+            &group_by,
+        ) else {
+            return Ok(None);
+        };
 
         // ── Step 7: Build the SegmentQuery logical node ─────────────
         let request = AggregationRequest {
@@ -1545,9 +1647,8 @@ mod tests {
         // Query: SUM(population) WHERE country >= 'JP' — country is a dimension,
         // so the range predicate should be converted to a RangePredicate and
         // the optimizer should rewrite the plan to use the SegmentQueryNode.
-        // The segment may still fall back to scan internally (until range
-        // predicates are supported at the star-tree index level), but the
-        // optimizer should NOT bail. The filter excludes DE (only JP and US
+        // The star-tree querier resolves range predicates via binary search on
+        // sorted dimension dictionaries. The filter excludes DE (only JP and US
         // match), so this is a non-trivial filter that verifies correctness.
         let df = ctx
             .sql("SELECT SUM(population) AS total_pop FROM cities WHERE country >= 'JP'")
@@ -1913,5 +2014,282 @@ mod tests {
             ],
             "range on metric column should bail to Parquet and return correct filtered results"
         );
+    }
+
+    // ─── Unit tests: classify_range_predicates ─────────────────────────
+
+    fn test_transform_configs() -> Vec<TransformConfig> {
+        use crate::ingestion::transform::TransformFunction;
+
+        vec![
+            TransformConfig {
+                source_column: "event_time".to_owned(),
+                derived_column: "event_date".to_owned(),
+                function: TransformFunction::DateFromTimestamp,
+            },
+            TransformConfig {
+                source_column: "event_time".to_owned(),
+                derived_column: "event_hour".to_owned(),
+                function: TransformFunction::HourFromTimestamp,
+            },
+        ]
+    }
+
+    fn test_config_with_event_date() -> StarTreeConfig {
+        StarTreeConfig {
+            dimensions_split_order: vec![
+                "event_date".to_owned(),
+                "country".to_owned(),
+            ],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10,
+        }
+    }
+
+    #[test]
+    fn classify_translates_non_dimension_via_transform() {
+        let config = test_config_with_event_date();
+        let transforms = test_transform_configs();
+        let group_by = vec!["event_date".to_owned()];
+
+        // event_time >= '2026-05-25 00:00:00' should translate to event_date >= '2026-05-25'
+        let range_expr = col("event_time").gt_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("2026-05-25 00:00:00".to_owned())),
+            None,
+        ));
+
+        let result = classify_range_predicates(
+            "test",
+            &[range_expr],
+            &config,
+            Some(&transforms),
+            &group_by,
+        );
+
+        let predicates = result.expect("should translate successfully");
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(predicates[0].column, "event_date");
+        assert_eq!(predicates[0].lower, Some("2026-05-25".to_owned()));
+        assert!(predicates[0].lower_inclusive);
+    }
+
+    #[test]
+    fn classify_bails_with_no_transforms() {
+        let config = test_config_with_event_date();
+        let group_by = vec!["event_date".to_owned()];
+
+        let range_expr = col("event_time").gt_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("2026-05-25 00:00:00".to_owned())),
+            None,
+        ));
+
+        let result = classify_range_predicates(
+            "test",
+            &[range_expr],
+            &config,
+            None,
+            &group_by,
+        );
+
+        assert!(
+            result.is_none(),
+            "should bail when no transform configs exist"
+        );
+    }
+
+    #[test]
+    fn classify_bails_with_non_translatable_function_only() {
+        use crate::ingestion::transform::TransformFunction;
+
+        // Only HourFromTimestamp available (not range-translatable), and
+        // event_hour is NOT in dimensions.
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10,
+        };
+        let transforms = vec![TransformConfig {
+            source_column: "event_time".to_owned(),
+            derived_column: "event_hour".to_owned(),
+            function: TransformFunction::HourFromTimestamp,
+        }];
+
+        let range_expr = col("event_time").gt_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("2026-05-25 00:00:00".to_owned())),
+            None,
+        ));
+
+        let result = classify_range_predicates(
+            "test",
+            &[range_expr],
+            &config,
+            Some(&transforms),
+            &[],
+        );
+
+        assert!(
+            result.is_none(),
+            "should bail when only non-translatable transforms exist"
+        );
+    }
+
+    #[test]
+    fn classify_dimension_range_passes_through() {
+        let config = test_config_with_event_date();
+
+        // Range on event_date (a dimension) should pass through directly.
+        let range_expr = col("event_date").gt_eq(Expr::Literal(
+            ScalarValue::Utf8(Some("2026-05-25".to_owned())),
+            None,
+        ));
+
+        let result = classify_range_predicates(
+            "test",
+            &[range_expr],
+            &config,
+            None,
+            &["event_date".to_owned()],
+        );
+
+        let predicates = result.expect("dimension range should pass through");
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(predicates[0].column, "event_date");
+        assert_eq!(predicates[0].lower, Some("2026-05-25".to_owned()));
+    }
+
+    // ─── Unit tests: try_translate_range_predicate ─────────────────────
+
+    #[test]
+    fn translate_prefers_group_by_match() {
+        use crate::ingestion::transform::TransformFunction;
+
+        let dims: HashSet<&str> = ["event_date", "event_month"].into_iter().collect();
+        let transforms = vec![
+            TransformConfig {
+                source_column: "event_time".to_owned(),
+                derived_column: "event_month".to_owned(),
+                function: TransformFunction::DateFromString,
+            },
+            TransformConfig {
+                source_column: "event_time".to_owned(),
+                derived_column: "event_date".to_owned(),
+                function: TransformFunction::DateFromTimestamp,
+            },
+        ];
+        let group_by = vec!["event_date".to_owned()];
+
+        let rp = RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 14:30:00".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+
+        let result = try_translate_range_predicate(&rp, &dims, &transforms, &group_by);
+        let translated = result.expect("should translate");
+        assert_eq!(
+            translated.column, "event_date",
+            "should prefer event_date because it's in GROUP BY"
+        );
+    }
+
+    #[test]
+    fn translate_falls_back_to_first_candidate() {
+        use crate::ingestion::transform::TransformFunction;
+
+        let dims: HashSet<&str> = ["event_date"].into_iter().collect();
+        let transforms = vec![TransformConfig {
+            source_column: "event_time".to_owned(),
+            derived_column: "event_date".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        }];
+        // GROUP BY does NOT include event_date.
+        let group_by: Vec<String> = vec!["country".to_owned()];
+
+        let rp = RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 00:00:00".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+
+        let result = try_translate_range_predicate(&rp, &dims, &transforms, &group_by);
+        let translated = result.expect("should fall back to first candidate");
+        assert_eq!(translated.column, "event_date");
+    }
+
+    #[test]
+    fn translate_returns_none_with_no_matching_source() {
+        use crate::ingestion::transform::TransformFunction;
+
+        let dims: HashSet<&str> = ["event_date"].into_iter().collect();
+        let transforms = vec![TransformConfig {
+            source_column: "other_column".to_owned(),
+            derived_column: "event_date".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        }];
+
+        let rp = RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 00:00:00".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+
+        let result = try_translate_range_predicate(&rp, &dims, &transforms, &[]);
+        assert!(result.is_none(), "no matching source column");
+    }
+
+    #[test]
+    fn translate_returns_none_with_empty_transforms() {
+        let dims: HashSet<&str> = ["event_date"].into_iter().collect();
+
+        let rp = RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 00:00:00".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+
+        let result = try_translate_range_predicate(&rp, &dims, &[], &[]);
+        assert!(result.is_none(), "empty transforms should return None");
+    }
+
+    #[test]
+    fn translate_preserves_both_bounds() {
+        use crate::ingestion::transform::TransformFunction;
+
+        let dims: HashSet<&str> = ["event_date"].into_iter().collect();
+        let transforms = vec![TransformConfig {
+            source_column: "event_time".to_owned(),
+            derived_column: "event_date".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        }];
+
+        let rp = RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 00:00:00".to_owned()),
+            lower_inclusive: true,
+            upper: Some("2026-05-31 23:59:59".to_owned()),
+            upper_inclusive: false,
+        };
+
+        let result = try_translate_range_predicate(&rp, &dims, &transforms, &[]);
+        let translated = result.expect("should translate both bounds");
+        assert_eq!(translated.column, "event_date");
+        assert_eq!(translated.lower, Some("2026-05-25".to_owned()));
+        assert!(translated.lower_inclusive);
+        assert_eq!(translated.upper, Some("2026-05-31".to_owned()));
+        assert!(!translated.upper_inclusive);
     }
 }

@@ -15,6 +15,7 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
+use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
@@ -37,6 +38,7 @@ impl OptimizationTestHarness {
             csv_content: String::new(),
             table_name: "t".to_owned(),
             star_tree_config: None,
+            transform_configs: None,
             extra_csv: None,
             index_second_segment: true,
         }
@@ -102,6 +104,7 @@ struct HarnessBuilder {
     csv_content: String,
     table_name: String,
     star_tree_config: Option<StarTreeConfig>,
+    transform_configs: Option<Vec<TransformConfig>>,
     extra_csv: Option<String>,
     index_second_segment: bool,
 }
@@ -115,6 +118,11 @@ impl HarnessBuilder {
 
     fn star_tree_config(mut self, config: StarTreeConfig) -> Self {
         self.star_tree_config = Some(config);
+        self
+    }
+
+    fn transform_configs(mut self, configs: Vec<TransformConfig>) -> Self {
+        self.transform_configs = Some(configs);
         self
     }
 
@@ -136,14 +144,30 @@ impl HarnessBuilder {
 
         let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
+        let transforms_ref = self.transform_configs.as_deref();
+
         let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
-        let seg1_id = load_csv_segment(&catalog, &data_dir, &csv_path, &self.table_name).await;
+        let seg1_id = load_csv_segment_with_transforms(
+            &catalog,
+            &data_dir,
+            &csv_path,
+            &self.table_name,
+            transforms_ref,
+        )
+        .await;
 
         let mut seg_ids = vec![seg1_id];
 
         if let Some(extra) = &self.extra_csv {
             let csv2_path = write_csv(&csv_dir, "data2.csv", extra);
-            let seg2_id = load_csv_segment(&catalog, &data_dir, &csv2_path, &self.table_name).await;
+            let seg2_id = load_csv_segment_with_transforms(
+                &catalog,
+                &data_dir,
+                &csv2_path,
+                &self.table_name,
+                transforms_ref,
+            )
+            .await;
             seg_ids.push(seg2_id);
         }
 
@@ -182,19 +206,43 @@ fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
-async fn load_csv_segment(
+async fn load_csv_segment_with_transforms(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     csv_path: &Path,
     table_name: &str,
+    transforms: Option<&[TransformConfig]>,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None)
-        .await
-        .expect("write_segment should succeed");
+    let (full_schema, metadata) =
+        write_segment(csv_path, table_name, data_dir, transforms, None, None)
+            .await
+            .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
     let mut cat = catalog.write().expect("catalog lock");
     if cat.get_table(table_name).is_none() {
-        cat.create_table(table_name, schema).expect("create table");
+        if let Some(configs) = transforms.filter(|t| !t.is_empty()) {
+            // write_segment returns the full schema (base + derived columns).
+            // create_table needs the BASE schema; set_transform_configs will
+            // then recompute the full schema from base + transforms.
+            let derived_names: std::collections::HashSet<&str> =
+                configs.iter().map(|tc| tc.derived_column.as_str()).collect();
+            let base_fields: Vec<std::sync::Arc<datafusion::arrow::datatypes::Field>> =
+                full_schema
+                    .fields()
+                    .iter()
+                    .filter(|f| !derived_names.contains(f.name().as_str()))
+                    .map(std::sync::Arc::clone)
+                    .collect();
+            let base_schema =
+                std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(base_fields));
+            cat.create_table(table_name, base_schema)
+                .expect("create table");
+            cat.set_transform_configs(table_name, configs.to_vec())
+                .expect("set transforms");
+        } else {
+            cat.create_table(table_name, full_schema)
+                .expect("create table");
+        }
     }
     cat.add_segment(table_name, metadata).expect("add segment");
     cat.save().expect("save catalog");
@@ -564,4 +612,127 @@ async fn config_without_index_file_optimizer_matches_segments_scan() {
         "no index files → all segments should scan"
     );
     assert!(info.scan_segments > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: timestamp range predicate translation via transform configs (FLA-43)
+// ---------------------------------------------------------------------------
+
+const EVENTS_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-05-25 10:00:00,click,1,100
+2026-05-25 14:30:00,view,2,200
+2026-05-26 09:00:00,click,3,300
+2026-05-26 11:00:00,purchase,1,400
+2026-05-27 08:00:00,view,2,500
+2026-05-27 16:00:00,click,3,600
+2026-05-28 12:00:00,view,1,700
+2026-05-28 20:00:00,purchase,2,800
+";
+
+fn events_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig {
+        source_column: "event_time".to_owned(),
+        derived_column: "event_date".to_owned(),
+        function: TransformFunction::DateFromTimestamp,
+    }]
+}
+
+fn events_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "event_date".to_owned(),
+            "event_type".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+async fn build_events_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .build()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamp_range_translated_to_dimension_uses_index() {
+    let h = build_events_harness().await;
+    // event_time is NOT a dimension, but event_date IS, and a
+    // DATE_FROM_TIMESTAMP transform maps event_time → event_date.
+    // The optimizer should translate the predicate and use the index.
+    h.assert_uses_index(
+        "SELECT event_date, SUM(duration_ms) FROM events \
+         WHERE event_time >= '2026-05-26 00:00:00' GROUP BY event_date",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamp_range_with_equality_uses_index() {
+    let h = build_events_harness().await;
+    // Combine a translated range predicate with an equality predicate
+    // on a dimension column.
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events \
+         WHERE event_time >= '2026-05-26 00:00:00' AND event_type = 'click'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamp_range_upper_bound_translated() {
+    let h = build_events_harness().await;
+    // Upper-bound range: event_time <= ...
+    h.assert_uses_index(
+        "SELECT event_date, COUNT(*) FROM events \
+         WHERE event_time <= '2026-05-27 23:59:59' GROUP BY event_date",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamp_range_both_bounds_translated() {
+    let h = build_events_harness().await;
+    // Both bounds: event_time >= ... AND event_time <= ...
+    h.assert_uses_index(
+        "SELECT event_date, SUM(duration_ms) FROM events \
+         WHERE event_time >= '2026-05-25 00:00:00' AND event_time <= '2026-05-27 23:59:59' \
+         GROUP BY event_date",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn no_transform_for_column_bails_to_parquet() {
+    let h = build_events_harness().await;
+    // user_id has no transform config → should bail to Parquet.
+    h.assert_bypasses_optimizer(
+        "SELECT SUM(duration_ms) FROM events WHERE user_id >= '2'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translated_range_without_group_by_match_still_uses_index() {
+    let h = build_events_harness().await;
+    // event_date is not in GROUP BY (only event_type is), but the
+    // translation to event_date still enables star-tree pruning.
+    h.assert_uses_index(
+        "SELECT event_type, COUNT(*) FROM events \
+         WHERE event_time >= '2026-05-26 00:00:00' GROUP BY event_type",
+    )
+    .await;
 }

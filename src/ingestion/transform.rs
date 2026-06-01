@@ -31,6 +31,103 @@ pub enum TransformFunction {
     HourFromString,
 }
 
+impl TransformFunction {
+    /// Whether this transform's output format supports range comparison.
+    ///
+    /// Range-translatable transforms produce monotonically ordered output
+    /// with respect to the source timestamp. This means if `ts1 >= ts2`,
+    /// then `transform(ts1) >= transform(ts2)` lexicographically.
+    ///
+    /// `HourFromTimestamp` is NOT range-translatable because it produces
+    /// just `"HH"` (wraps at 24).
+    pub const fn is_range_translatable(&self) -> bool {
+        matches!(
+            self,
+            Self::DateFromTimestamp | Self::DateFromString | Self::HourFromString
+        )
+    }
+}
+
+/// Translate a timestamp literal value to the derived dimension value
+/// that would be produced by the given transform function.
+///
+/// Used by the optimizer to translate range predicates on source columns
+/// (e.g., `event_time >= '2026-05-25 14:30:00'`) to predicates on derived
+/// dimension columns (e.g., `event_date >= '2026-05-25'`).
+///
+/// Supports:
+/// - Millisecond epoch integers (e.g., `"1748617381000"`)
+/// - ISO timestamp strings (e.g., `"2026-05-25 14:30:00.000"` or `"2026-05-25T14:30:00"`)
+///
+/// Returns `None` if the literal cannot be parsed or the function isn't
+/// range-translatable.
+pub fn translate_literal_to_dimension(literal: &str, function: TransformFunction) -> Option<String> {
+    if !function.is_range_translatable() {
+        return None;
+    }
+
+    match function {
+        TransformFunction::DateFromTimestamp => {
+            // Try epoch millis first, then ISO timestamp formats.
+            let dt = parse_literal_to_datetime(literal)?;
+            Some(dt.format("%Y-%m-%d").to_string())
+        }
+        TransformFunction::DateFromString => {
+            // Same as the transform: take first 10 chars.
+            if literal.len() >= 10 {
+                Some(literal[..10].to_owned())
+            } else {
+                Some(literal.to_owned())
+            }
+        }
+        TransformFunction::HourFromString => {
+            // Same as the transform: take first 13 chars.
+            if literal.len() >= 13 {
+                Some(literal[..13].to_owned())
+            } else {
+                Some(literal.to_owned())
+            }
+        }
+        TransformFunction::HourFromTimestamp => None,
+    }
+}
+
+/// Parse a literal string as a `NaiveDateTime`, trying epoch millis first,
+/// then common ISO timestamp formats.
+fn parse_literal_to_datetime(literal: &str) -> Option<chrono::NaiveDateTime> {
+    use chrono::NaiveDateTime;
+
+    // Try epoch millis (e.g., "1748617381000").
+    if let Ok(millis) = literal.parse::<i64>() {
+        return millis_to_datetime(millis).ok();
+    }
+
+    // Try common ISO timestamp formats.
+    // Date-only ("%Y-%m-%d") is intentionally omitted: NaiveDateTime
+    // requires a time component. Date-only input is handled by the
+    // NaiveDate fallback below.
+    let formats = [
+        "%Y-%m-%d %H:%M:%S%.f",  // "2026-05-25 14:30:00.000"
+        "%Y-%m-%d %H:%M:%S",     // "2026-05-25 14:30:00"
+        "%Y-%m-%dT%H:%M:%S%.f",  // "2026-05-25T14:30:00.000"
+        "%Y-%m-%dT%H:%M:%S",     // "2026-05-25T14:30:00"
+    ];
+
+    for fmt in &formats {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(literal, fmt) {
+            return Some(dt);
+        }
+    }
+
+    // Try date-only format, which NaiveDateTime::parse_from_str won't handle,
+    // but NaiveDate will.
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(literal, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0);
+    }
+
+    None
+}
+
 /// Configuration for a single derived column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransformConfig {
@@ -799,5 +896,127 @@ mod tests {
         let json =
             serde_json::to_string(&TransformFunction::HourFromTimestamp).expect("should serialize");
         assert_eq!(json, r#""HOUR_FROM_TIMESTAMP""#);
+    }
+
+    // -- is_range_translatable --
+
+    #[test]
+    fn is_range_translatable_date_from_timestamp() {
+        assert!(TransformFunction::DateFromTimestamp.is_range_translatable());
+    }
+
+    #[test]
+    fn is_range_translatable_date_from_string() {
+        assert!(TransformFunction::DateFromString.is_range_translatable());
+    }
+
+    #[test]
+    fn is_range_translatable_hour_from_string() {
+        assert!(TransformFunction::HourFromString.is_range_translatable());
+    }
+
+    #[test]
+    fn is_range_translatable_hour_from_timestamp_is_false() {
+        assert!(
+            !TransformFunction::HourFromTimestamp.is_range_translatable(),
+            "HourFromTimestamp produces just HH — not monotonically ordered across days"
+        );
+    }
+
+    // -- translate_literal_to_dimension --
+
+    #[test]
+    fn translate_epoch_millis_to_date() {
+        // 2025-05-30T15:03:01Z = 1748617381000 ms
+        let result = translate_literal_to_dimension(
+            "1748617381000",
+            TransformFunction::DateFromTimestamp,
+        );
+        assert_eq!(result, Some("2025-05-30".to_owned()));
+    }
+
+    #[test]
+    fn translate_iso_space_delimited_to_date() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25 14:30:00",
+            TransformFunction::DateFromTimestamp,
+        );
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_iso_t_delimited_to_date() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25T14:30:00",
+            TransformFunction::DateFromTimestamp,
+        );
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_iso_with_millis_to_date() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25 14:30:00.000",
+            TransformFunction::DateFromTimestamp,
+        );
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_date_only_to_date() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25",
+            TransformFunction::DateFromTimestamp,
+        );
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_date_from_string_takes_first_10_chars() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25 14:30:00.000",
+            TransformFunction::DateFromString,
+        );
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_hour_from_string_takes_first_13_chars() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25 14:30:00",
+            TransformFunction::HourFromString,
+        );
+        assert_eq!(result, Some("2026-05-25 14".to_owned()));
+    }
+
+    #[test]
+    fn translate_hour_from_timestamp_returns_none() {
+        let result = translate_literal_to_dimension(
+            "2026-05-25 14:30:00",
+            TransformFunction::HourFromTimestamp,
+        );
+        assert_eq!(result, None, "HourFromTimestamp is not range-translatable");
+    }
+
+    #[test]
+    fn translate_short_literal_for_date_from_string() {
+        let result = translate_literal_to_dimension(
+            "2026",
+            TransformFunction::DateFromString,
+        );
+        assert_eq!(
+            result,
+            Some("2026".to_owned()),
+            "short literal should be returned as-is"
+        );
+    }
+
+    #[test]
+    fn translate_unparseable_literal_returns_none() {
+        let result = translate_literal_to_dimension(
+            "not-a-timestamp",
+            TransformFunction::DateFromTimestamp,
+        );
+        assert_eq!(result, None);
     }
 }
