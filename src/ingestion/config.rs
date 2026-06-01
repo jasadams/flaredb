@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// Default maximum number of rows before a mutable segment is flushed to
 /// Parquet.
-const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 100_000;
+const DEFAULT_MAX_ROWS_PER_SEGMENT: usize = 500_000;
 
 /// Default: no time-based flush — segments flush on row count only.
 const DEFAULT_MAX_SEGMENT_DURATION: Option<Duration> = None;
