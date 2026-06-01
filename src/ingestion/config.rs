@@ -8,6 +8,7 @@
 //! Each [`IngestionConfig`] describes the Kafka topic, consumer identity, and
 //! flush thresholds for a single ingestion pipeline.
 
+use anyhow::Result;
 use std::time::Duration;
 
 /// Default maximum number of rows before a mutable segment is flushed to
@@ -71,6 +72,80 @@ impl IngestionConfig {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             format: MessageFormat::Json,
         }
+    }
+
+    /// Validate that all configuration values are within acceptable bounds.
+    ///
+    /// Checks:
+    /// - `max_rows_per_segment`: must be between 1,000 and 10,000,000
+    /// - `max_segment_duration` (if set): must be between 10s and 86,400s (1 day)
+    /// - `max_segment_bytes` (if set): must be at least 1 MB (1,048,576 bytes)
+    /// - `kafka_brokers`: must not be empty, each broker must contain a port
+    /// - `topic`: must not be empty
+    /// - `group_id`: must not be empty
+    pub fn validate(&self) -> Result<()> {
+        // max_rows_per_segment: 1,000 to 10,000,000
+        if self.max_rows_per_segment < 1_000 {
+            anyhow::bail!(
+                "max_rows_per_segment ({}) is below minimum (1,000)",
+                self.max_rows_per_segment
+            );
+        }
+        if self.max_rows_per_segment > 10_000_000 {
+            anyhow::bail!(
+                "max_rows_per_segment ({}) exceeds maximum (10,000,000)",
+                self.max_rows_per_segment
+            );
+        }
+
+        // max_segment_duration: 10s to 86,400s (1 day)
+        if let Some(duration) = self.max_segment_duration {
+            let secs = duration.as_secs();
+            if secs < 10 {
+                anyhow::bail!(
+                    "max_segment_duration ({secs}s) is below minimum (10s)"
+                );
+            }
+            if secs > 86_400 {
+                anyhow::bail!(
+                    "max_segment_duration ({secs}s) exceeds maximum (86,400s / 1 day)"
+                );
+            }
+        }
+
+        // max_segment_bytes: at least 1 MB if set
+        if let Some(bytes) = self.max_segment_bytes
+            && bytes < 1_024 * 1_024
+        {
+            anyhow::bail!(
+                "max_segment_bytes ({bytes}) is below minimum (1,048,576 / 1 MB)"
+            );
+        }
+
+        // Kafka broker format: must contain at least one colon (host:port)
+        if self.kafka_brokers.is_empty() {
+            anyhow::bail!("kafka_brokers is empty");
+        }
+        for broker in self.kafka_brokers.split(',') {
+            let broker = broker.trim();
+            if !broker.contains(':') {
+                anyhow::bail!(
+                    "kafka broker '{broker}' missing port — expected host:port format"
+                );
+            }
+        }
+
+        // Topic must not be empty
+        if self.topic.is_empty() {
+            anyhow::bail!("topic is empty");
+        }
+
+        // Group ID must not be empty
+        if self.group_id.is_empty() {
+            anyhow::bail!("group_id is empty");
+        }
+
+        Ok(())
     }
 }
 
@@ -159,5 +234,212 @@ mod tests {
             "modifying clone should not affect original"
         );
         assert_eq!(cloned.max_rows_per_segment, 999);
+    }
+
+    // -- validate() tests --
+
+    /// Helper: create a valid config for validation tests.
+    fn valid_config() -> IngestionConfig {
+        IngestionConfig::new(
+            "localhost:9092".to_owned(),
+            "test-topic".to_owned(),
+            "test-table".to_owned(),
+            "test-group".to_owned(),
+        )
+    }
+
+    #[test]
+    fn validate_accepts_default_config() {
+        let config = valid_config();
+        assert!(
+            config.validate().is_ok(),
+            "default config should pass validation"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_config_at_boundary_values() {
+        let mut config = valid_config();
+        config.max_rows_per_segment = 1_000;
+        assert!(
+            config.validate().is_ok(),
+            "min boundary for max_rows_per_segment should be accepted"
+        );
+
+        config.max_rows_per_segment = 10_000_000;
+        assert!(
+            config.validate().is_ok(),
+            "max boundary for max_rows_per_segment should be accepted"
+        );
+
+        config.max_rows_per_segment = 100_000; // reset
+        config.max_segment_duration = Some(Duration::from_secs(10));
+        assert!(
+            config.validate().is_ok(),
+            "min boundary for max_segment_duration should be accepted"
+        );
+
+        config.max_segment_duration = Some(Duration::from_secs(86_400));
+        assert!(
+            config.validate().is_ok(),
+            "max boundary for max_segment_duration should be accepted"
+        );
+
+        config.max_segment_duration = None;
+        config.max_segment_bytes = Some(1_024 * 1_024);
+        assert!(
+            config.validate().is_ok(),
+            "min boundary for max_segment_bytes (1 MB) should be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_rows_per_segment_below_minimum() {
+        let mut config = valid_config();
+        config.max_rows_per_segment = 999;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("max_rows_per_segment (999)") && err.contains("below minimum"),
+            "should reject 999 rows: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_rows_per_segment_zero() {
+        let mut config = valid_config();
+        config.max_rows_per_segment = 0;
+        assert!(
+            config.validate().is_err(),
+            "zero rows per segment should be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_rows_per_segment_above_maximum() {
+        let mut config = valid_config();
+        config.max_rows_per_segment = 10_000_001;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("max_rows_per_segment (10000001)") && err.contains("exceeds maximum"),
+            "should reject over 10M rows: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_segment_duration_below_minimum() {
+        let mut config = valid_config();
+        config.max_segment_duration = Some(Duration::from_secs(9));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("max_segment_duration (9s)") && err.contains("below minimum"),
+            "should reject 9s duration: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_segment_duration_above_maximum() {
+        let mut config = valid_config();
+        config.max_segment_duration = Some(Duration::from_secs(86_401));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("max_segment_duration (86401s)") && err.contains("exceeds maximum"),
+            "should reject >1 day duration: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_none_segment_duration() {
+        let mut config = valid_config();
+        config.max_segment_duration = None;
+        assert!(
+            config.validate().is_ok(),
+            "None duration should be accepted (time-based flush disabled)"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_segment_bytes_below_minimum() {
+        let mut config = valid_config();
+        config.max_segment_bytes = Some(1_024 * 1_024 - 1);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("max_segment_bytes") && err.contains("below minimum"),
+            "should reject sub-1MB bytes: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_none_segment_bytes() {
+        let mut config = valid_config();
+        config.max_segment_bytes = None;
+        assert!(
+            config.validate().is_ok(),
+            "None bytes should be accepted (byte-size flush disabled)"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_kafka_brokers() {
+        let mut config = valid_config();
+        config.kafka_brokers = String::new();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("kafka_brokers is empty"),
+            "should reject empty brokers: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_broker_without_port() {
+        let mut config = valid_config();
+        config.kafka_brokers = "just-a-hostname".to_owned();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("just-a-hostname") && err.contains("missing port"),
+            "should reject broker without port: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_one_bad_broker_in_list() {
+        let mut config = valid_config();
+        config.kafka_brokers = "good:9092,bad-broker,also-good:9092".to_owned();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("bad-broker") && err.contains("missing port"),
+            "should reject the bad broker in a multi-broker list: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_multiple_valid_brokers() {
+        let mut config = valid_config();
+        config.kafka_brokers = "broker1:9092, broker2:9093, broker3:9094".to_owned();
+        assert!(
+            config.validate().is_ok(),
+            "multiple valid brokers should be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_topic() {
+        let mut config = valid_config();
+        config.topic = String::new();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("topic is empty"),
+            "should reject empty topic: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_group_id() {
+        let mut config = valid_config();
+        config.group_id = String::new();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("group_id is empty"),
+            "should reject empty group_id: {err}"
+        );
     }
 }
