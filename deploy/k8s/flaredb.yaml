@@ -167,6 +167,8 @@ spec:
         - 0.0.0.0:8099
         - --load-tables
         - /config
+        - --memory-limit
+        - 3G
         ports:
         - containerPort: 8099
           name: http
