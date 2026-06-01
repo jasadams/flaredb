@@ -34,6 +34,7 @@ pub struct SegmentTable {
     schema: SchemaRef,
     segment_paths: Vec<PathBuf>,
     bloom_filter_columns: Vec<String>,
+    inverted_indexes: HashMap<PathBuf, Arc<InvertedIndex>>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -43,23 +44,27 @@ impl fmt::Debug for SegmentTable {
             .field("segment_count", &self.segment_paths.len())
             .field("segment_paths", &self.segment_paths)
             .field("bloom_filter_columns", &self.bloom_filter_columns)
+            .field("inverted_index_count", &self.inverted_indexes.len())
             .finish()
     }
 }
 
 impl SegmentTable {
     /// Create a new `SegmentTable` from the table schema, paths to segment
-    /// Parquet files, and the list of columns that have bloom filters for
-    /// segment-level pruning.
+    /// Parquet files, the list of columns that have bloom filters for
+    /// segment-level pruning, and pre-loaded inverted indexes keyed by
+    /// `data.parquet` path.
     pub const fn new(
         schema: SchemaRef,
         segment_paths: Vec<PathBuf>,
         bloom_filter_columns: Vec<String>,
+        inverted_indexes: HashMap<PathBuf, Arc<InvertedIndex>>,
     ) -> Self {
         Self {
             schema,
             segment_paths,
             bloom_filter_columns,
+            inverted_indexes,
         }
     }
 }
@@ -118,7 +123,11 @@ impl TableProvider for SegmentTable {
                     .map(|p| (p.clone(), None))
                     .collect()
             } else {
-                prune_segments_with_inverted_index(&self.segment_paths, &equality_predicates)
+                prune_segments_with_inverted_index(
+                    &self.segment_paths,
+                    &equality_predicates,
+                    &self.inverted_indexes,
+                )
             };
 
         // Preserve original segment ordering for deterministic query plans.
@@ -228,6 +237,47 @@ impl TableProvider for SegmentTable {
 }
 
 // ---------------------------------------------------------------------------
+// Inverted index pre-loading
+// ---------------------------------------------------------------------------
+
+/// Load inverted indexes from disk for the given segment `data.parquet` paths.
+///
+/// For each path, checks whether an `inverted.idx` file exists in the parent
+/// (segment) directory and deserializes it into memory. Segments without an
+/// inverted index are silently skipped (they simply won't appear in the map).
+///
+/// This is the standalone, non-caching variant. For the cached version used by
+/// `OlapSchema`, see `OlapSchema::load_inverted_indexes`.
+pub fn load_inverted_indexes(segment_paths: &[PathBuf]) -> HashMap<PathBuf, Arc<InvertedIndex>> {
+    let mut result = HashMap::with_capacity(segment_paths.len());
+    for path in segment_paths {
+        let Some(segment_dir) = path.parent() else {
+            continue;
+        };
+        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
+        if !idx_path.exists() {
+            continue;
+        }
+        let idx = (|| -> anyhow::Result<InvertedIndex> {
+            let mut f = std::fs::File::open(&idx_path)?;
+            InvertedIndex::read_from(&mut f)
+        })();
+        match idx {
+            Ok(idx) => {
+                result.insert(path.clone(), Arc::new(idx));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "failed to load inverted index from {}: {e:#}",
+                    idx_path.display()
+                );
+            }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
 // Inverted index helpers
 // ---------------------------------------------------------------------------
 
@@ -295,14 +345,11 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
     }
 }
 
-/// Prune segment paths using inverted indexes.
+/// Prune segment paths using pre-loaded inverted indexes.
 ///
-/// For each segment whose directory contains `inverted.idx`, loads the index
-/// and checks if any rows match the given equality predicates. Segments with
-/// zero matching rows are excluded from the returned list.
-///
-/// Segments without an inverted index file are always included (no pruning
-/// possible).
+/// For each segment, looks up the inverted index from `inverted_indexes`.
+/// Segments without a pre-loaded index are always included (no pruning
+/// possible). Segments with zero matching rows are excluded.
 ///
 /// Returns `(path, Option<RoaringBitmap>)` pairs where the bitmap is:
 /// - `Some(bitmap)` when the inverted index produced a non-empty match bitmap
@@ -311,45 +358,14 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
 fn prune_segments_with_inverted_index(
     segment_paths: &[PathBuf],
     equality_predicates: &[(String, String)],
+    inverted_indexes: &HashMap<PathBuf, Arc<InvertedIndex>>,
 ) -> Vec<(PathBuf, Option<RoaringBitmap>)> {
     let mut surviving = Vec::with_capacity(segment_paths.len());
 
     for path in segment_paths {
-        // The segment directory is the parent of `data.parquet`.
-        let Some(segment_dir) = path.parent() else {
-            // Cannot determine segment directory — include the segment.
+        let Some(index) = inverted_indexes.get(path) else {
             surviving.push((path.clone(), None));
             continue;
-        };
-
-        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-        if !idx_path.exists() {
-            // No inverted index for this segment — include it.
-            surviving.push((path.clone(), None));
-            continue;
-        }
-
-        // Load the inverted index.
-        let index = match std::fs::File::open(&idx_path) {
-            Ok(mut f) => match InvertedIndex::read_from(&mut f) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to read inverted index at {}: {e:#} — skipping pruning for this segment",
-                        idx_path.display()
-                    );
-                    surviving.push((path.clone(), None));
-                    continue;
-                }
-            },
-            Err(e) => {
-                tracing::warn!(
-                    "failed to open inverted index at {}: {e} — skipping pruning for this segment",
-                    idx_path.display()
-                );
-                surviving.push((path.clone(), None));
-                continue;
-            }
         };
 
         // Build predicate refs for the matching_rows call.
@@ -358,18 +374,18 @@ fn prune_segments_with_inverted_index(
             .map(|(c, v)| (c.as_str(), v.as_str()))
             .collect();
 
+        let segment_dir = path
+            .parent()
+            .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
+
         match index.matching_rows(&pred_refs) {
             Some(bitmap) if bitmap.is_empty() => {
                 // No rows match — prune this segment.
-                tracing::debug!(
-                    "inverted index pruned segment {} (zero matching rows)",
-                    segment_dir.display()
-                );
+                tracing::debug!("inverted index pruned segment {segment_dir} (zero matching rows)",);
             }
             Some(bitmap) => {
                 tracing::debug!(
-                    "inverted index: segment {} has {} matching rows",
-                    segment_dir.display(),
+                    "inverted index: segment {segment_dir} has {} matching rows",
                     bitmap.len()
                 );
                 surviving.push((path.clone(), Some(bitmap)));
@@ -701,7 +717,8 @@ mod tests {
             .join("data.parquet");
 
         // Create a SegmentTable and register it with DataFusion.
-        let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path], vec![]);
+        let segment_table =
+            SegmentTable::new(schema1, vec![seg1_path, seg2_path], vec![], HashMap::new());
         let ctx = SessionContext::new();
         ctx.register_table("test_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -750,7 +767,7 @@ mod tests {
             .join(&meta.id)
             .join("data.parquet");
 
-        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
+        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![], HashMap::new());
         let ctx = SessionContext::new();
         ctx.register_table("proj_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -802,7 +819,7 @@ mod tests {
             .join(&meta.id)
             .join("data.parquet");
 
-        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
+        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![], HashMap::new());
         let ctx = SessionContext::new();
         ctx.register_table("filter_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -831,7 +848,7 @@ mod tests {
             ),
         ]));
 
-        let segment_table = SegmentTable::new(schema, vec![], vec![]);
+        let segment_table = SegmentTable::new(schema, vec![], vec![], HashMap::new());
         let ctx = SessionContext::new();
         ctx.register_table("empty_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -889,7 +906,8 @@ mod tests {
             .join(&meta2.id)
             .join("data.parquet");
 
-        let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path], vec![]);
+        let segment_table =
+            SegmentTable::new(schema, vec![seg1_path, seg2_path], vec![], HashMap::new());
         let ctx = SessionContext::new();
         ctx.register_table("multi_test", Arc::new(segment_table))
             .expect("register_table should succeed");

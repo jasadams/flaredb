@@ -250,11 +250,8 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
         Expr::InList(in_list) if in_list.negated => {
             // NOT IN: extract column and all literal string values.
             let col_name = extract_column_name(&in_list.expr)?;
-            let values: Option<Vec<String>> = in_list
-                .list
-                .iter()
-                .map(extract_string_literal)
-                .collect();
+            let values: Option<Vec<String>> =
+                in_list.list.iter().map(extract_string_literal).collect();
             let values = values?;
             Some(ExtractedPredicates {
                 exclusion: vec![ExtractedExclusionPredicate {
@@ -490,8 +487,7 @@ fn classify_range_predicates(
                 &dims,
                 transform_configs.unwrap_or(&[]),
                 group_by,
-            )
-            {
+            ) {
                 tracing::debug!(
                     table = table_name,
                     source_column = %rp.column,
@@ -1156,10 +1152,8 @@ mod tests {
             ScalarValue::Utf8(Some("US".to_owned())),
             None,
         ));
-        let neq_expr = col("device_type").not_eq(Expr::Literal(
-            ScalarValue::Utf8(Some(String::new())),
-            None,
-        ));
+        let neq_expr =
+            col("device_type").not_eq(Expr::Literal(ScalarValue::Utf8(Some(String::new())), None));
         let combined = eq_expr.and(neq_expr);
 
         let result = extract_predicates(&combined);
@@ -1334,10 +1328,8 @@ mod tests {
 
     #[test]
     fn extract_range_predicate_col_gte_val() {
-        let expr = col("country").gt_eq(Expr::Literal(
-            ScalarValue::Utf8(Some("D".to_owned())),
-            None,
-        ));
+        let expr =
+            col("country").gt_eq(Expr::Literal(ScalarValue::Utf8(Some("D".to_owned())), None));
         let rp = extract_range_predicate(&expr).expect("should extract range predicate");
         assert_eq!(rp.column, "country");
         assert_eq!(rp.lower, Some("D".to_owned()));
@@ -1362,10 +1354,7 @@ mod tests {
     fn extract_range_predicate_reversed_val_lte_col() {
         // 'A' <= country → country >= 'A'
         let expr = Expr::BinaryExpr(datafusion::logical_expr::expr::BinaryExpr::new(
-            Box::new(Expr::Literal(
-                ScalarValue::Utf8(Some("A".to_owned())),
-                None,
-            )),
+            Box::new(Expr::Literal(ScalarValue::Utf8(Some("A".to_owned())), None)),
             Operator::LtEq,
             Box::new(col("country")),
         ));
@@ -1411,7 +1400,11 @@ mod tests {
             upper_inclusive: true,
         };
         merge_range_predicate(&mut predicates, upper);
-        assert_eq!(predicates.len(), 1, "should still have one predicate after merge");
+        assert_eq!(
+            predicates.len(),
+            1,
+            "should still have one predicate after merge"
+        );
 
         let merged = &predicates[0];
         assert_eq!(merged.column, "country");
@@ -1679,7 +1672,12 @@ mod tests {
             })
             .collect();
 
-        let table = crate::table_provider::SegmentTable::new(schema, seg_paths, vec![]);
+        let table = crate::table_provider::SegmentTable::new(
+            schema,
+            seg_paths,
+            vec![],
+            std::collections::HashMap::new(),
+        );
         ctx.register_table("cities", Arc::new(table))
             .expect("register table");
 
@@ -2145,7 +2143,12 @@ mod tests {
                     .join("data.parquet")
             })
             .collect();
-        let table = crate::table_provider::SegmentTable::new(schema, seg_paths, vec![]);
+        let table = crate::table_provider::SegmentTable::new(
+            schema,
+            seg_paths,
+            vec![],
+            std::collections::HashMap::new(),
+        );
         ctx.register_table(table_name, Arc::new(table))
             .expect("register table");
 
@@ -2291,10 +2294,7 @@ mod tests {
 
     fn test_config_with_event_date() -> StarTreeConfig {
         StarTreeConfig {
-            dimensions_split_order: vec![
-                "event_date".to_owned(),
-                "country".to_owned(),
-            ],
+            dimensions_split_order: vec!["event_date".to_owned(), "country".to_owned()],
             metric_aggregations: vec![MetricAggregation {
                 column: "*".to_owned(),
                 functions: vec![AggregationFunction::Count],
@@ -2315,13 +2315,8 @@ mod tests {
             None,
         ));
 
-        let result = classify_range_predicates(
-            "test",
-            &[range_expr],
-            &config,
-            Some(&transforms),
-            &group_by,
-        );
+        let result =
+            classify_range_predicates("test", &[range_expr], &config, Some(&transforms), &group_by);
 
         let predicates = result.expect("should translate successfully");
         assert_eq!(predicates.len(), 1);
@@ -2340,13 +2335,7 @@ mod tests {
             None,
         ));
 
-        let result = classify_range_predicates(
-            "test",
-            &[range_expr],
-            &config,
-            None,
-            &group_by,
-        );
+        let result = classify_range_predicates("test", &[range_expr], &config, None, &group_by);
 
         assert!(
             result.is_none(),
@@ -2379,13 +2368,8 @@ mod tests {
             None,
         ));
 
-        let result = classify_range_predicates(
-            "test",
-            &[range_expr],
-            &config,
-            Some(&transforms),
-            &[],
-        );
+        let result =
+            classify_range_predicates("test", &[range_expr], &config, Some(&transforms), &[]);
 
         assert!(
             result.is_none(),

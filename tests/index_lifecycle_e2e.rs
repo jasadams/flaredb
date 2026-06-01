@@ -31,7 +31,7 @@ use rust_olap::inverted_index::INVERTED_INDEX_FILENAME;
 use rust_olap::segment::write_segment;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-use rust_olap::table_provider::SegmentTable;
+use rust_olap::table_provider::{SegmentTable, load_inverted_indexes};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -955,7 +955,9 @@ async fn inverted_index_prunes_segments_during_query() {
     let seg1_path = seg1_dir.join("data.parquet");
     let seg2_path = seg2_dir.join("data.parquet");
 
-    let segment_table = SegmentTable::new(schema1, vec![seg1_path, seg2_path], vec![]);
+    let paths = vec![seg1_path, seg2_path];
+    let inverted_indexes = load_inverted_indexes(&paths);
+    let segment_table = SegmentTable::new(schema1, paths, vec![], inverted_indexes);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1023,7 +1025,9 @@ async fn inverted_index_handles_compound_equality_predicates() {
     );
 
     let seg_path = seg_dir.join("data.parquet");
-    let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
+    let paths = vec![seg_path];
+    let inverted_indexes = load_inverted_indexes(&paths);
+    let segment_table = SegmentTable::new(schema, paths, vec![], inverted_indexes);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1078,7 +1082,12 @@ async fn query_works_without_inverted_index() {
     );
 
     let seg_path = seg_dir.join("data.parquet");
-    let segment_table = SegmentTable::new(schema, vec![seg_path], vec![]);
+    let segment_table = SegmentTable::new(
+        schema,
+        vec![seg_path],
+        vec![],
+        std::collections::HashMap::new(),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1168,7 +1177,9 @@ async fn flush_with_inverted_index_then_query() {
     // Register with DataFusion and query.
     let seg1_path = seg1_dir.join("data.parquet");
     let seg2_path = seg2_dir.join("data.parquet");
-    let segment_table = SegmentTable::new(schema, vec![seg1_path, seg2_path], vec![]);
+    let paths = vec![seg1_path, seg2_path];
+    let inverted_indexes = load_inverted_indexes(&paths);
+    let segment_table = SegmentTable::new(schema, paths, vec![], inverted_indexes);
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
