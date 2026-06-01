@@ -19,7 +19,9 @@ use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 
 use rust_olap::catalog::Catalog;
-pub use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TableHealth, TaskHealthRegistry};
+pub use rust_olap::health::{
+    BackgroundTaskHealth, HealthRegistry, TableHealth, TaskHealthRegistry,
+};
 
 /// Shared application state for all HTTP handlers.
 #[derive(Clone)]
@@ -30,6 +32,7 @@ pub struct AppState {
     pub(crate) ingestion_health: HealthRegistry,
     pub(crate) task_health: TaskHealthRegistry,
     pub(crate) query_timeout: Duration,
+    pub(crate) metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,9 +422,7 @@ async fn health_check(
 
     // Derive overall status: "degraded" if any ingestion has an error OR
     // any background task has panicked/errored; "healthy" otherwise.
-    let has_ingestion_error = ingestion_snapshot
-        .values()
-        .any(|h| h.status == "error");
+    let has_ingestion_error = ingestion_snapshot.values().any(|h| h.status == "error");
     let has_task_error = task_health_snapshot
         .values()
         .any(|h| h.status == "panicked" || h.status == "error");
@@ -441,19 +442,46 @@ async fn health_check(
     }))
 }
 
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    state.metrics_handle.as_ref().map_or_else(
+        || {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "metrics not initialized".to_owned(),
+            )
+        },
+        |handle| (StatusCode::OK, handle.render()),
+    )
+}
+
 async fn query_sql(
     State(state): State<AppState>,
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
-    let result = match tokio::time::timeout(
-        state.query_timeout,
-        execute_query(&state.ctx, &req.sql),
-    )
-    .await
-    {
-        Ok(inner) => inner,
-        Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
-    };
+    let start = Instant::now();
+    let (result, path_label) = rust_olap::query_exec::QUERY_STATS
+        .scope(std::cell::RefCell::new(None), async {
+            let r = match tokio::time::timeout(
+                state.query_timeout,
+                execute_query(&state.ctx, &req.sql),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
+            };
+            let path = rust_olap::query_exec::QUERY_STATS
+                .with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|s| s.path.clone())
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            (r, path)
+        })
+        .await;
+    let elapsed = start.elapsed().as_secs_f64();
+    metrics::histogram!("flaredb_query_duration_seconds", "path" => path_label).record(elapsed);
 
     match result {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
@@ -491,6 +519,7 @@ pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/query/sql", post(query_sql))
         .route("/health", get(health_check))
+        .route("/metrics", get(metrics_handler))
         .with_state(state)
 }
 
@@ -519,8 +548,7 @@ mod tests {
     /// need a `SessionContext` (e.g. SQL query tests).
     fn test_state_with_ctx(ctx: SessionContext) -> AppState {
         let tmp = tempfile::TempDir::new().expect("create temp dir");
-        let catalog =
-            Catalog::load(tmp.path()).expect("load empty catalog");
+        let catalog = Catalog::load(tmp.path()).expect("load empty catalog");
         AppState {
             ctx,
             catalog: Arc::new(RwLock::new(catalog)),
@@ -528,6 +556,7 @@ mod tests {
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
             query_timeout: Duration::from_secs(30),
+            metrics_handle: None,
         }
     }
 
@@ -745,6 +774,7 @@ mod tests {
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
             query_timeout: Duration::from_secs(30),
+            metrics_handle: None,
         };
         let router = create_router(state);
 
@@ -817,10 +847,7 @@ mod tests {
         let health: serde_json::Value =
             serde_json::from_slice(&body_bytes).expect("deserialize health response");
 
-        assert_eq!(
-            health["status"], "healthy",
-            "status should be 'healthy'"
-        );
+        assert_eq!(health["status"], "healthy", "status should be 'healthy'");
         assert!(
             health["uptime_seconds"].as_u64().is_some(),
             "uptime_seconds should be a valid u64"
@@ -1023,8 +1050,7 @@ mod tests {
             "indexer status should be 'panicked'"
         );
         assert_eq!(
-            health["background_tasks"]["indexer"]["error"],
-            "task panicked: thread panic",
+            health["background_tasks"]["indexer"]["error"], "task panicked: thread panic",
             "error message should be present"
         );
     }
@@ -1076,6 +1102,79 @@ mod tests {
         assert!(
             health["background_tasks"]["retention"]["error"].is_null(),
             "error should be absent for running task"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_returns_503_when_no_handle() {
+        let router = create_router(test_state_with_ctx(SessionContext::new()));
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics endpoint should return 503 when no handle is configured"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("read body");
+        let body_str = String::from_utf8(body_bytes.to_vec()).expect("valid utf8");
+        assert_eq!(
+            body_str, "metrics not initialized",
+            "body should indicate metrics are not initialized"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_returns_200_with_handle() {
+        use metrics::Recorder;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let key = metrics::Key::from_parts("flaredb_test_counter", vec![]);
+        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        recorder.register_counter(&key, &metadata).increment(1);
+
+        let mut state = test_state_with_ctx(SessionContext::new());
+        state.metrics_handle = Some(handle);
+        let router = create_router(state);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("oneshot should work");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "metrics endpoint should return 200 when handle is configured"
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("read body");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("flaredb_test_counter"),
+            "response should contain registered metric name, got: {text}"
         );
     }
 }

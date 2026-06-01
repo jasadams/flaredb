@@ -482,6 +482,8 @@ impl IngestionTask {
                         ctx.stats
                             .errors
                             .fetch_add(error_count as u64, Ordering::Relaxed);
+                        metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                            .increment(error_count as u64);
                     }
                     let row_count = batch.num_rows();
                     if row_count > 0 {
@@ -492,6 +494,8 @@ impl IngestionTask {
                                 Err(e) => {
                                     eprintln!("Transform error: {e:#}");
                                     ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                    metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                                        .increment(1);
                                     continue;
                                 }
                             }
@@ -526,14 +530,26 @@ impl IngestionTask {
                         ctx.stats
                             .rows_ingested
                             .fetch_add(row_count as u64, Ordering::Relaxed);
+                        metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone())
+                            .increment(row_count as u64);
                     }
                 }
                 Err(e) => {
                     eprintln!("Deserialization error: {e:#}");
                     ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                        .increment(1);
                     continue;
                 }
             }
+
+            // Update mutable segment rows gauge after processing this message.
+            // Precision loss is acceptable: Prometheus gauges use f64, and
+            // mutable segment row counts won't exceed 2^52 in practice.
+            #[allow(clippy::cast_precision_loss)]
+            let row_count_f64 = ctx.mutable_segment.row_count() as f64;
+            metrics::gauge!("flaredb_mutable_segment_rows", "table" => ctx.config.table_name.clone())
+                .set(row_count_f64);
 
             // Check flush triggers.
             let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
@@ -831,6 +847,7 @@ impl IngestionTask {
             (stc, inv, bloom)
         };
 
+        let flush_start = std::time::Instant::now();
         let segment_meta = Self::flush_batches_with_retry(
             &frozen,
             &ctx.config.table_name,
@@ -841,10 +858,20 @@ impl IngestionTask {
             bloom_filter_columns.as_deref(),
         )
         .await;
+        let flush_elapsed = flush_start.elapsed().as_secs_f64();
+
+        metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
+            .record(flush_elapsed);
 
         let segment_meta = match segment_meta {
-            Ok(meta) => meta,
+            Ok(meta) => {
+                metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "success")
+                    .increment(1);
+                meta
+            }
             Err(e) => {
+                metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "failure")
+                    .increment(1);
                 ctx.stats.flush_failed.store(true, Ordering::Relaxed);
                 return Err(e);
             }
@@ -852,6 +879,17 @@ impl IngestionTask {
 
         if let Some(meta) = segment_meta {
             Self::post_flush_updates(ctx, meta, latest_offset)?;
+        }
+
+        // Update segment count gauge after successful flush.
+        // Precision loss is acceptable: segment counts won't exceed 2^52.
+        if let Ok(cat) = ctx.catalog.read()
+            && let Some(table) = cat.get_table(&ctx.config.table_name)
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let segment_count = table.segments().len() as f64;
+            metrics::gauge!("flaredb_segments_total", "table" => ctx.config.table_name.clone())
+                .set(segment_count);
         }
 
         Ok(())
