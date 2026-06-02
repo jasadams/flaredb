@@ -323,12 +323,26 @@ pub async fn build_star_tree_for_segment(
     // Apply transforms if provided, so that derived columns (e.g. event_date)
     // are available as star-tree dimensions even when the Parquet file was
     // written before transforms were configured.
+    //
+    // Skip transforms whose derived column already exists in the Parquet —
+    // segments flushed after transforms were configured already have those
+    // columns baked in. Re-deriving them would produce duplicate columns.
     let batches = if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
-        raw_batches
+        let existing_schema = raw_batches[0].schema();
+        let missing: Vec<TransformConfig> = transforms
             .iter()
-            .map(|b| apply_transforms(b, transforms))
-            .collect::<Result<Vec<_>>>()
-            .context("failed to apply transforms during star-tree build")?
+            .filter(|tc| existing_schema.index_of(&tc.derived_column).is_err())
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            raw_batches
+        } else {
+            raw_batches
+                .iter()
+                .map(|b| apply_transforms(b, &missing))
+                .collect::<Result<Vec<_>>>()
+                .context("failed to apply transforms during star-tree build")?
+        }
     } else {
         raw_batches
     };
