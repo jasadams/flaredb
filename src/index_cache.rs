@@ -398,6 +398,69 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn estimated_byte_size_tracks_on_disk_not_buffer_count() {
+        // Regression: after an Arrow IPC read, every column buffer is a
+        // zero-copy slice of one shared allocation. The old estimate used
+        // `get_buffer_memory_size()`, which counts that allocation once per
+        // buffer, inflating the size by the buffer count (~4-13x) and making
+        // the LRU cache refuse to store large indexes. The estimate must track
+        // the real resident size (≈ on-disk, since IPC here is uncompressed).
+        use std::fmt::Write as _;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("csv dir");
+
+        // Enough rows + an HLL metric so the record buffers dominate IPC
+        // framing, making a per-buffer multiplier unmistakable.
+        let mut csv = String::from("city,country,population\n");
+        for i in 0..10_000 {
+            let _ = writeln!(csv, "city{i},C{},{}", i % 200, 1000 + i);
+        }
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(&csv_path, csv).expect("write csv");
+
+        let (_schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "city".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 10,
+        };
+        build_star_tree_for_segment(&segment_dir, &config, None)
+            .await
+            .expect("build star-tree should succeed");
+
+        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        let file_size =
+            usize::try_from(std::fs::metadata(&idx_path).expect("stat idx").len()).expect("fits");
+
+        let cache = StarTreeIndexCache::new(usize::MAX);
+        cache.get_or_load(&idx_path).expect("load should succeed");
+        let estimated = cache.current_bytes();
+
+        assert!(estimated > 0, "estimate must be non-zero");
+        assert!(
+            estimated <= file_size * 2,
+            "estimated size {estimated} must track on-disk size {file_size}, \
+             not inflate by buffer count (old bug gave ~4-13x)",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn eviction_under_budget() {
         let (_tmp, idx_path) = setup_indexed_segment().await;
 

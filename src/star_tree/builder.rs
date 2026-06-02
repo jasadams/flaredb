@@ -83,11 +83,18 @@ impl StarTreeIndex {
     pub fn estimated_byte_size(&self) -> usize {
         let nodes_bytes = self.nodes.len() * std::mem::size_of::<StarTreeNode>();
 
+        // Use the logical slice size, NOT `get_buffer_memory_size()`. After an
+        // Arrow IPC read every column's buffers are zero-copy slices into one
+        // shared allocation, and `get_buffer_memory_size()` reports that shared
+        // allocation's full capacity once per buffer — inflating the total by
+        // the buffer count (e.g. 13x for an 8-dim + COUNT + 2 HLL schema).
+        // `get_slice_memory_size()` sums each buffer's actual slice length, so
+        // the shared allocation is counted once.
         let records_bytes: usize = self
             .records
             .columns()
             .iter()
-            .map(datafusion::arrow::array::Array::get_buffer_memory_size)
+            .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
             .sum();
 
         let dict_bytes: usize = self
