@@ -46,6 +46,35 @@ use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
+/// Check whether a mutable segment is the largest across all registered
+/// segments. Used during memory pressure to flush the segment that will
+/// free the most memory first.
+pub(crate) fn segment_is_largest(
+    segment: &Arc<MutableSegment>,
+    registry: &crate::query_exec::MutableSegmentsRegistry,
+) -> bool {
+    let my_bytes = segment.estimated_bytes();
+    if my_bytes == 0 {
+        return false;
+    }
+    let reg = match registry.read() {
+        Ok(r) => r,
+        Err(_) => return true,
+    };
+    for segments_lock in reg.values() {
+        let segments = match segments_lock.read() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        for seg in segments.iter() {
+            if !Arc::ptr_eq(seg, segment) && seg.estimated_bytes() > my_bytes {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Maximum number of attempts for `flush_batches()` (initial + retries).
 /// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
 const MAX_FLUSH_RETRIES: u32 = 4;
@@ -125,6 +154,13 @@ struct LoopContext {
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
+    /// Shared flag set by [`super::memory_pressure::MemoryPressureMonitor`]
+    /// when process RSS approaches the memory limit. When `true`, the
+    /// ingestion loop triggers an emergency flush and pauses consumption.
+    memory_pressure: Arc<AtomicBool>,
+    /// Shared registry of all mutable segments across tables. Used during
+    /// memory pressure to determine if this task holds the largest segment.
+    segments_registry: crate::query_exec::MutableSegmentsRegistry,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -174,6 +210,8 @@ impl IngestionTask {
         upsert_config: Option<crate::upsert::UpsertConfig>,
         existing_segment_dirs: &[(String, PathBuf)],
         health_registry: HealthRegistry,
+        memory_pressure: Arc<AtomicBool>,
+        segments_registry: crate::query_exec::MutableSegmentsRegistry,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -232,6 +270,8 @@ impl IngestionTask {
             transforms,
             upsert_manager,
             health_registry,
+            memory_pressure,
+            segments_registry,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -436,6 +476,10 @@ impl IngestionTask {
         }
     }
 
+    fn is_largest_segment(ctx: &LoopContext) -> bool {
+        segment_is_largest(&ctx.mutable_segment, &ctx.segments_registry)
+    }
+
     /// The ingestion loop that runs inside `tokio::spawn`.
     ///
     /// Continuously polls Kafka, deserializes messages, appends to the mutable
@@ -587,12 +631,56 @@ impl IngestionTask {
                 }
             });
 
-            let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
+            let mut should_flush = ctx.mutable_segment.row_count()
+                >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
                     .max_segment_duration
                     .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
                 || should_flush_bytes;
+
+            // Check memory pressure — emergency flush when process is near
+            // the memory limit. Pause Kafka BEFORE flushing so rdkafka
+            // stops prefetching messages into its internal buffer.
+            // Flush only if this task holds the largest mutable segment;
+            // all tasks pause regardless.
+            let under_pressure = ctx.memory_pressure.load(Ordering::Relaxed);
+            if under_pressure {
+                if !consumer_paused {
+                    let mut pause_tpl = TopicPartitionList::new();
+                    pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                    if let Err(e) = consumer.pause(&pause_tpl) {
+                        tracing::warn!(
+                            table = ctx.config.table_name,
+                            partition = ctx.partition,
+                            "failed to pause consumer for memory pressure: {e}",
+                        );
+                    } else {
+                        consumer_paused = true;
+                        tracing::info!(
+                            table = ctx.config.table_name,
+                            partition = ctx.partition,
+                            "paused Kafka consumer due to memory pressure",
+                        );
+                        Self::update_health(&ctx, |h| {
+                            "memory_pressure".clone_into(&mut h.status);
+                        });
+                    }
+                }
+
+                if !should_flush
+                    && ctx.mutable_segment.row_count() > 0
+                    && Self::is_largest_segment(&ctx)
+                {
+                    should_flush = true;
+                    tracing::warn!(
+                        table = ctx.config.table_name,
+                        rows = ctx.mutable_segment.row_count(),
+                        estimated_bytes = ctx.mutable_segment.estimated_bytes(),
+                        "memory pressure: emergency flush triggered (largest segment)",
+                    );
+                }
+            }
 
             if should_flush {
                 match Self::flush_segment(&ctx).await {
@@ -605,9 +693,40 @@ impl IngestionTask {
                             h.error = None;
                         });
 
-                        // Flush succeeded — if consumer was previously paused
-                        // due to a flush failure, resume it.
-                        if consumer_paused {
+                        // After flush, if under memory pressure (consumer
+                        // was already paused before the flush), wait for
+                        // pressure to clear before resuming.
+                        if ctx.memory_pressure.load(Ordering::Relaxed) {
+                            while ctx.memory_pressure.load(Ordering::Relaxed)
+                                && !ctx.shutdown.load(Ordering::Relaxed)
+                            {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+
+                            if consumer_paused {
+                                let mut resume_tpl = TopicPartitionList::new();
+                                resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                                if let Err(e) = consumer.resume(&resume_tpl) {
+                                    tracing::warn!(
+                                        table = ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "failed to resume consumer after memory pressure cleared: {e}",
+                                    );
+                                } else {
+                                    consumer_paused = false;
+                                    tracing::info!(
+                                        table = ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "resumed Kafka consumer after memory pressure cleared",
+                                    );
+                                    Self::update_health(&ctx, |h| {
+                                        "consuming".clone_into(&mut h.status);
+                                    });
+                                }
+                            }
+                        } else if consumer_paused {
+                            // Consumer was paused from a prior failed resume —
+                            // retry now that flush succeeded and no pressure.
                             let mut resume_tpl = TopicPartitionList::new();
                             resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
                             if let Err(resume_err) = consumer.resume(&resume_tpl) {
@@ -1173,5 +1292,166 @@ mod tests {
         let stats = IngestionStats::new();
         stats.flush_failed.store(true, Ordering::Relaxed);
         assert!(stats.flush_failed());
+    }
+
+    // -- memory pressure: segment_is_largest tests --
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, true),
+        ]))
+    }
+
+    fn make_test_batch(schema: &SchemaRef, num_rows: usize) -> RecordBatch {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        let ids: Vec<i64> = (0..num_rows).map(|i| i as i64).collect();
+        let vals: Vec<Option<&str>> = (0..num_rows).map(|_| Some("test")).collect();
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(vals)),
+            ],
+        )
+        .expect("valid batch")
+    }
+
+    #[test]
+    fn largest_segment_with_empty_registry() {
+        let schema = test_schema();
+        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let batch = make_test_batch(&schema, 100);
+        seg.append(batch, 99).expect("append");
+
+        let registry: crate::query_exec::MutableSegmentsRegistry =
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+
+        assert!(
+            segment_is_largest(&seg, &registry),
+            "sole non-empty segment should be the largest",
+        );
+    }
+
+    #[test]
+    fn largest_segment_empty_segment_is_never_largest() {
+        let schema = test_schema();
+        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+
+        let registry: crate::query_exec::MutableSegmentsRegistry =
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+
+        assert!(
+            !segment_is_largest(&seg, &registry),
+            "empty segment should not be the largest",
+        );
+    }
+
+    #[test]
+    fn largest_segment_picks_bigger_over_smaller() {
+        let schema = test_schema();
+
+        let small_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let small_batch = make_test_batch(&schema, 10);
+        small_seg.append(small_batch, 9).expect("append");
+
+        let big_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let big_batch = make_test_batch(&schema, 1000);
+        big_seg.append(big_batch, 999).expect("append");
+
+        let registry: crate::query_exec::MutableSegmentsRegistry =
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        {
+            let mut reg = registry.write().expect("lock");
+            reg.insert(
+                "table_a".to_owned(),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&small_seg)])),
+            );
+            reg.insert(
+                "table_b".to_owned(),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&big_seg)])),
+            );
+        }
+
+        assert!(
+            segment_is_largest(&big_seg, &registry),
+            "big segment should be the largest",
+        );
+        assert!(
+            !segment_is_largest(&small_seg, &registry),
+            "small segment should NOT be the largest",
+        );
+    }
+
+    #[test]
+    fn pressure_flag_triggers_flush_on_largest_only() {
+        let schema = test_schema();
+
+        let small_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let small_batch = make_test_batch(&schema, 10);
+        small_seg.append(small_batch, 9).expect("append");
+
+        let big_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let big_batch = make_test_batch(&schema, 1000);
+        big_seg.append(big_batch, 999).expect("append");
+
+        let registry: crate::query_exec::MutableSegmentsRegistry =
+            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        {
+            let mut reg = registry.write().expect("lock");
+            reg.insert(
+                "small_table".to_owned(),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&small_seg)])),
+            );
+            reg.insert(
+                "big_table".to_owned(),
+                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&big_seg)])),
+            );
+        }
+
+        let pressure = Arc::new(AtomicBool::new(true));
+
+        // Simulate: pressure is on, both segments have data.
+        // Only the largest should be targeted for flush.
+        let big_should_flush = pressure.load(Ordering::Relaxed)
+            && big_seg.row_count() > 0
+            && segment_is_largest(&big_seg, &registry);
+        let small_should_flush = pressure.load(Ordering::Relaxed)
+            && small_seg.row_count() > 0
+            && segment_is_largest(&small_seg, &registry);
+
+        assert!(
+            big_should_flush,
+            "largest segment should flush under pressure"
+        );
+        assert!(
+            !small_should_flush,
+            "smaller segment should NOT flush under pressure",
+        );
+    }
+
+    #[test]
+    fn pressure_flush_reduces_memory_to_zero() {
+        let schema = test_schema();
+        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+
+        let batch = make_test_batch(&schema, 5000);
+        seg.append(batch, 4999).expect("append");
+
+        let bytes_before = seg.estimated_bytes();
+        assert!(bytes_before > 0, "segment should have data before flush");
+
+        let (frozen, _offset) = seg.freeze().expect("freeze");
+        assert!(!frozen.is_empty(), "freeze should return batches");
+
+        let bytes_after = seg.estimated_bytes();
+        assert_eq!(
+            bytes_after, 0,
+            "estimated_bytes must drop to zero after freeze — \
+             this is what makes memory pressure flush effective"
+        );
+        assert_eq!(seg.row_count(), 0, "row count should reset after freeze");
     }
 }

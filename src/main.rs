@@ -94,6 +94,14 @@ struct ReplState {
         reason = "ownership anchor for Arc shared with AppState and task monitors"
     )]
     task_health: TaskHealthRegistry,
+    /// Optional memory pressure monitor (only active when `--memory-limit` is
+    /// set). Kept alive so the background polling task continues running and
+    /// `shutdown()` can be called on cleanup. Not read directly — the shared
+    /// `memory_pressure_flag` is what ingestion tasks poll.
+    memory_pressure_monitor: Option<rust_olap::ingestion::memory_pressure::MemoryPressureMonitor>,
+    /// Shared flag set by the memory pressure monitor. Ingestion tasks poll
+    /// this to decide whether to trigger emergency flushes.
+    memory_pressure_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ReplState {
@@ -111,6 +119,8 @@ impl ReplState {
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
             task_health,
+            memory_pressure_monitor: None,
+            memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -440,6 +450,20 @@ async fn main() -> Result<()> {
         spawn_task_monitor("compaction", h, &task_health);
     }
 
+    // Start memory pressure monitor when a memory limit is configured.
+    // The monitor polls RSS and sets a shared flag that ingestion tasks
+    // check to trigger emergency flushes and pause Kafka consumption.
+    if memory_limit_bytes > 0 {
+        let mut monitor =
+            rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(memory_limit_bytes);
+        repl_state.memory_pressure_flag = monitor.pressure_flag();
+        monitor.start();
+        if let Some(h) = monitor.take_handle() {
+            spawn_task_monitor("memory_pressure", h, &task_health);
+        }
+        repl_state.memory_pressure_monitor = Some(monitor);
+    }
+
     recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
 
     // Recover any ingestions that were active before the last shutdown.
@@ -622,6 +646,9 @@ async fn main() -> Result<()> {
     repl_state.indexer.shutdown().await;
     repl_state.retention_task.shutdown().await;
     repl_state.compaction_task.shutdown().await;
+    if let Some(ref monitor) = repl_state.memory_pressure_monitor {
+        monitor.shutdown();
+    }
     Ok(())
 }
 
@@ -1100,6 +1127,8 @@ fn start_ingestion_pipeline(
         upsert_config,
         &segment_dirs,
         Arc::clone(&repl_state.health_registry),
+        Arc::clone(&repl_state.memory_pressure_flag),
+        Arc::clone(&repl_state.mutable_segments_registry),
     )
     .context("failed to start ingestion task")?;
 
