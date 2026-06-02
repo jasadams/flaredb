@@ -129,6 +129,9 @@ struct LoopContext {
     /// when process RSS approaches the memory limit. When `true`, the
     /// ingestion loop triggers an emergency flush and pauses consumption.
     memory_pressure: Arc<AtomicBool>,
+    /// Shared registry of all mutable segments across tables. Used during
+    /// memory pressure to determine if this task holds the largest segment.
+    segments_registry: crate::query_exec::MutableSegmentsRegistry,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -179,6 +182,7 @@ impl IngestionTask {
         existing_segment_dirs: &[(String, PathBuf)],
         health_registry: HealthRegistry,
         memory_pressure: Arc<AtomicBool>,
+        segments_registry: crate::query_exec::MutableSegmentsRegistry,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -238,6 +242,7 @@ impl IngestionTask {
             upsert_manager,
             health_registry,
             memory_pressure,
+            segments_registry,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -442,6 +447,32 @@ impl IngestionTask {
         }
     }
 
+    /// Check whether this task's mutable segment is the largest across all
+    /// registered segments. Used during memory pressure to flush the segment
+    /// that will free the most memory first.
+    fn is_largest_segment(ctx: &LoopContext) -> bool {
+        let my_bytes = ctx.mutable_segment.estimated_bytes();
+        if my_bytes == 0 {
+            return false;
+        }
+        let registry = match ctx.segments_registry.read() {
+            Ok(r) => r,
+            Err(_) => return true,
+        };
+        for segments_lock in registry.values() {
+            let segments = match segments_lock.read() {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            for seg in segments.iter() {
+                if !Arc::ptr_eq(seg, &ctx.mutable_segment) && seg.estimated_bytes() > my_bytes {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The ingestion loop that runs inside `tokio::spawn`.
     ///
     /// Continuously polls Kafka, deserializes messages, appends to the mutable
@@ -602,18 +633,46 @@ impl IngestionTask {
                 || should_flush_bytes;
 
             // Check memory pressure — emergency flush when process is near
-            // the memory limit. Only flush if the segment has data.
-            let is_pressure_flush = !should_flush
-                && ctx.memory_pressure.load(Ordering::Relaxed)
-                && ctx.mutable_segment.row_count() > 0;
-            if is_pressure_flush {
-                should_flush = true;
-                tracing::warn!(
-                    table = ctx.config.table_name,
-                    rows = ctx.mutable_segment.row_count(),
-                    estimated_bytes = ctx.mutable_segment.estimated_bytes(),
-                    "memory pressure: emergency flush triggered",
-                );
+            // the memory limit. Pause Kafka BEFORE flushing so rdkafka
+            // stops prefetching messages into its internal buffer.
+            // Flush only if this task holds the largest mutable segment;
+            // all tasks pause regardless.
+            let under_pressure = ctx.memory_pressure.load(Ordering::Relaxed);
+            if under_pressure {
+                if !consumer_paused {
+                    let mut pause_tpl = TopicPartitionList::new();
+                    pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                    if let Err(e) = consumer.pause(&pause_tpl) {
+                        tracing::warn!(
+                            table = ctx.config.table_name,
+                            partition = ctx.partition,
+                            "failed to pause consumer for memory pressure: {e}",
+                        );
+                    } else {
+                        consumer_paused = true;
+                        tracing::info!(
+                            table = ctx.config.table_name,
+                            partition = ctx.partition,
+                            "paused Kafka consumer due to memory pressure",
+                        );
+                        Self::update_health(&ctx, |h| {
+                            "memory_pressure".clone_into(&mut h.status);
+                        });
+                    }
+                }
+
+                if !should_flush
+                    && ctx.mutable_segment.row_count() > 0
+                    && Self::is_largest_segment(&ctx)
+                {
+                    should_flush = true;
+                    tracing::warn!(
+                        table = ctx.config.table_name,
+                        rows = ctx.mutable_segment.row_count(),
+                        estimated_bytes = ctx.mutable_segment.estimated_bytes(),
+                        "memory pressure: emergency flush triggered (largest segment)",
+                    );
+                }
             }
 
             if should_flush {
@@ -627,32 +686,10 @@ impl IngestionTask {
                             h.error = None;
                         });
 
-                        // After any successful flush, check memory pressure.
-                        // Pressure backpressure takes priority over the
-                        // flush-failure resume path below.
+                        // After flush, if under memory pressure (consumer
+                        // was already paused before the flush), wait for
+                        // pressure to clear before resuming.
                         if ctx.memory_pressure.load(Ordering::Relaxed) {
-                            if !consumer_paused {
-                                let mut pause_tpl = TopicPartitionList::new();
-                                pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                                if let Err(e) = consumer.pause(&pause_tpl) {
-                                    tracing::warn!(
-                                        table = ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "failed to pause consumer for memory pressure: {e}",
-                                    );
-                                } else {
-                                    consumer_paused = true;
-                                    tracing::info!(
-                                        table = ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "paused Kafka consumer due to memory pressure",
-                                    );
-                                    Self::update_health(&ctx, |h| {
-                                        "memory_pressure".clone_into(&mut h.status);
-                                    });
-                                }
-                            }
-
                             while ctx.memory_pressure.load(Ordering::Relaxed)
                                 && !ctx.shutdown.load(Ordering::Relaxed)
                             {

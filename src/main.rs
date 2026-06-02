@@ -1128,6 +1128,7 @@ fn start_ingestion_pipeline(
         &segment_dirs,
         Arc::clone(&repl_state.health_registry),
         Arc::clone(&repl_state.memory_pressure_flag),
+        Arc::clone(&repl_state.mutable_segments_registry),
     )
     .context("failed to start ingestion task")?;
 
