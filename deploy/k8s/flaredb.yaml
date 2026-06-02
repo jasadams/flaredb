@@ -46,7 +46,7 @@ data:
         {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_STRING"}
       ],
       "indexConfig": {
-        "invertedIndexColumns": ["tenant_id", "event_type", "device_type", "country"],
+        "invertedIndexColumns": ["tenant_id", "event_type"],
         "bloomFilterColumns": ["canonical_id"],
         "starTreeConfig": {
           "dimensions_split_order": ["tenant_id", "event_date", "country", "event_type", "device_type"],
@@ -101,7 +101,8 @@ data:
         "brokers": "redpanda.data-pipeline.svc.cluster.local:9092"
       },
       "indexConfig": {
-        "invertedIndexColumns": ["tenant_id", "last_country", "last_device"]
+        "invertedIndexColumns": ["tenant_id"],
+        "bloomFilterColumns": ["canonical_id"]
       }
     }
   sessions.json: |
@@ -128,7 +129,7 @@ data:
         {"source_column": "start_time", "derived_column": "session_hour", "function": "HOUR_FROM_STRING"}
       ],
       "indexConfig": {
-        "invertedIndexColumns": ["tenant_id", "canonical_id", "device_type", "country"],
+        "invertedIndexColumns": ["tenant_id"],
         "starTreeConfig": {
           "dimensions_split_order": ["tenant_id", "session_date", "country", "device_type"],
           "metric_aggregations": [

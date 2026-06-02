@@ -21,7 +21,7 @@
     {"source_column": "start_time", "derived_column": "session_hour", "function": "HOUR_FROM_TIMESTAMP"}
   ],
   "indexConfig": {
-    "invertedIndexColumns": ["tenant_id", "canonical_id", "device_type", "country"],
+    "invertedIndexColumns": ["tenant_id"],
     "starTreeConfig": {
       "dimensions_split_order": ["tenant_id", "session_date", "session_hour", "country", "device_type", "browser"],
       "metric_aggregations": [

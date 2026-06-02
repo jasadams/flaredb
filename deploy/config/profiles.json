@@ -39,7 +39,8 @@
     "brokers": "redpanda:9092"
   },
   "indexConfig": {
-    "invertedIndexColumns": ["tenant_id", "last_country", "last_device", "last_browser"],
+    "invertedIndexColumns": ["tenant_id"],
+    "bloomFilterColumns": ["canonical_id"],
     "sortedColumn": "first_seen"
   }
 }
