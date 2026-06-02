@@ -731,6 +731,41 @@ async fn translated_range_without_group_by_match_still_uses_index() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hour_from_timestamp_range_translated_to_dimension_uses_index() {
+    let transforms = vec![TransformConfig {
+        source_column: "event_time".to_owned(),
+        derived_column: "event_hour".to_owned(),
+        function: TransformFunction::HourFromTimestamp,
+    }];
+    let star_tree = StarTreeConfig {
+        dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    };
+    let h = OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(transforms)
+        .star_tree_config(star_tree)
+        .build()
+        .await;
+
+    h.assert_uses_index(
+        "SELECT event_hour, SUM(duration_ms) FROM events \
+         WHERE event_time >= '2026-05-26 00:00:00' GROUP BY event_hour",
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Tests: exclusion predicates (NOT_EQ and NOT_IN) — FLA-44
 // ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 pub enum TransformFunction {
     /// Extract the date portion as a `YYYY-MM-DD` string from a timestamp column.
     DateFromTimestamp,
-    /// Extract the hour as a zero-padded string (`"00"` through `"23"`) from a timestamp column.
+    /// Extract date and hour as `YYYY-MM-DD HH` from a timestamp column.
     HourFromTimestamp,
     /// Extract the date as `YYYY-MM-DD` from a string column (first 10 characters).
     DateFromString,
@@ -37,13 +37,13 @@ impl TransformFunction {
     /// Range-translatable transforms produce monotonically ordered output
     /// with respect to the source timestamp. This means if `ts1 >= ts2`,
     /// then `transform(ts1) >= transform(ts2)` lexicographically.
-    ///
-    /// `HourFromTimestamp` is NOT range-translatable because it produces
-    /// just `"HH"` (wraps at 24).
     pub const fn is_range_translatable(&self) -> bool {
         matches!(
             self,
-            Self::DateFromTimestamp | Self::DateFromString | Self::HourFromString
+            Self::DateFromTimestamp
+                | Self::DateFromString
+                | Self::HourFromString
+                | Self::HourFromTimestamp
         )
     }
 }
@@ -91,7 +91,10 @@ pub fn translate_literal_to_dimension(
                 Some(literal.to_owned())
             }
         }
-        TransformFunction::HourFromTimestamp => None,
+        TransformFunction::HourFromTimestamp => {
+            let dt = parse_literal_to_datetime(literal)?;
+            Some(dt.format("%Y-%m-%d %H").to_string())
+        }
     }
 }
 
@@ -325,7 +328,7 @@ fn derive_column_from_millis(
                         builder.append_value(dt.format("%Y-%m-%d").to_string());
                     }
                     TransformFunction::HourFromTimestamp => {
-                        builder.append_value(dt.format("%H").to_string());
+                        builder.append_value(dt.format("%Y-%m-%d %H").to_string());
                     }
                     TransformFunction::DateFromString | TransformFunction::HourFromString => {
                         unreachable!("string functions should not use millis path")
@@ -499,8 +502,8 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("derived column should be StringArray");
-        assert_eq!(hour_col.value(0), "10");
-        assert_eq!(hour_col.value(1), "23");
+        assert_eq!(hour_col.value(0), "2026-05-29 10");
+        assert_eq!(hour_col.value(1), "2026-05-29 23");
     }
 
     // -- Both transforms on the same source column --
@@ -544,7 +547,7 @@ mod tests {
             .expect("hour column");
 
         assert_eq!(date_col.value(0), "2026-05-29");
-        assert_eq!(hour_col.value(0), "14");
+        assert_eq!(hour_col.value(0), "2026-05-29 14");
     }
 
     // -- Validation: non-existent source column --
@@ -710,7 +713,7 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("StringArray");
-        assert_eq!(col.value(0), "23");
+        assert_eq!(col.value(0), "2026-05-29 23");
     }
 
     // -- Date64 source --
@@ -919,10 +922,10 @@ mod tests {
     }
 
     #[test]
-    fn is_range_translatable_hour_from_timestamp_is_false() {
+    fn is_range_translatable_hour_from_timestamp() {
         assert!(
-            !TransformFunction::HourFromTimestamp.is_range_translatable(),
-            "HourFromTimestamp produces just HH — not monotonically ordered across days"
+            TransformFunction::HourFromTimestamp.is_range_translatable(),
+            "HourFromTimestamp produces YYYY-MM-DD HH — monotonically ordered"
         );
     }
 
@@ -989,12 +992,16 @@ mod tests {
     }
 
     #[test]
-    fn translate_hour_from_timestamp_returns_none() {
+    fn translate_hour_from_timestamp_returns_date_and_hour() {
         let result = translate_literal_to_dimension(
             "2026-05-25 14:30:00",
             TransformFunction::HourFromTimestamp,
         );
-        assert_eq!(result, None, "HourFromTimestamp is not range-translatable");
+        assert_eq!(
+            result,
+            Some("2026-05-25 14".to_owned()),
+            "HourFromTimestamp should translate to YYYY-MM-DD HH"
+        );
     }
 
     #[test]

@@ -2344,11 +2344,11 @@ mod tests {
     }
 
     #[test]
-    fn classify_bails_with_non_translatable_function_only() {
+    fn classify_bails_when_derived_column_not_in_dimensions() {
         use crate::ingestion::transform::TransformFunction;
 
-        // Only HourFromTimestamp available (not range-translatable), and
-        // event_hour is NOT in dimensions.
+        // HourFromTimestamp is range-translatable, but event_hour is NOT
+        // in the star-tree dimensions — so translation still fails.
         let config = StarTreeConfig {
             dimensions_split_order: vec!["country".to_owned()],
             metric_aggregations: vec![MetricAggregation {
@@ -2373,7 +2373,7 @@ mod tests {
 
         assert!(
             result.is_none(),
-            "should bail when only non-translatable transforms exist"
+            "should bail when derived column is not a star-tree dimension"
         );
     }
 
