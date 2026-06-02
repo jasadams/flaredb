@@ -530,12 +530,13 @@ async fn main() -> Result<()> {
         repl_state.memory_pressure_monitor = Some(monitor);
     }
 
-    recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
-
     // Recover any ingestions that were active before the last shutdown.
     recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
 
     // Auto-load table configs from a directory if --load-tables was specified.
+    // This must run BEFORE recover_indexes so that config changes from JSON
+    // files are applied to the catalog first — otherwise recover_indexes
+    // compares against stale config hashes and queues zero rebuild jobs.
     if let Some(ref tables_dir) = cli.load_tables {
         load_table_configs(
             &ctx,
@@ -546,6 +547,8 @@ async fn main() -> Result<()> {
             cli.brokers.as_deref(),
         )?;
     }
+
+    recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
 
     let http_addr: Option<SocketAddr> = cli
         .http
@@ -1668,6 +1671,24 @@ fn sync_index_config_from_file(
         } else {
             println!("  Clearing bloom filters");
             cat.clear_bloom_filter_columns(table_name)?;
+        }
+        changed = true;
+    }
+
+    let desired_star_tree = ic.star_tree_config.clone();
+    let current_star_tree = {
+        let table = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.star_tree_config().cloned()
+    };
+    if desired_star_tree != current_star_tree {
+        if let Some(ref stc) = desired_star_tree {
+            println!("  Updating star-tree config");
+            cat.set_star_tree_config(table_name, stc.clone())?;
+        } else {
+            println!("  Clearing star-tree config");
+            cat.clear_star_tree_config(table_name)?;
         }
         changed = true;
     }
@@ -3796,5 +3817,199 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], serde_json::json!(42));
         server_handle.abort();
+    }
+
+    #[test]
+    fn sync_index_config_from_file_syncs_star_tree_changes() {
+        use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("city", datafusion::arrow::datatypes::DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("country", datafusion::arrow::datatypes::DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("pop", datafusion::arrow::datatypes::DataType::Int64, false),
+        ]));
+
+        let old_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        {
+            let mut cat = catalog_arc.write().unwrap();
+            cat.create_table_with_config("test_table", schema, None, None)
+                .expect("create table");
+            cat.set_star_tree_config("test_table", old_stc.clone())
+                .expect("set old star-tree config");
+        }
+
+        let new_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned(), "country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+
+        let table_config = TableConfig {
+            table_name: "test_table".to_owned(),
+            schema: vec![],
+            ingestion_config: None,
+            transform_configs: None,
+            index_config: Some(rust_olap::table_config::IndexConfig {
+                inverted_index_columns: None,
+                bloom_filter_columns: None,
+                star_tree_config: Some(new_stc.clone()),
+                sorted_column: None,
+            }),
+            upsert_config: None,
+            retention_config: None,
+        };
+
+        let updated = sync_index_config_from_file(&catalog_arc, &table_config)
+            .expect("sync should succeed");
+        assert!(updated, "config change should be detected");
+
+        let cat = catalog_arc.read().unwrap();
+        let table = cat.get_table("test_table").expect("table exists");
+        let stored_stc = table.star_tree_config().expect("star-tree config should exist");
+        assert_eq!(
+            stored_stc.dimensions_split_order,
+            vec!["city", "country"],
+            "star-tree config should be updated to include 'country'"
+        );
+    }
+
+    #[test]
+    fn recover_indexes_queues_rebuild_after_config_sync() {
+        use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("city", datafusion::arrow::datatypes::DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("pop", datafusion::arrow::datatypes::DataType::Int64, false),
+        ]));
+
+        let old_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+        let old_hash = old_stc.config_hash();
+
+        {
+            let mut cat = catalog_arc.write().unwrap();
+            cat.create_table_with_config("test_table", schema, None, None)
+                .expect("create table");
+            cat.set_star_tree_config("test_table", old_stc.clone())
+                .expect("set old star-tree config");
+        }
+
+        let seg_dir = data_dir
+            .join("tables")
+            .join("test_table")
+            .join("seg_001");
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+        std::fs::write(seg_dir.join("data.parquet"), b"fake").expect("write parquet");
+
+        {
+            let mut cat = catalog_arc.write().unwrap();
+            cat.add_segment(
+                "test_table",
+                rust_olap::catalog::SegmentMetadata {
+                    id: "seg_001".to_owned(),
+                    row_count: 100,
+                    size_bytes: 1024,
+                    created_at: chrono::Utc::now(),
+                    index_config_hash: Some(old_hash.clone()),
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                },
+            )
+            .expect("add segment");
+        }
+
+        // Simulate --load-tables updating the config
+        let new_stc = StarTreeConfig {
+            dimensions_split_order: vec!["city".to_owned(), "pop".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 10_000,
+        };
+        let new_hash = new_stc.config_hash();
+        assert_ne!(old_hash, new_hash, "config hashes must differ");
+
+        let table_config = TableConfig {
+            table_name: "test_table".to_owned(),
+            schema: vec![],
+            ingestion_config: None,
+            transform_configs: None,
+            index_config: Some(rust_olap::table_config::IndexConfig {
+                inverted_index_columns: None,
+                bloom_filter_columns: None,
+                star_tree_config: Some(new_stc.clone()),
+                sorted_column: None,
+            }),
+            upsert_config: None,
+            retention_config: None,
+        };
+
+        sync_index_config_from_file(&catalog_arc, &table_config)
+            .expect("sync should succeed");
+
+        // Now collect_star_tree_jobs should detect the mismatch
+        let table_info = {
+            let cat = catalog_arc.read().unwrap();
+            let table = cat.get_table("test_table").unwrap();
+            TableIndexInfo {
+                name: "test_table".to_owned(),
+                star_tree_config: table.star_tree_config().cloned(),
+                inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+                bloom_configs: table
+                    .bloom_filter_columns()
+                    .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec),
+                segments: table.segments().to_vec(),
+            }
+        };
+
+        let table_dir = data_dir.join("tables").join("test_table");
+        let jobs = collect_star_tree_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "should queue exactly 1 rebuild job for the segment with stale hash"
+        );
+        assert_eq!(jobs[0].segment_id, "seg_001");
+        match &jobs[0].action {
+            IndexAction::StarTree { config_hash, .. } => {
+                assert_eq!(config_hash, &new_hash, "job should carry the new config hash");
+            }
+            other => panic!("expected StarTree action, got {other:?}"),
+        }
     }
 }
