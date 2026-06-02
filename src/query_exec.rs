@@ -494,6 +494,10 @@ impl ExecutionPlan for SegmentQueryExec {
             .chain(individual_segments)
             .collect();
 
+        // Profiling: total wall-clock of the parallel fan-out (NOT the sum of
+        // per-segment times). Emitted under the `query_profile` tracing target;
+        // enable with `RUST_LOG=query_profile=debug`.
+        let t_fanout = std::time::Instant::now();
         let direct_results: Vec<std::result::Result<RecordBatch, String>> = direct_segments
             .par_iter()
             .map(|segment| {
@@ -503,6 +507,13 @@ impl ExecutionPlan for SegmentQueryExec {
                     .map_err(|e| format!("segment query failed: {e}"))
             })
             .collect();
+        tracing::debug!(
+            target: "query_profile",
+            fanout_wall_us = t_fanout.elapsed().as_micros(),
+            num_segments = direct_segments.len(),
+            rayon_threads = rayon::current_num_threads(),
+            "star-tree fan-out (parallel wall-clock)",
+        );
 
         let mut per_segment_batches = Vec::with_capacity(self.segments.len());
         for result in direct_results {

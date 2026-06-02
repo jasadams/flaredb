@@ -164,13 +164,14 @@ impl<'a> StarTreeQuerier<'a> {
             .sum();
 
         tracing::debug!(
+            target: "query_profile",
             traverse_us,
             agg_us,
             collected = total_collected,
             items = collected.len(),
             output_rows = result.num_rows(),
             total_us = t_total.elapsed().as_micros(),
-            "star-tree query"
+            "star-tree querier traverse+agg"
         );
 
         Ok(result)

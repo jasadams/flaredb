@@ -125,27 +125,52 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<T>> {
         let cache_name = T::cache_name();
 
+        // Profiling: timing fields are nanosecond-cheap and always computed;
+        // emission is gated by the `query_profile` tracing target. Enable with
+        // `RUST_LOG=query_profile=debug`.
+        let t_lock = std::time::Instant::now();
+
         // Phase 1: Check cache (fast path).
         {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
+            let lock_wait_us = t_lock.elapsed().as_micros();
 
             if let Some(entry) = inner.entries.get(idx_path) {
                 let arc = Arc::clone(&entry.value);
                 touch_access_order(&mut inner.access_order, idx_path);
                 drop(inner);
+                tracing::debug!(
+                    target: "query_profile",
+                    cache = cache_name,
+                    event = "hit",
+                    lock_wait_us,
+                    path = %idx_path.display(),
+                    "index cache get_or_load",
+                );
                 return Ok(arc);
             }
         } // Lock dropped here.
 
         // Phase 2: Load from disk without holding the lock.
+        let t_disk = std::time::Instant::now();
         let index = T::load_from_path(idx_path).with_context(|| {
             format!("failed to load {cache_name} index: {}", idx_path.display())
         })?;
+        let disk_load_us = t_disk.elapsed().as_micros();
         let byte_size = index.estimated_byte_size();
         let arc = Arc::new(index);
+        tracing::debug!(
+            target: "query_profile",
+            cache = cache_name,
+            event = "miss",
+            disk_load_us,
+            byte_size,
+            path = %idx_path.display(),
+            "index cache get_or_load",
+        );
 
         // Phase 3: Re-acquire lock and insert (check for concurrent load).
         let mut inner = self

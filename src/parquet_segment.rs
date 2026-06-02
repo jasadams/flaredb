@@ -283,8 +283,14 @@ impl ParquetSegment {
     }
 
     /// Query via the star-tree pre-aggregation index.
+    ///
+    /// Profiling: per-segment `load_us` (cache fetch / disk load) and
+    /// `query_us` (traverse + aggregate) are emitted under the `query_profile`
+    /// tracing target. Enable with `RUST_LOG=query_profile=debug`.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        let t_load = std::time::Instant::now();
         let index = self.get_star_tree_index()?;
+        let load_us = t_load.elapsed().as_micros();
 
         let querier = StarTreeQuerier::new(&index);
 
@@ -324,7 +330,8 @@ impl ParquetSegment {
             .map(|a| (a.column.clone(), a.function.into()))
             .collect();
 
-        querier
+        let t_query = std::time::Instant::now();
+        let result = querier
             .query(
                 &predicates,
                 &range_predicates,
@@ -332,7 +339,17 @@ impl ParquetSegment {
                 &request.group_by,
                 &agg_funcs,
             )
-            .context("star-tree query failed")
+            .context("star-tree query failed");
+        tracing::debug!(
+            target: "query_profile",
+            segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(),
+            thread = ?std::thread::current().id(),
+            load_us,
+            query_us = t_query.elapsed().as_micros(),
+            index_bytes = index.estimated_byte_size(),
+            "segment star-tree query",
+        );
+        result
     }
 
     /// Query by scanning the raw Parquet data via `DataFusion`.
