@@ -13,6 +13,7 @@ pub mod indexer;
 pub mod ingestion;
 pub mod inverted_index;
 pub mod parquet_segment;
+pub mod pk_optimizer;
 pub mod query_exec;
 pub mod query_path;
 pub mod retention;

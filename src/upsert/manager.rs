@@ -41,7 +41,7 @@ pub struct PartitionUpsertManager {
 }
 
 impl PartitionUpsertManager {
-    pub(crate) fn new(primary_key_columns: Vec<String>) -> Self {
+    pub fn new(primary_key_columns: Vec<String>) -> Self {
         Self {
             primary_key_columns,
             pk_index: HashMap::new(),
@@ -107,11 +107,10 @@ impl PartitionUpsertManager {
     /// Re-point all entries currently referencing the mutable segment to
     /// an immutable segment after a flush.
     ///
-    /// NOTE: The `doc_id` values are NOT updated here. After `freeze()`
-    /// compacts invalidated rows, mutable `doc_id`s no longer map to Parquet
-    /// row positions. These `doc_id` values are therefore invalid for
-    /// row-level operations on the immutable segment until a proper
-    /// compaction-aware remapping is implemented.
+    /// **Important:** After `freeze()` compacts invalidated rows, the mutable
+    /// `doc_id` values no longer correspond to Parquet row positions. Callers
+    /// MUST call [`rebuild_segment_index`] immediately after this method to
+    /// correct the `doc_id` values by re-scanning the written Parquet file.
     pub(crate) fn remap_mutable_to_immutable(&mut self, new_segment_id: &str) {
         for loc in self.pk_index.values_mut() {
             if matches!(&loc.segment_ref, SegmentRef::Mutable(_)) {
@@ -122,8 +121,53 @@ impl PartitionUpsertManager {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    /// Rebuild PK index entries for a single immutable segment by scanning
+    /// its Parquet file. This corrects `doc_id` values that become stale when
+    /// rows are compacted out during `freeze()`.
+    ///
+    /// Removes all existing entries pointing to `segment_id`, then re-inserts
+    /// them with correct Parquet row positions by delegating to
+    /// [`rebuild_from_segments`].
+    pub fn rebuild_segment_index(
+        &mut self,
+        segment_id: &str,
+        segment_dir: &std::path::Path,
+    ) -> Result<()> {
+        // Remove all stale entries for this segment.
+        self.pk_index.retain(|_, loc| {
+            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
+        });
+
+        // Re-scan the Parquet file and insert with correct doc_ids.
+        self.rebuild_from_segments(&[(segment_id.to_owned(), segment_dir.to_path_buf())])
+    }
+
+    pub fn len(&self) -> usize {
         self.pk_index.len()
+    }
+
+    /// Whether the PK index is empty.
+    pub fn is_empty(&self) -> bool {
+        self.pk_index.is_empty()
+    }
+
+    /// Look up the record location for a given PK hash.
+    ///
+    /// Returns `None` if the key is not in the index. Used by the PK index
+    /// optimizer for sub-millisecond point lookups on upsert tables.
+    pub fn lookup(&self, pk_hash: u64) -> Option<&RecordLocation> {
+        self.pk_index.get(&pk_hash)
+    }
+
+    /// Convenience wrapper around [`hash_pk_bytes`] for callers that have a
+    /// manager instance.
+    pub fn hash_pk_values(&self, values: &[&[u8]]) -> u64 {
+        hash_pk_bytes(values)
+    }
+
+    /// Get the primary key column names.
+    pub fn primary_key_columns(&self) -> &[String] {
+        &self.primary_key_columns
     }
 
     /// Rebuild the PK index from existing immutable segments on disk.
@@ -136,10 +180,7 @@ impl PartitionUpsertManager {
     /// 1. Read the Parquet `data.parquet` file (only PK columns via projection)
     /// 2. Load the validity bitmap if it exists (`valid_docs.bitmap`)
     /// 3. For each valid row, hash the PK columns and insert into the index
-    pub(crate) fn rebuild_from_segments(
-        &mut self,
-        segment_dirs: &[(String, PathBuf)],
-    ) -> Result<()> {
+    pub fn rebuild_from_segments(&mut self, segment_dirs: &[(String, PathBuf)]) -> Result<()> {
         for (segment_id, segment_dir) in segment_dirs {
             let parquet_path = segment_dir.join("data.parquet");
             if !parquet_path.exists() {
@@ -244,6 +285,24 @@ impl PartitionUpsertManager {
 
         Ok(())
     }
+}
+
+/// Compute a PK hash from raw byte slices, using the same algorithm
+/// as [`PartitionUpsertManager::hash_primary_key`].
+///
+/// Values must be provided for ALL PK columns, in PK column order. Each
+/// value is the byte representation produced by `to_le_bytes` (for numeric
+/// types) or raw UTF-8 bytes (for string types). The values are separated
+/// by `0xFF` bytes, then hashed with xxh64.
+pub fn hash_pk_bytes(values: &[&[u8]]) -> u64 {
+    let mut buf = Vec::with_capacity(64);
+    for (i, val) in values.iter().enumerate() {
+        if i > 0 {
+            buf.push(COLUMN_SEPARATOR);
+        }
+        buf.extend_from_slice(val);
+    }
+    xxh64(&buf, 0)
 }
 
 fn append_value_to_buf(array: &dyn Array, row: usize, buf: &mut Vec<u8>) -> Result<()> {
@@ -354,14 +413,6 @@ impl PartitionUpsertManager {
         self.pk_index.retain(|_, loc| {
             !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: id } if id == segment_id)
         });
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pk_index.is_empty()
-    }
-
-    pub(crate) fn primary_key_columns(&self) -> &[String] {
-        &self.primary_key_columns
     }
 }
 

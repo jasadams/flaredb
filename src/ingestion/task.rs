@@ -148,9 +148,9 @@ struct LoopContext {
     /// Optional transform configs for deriving columns during ingestion.
     transforms: Option<Vec<TransformConfig>>,
     /// Optional upsert manager for primary-key deduplication. `None` for
-    /// append-only tables. Wrapped in a `Mutex` because the ingestion loop
-    /// mutates it on each batch and `flush_segment` remaps entries.
-    upsert_manager: Option<std::sync::Mutex<PartitionUpsertManager>>,
+    /// append-only tables. Wrapped in `Arc<Mutex<>>` so the same manager can
+    /// be shared with the PK index registry for query-time lookups.
+    upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
@@ -196,6 +196,9 @@ impl IngestionTask {
     /// When `existing_segment_dirs` is non-empty and upsert is enabled, the
     /// PK index is rebuilt from the existing immutable segments before starting
     /// the ingestion loop. Segments must be provided in oldest-first order.
+    ///
+    /// If `pk_registry` is provided and upsert is enabled, the manager is
+    /// registered so the PK index optimizer can perform direct row lookups.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         config: IngestionConfig,
@@ -212,6 +215,7 @@ impl IngestionTask {
         health_registry: HealthRegistry,
         memory_pressure: Arc<AtomicBool>,
         segments_registry: crate::query_exec::MutableSegmentsRegistry,
+        pk_registry: Option<crate::upsert::PkIndexRegistry>,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -236,7 +240,18 @@ impl IngestionTask {
                         existing_segment_dirs.len(),
                     );
                 }
-                Some(std::sync::Mutex::new(mgr))
+                let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
+
+                // Register the manager in the PK index registry so the query
+                // optimizer can perform direct PK lookups on this table.
+                if let Some(ref registry) = pk_registry {
+                    registry
+                        .write()
+                        .map_err(|e| anyhow::anyhow!("PK registry lock poisoned: {e}"))?
+                        .insert(config.table_name.clone(), Arc::clone(&mgr_arc));
+                }
+
+                Some(mgr_arc)
             }
             None => None,
         };
@@ -1097,6 +1112,14 @@ impl IngestionTask {
                 .lock()
                 .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
             mgr.remap_mutable_to_immutable(&new_segment_id);
+
+            // Rebuild the PK index for the newly flushed segment to correct
+            // doc_id values that became stale when freeze() compacted out
+            // invalidated rows.
+            mgr.rebuild_segment_index(&new_segment_id, &segment_dir)
+                .with_context(|| {
+                    format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
+                })?;
         }
 
         // Write offset checkpoint.
