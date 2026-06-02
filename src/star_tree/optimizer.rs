@@ -538,9 +538,9 @@ fn try_translate_range_predicate(
     let candidates: Vec<&TransformConfig> = transform_configs
         .iter()
         .filter(|tc| {
-            tc.source_column == rp.column
+            tc.source_column() == rp.column
                 && dims.contains(tc.derived_column.as_str())
-                && tc.function.is_range_translatable()
+                && tc.expression.is_range_translatable()
         })
         .collect();
 
@@ -556,11 +556,11 @@ fn try_translate_range_predicate(
 
     // Translate bound values.
     let translated_lower = match &rp.lower {
-        Some(val) => Some(translate_literal_to_dimension(val, chosen.function)?),
+        Some(val) => Some(translate_literal_to_dimension(val, &chosen.expression)?),
         None => None,
     };
     let translated_upper = match &rp.upper {
-        Some(val) => Some(translate_literal_to_dimension(val, chosen.function)?),
+        Some(val) => Some(translate_literal_to_dimension(val, &chosen.expression)?),
         None => None,
     };
 
@@ -2279,16 +2279,16 @@ mod tests {
         use crate::ingestion::transform::TransformFunction;
 
         vec![
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_date".to_owned(),
-                function: TransformFunction::DateFromTimestamp,
-            },
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_hour".to_owned(),
-                function: TransformFunction::HourFromTimestamp,
-            },
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
         ]
     }
 
@@ -2357,11 +2357,11 @@ mod tests {
             }],
             max_leaf_records: 10,
         };
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_hour".to_owned(),
-            function: TransformFunction::HourFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_hour",
+            TransformFunction::HourFromTimestamp,
+        )];
 
         let range_expr = col("event_time").gt_eq(Expr::Literal(
             ScalarValue::Utf8(Some("2026-05-25 00:00:00".to_owned())),
@@ -2409,16 +2409,16 @@ mod tests {
 
         let dims: HashSet<&str> = ["event_date", "event_month"].into_iter().collect();
         let transforms = vec![
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_month".to_owned(),
-                function: TransformFunction::DateFromString,
-            },
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_date".to_owned(),
-                function: TransformFunction::DateFromTimestamp,
-            },
+            TransformConfig::legacy(
+                "event_time",
+                "event_month",
+                TransformFunction::DateFromString,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
         ];
         let group_by = vec!["event_date".to_owned()];
 
@@ -2443,11 +2443,11 @@ mod tests {
         use crate::ingestion::transform::TransformFunction;
 
         let dims: HashSet<&str> = ["event_date"].into_iter().collect();
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )];
         // GROUP BY does NOT include event_date.
         let group_by: Vec<String> = vec!["country".to_owned()];
 
@@ -2469,11 +2469,11 @@ mod tests {
         use crate::ingestion::transform::TransformFunction;
 
         let dims: HashSet<&str> = ["event_date"].into_iter().collect();
-        let transforms = vec![TransformConfig {
-            source_column: "other_column".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "other_column",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
@@ -2508,11 +2508,11 @@ mod tests {
         use crate::ingestion::transform::TransformFunction;
 
         let dims: HashSet<&str> = ["event_date"].into_iter().collect();
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),

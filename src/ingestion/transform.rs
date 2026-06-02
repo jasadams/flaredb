@@ -8,14 +8,36 @@
 //!
 //! Derived columns are appended to the record batch schema and become available
 //! as regular columns for star-tree dimensions, queries, and filtering.
+//!
+//! ## Expression system (Phase 2)
+//!
+//! Supports two config formats:
+//!
+//! **Legacy format** (backward compatible):
+//! ```json
+//! {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"}
+//! ```
+//!
+//! **Expression format** (Pinot-style):
+//! ```json
+//! {"columnName": "event_date", "transformFunction": "substr(event_time, 0, 10)"}
+//! ```
+//!
+//! Supported expressions: `substr`, `dateFormat`, `toEpochSeconds`, `toEpochMillis`.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
-use datafusion::arrow::array::{Array, ArrayRef, Date32Array, RecordBatch, StringBuilder};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Date32Array, Int64Array, Int64Builder, RecordBatch, StringBuilder,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Legacy transform function enum (kept for backward compatibility)
+// ---------------------------------------------------------------------------
 
 /// Which transformation to apply when deriving a column from a source timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +70,382 @@ impl TransformFunction {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Expression-based transform system
+// ---------------------------------------------------------------------------
+
+/// Expression-based transform, supporting both legacy enum functions and
+/// new Pinot-style expressions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformExpression {
+    /// Legacy enum-based function from Phase 1.
+    Legacy {
+        source_column: String,
+        function: TransformFunction,
+    },
+    /// `substr(column, start, length)` — extract substring (start is 0-based).
+    Substr {
+        column: String,
+        start: usize,
+        length: usize,
+    },
+    /// `dateFormat(column, pattern)` — format a timestamp column with chrono pattern.
+    DateFormat { column: String, pattern: String },
+    /// `toEpochSeconds(column)` — convert timestamp to epoch seconds.
+    ToEpochSeconds { column: String },
+    /// `toEpochMillis(column)` — convert timestamp to epoch millis.
+    ToEpochMillis { column: String },
+}
+
+impl TransformExpression {
+    /// The source column name this expression reads from.
+    pub fn source_column(&self) -> &str {
+        match self {
+            Self::Legacy { source_column, .. } => source_column,
+            Self::Substr { column, .. }
+            | Self::DateFormat { column, .. }
+            | Self::ToEpochSeconds { column }
+            | Self::ToEpochMillis { column } => column,
+        }
+    }
+
+    /// Whether this expression's output preserves sort order relative to its
+    /// source, making range predicates translatable.
+    ///
+    /// - Legacy: delegates to `TransformFunction::is_range_translatable`.
+    /// - `Substr` with `start == 0`: prefix extraction preserves order.
+    /// - `DateFormat` with pattern starting with `%Y`: year-first preserves order.
+    /// - `ToEpochSeconds` / `ToEpochMillis`: monotonic conversions.
+    pub fn is_range_translatable(&self) -> bool {
+        match self {
+            Self::Legacy { function, .. } => function.is_range_translatable(),
+            Self::Substr { start, .. } => *start == 0,
+            Self::DateFormat { pattern, .. } => pattern.starts_with("%Y"),
+            Self::ToEpochSeconds { .. } | Self::ToEpochMillis { .. } => true,
+        }
+    }
+
+    /// The Arrow output data type for this expression.
+    ///
+    /// `Utf8` for most expressions, `Int64` for epoch conversions.
+    pub const fn output_type(&self) -> DataType {
+        match self {
+            Self::ToEpochSeconds { .. } | Self::ToEpochMillis { .. } => DataType::Int64,
+            Self::Legacy { .. } | Self::Substr { .. } | Self::DateFormat { .. } => DataType::Utf8,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression parser
+// ---------------------------------------------------------------------------
+
+/// Parse a Pinot-style expression string into a `TransformExpression`.
+///
+/// Supported function-call syntax:
+/// - `substr(column, start, length)`
+/// - `dateFormat(column, 'pattern')` — Java date patterns are converted to chrono
+/// - `toEpochSeconds(column)`
+/// - `toEpochMillis(column)`
+pub fn parse_transform_expression(expr: &str) -> Result<TransformExpression> {
+    let expr = expr.trim();
+
+    // Find the opening paren.
+    let paren_pos = expr
+        .find('(')
+        .with_context(|| format!("invalid expression: missing '(' in '{expr}'"))?;
+
+    // The expression must end with ')'.
+    if !expr.ends_with(')') {
+        bail!("invalid expression: missing closing ')' in '{expr}'");
+    }
+
+    let func_name = expr[..paren_pos].trim();
+    let args_str = &expr[paren_pos + 1..expr.len() - 1];
+
+    match func_name {
+        "substr" => parse_substr_args(args_str),
+        "dateFormat" => parse_date_format_args(args_str),
+        "toEpochSeconds" => {
+            parse_single_column_arg(args_str).map(|col| TransformExpression::ToEpochSeconds {
+                column: col.to_owned(),
+            })
+        }
+        "toEpochMillis" => {
+            parse_single_column_arg(args_str).map(|col| TransformExpression::ToEpochMillis {
+                column: col.to_owned(),
+            })
+        }
+        other => bail!("unknown transform function: '{other}'"),
+    }
+}
+
+/// Parse `column, start, length` for `substr`.
+fn parse_substr_args(args: &str) -> Result<TransformExpression> {
+    let parts: Vec<&str> = args.splitn(3, ',').map(str::trim).collect();
+    if parts.len() != 3 {
+        bail!(
+            "substr requires 3 arguments (column, start, length), got {}",
+            parts.len()
+        );
+    }
+
+    let column = parts[0].to_owned();
+    let start: usize = parts[1]
+        .parse()
+        .with_context(|| format!("invalid start index '{}' in substr", parts[1]))?;
+    let length: usize = parts[2]
+        .parse()
+        .with_context(|| format!("invalid length '{}' in substr", parts[2]))?;
+
+    Ok(TransformExpression::Substr {
+        column,
+        start,
+        length,
+    })
+}
+
+/// Parse `column, 'pattern'` for `dateFormat`.
+fn parse_date_format_args(args: &str) -> Result<TransformExpression> {
+    // Split on the first comma only.
+    let comma_pos = args
+        .find(',')
+        .context("dateFormat requires 2 arguments (column, 'pattern')")?;
+
+    let column = args[..comma_pos].trim().to_owned();
+    let pattern_raw = args[comma_pos + 1..].trim();
+
+    // Strip surrounding quotes (single or double).
+    let pattern_raw = pattern_raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| {
+            pattern_raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+        })
+        .unwrap_or(pattern_raw);
+
+    let chrono_pattern = convert_java_pattern_to_chrono(pattern_raw);
+
+    Ok(TransformExpression::DateFormat {
+        column,
+        pattern: chrono_pattern,
+    })
+}
+
+/// Parse a single column argument for `toEpochSeconds`/`toEpochMillis`.
+fn parse_single_column_arg(args: &str) -> Result<&str> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        bail!("expected a column name argument");
+    }
+    // Reject if there's a comma (multiple args).
+    if trimmed.contains(',') {
+        bail!("expected exactly 1 argument, got multiple");
+    }
+    Ok(trimmed)
+}
+
+/// Convert a Java date format pattern to a chrono format pattern.
+///
+/// Handles common Java patterns:
+/// - `yyyy` -> `%Y`
+/// - `MM` -> `%m`
+/// - `dd` -> `%d`
+/// - `HH` -> `%H`
+/// - `mm` -> `%M`
+/// - `ss` -> `%S`
+fn convert_java_pattern_to_chrono(java_pattern: &str) -> String {
+    let mut result = java_pattern.to_owned();
+    // Order matters: replace longest patterns first to avoid partial matches.
+    // `yyyy` before `yy`, `MM` is case-sensitive vs `mm`.
+    result = result.replace("yyyy", "%Y");
+    result = result.replace("MM", "%m");
+    result = result.replace("dd", "%d");
+    result = result.replace("HH", "%H");
+    result = result.replace("mm", "%M");
+    result = result.replace("ss", "%S");
+    result
+}
+
+// ---------------------------------------------------------------------------
+// TransformConfig — backward-compatible configuration
+// ---------------------------------------------------------------------------
+
+/// Configuration for a single derived column.
+///
+/// Supports two JSON formats:
+///
+/// **Legacy format**: `{"source_column": "x", "derived_column": "y", "function": "DATE_FROM_STRING"}`
+///
+/// **Expression format**: `{"columnName": "y", "transformFunction": "substr(x, 0, 10)"}`
+///
+/// Internally, both formats are normalised to `{derived_column, expression}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformConfig {
+    /// Name of the new derived column to create.
+    pub derived_column: String,
+    /// The expression to evaluate.
+    pub expression: TransformExpression,
+}
+
+impl TransformConfig {
+    /// Convenience constructor for legacy-format configs.
+    ///
+    /// Creates a `TransformConfig` from the old `{source_column, derived_column,
+    /// function}` triple. Useful in tests and internal code that still works
+    /// with the legacy enum.
+    pub fn legacy(
+        source_column: impl Into<String>,
+        derived_column: impl Into<String>,
+        function: TransformFunction,
+    ) -> Self {
+        Self {
+            derived_column: derived_column.into(),
+            expression: TransformExpression::Legacy {
+                source_column: source_column.into(),
+                function,
+            },
+        }
+    }
+
+    /// The source column name this transform reads from.
+    pub fn source_column(&self) -> &str {
+        self.expression.source_column()
+    }
+}
+
+// -- Custom serde for backward compatibility --
+
+/// Intermediate struct for deserializing the legacy JSON format.
+#[derive(Deserialize)]
+struct LegacyFormat {
+    source_column: String,
+    derived_column: String,
+    function: TransformFunction,
+}
+
+/// Intermediate struct for deserializing the new expression JSON format.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpressionFormat {
+    column_name: String,
+    transform_function: String,
+}
+
+impl<'de> Deserialize<'de> for TransformConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Deserialize into a generic JSON value first, then try both formats.
+        let value = serde_json::Value::deserialize(deserializer)?;
+
+        // Try legacy format first (has "source_column" key).
+        if value.get("source_column").is_some() || value.get("function").is_some() {
+            let legacy: LegacyFormat =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                derived_column: legacy.derived_column,
+                expression: TransformExpression::Legacy {
+                    source_column: legacy.source_column,
+                    function: legacy.function,
+                },
+            });
+        }
+
+        // Try expression format (has "columnName" key).
+        if value.get("columnName").is_some() || value.get("transformFunction").is_some() {
+            let expr_fmt: ExpressionFormat =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            let expression = parse_transform_expression(&expr_fmt.transform_function)
+                .map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                derived_column: expr_fmt.column_name,
+                expression,
+            });
+        }
+
+        Err(serde::de::Error::custom(
+            "unrecognised transform config format: expected 'source_column'+'function' \
+             (legacy) or 'columnName'+'transformFunction' (expression)",
+        ))
+    }
+}
+
+impl Serialize for TransformConfig {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        if let TransformExpression::Legacy {
+            source_column,
+            function,
+        } = &self.expression
+        {
+            // Serialize in legacy format for backward compatibility.
+            let mut map = serializer.serialize_map(Some(3))?;
+            map.serialize_entry("source_column", source_column)?;
+            map.serialize_entry("derived_column", &self.derived_column)?;
+            map.serialize_entry("function", function)?;
+            map.end()
+        } else {
+            // Serialize in expression format.
+            let expr_str = expression_to_string(&self.expression);
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry("columnName", &self.derived_column)?;
+            map.serialize_entry("transformFunction", &expr_str)?;
+            map.end()
+        }
+    }
+}
+
+/// Convert a `TransformExpression` to its string representation for
+/// serialization in expression format.
+fn expression_to_string(expr: &TransformExpression) -> String {
+    match expr {
+        TransformExpression::Legacy { .. } => {
+            // Should not be called for legacy — handled separately in Serialize.
+            unreachable!("expression_to_string called on Legacy variant")
+        }
+        TransformExpression::Substr {
+            column,
+            start,
+            length,
+        } => format!("substr({column}, {start}, {length})"),
+        TransformExpression::DateFormat { column, pattern } => {
+            let java_pattern = convert_chrono_pattern_to_java(pattern);
+            format!("dateFormat({column}, '{java_pattern}')")
+        }
+        TransformExpression::ToEpochSeconds { column } => format!("toEpochSeconds({column})"),
+        TransformExpression::ToEpochMillis { column } => format!("toEpochMillis({column})"),
+    }
+}
+
+/// Convert a chrono format pattern back to Java format pattern for
+/// serialization round-tripping.
+fn convert_chrono_pattern_to_java(chrono_pattern: &str) -> String {
+    let mut result = chrono_pattern.to_owned();
+    // Reverse of convert_java_pattern_to_chrono. Order matters: replace
+    // longest patterns first.
+    result = result.replace("%Y", "yyyy");
+    result = result.replace("%m", "MM");
+    result = result.replace("%d", "dd");
+    result = result.replace("%H", "HH");
+    result = result.replace("%M", "mm");
+    result = result.replace("%S", "ss");
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Literal translation for the optimizer
+// ---------------------------------------------------------------------------
+
 /// Translate a timestamp literal value to the derived dimension value
-/// that would be produced by the given transform function.
+/// that would be produced by the given transform expression.
 ///
 /// Used by the optimizer to translate range predicates on source columns
 /// (e.g., `event_time >= '2026-05-25 14:30:00'`) to predicates on derived
@@ -59,24 +455,50 @@ impl TransformFunction {
 /// - Millisecond epoch integers (e.g., `"1748617381000"`)
 /// - ISO timestamp strings (e.g., `"2026-05-25 14:30:00.000"` or `"2026-05-25T14:30:00"`)
 ///
-/// Returns `None` if the literal cannot be parsed or the function isn't
+/// Returns `None` if the literal cannot be parsed or the expression isn't
 /// range-translatable.
 pub fn translate_literal_to_dimension(
     literal: &str,
-    function: TransformFunction,
+    expression: &TransformExpression,
 ) -> Option<String> {
-    if !function.is_range_translatable() {
+    if !expression.is_range_translatable() {
         return None;
     }
 
+    match expression {
+        TransformExpression::Legacy { function, .. } => {
+            translate_literal_legacy(literal, *function)
+        }
+        TransformExpression::Substr { start, length, .. } => {
+            if *start != 0 {
+                return None;
+            }
+            let result: String = literal.chars().take(*length).collect();
+            Some(result)
+        }
+        TransformExpression::DateFormat { pattern, .. } => {
+            let dt = parse_literal_to_datetime(literal)?;
+            Some(dt.format(pattern).to_string())
+        }
+        TransformExpression::ToEpochSeconds { .. } => {
+            let dt = parse_literal_to_datetime(literal)?;
+            Some(dt.and_utc().timestamp().to_string())
+        }
+        TransformExpression::ToEpochMillis { .. } => {
+            let dt = parse_literal_to_datetime(literal)?;
+            Some(dt.and_utc().timestamp_millis().to_string())
+        }
+    }
+}
+
+/// Legacy translate helper — handles the old `TransformFunction` enum.
+fn translate_literal_legacy(literal: &str, function: TransformFunction) -> Option<String> {
     match function {
         TransformFunction::DateFromTimestamp => {
-            // Try epoch millis first, then ISO timestamp formats.
             let dt = parse_literal_to_datetime(literal)?;
             Some(dt.format("%Y-%m-%d").to_string())
         }
         TransformFunction::DateFromString => {
-            // Same as the transform: take first 10 chars.
             if literal.len() >= 10 {
                 Some(literal[..10].to_owned())
             } else {
@@ -84,7 +506,6 @@ pub fn translate_literal_to_dimension(
             }
         }
         TransformFunction::HourFromString => {
-            // Same as the transform: take first 13 chars.
             if literal.len() >= 13 {
                 Some(literal[..13].to_owned())
             } else {
@@ -109,9 +530,6 @@ fn parse_literal_to_datetime(literal: &str) -> Option<chrono::NaiveDateTime> {
     }
 
     // Try common ISO timestamp formats.
-    // Date-only ("%Y-%m-%d") is intentionally omitted: NaiveDateTime
-    // requires a time component. Date-only input is handled by the
-    // NaiveDate fallback below.
     let formats = [
         "%Y-%m-%d %H:%M:%S%.f", // "2026-05-25 14:30:00.000"
         "%Y-%m-%d %H:%M:%S",    // "2026-05-25 14:30:00"
@@ -125,24 +543,12 @@ fn parse_literal_to_datetime(literal: &str) -> Option<chrono::NaiveDateTime> {
         }
     }
 
-    // Try date-only format, which NaiveDateTime::parse_from_str won't handle,
-    // but NaiveDate will.
+    // Try date-only format.
     if let Ok(date) = chrono::NaiveDate::parse_from_str(literal, "%Y-%m-%d") {
         return date.and_hms_opt(0, 0, 0);
     }
 
     None
-}
-
-/// Configuration for a single derived column.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransformConfig {
-    /// Name of the existing source column (must be a timestamp-like type).
-    pub source_column: String,
-    /// Name of the new derived column to create.
-    pub derived_column: String,
-    /// The function to apply.
-    pub function: TransformFunction,
 }
 
 // ---------------------------------------------------------------------------
@@ -161,37 +567,46 @@ const fn is_timestamp_compatible(dt: &DataType) -> bool {
 ///
 /// Checks:
 /// - Source column exists in the schema.
-/// - Source column has a timestamp-compatible type.
+/// - Source column has a compatible type for the expression.
 /// - Derived column name does not collide with existing schema fields.
 /// - Derived column names are unique across all transform configs.
 pub fn validate_transforms(transforms: &[TransformConfig], schema: &Schema) -> Result<()> {
     let mut seen_derived: Vec<&str> = Vec::with_capacity(transforms.len());
 
     for tc in transforms {
+        let source_col = tc.source_column();
+
         // Source column must exist.
-        let field = schema.field_with_name(&tc.source_column).with_context(|| {
-            format!(
-                "transform source column '{}' not found in schema",
-                tc.source_column
-            )
+        let field = schema.field_with_name(source_col).with_context(|| {
+            format!("transform source column '{source_col}' not found in schema")
         })?;
 
-        // Validate source column type is compatible with the function.
-        let type_ok = match tc.function {
-            TransformFunction::DateFromTimestamp | TransformFunction::HourFromTimestamp => {
-                is_timestamp_compatible(field.data_type())
-            }
-            TransformFunction::DateFromString | TransformFunction::HourFromString => {
+        // Validate source column type is compatible with the expression.
+        let type_ok = match &tc.expression {
+            TransformExpression::Legacy { function, .. } => match function {
+                TransformFunction::DateFromTimestamp | TransformFunction::HourFromTimestamp => {
+                    is_timestamp_compatible(field.data_type())
+                }
+                TransformFunction::DateFromString | TransformFunction::HourFromString => {
+                    matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                }
+            },
+            TransformExpression::Substr { .. } => {
                 matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+            }
+            TransformExpression::DateFormat { .. }
+            | TransformExpression::ToEpochSeconds { .. }
+            | TransformExpression::ToEpochMillis { .. } => {
+                is_timestamp_compatible(field.data_type())
             }
         };
         if !type_ok {
             bail!(
                 "transform source column '{}' has type {} which is not compatible \
-                 with function {:?}",
-                tc.source_column,
+                 with expression {:?}",
+                source_col,
                 field.data_type(),
-                tc.function
+                tc.expression
             );
         }
 
@@ -222,13 +637,14 @@ pub fn validate_transforms(transforms: &[TransformConfig], schema: &Schema) -> R
 
 /// Compute the full schema including derived columns.
 ///
-/// Appends a `Utf8` field for each transform config to the base schema.
+/// Appends a field for each transform config to the base schema, using the
+/// expression's output type (`Utf8` for most, `Int64` for epoch conversions).
 pub fn compute_full_schema(base_schema: &Schema, transforms: &[TransformConfig]) -> Schema {
     let mut fields: Vec<Arc<Field>> = base_schema.fields().iter().map(Arc::clone).collect();
     for tc in transforms {
         fields.push(Arc::new(Field::new(
             &tc.derived_column,
-            DataType::Utf8,
+            tc.expression.output_type(),
             true,
         )));
     }
@@ -280,7 +696,7 @@ where
 /// `Int64`.
 fn extract_millis(column: &dyn Array) -> Result<Vec<Option<i64>>> {
     use datafusion::arrow::array::{
-        Date64Array, Int64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+        Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
         TimestampNanosecondArray, TimestampSecondArray,
     };
 
@@ -372,9 +788,93 @@ fn derive_column_from_string(source: &dyn Array, function: TransformFunction) ->
     Ok(Arc::new(builder.finish()))
 }
 
+/// Derive a column by extracting a substring (expression-based).
+fn derive_column_substr(source: &dyn Array, start: usize, length: usize) -> Result<ArrayRef> {
+    let len = source.len();
+    let mut builder = StringBuilder::with_capacity(len, len * length);
+
+    macro_rules! substr_loop {
+        ($arr:expr) => {
+            for i in 0..$arr.len() {
+                if $arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let val = $arr.value(i);
+                    let result: String = val.chars().skip(start).take(length).collect();
+                    builder.append_value(&result);
+                }
+            }
+        };
+    }
+
+    if let Some(arr) = source
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+    {
+        substr_loop!(arr);
+    } else if let Some(arr) = source
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::LargeStringArray>()
+    {
+        substr_loop!(arr);
+    } else {
+        bail!(
+            "expected StringArray or LargeStringArray for substr, got {}",
+            source.data_type()
+        );
+    }
+
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Derive a column by formatting a timestamp with a chrono pattern.
+fn derive_column_date_format(millis: &[Option<i64>], pattern: &str) -> Result<ArrayRef> {
+    let mut builder = StringBuilder::with_capacity(millis.len(), millis.len() * pattern.len());
+
+    for &opt_ms in millis {
+        match opt_ms {
+            None => builder.append_null(),
+            Some(ms) => {
+                let dt = millis_to_datetime(ms)?;
+                builder.append_value(dt.format(pattern).to_string());
+            }
+        }
+    }
+
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Derive a column by converting timestamps to epoch seconds.
+fn derive_column_to_epoch_seconds(millis: &[Option<i64>]) -> ArrayRef {
+    let mut builder = Int64Builder::with_capacity(millis.len());
+
+    for &opt_ms in millis {
+        match opt_ms {
+            None => builder.append_null(),
+            Some(ms) => builder.append_value(ms / 1000),
+        }
+    }
+
+    Arc::new(builder.finish())
+}
+
+/// Derive a column by converting timestamps to epoch milliseconds.
+fn derive_column_to_epoch_millis(millis: &[Option<i64>]) -> ArrayRef {
+    let mut builder = Int64Builder::with_capacity(millis.len());
+
+    for &opt_ms in millis {
+        match opt_ms {
+            None => builder.append_null(),
+            Some(ms) => builder.append_value(ms),
+        }
+    }
+
+    Arc::new(builder.finish())
+}
+
 /// Apply transform configs to a `RecordBatch`, appending derived columns.
 ///
-/// For each transform config, extracts the source column, derives a new `Utf8`
+/// For each transform config, extracts the source column, derives a new
 /// column, and appends it. Returns a new `RecordBatch` with the extended schema.
 ///
 /// Returns the original batch unchanged if `transforms` is empty.
@@ -392,18 +892,36 @@ pub fn apply_transforms(
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
 
     for tc in transforms {
+        let source_col_name = tc.source_column();
         let col_idx = base_schema
-            .index_of(&tc.source_column)
-            .with_context(|| format!("source column '{}' not found in batch", tc.source_column))?;
+            .index_of(source_col_name)
+            .with_context(|| format!("source column '{source_col_name}' not found in batch"))?;
         let source_col = batch.column(col_idx);
 
-        let derived = match tc.function {
-            TransformFunction::DateFromTimestamp | TransformFunction::HourFromTimestamp => {
-                let millis = extract_millis(source_col.as_ref())?;
-                derive_column_from_millis(&millis, tc.function)?
+        let derived = match &tc.expression {
+            TransformExpression::Legacy { function, .. } => match function {
+                TransformFunction::DateFromTimestamp | TransformFunction::HourFromTimestamp => {
+                    let millis = extract_millis(source_col.as_ref())?;
+                    derive_column_from_millis(&millis, *function)?
+                }
+                TransformFunction::DateFromString | TransformFunction::HourFromString => {
+                    derive_column_from_string(source_col.as_ref(), *function)?
+                }
+            },
+            TransformExpression::Substr { start, length, .. } => {
+                derive_column_substr(source_col.as_ref(), *start, *length)?
             }
-            TransformFunction::DateFromString | TransformFunction::HourFromString => {
-                derive_column_from_string(source_col.as_ref(), tc.function)?
+            TransformExpression::DateFormat { pattern, .. } => {
+                let millis = extract_millis(source_col.as_ref())?;
+                derive_column_date_format(&millis, pattern)?
+            }
+            TransformExpression::ToEpochSeconds { .. } => {
+                let millis = extract_millis(source_col.as_ref())?;
+                derive_column_to_epoch_seconds(&millis)
+            }
+            TransformExpression::ToEpochMillis { .. } => {
+                let millis = extract_millis(source_col.as_ref())?;
+                derive_column_to_epoch_millis(&millis)
             }
         };
         columns.push(derived);
@@ -451,15 +969,13 @@ mod tests {
     #[test]
     fn date_from_timestamp_millis() {
         let schema = ts_millis_schema();
-        // 2026-05-29T10:30:00Z = 1780050600000 ms
-        // 2026-05-30T10:30:00Z = 1780137000000 ms
         let batch = make_ts_millis_batch(&schema, &[1, 2], &[1_780_050_600_000, 1_780_137_000_000]);
 
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
 
@@ -485,15 +1001,13 @@ mod tests {
     #[test]
     fn hour_from_timestamp_millis() {
         let schema = ts_millis_schema();
-        // 2026-05-29T10:30:00Z = 1780050600000 ms
-        // 2026-05-29T23:15:00Z = 1780096500000 ms
         let batch = make_ts_millis_batch(&schema, &[1, 2], &[1_780_050_600_000, 1_780_096_500_000]);
 
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_hour".to_owned(),
-            function: TransformFunction::HourFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_hour",
+            TransformFunction::HourFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
 
@@ -511,20 +1025,19 @@ mod tests {
     #[test]
     fn both_transforms_same_source() {
         let schema = ts_millis_schema();
-        // 2026-05-29T14:00:00Z = 1780063200000 ms
         let batch = make_ts_millis_batch(&schema, &[1], &[1_780_063_200_000]);
 
         let transforms = vec![
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_date".to_owned(),
-                function: TransformFunction::DateFromTimestamp,
-            },
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_hour".to_owned(),
-                function: TransformFunction::HourFromTimestamp,
-            },
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
         ];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
@@ -556,11 +1069,11 @@ mod tests {
     fn validate_rejects_nonexistent_source() {
         let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
 
-        let transforms = vec![TransformConfig {
-            source_column: "nonexistent".to_owned(),
-            derived_column: "out".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "nonexistent",
+            "out",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = validate_transforms(&transforms, &schema);
         assert!(result.is_err(), "should reject non-existent source column");
@@ -582,16 +1095,8 @@ mod tests {
         )]);
 
         let transforms = vec![
-            TransformConfig {
-                source_column: "ts".to_owned(),
-                derived_column: "dup".to_owned(),
-                function: TransformFunction::DateFromTimestamp,
-            },
-            TransformConfig {
-                source_column: "ts".to_owned(),
-                derived_column: "dup".to_owned(),
-                function: TransformFunction::HourFromTimestamp,
-            },
+            TransformConfig::legacy("ts", "dup", TransformFunction::DateFromTimestamp),
+            TransformConfig::legacy("ts", "dup", TransformFunction::HourFromTimestamp),
         ];
 
         let result = validate_transforms(&transforms, &schema);
@@ -619,11 +1124,11 @@ mod tests {
             Field::new("id", DataType::Int64, false),
         ]);
 
-        let transforms = vec![TransformConfig {
-            source_column: "ts".to_owned(),
-            derived_column: "id".to_owned(), // conflicts with existing "id"
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "ts",
+            "id", // conflicts with existing "id"
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = validate_transforms(&transforms, &schema);
         assert!(
@@ -643,11 +1148,11 @@ mod tests {
     fn validate_rejects_non_timestamp_source() {
         let schema = Schema::new(vec![Field::new("name", DataType::Utf8, false)]);
 
-        let transforms = vec![TransformConfig {
-            source_column: "name".to_owned(),
-            derived_column: "out".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "name",
+            "out",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = validate_transforms(&transforms, &schema);
         assert!(result.is_err(), "should reject non-timestamp source column");
@@ -667,16 +1172,15 @@ mod tests {
             DataType::Timestamp(TimeUnit::Microsecond, None),
             false,
         )]));
-        // 2026-05-29T10:30:00Z in microseconds
         let ts_arr = TimestampMicrosecondArray::from(vec![1_780_050_600_000_000i64]);
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ts_arr)])
             .expect("create batch");
 
-        let transforms = vec![TransformConfig {
-            source_column: "ts".to_owned(),
-            derived_column: "d".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "ts",
+            "d",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
         let col = result
@@ -696,16 +1200,15 @@ mod tests {
             DataType::Timestamp(TimeUnit::Second, None),
             false,
         )]));
-        // 2026-05-29T23:15:00Z in seconds
         let ts_arr = TimestampSecondArray::from(vec![1_780_096_500i64]);
         let batch =
             RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ts_arr)]).expect("batch");
 
-        let transforms = vec![TransformConfig {
-            source_column: "ts".to_owned(),
-            derived_column: "h".to_owned(),
-            function: TransformFunction::HourFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "ts",
+            "h",
+            TransformFunction::HourFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
         let col = result
@@ -725,15 +1228,14 @@ mod tests {
             DataType::Date64,
             false,
         )]));
-        // 2026-05-29T00:00:00Z = 1780012800000 ms (midnight UTC)
         let arr = Date64Array::from(vec![1_780_012_800_000i64]);
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).expect("batch");
 
-        let transforms = vec![TransformConfig {
-            source_column: "d64".to_owned(),
-            derived_column: "out".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "d64",
+            "out",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
         let col = result
@@ -755,15 +1257,14 @@ mod tests {
             DataType::Date32,
             false,
         )]));
-        // Date32 stores days since epoch. 2026-05-29 = 20602 days since 1970-01-01.
         let arr = Date32Array::from(vec![20_602i32]);
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).expect("batch");
 
-        let transforms = vec![TransformConfig {
-            source_column: "d32".to_owned(),
-            derived_column: "out".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "d32",
+            "out",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
         let col = result
@@ -783,15 +1284,14 @@ mod tests {
             DataType::Int64,
             false,
         )]));
-        // 2026-05-29T10:30:00Z = 1780050600000 ms
         let arr = Int64Array::from(vec![1_780_050_600_000i64]);
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).expect("batch");
 
-        let transforms = vec![TransformConfig {
-            source_column: "epoch_ms".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "epoch_ms",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
         let col = result
@@ -809,11 +1309,11 @@ mod tests {
         let schema = ts_millis_schema();
         let batch = RecordBatch::new_empty(Arc::clone(&schema));
 
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )];
 
         let result = apply_transforms(&batch, &transforms).expect("should succeed");
         assert_eq!(result.num_rows(), 0);
@@ -846,16 +1346,8 @@ mod tests {
         ]);
 
         let transforms = vec![
-            TransformConfig {
-                source_column: "ts".to_owned(),
-                derived_column: "date".to_owned(),
-                function: TransformFunction::DateFromTimestamp,
-            },
-            TransformConfig {
-                source_column: "ts".to_owned(),
-                derived_column: "hour".to_owned(),
-                function: TransformFunction::HourFromTimestamp,
-            },
+            TransformConfig::legacy("ts", "date", TransformFunction::DateFromTimestamp),
+            TransformConfig::legacy("ts", "hour", TransformFunction::HourFromTimestamp),
         ];
 
         let full = compute_full_schema(&base, &transforms);
@@ -872,16 +1364,16 @@ mod tests {
     #[test]
     fn transform_config_serde_round_trip() {
         let configs = vec![
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_date".to_owned(),
-                function: TransformFunction::DateFromTimestamp,
-            },
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_hour".to_owned(),
-                function: TransformFunction::HourFromTimestamp,
-            },
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
         ];
 
         let json = serde_json::to_string(&configs).expect("should serialize");
@@ -933,70 +1425,81 @@ mod tests {
 
     #[test]
     fn translate_epoch_millis_to_date() {
-        // 2025-05-30T15:03:01Z = 1748617381000 ms
-        let result =
-            translate_literal_to_dimension("1748617381000", TransformFunction::DateFromTimestamp);
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("1748617381000", &expr);
         assert_eq!(result, Some("2025-05-30".to_owned()));
     }
 
     #[test]
     fn translate_iso_space_delimited_to_date() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25 14:30:00",
-            TransformFunction::DateFromTimestamp,
-        );
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00", &expr);
         assert_eq!(result, Some("2026-05-25".to_owned()));
     }
 
     #[test]
     fn translate_iso_t_delimited_to_date() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25T14:30:00",
-            TransformFunction::DateFromTimestamp,
-        );
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("2026-05-25T14:30:00", &expr);
         assert_eq!(result, Some("2026-05-25".to_owned()));
     }
 
     #[test]
     fn translate_iso_with_millis_to_date() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25 14:30:00.000",
-            TransformFunction::DateFromTimestamp,
-        );
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00.000", &expr);
         assert_eq!(result, Some("2026-05-25".to_owned()));
     }
 
     #[test]
     fn translate_date_only_to_date() {
-        let result =
-            translate_literal_to_dimension("2026-05-25", TransformFunction::DateFromTimestamp);
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("2026-05-25", &expr);
         assert_eq!(result, Some("2026-05-25".to_owned()));
     }
 
     #[test]
     fn translate_date_from_string_takes_first_10_chars() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25 14:30:00.000",
-            TransformFunction::DateFromString,
-        );
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromString,
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00.000", &expr);
         assert_eq!(result, Some("2026-05-25".to_owned()));
     }
 
     #[test]
     fn translate_hour_from_string_takes_first_13_chars() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25 14:30:00",
-            TransformFunction::HourFromString,
-        );
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::HourFromString,
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00", &expr);
         assert_eq!(result, Some("2026-05-25 14".to_owned()));
     }
 
     #[test]
     fn translate_hour_from_timestamp_returns_date_and_hour() {
-        let result = translate_literal_to_dimension(
-            "2026-05-25 14:30:00",
-            TransformFunction::HourFromTimestamp,
-        );
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::HourFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00", &expr);
         assert_eq!(
             result,
             Some("2026-05-25 14".to_owned()),
@@ -1006,7 +1509,11 @@ mod tests {
 
     #[test]
     fn translate_short_literal_for_date_from_string() {
-        let result = translate_literal_to_dimension("2026", TransformFunction::DateFromString);
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromString,
+        };
+        let result = translate_literal_to_dimension("2026", &expr);
         assert_eq!(
             result,
             Some("2026".to_owned()),
@@ -1016,8 +1523,651 @@ mod tests {
 
     #[test]
     fn translate_unparseable_literal_returns_none() {
-        let result =
-            translate_literal_to_dimension("not-a-timestamp", TransformFunction::DateFromTimestamp);
+        let expr = TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        let result = translate_literal_to_dimension("not-a-timestamp", &expr);
         assert_eq!(result, None);
+    }
+
+    // ========================================================================
+    // Expression parser tests
+    // ========================================================================
+
+    #[test]
+    fn parse_substr_expression() {
+        let expr = parse_transform_expression("substr(event_time, 0, 10)").expect("should parse");
+        assert_eq!(
+            expr,
+            TransformExpression::Substr {
+                column: "event_time".to_owned(),
+                start: 0,
+                length: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_substr_with_nonzero_start() {
+        let expr = parse_transform_expression("substr(col, 5, 3)").expect("should parse");
+        assert_eq!(
+            expr,
+            TransformExpression::Substr {
+                column: "col".to_owned(),
+                start: 5,
+                length: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_date_format_expression() {
+        let expr = parse_transform_expression("dateFormat(event_time, 'yyyy-MM-dd')")
+            .expect("should parse");
+        assert_eq!(
+            expr,
+            TransformExpression::DateFormat {
+                column: "event_time".to_owned(),
+                pattern: "%Y-%m-%d".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_date_format_with_time() {
+        let expr = parse_transform_expression("dateFormat(ts, 'yyyy-MM-dd HH:mm:ss')")
+            .expect("should parse");
+        assert_eq!(
+            expr,
+            TransformExpression::DateFormat {
+                column: "ts".to_owned(),
+                pattern: "%Y-%m-%d %H:%M:%S".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_to_epoch_seconds() {
+        let expr = parse_transform_expression("toEpochSeconds(event_time)").expect("should parse");
+        assert_eq!(
+            expr,
+            TransformExpression::ToEpochSeconds {
+                column: "event_time".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_to_epoch_millis() {
+        let expr = parse_transform_expression("toEpochMillis(ts)").expect("should parse");
+        assert_eq!(
+            expr,
+            TransformExpression::ToEpochMillis {
+                column: "ts".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_unknown_function_errors() {
+        let result = parse_transform_expression("unknownFunc(col)");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("unknown transform function"),
+            "should mention unknown function, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_missing_parens_errors() {
+        let result = parse_transform_expression("substr");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_missing_closing_paren_errors() {
+        let result = parse_transform_expression("substr(col, 0, 10");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_substr_wrong_arg_count_errors() {
+        let result = parse_transform_expression("substr(col, 0)");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("3 arguments"),
+            "should mention 3 arguments, got: {err}"
+        );
+    }
+
+    // ========================================================================
+    // Expression-based serde tests
+    // ========================================================================
+
+    #[test]
+    fn deserialize_legacy_format() {
+        let json = r#"{"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"}"#;
+        let config: TransformConfig = serde_json::from_str(json).expect("should deserialize");
+        assert_eq!(config.derived_column, "event_date");
+        assert_eq!(config.source_column(), "event_time");
+        assert_eq!(
+            config.expression,
+            TransformExpression::Legacy {
+                source_column: "event_time".to_owned(),
+                function: TransformFunction::DateFromString,
+            }
+        );
+    }
+
+    #[test]
+    fn deserialize_expression_format_substr() {
+        let json =
+            r#"{"columnName": "event_date", "transformFunction": "substr(event_time, 0, 10)"}"#;
+        let config: TransformConfig = serde_json::from_str(json).expect("should deserialize");
+        assert_eq!(config.derived_column, "event_date");
+        assert_eq!(config.source_column(), "event_time");
+        assert_eq!(
+            config.expression,
+            TransformExpression::Substr {
+                column: "event_time".to_owned(),
+                start: 0,
+                length: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn deserialize_expression_format_date_format() {
+        let json = r#"{"columnName": "event_date", "transformFunction": "dateFormat(event_time, 'yyyy-MM-dd')"}"#;
+        let config: TransformConfig = serde_json::from_str(json).expect("should deserialize");
+        assert_eq!(config.derived_column, "event_date");
+        assert_eq!(config.source_column(), "event_time");
+        assert_eq!(
+            config.expression,
+            TransformExpression::DateFormat {
+                column: "event_time".to_owned(),
+                pattern: "%Y-%m-%d".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn deserialize_expression_format_to_epoch_seconds() {
+        let json =
+            r#"{"columnName": "epoch_sec", "transformFunction": "toEpochSeconds(event_time)"}"#;
+        let config: TransformConfig = serde_json::from_str(json).expect("should deserialize");
+        assert_eq!(config.derived_column, "epoch_sec");
+        assert_eq!(config.source_column(), "event_time");
+        assert_eq!(
+            config.expression,
+            TransformExpression::ToEpochSeconds {
+                column: "event_time".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn deserialize_expression_format_to_epoch_millis() {
+        let json = r#"{"columnName": "epoch_ms", "transformFunction": "toEpochMillis(ts)"}"#;
+        let config: TransformConfig = serde_json::from_str(json).expect("should deserialize");
+        assert_eq!(config.derived_column, "epoch_ms");
+        assert_eq!(
+            config.expression,
+            TransformExpression::ToEpochMillis {
+                column: "ts".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_format_serde_round_trip() {
+        let config = TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromString,
+        );
+        let json = serde_json::to_string(&config).expect("should serialize");
+        // Verify JSON contains legacy format keys.
+        let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert!(
+            v.get("source_column").is_some(),
+            "should have source_column"
+        );
+        assert!(
+            v.get("derived_column").is_some(),
+            "should have derived_column"
+        );
+        assert!(v.get("function").is_some(), "should have function");
+
+        let restored: TransformConfig = serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(config, restored);
+    }
+
+    #[test]
+    fn expression_format_serde_round_trip() {
+        let config = TransformConfig {
+            derived_column: "event_date".to_owned(),
+            expression: TransformExpression::Substr {
+                column: "event_time".to_owned(),
+                start: 0,
+                length: 10,
+            },
+        };
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert!(v.get("columnName").is_some(), "should have columnName");
+        assert!(
+            v.get("transformFunction").is_some(),
+            "should have transformFunction"
+        );
+
+        let restored: TransformConfig = serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(config, restored);
+    }
+
+    #[test]
+    fn backward_compat_k8s_yaml_format() {
+        // Exact format from deploy/k8s/flaredb.yaml.
+        let json = r#"[
+            {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"},
+            {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_STRING"}
+        ]"#;
+        let configs: Vec<TransformConfig> =
+            serde_json::from_str(json).expect("k8s YAML format should deserialize");
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].derived_column, "event_date");
+        assert_eq!(configs[0].source_column(), "event_time");
+        assert_eq!(configs[1].derived_column, "event_hour");
+        assert_eq!(configs[1].source_column(), "event_time");
+    }
+
+    // ========================================================================
+    // Expression-based is_range_translatable tests
+    // ========================================================================
+
+    #[test]
+    fn substr_start_0_is_range_translatable() {
+        let expr = TransformExpression::Substr {
+            column: "x".to_owned(),
+            start: 0,
+            length: 10,
+        };
+        assert!(expr.is_range_translatable());
+    }
+
+    #[test]
+    fn substr_nonzero_start_not_range_translatable() {
+        let expr = TransformExpression::Substr {
+            column: "x".to_owned(),
+            start: 5,
+            length: 3,
+        };
+        assert!(!expr.is_range_translatable());
+    }
+
+    #[test]
+    fn date_format_year_first_is_range_translatable() {
+        let expr = TransformExpression::DateFormat {
+            column: "x".to_owned(),
+            pattern: "%Y-%m-%d".to_owned(),
+        };
+        assert!(expr.is_range_translatable());
+    }
+
+    #[test]
+    fn date_format_non_year_first_not_range_translatable() {
+        let expr = TransformExpression::DateFormat {
+            column: "x".to_owned(),
+            pattern: "%m/%d/%Y".to_owned(),
+        };
+        assert!(!expr.is_range_translatable());
+    }
+
+    #[test]
+    fn to_epoch_seconds_is_range_translatable() {
+        let expr = TransformExpression::ToEpochSeconds {
+            column: "x".to_owned(),
+        };
+        assert!(expr.is_range_translatable());
+    }
+
+    #[test]
+    fn to_epoch_millis_is_range_translatable() {
+        let expr = TransformExpression::ToEpochMillis {
+            column: "x".to_owned(),
+        };
+        assert!(expr.is_range_translatable());
+    }
+
+    // ========================================================================
+    // Expression-based output_type tests
+    // ========================================================================
+
+    #[test]
+    fn output_type_legacy_is_utf8() {
+        let expr = TransformExpression::Legacy {
+            source_column: "x".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        };
+        assert_eq!(expr.output_type(), DataType::Utf8);
+    }
+
+    #[test]
+    fn output_type_substr_is_utf8() {
+        let expr = TransformExpression::Substr {
+            column: "x".to_owned(),
+            start: 0,
+            length: 10,
+        };
+        assert_eq!(expr.output_type(), DataType::Utf8);
+    }
+
+    #[test]
+    fn output_type_to_epoch_seconds_is_int64() {
+        let expr = TransformExpression::ToEpochSeconds {
+            column: "x".to_owned(),
+        };
+        assert_eq!(expr.output_type(), DataType::Int64);
+    }
+
+    #[test]
+    fn output_type_to_epoch_millis_is_int64() {
+        let expr = TransformExpression::ToEpochMillis {
+            column: "x".to_owned(),
+        };
+        assert_eq!(expr.output_type(), DataType::Int64);
+    }
+
+    // ========================================================================
+    // Expression-based compute_full_schema with int64 output
+    // ========================================================================
+
+    #[test]
+    fn compute_full_schema_with_epoch_expression() {
+        let base = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+
+        let transforms = vec![TransformConfig {
+            derived_column: "epoch_sec".to_owned(),
+            expression: TransformExpression::ToEpochSeconds {
+                column: "ts".to_owned(),
+            },
+        }];
+
+        let full = compute_full_schema(&base, &transforms);
+        assert_eq!(full.fields().len(), 2);
+        assert_eq!(full.field(1).name(), "epoch_sec");
+        assert_eq!(*full.field(1).data_type(), DataType::Int64);
+    }
+
+    // ========================================================================
+    // Expression-based apply_transforms tests
+    // ========================================================================
+
+    #[test]
+    fn apply_substr_transform() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "event_time",
+            DataType::Utf8,
+            false,
+        )]));
+        let arr = StringArray::from(vec!["2026-05-29 14:30:00", "2026-05-30 10:00:00"]);
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).expect("batch");
+
+        let transforms = vec![TransformConfig {
+            derived_column: "event_date".to_owned(),
+            expression: TransformExpression::Substr {
+                column: "event_time".to_owned(),
+                start: 0,
+                length: 10,
+            },
+        }];
+
+        let result = apply_transforms(&batch, &transforms).expect("should succeed");
+        assert_eq!(result.num_columns(), 2);
+        let col = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(col.value(0), "2026-05-29");
+        assert_eq!(col.value(1), "2026-05-30");
+    }
+
+    #[test]
+    fn apply_date_format_transform() {
+        let schema = ts_millis_schema();
+        // 2026-05-29T14:30:00Z = 1780063800000 ms
+        let batch = make_ts_millis_batch(&schema, &[1], &[1_780_063_800_000]);
+
+        let transforms = vec![TransformConfig {
+            derived_column: "formatted".to_owned(),
+            expression: TransformExpression::DateFormat {
+                column: "event_time".to_owned(),
+                pattern: "%Y-%m-%d".to_owned(),
+            },
+        }];
+
+        let result = apply_transforms(&batch, &transforms).expect("should succeed");
+        let col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(col.value(0), "2026-05-29");
+    }
+
+    #[test]
+    fn apply_to_epoch_seconds_transform() {
+        let schema = ts_millis_schema();
+        // 2026-05-29T10:30:00Z = 1780050600000 ms -> 1780050600 sec
+        let batch = make_ts_millis_batch(&schema, &[1], &[1_780_050_600_000]);
+
+        let transforms = vec![TransformConfig {
+            derived_column: "epoch_sec".to_owned(),
+            expression: TransformExpression::ToEpochSeconds {
+                column: "event_time".to_owned(),
+            },
+        }];
+
+        let result = apply_transforms(&batch, &transforms).expect("should succeed");
+        assert_eq!(result.num_columns(), 3);
+        assert_eq!(*result.schema().field(2).data_type(), DataType::Int64);
+        let col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        assert_eq!(col.value(0), 1_780_050_600);
+    }
+
+    #[test]
+    fn apply_to_epoch_millis_transform() {
+        let schema = ts_millis_schema();
+        let batch = make_ts_millis_batch(&schema, &[1], &[1_780_050_600_000]);
+
+        let transforms = vec![TransformConfig {
+            derived_column: "epoch_ms".to_owned(),
+            expression: TransformExpression::ToEpochMillis {
+                column: "event_time".to_owned(),
+            },
+        }];
+
+        let result = apply_transforms(&batch, &transforms).expect("should succeed");
+        let col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        assert_eq!(col.value(0), 1_780_050_600_000);
+    }
+
+    // ========================================================================
+    // Expression-based translate_literal_to_dimension tests
+    // ========================================================================
+
+    #[test]
+    fn translate_substr_prefix() {
+        let expr = TransformExpression::Substr {
+            column: "x".to_owned(),
+            start: 0,
+            length: 10,
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00", &expr);
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_substr_nonzero_start_returns_none() {
+        let expr = TransformExpression::Substr {
+            column: "x".to_owned(),
+            start: 5,
+            length: 3,
+        };
+        let result = translate_literal_to_dimension("2026-05-25", &expr);
+        assert_eq!(
+            result, None,
+            "non-zero start should not be range-translatable"
+        );
+    }
+
+    #[test]
+    fn translate_date_format_expression() {
+        let expr = TransformExpression::DateFormat {
+            column: "x".to_owned(),
+            pattern: "%Y-%m-%d".to_owned(),
+        };
+        let result = translate_literal_to_dimension("2026-05-25 14:30:00", &expr);
+        assert_eq!(result, Some("2026-05-25".to_owned()));
+    }
+
+    #[test]
+    fn translate_to_epoch_seconds_expression() {
+        let expr = TransformExpression::ToEpochSeconds {
+            column: "x".to_owned(),
+        };
+        // 2026-05-25 00:00:00 UTC
+        let result = translate_literal_to_dimension("2026-05-25", &expr);
+        assert!(result.is_some());
+        let epoch = result
+            .expect("should parse")
+            .parse::<i64>()
+            .expect("should be i64");
+        // 2026-05-25 00:00:00 UTC = 1779667200 seconds
+        assert_eq!(epoch, 1_779_667_200);
+    }
+
+    #[test]
+    fn translate_to_epoch_millis_expression() {
+        let expr = TransformExpression::ToEpochMillis {
+            column: "x".to_owned(),
+        };
+        let result = translate_literal_to_dimension("2026-05-25", &expr);
+        assert!(result.is_some());
+        let epoch = result
+            .expect("should parse")
+            .parse::<i64>()
+            .expect("should be i64");
+        assert_eq!(epoch, 1_779_667_200_000);
+    }
+
+    // ========================================================================
+    // Java pattern conversion tests
+    // ========================================================================
+
+    #[test]
+    fn java_to_chrono_date_pattern() {
+        assert_eq!(convert_java_pattern_to_chrono("yyyy-MM-dd"), "%Y-%m-%d");
+    }
+
+    #[test]
+    fn java_to_chrono_datetime_pattern() {
+        assert_eq!(
+            convert_java_pattern_to_chrono("yyyy-MM-dd HH:mm:ss"),
+            "%Y-%m-%d %H:%M:%S"
+        );
+    }
+
+    #[test]
+    fn chrono_to_java_round_trip() {
+        let chrono = convert_java_pattern_to_chrono("yyyy-MM-dd HH:mm:ss");
+        let java = convert_chrono_pattern_to_java(&chrono);
+        assert_eq!(java, "yyyy-MM-dd HH:mm:ss");
+    }
+
+    // ========================================================================
+    // Validation for new expression types
+    // ========================================================================
+
+    #[test]
+    fn validate_substr_on_string_column() {
+        let schema = Schema::new(vec![Field::new("name", DataType::Utf8, false)]);
+        let transforms = vec![TransformConfig {
+            derived_column: "prefix".to_owned(),
+            expression: TransformExpression::Substr {
+                column: "name".to_owned(),
+                start: 0,
+                length: 3,
+            },
+        }];
+        let result = validate_transforms(&transforms, &schema);
+        assert!(result.is_ok(), "substr on Utf8 should validate");
+    }
+
+    #[test]
+    fn validate_substr_on_non_string_rejects() {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let transforms = vec![TransformConfig {
+            derived_column: "prefix".to_owned(),
+            expression: TransformExpression::Substr {
+                column: "id".to_owned(),
+                start: 0,
+                length: 3,
+            },
+        }];
+        let result = validate_transforms(&transforms, &schema);
+        assert!(result.is_err(), "substr on Int64 should fail validation");
+    }
+
+    #[test]
+    fn validate_to_epoch_on_timestamp_column() {
+        let schema = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]);
+        let transforms = vec![TransformConfig {
+            derived_column: "epoch".to_owned(),
+            expression: TransformExpression::ToEpochSeconds {
+                column: "ts".to_owned(),
+            },
+        }];
+        let result = validate_transforms(&transforms, &schema);
+        assert!(
+            result.is_ok(),
+            "toEpochSeconds on timestamp should validate"
+        );
+    }
+
+    #[test]
+    fn validate_to_epoch_on_string_rejects() {
+        let schema = Schema::new(vec![Field::new("name", DataType::Utf8, false)]);
+        let transforms = vec![TransformConfig {
+            derived_column: "epoch".to_owned(),
+            expression: TransformExpression::ToEpochSeconds {
+                column: "name".to_owned(),
+            },
+        }];
+        let result = validate_transforms(&transforms, &schema);
+        assert!(
+            result.is_err(),
+            "toEpochSeconds on Utf8 should fail validation"
+        );
     }
 }

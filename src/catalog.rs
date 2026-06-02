@@ -3102,17 +3102,18 @@ mod tests {
 
     /// Helper: create transform configs for testing.
     fn test_transform_configs() -> Vec<TransformConfig> {
+        use crate::ingestion::transform::TransformFunction;
         vec![
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_date".to_owned(),
-                function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
-            },
-            TransformConfig {
-                source_column: "event_time".to_owned(),
-                derived_column: "event_hour".to_owned(),
-                function: crate::ingestion::transform::TransformFunction::HourFromTimestamp,
-            },
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
         ]
     }
 
@@ -3315,11 +3316,11 @@ mod tests {
             .create_table("events", ts_schema())
             .expect("should create table");
 
-        let bad_configs = vec![TransformConfig {
-            source_column: "nonexistent".to_owned(),
-            derived_column: "out".to_owned(),
-            function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
-        }];
+        let bad_configs = vec![TransformConfig::legacy(
+            "nonexistent",
+            "out",
+            crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+        )];
 
         let result = catalog.set_transform_configs("events", bad_configs);
         assert!(result.is_err(), "should reject non-existent source column");
@@ -3454,11 +3455,11 @@ mod tests {
             .expect("should create table");
 
         // Set transforms to derive event_date from event_time.
-        let transforms = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_date".to_owned(),
-            function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
-        }];
+        let transforms = vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+        )];
         catalog
             .set_transform_configs("analytics", transforms)
             .expect("should set transforms");
@@ -4056,11 +4057,11 @@ mod tests {
         );
 
         // Replace with a different single transform.
-        let new_configs = vec![TransformConfig {
-            source_column: "event_time".to_owned(),
-            derived_column: "event_day".to_owned(),
-            function: crate::ingestion::transform::TransformFunction::DateFromTimestamp,
-        }];
+        let new_configs = vec![TransformConfig::legacy(
+            "event_time",
+            "event_day",
+            crate::ingestion::transform::TransformFunction::DateFromTimestamp,
+        )];
         catalog
             .set_transform_configs("events", new_configs)
             .expect("should replace transforms");
