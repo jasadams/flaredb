@@ -1431,4 +1431,27 @@ mod tests {
             "smaller segment should NOT flush under pressure",
         );
     }
+
+    #[test]
+    fn pressure_flush_reduces_memory_to_zero() {
+        let schema = test_schema();
+        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+
+        let batch = make_test_batch(&schema, 5000);
+        seg.append(batch, 4999).expect("append");
+
+        let bytes_before = seg.estimated_bytes();
+        assert!(bytes_before > 0, "segment should have data before flush");
+
+        let (frozen, _offset) = seg.freeze().expect("freeze");
+        assert!(!frozen.is_empty(), "freeze should return batches");
+
+        let bytes_after = seg.estimated_bytes();
+        assert_eq!(
+            bytes_after, 0,
+            "estimated_bytes must drop to zero after freeze — \
+             this is what makes memory pressure flush effective"
+        );
+        assert_eq!(seg.row_count(), 0, "row count should reset after freeze");
+    }
 }
