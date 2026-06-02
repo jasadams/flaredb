@@ -125,6 +125,10 @@ struct LoopContext {
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
+    /// Shared flag set by [`super::memory_pressure::MemoryPressureMonitor`]
+    /// when process RSS approaches the memory limit. When `true`, the
+    /// ingestion loop triggers an emergency flush and pauses consumption.
+    memory_pressure: Arc<AtomicBool>,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -174,6 +178,7 @@ impl IngestionTask {
         upsert_config: Option<crate::upsert::UpsertConfig>,
         existing_segment_dirs: &[(String, PathBuf)],
         health_registry: HealthRegistry,
+        memory_pressure: Arc<AtomicBool>,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -232,6 +237,7 @@ impl IngestionTask {
             transforms,
             upsert_manager,
             health_registry,
+            memory_pressure,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -587,12 +593,28 @@ impl IngestionTask {
                 }
             });
 
-            let should_flush = ctx.mutable_segment.row_count() >= ctx.config.max_rows_per_segment
+            let mut should_flush = ctx.mutable_segment.row_count()
+                >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
                     .max_segment_duration
                     .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
                 || should_flush_bytes;
+
+            // Check memory pressure — emergency flush when process is near
+            // the memory limit. Only flush if the segment has data.
+            let is_pressure_flush = !should_flush
+                && ctx.memory_pressure.load(Ordering::Relaxed)
+                && ctx.mutable_segment.row_count() > 0;
+            if is_pressure_flush {
+                should_flush = true;
+                tracing::warn!(
+                    table = ctx.config.table_name,
+                    rows = ctx.mutable_segment.row_count(),
+                    estimated_bytes = ctx.mutable_segment.estimated_bytes(),
+                    "memory pressure: emergency flush triggered",
+                );
+            }
 
             if should_flush {
                 match Self::flush_segment(&ctx).await {
@@ -605,9 +627,62 @@ impl IngestionTask {
                             h.error = None;
                         });
 
-                        // Flush succeeded — if consumer was previously paused
-                        // due to a flush failure, resume it.
-                        if consumer_paused {
+                        // After any successful flush, check memory pressure.
+                        // Pressure backpressure takes priority over the
+                        // flush-failure resume path below.
+                        if ctx.memory_pressure.load(Ordering::Relaxed) {
+                            if !consumer_paused {
+                                let mut pause_tpl = TopicPartitionList::new();
+                                pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                                if let Err(e) = consumer.pause(&pause_tpl) {
+                                    tracing::warn!(
+                                        table = ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "failed to pause consumer for memory pressure: {e}",
+                                    );
+                                } else {
+                                    consumer_paused = true;
+                                    tracing::info!(
+                                        table = ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "paused Kafka consumer due to memory pressure",
+                                    );
+                                    Self::update_health(&ctx, |h| {
+                                        "memory_pressure".clone_into(&mut h.status);
+                                    });
+                                }
+                            }
+
+                            while ctx.memory_pressure.load(Ordering::Relaxed)
+                                && !ctx.shutdown.load(Ordering::Relaxed)
+                            {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+
+                            if consumer_paused {
+                                let mut resume_tpl = TopicPartitionList::new();
+                                resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                                if let Err(e) = consumer.resume(&resume_tpl) {
+                                    tracing::warn!(
+                                        table = ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "failed to resume consumer after memory pressure cleared: {e}",
+                                    );
+                                } else {
+                                    consumer_paused = false;
+                                    tracing::info!(
+                                        table = ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "resumed Kafka consumer after memory pressure cleared",
+                                    );
+                                    Self::update_health(&ctx, |h| {
+                                        "consuming".clone_into(&mut h.status);
+                                    });
+                                }
+                            }
+                        } else if consumer_paused {
+                            // Consumer was paused from a prior failed resume —
+                            // retry now that flush succeeded and no pressure.
                             let mut resume_tpl = TopicPartitionList::new();
                             resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
                             if let Err(resume_err) = consumer.resume(&resume_tpl) {
