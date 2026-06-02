@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::{Catalog, FieldDef};
 use rust_olap::compaction::BackgroundCompactionTask;
@@ -62,6 +64,11 @@ struct Cli {
     /// Query timeout in seconds for the HTTP API (default: 30)
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     query_timeout_secs: u64,
+
+    /// Memory limit for `DataFusion` query execution (e.g. 3G, 512M, 1073741824).
+    /// Defaults to 75% of available system memory.
+    #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
+    memory_limit: Option<String>,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -168,6 +175,145 @@ fn spawn_task_monitor(
     });
 }
 
+/// Parse a human-readable memory size string into bytes.
+///
+/// Supports bare numbers (interpreted as bytes) and suffixes K/M/G/T
+/// (case-insensitive, powers of 1024). Decimal values are supported
+/// (e.g. "1.5G"). All arithmetic uses integer math (u128) to avoid
+/// floating-point precision loss.
+fn parse_memory_size(s: &str) -> Result<usize> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("empty memory size string");
+    }
+
+    let last = s.as_bytes()[s.len() - 1];
+    let (num_str, multiplier) = if last.is_ascii_digit() {
+        (s, 1_u128)
+    } else {
+        let suffix = last.to_ascii_uppercase();
+        let mult: u128 = match suffix {
+            b'K' => 1024,
+            b'M' => 1024 * 1024,
+            b'G' => 1024 * 1024 * 1024,
+            b'T' => 1024 * 1024 * 1024 * 1024,
+            _ => bail!(
+                "unknown memory size suffix '{}': expected K, M, G, or T",
+                last as char
+            ),
+        };
+        (&s[..s.len() - 1], mult)
+    };
+
+    let bytes_u128 = if let Some((int_part, frac_part)) = num_str.split_once('.') {
+        let whole: u128 = if int_part.is_empty() {
+            0
+        } else {
+            int_part
+                .parse()
+                .with_context(|| format!("invalid memory size number: '{num_str}'"))?
+        };
+        let frac_val: u128 = frac_part
+            .parse()
+            .with_context(|| format!("invalid memory size number: '{num_str}'"))?;
+        let frac_digits: u32 = frac_part
+            .len()
+            .try_into()
+            .context("fractional part too long")?;
+        let divisor: u128 = 10_u128.pow(frac_digits);
+        whole * multiplier + (frac_val * multiplier) / divisor
+    } else {
+        let value: u128 = num_str
+            .parse()
+            .with_context(|| format!("invalid memory size number: '{num_str}'"))?;
+        value * multiplier
+    };
+
+    usize::try_from(bytes_u128).with_context(|| format!("memory size too large: '{s}'"))
+}
+
+/// The cgroup v1 sentinel value for "no limit" (`LONG_MAX` page-aligned down to 4096 bytes).
+const CGROUP_V1_NO_LIMIT: usize = 9_223_372_036_854_771_712;
+
+/// Detect the available memory on the current system.
+///
+/// On Linux, tries cgroup limits first (v2, then v1), then falls back to
+/// `/proc/meminfo`. This correctly handles containers where cgroup limits
+/// are lower than the host's physical memory.
+///
+/// Returns `None` on non-Linux platforms or if detection fails.
+#[cfg(target_os = "linux")]
+fn detect_available_memory() -> Option<usize> {
+    // Cgroup v2: /sys/fs/cgroup/memory.max
+    if let Ok(contents) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        let trimmed = contents.trim();
+        if trimmed != "max"
+            && let Ok(bytes) = trimmed.parse::<usize>()
+        {
+            return Some(bytes);
+        }
+    }
+
+    // Cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
+    if let Ok(contents) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        && let Ok(bytes) = contents.trim().parse::<usize>()
+        && bytes < CGROUP_V1_NO_LIMIT
+    {
+        return Some(bytes);
+    }
+
+    // /proc/meminfo: MemTotal line (value is in kB).
+    if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
+        for line in contents.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let rest = rest.trim();
+                // Format is "12345 kB"
+                if let Some(kb_str) = rest.strip_suffix("kB").or_else(|| rest.strip_suffix("KB"))
+                    && let Ok(kb) = kb_str.trim().parse::<usize>()
+                {
+                    return Some(kb * 1024);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_available_memory() -> Option<usize> {
+    None
+}
+
+/// Compute the `DataFusion` memory pool limit based on CLI flag, env var,
+/// or auto-detection. Returns 0 if no limit could be determined.
+fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<usize> {
+    if let Some(limit_str) = cli_memory_limit {
+        let bytes = parse_memory_size(limit_str)
+            .with_context(|| format!("invalid --memory-limit value: '{limit_str}'"))?;
+        if bytes == 0 {
+            bail!("--memory-limit must be greater than zero");
+        }
+        return Ok(bytes);
+    }
+
+    // Auto-detect: 75% of available memory (integer math: total - total/4).
+    if let Some(total) = detect_available_memory() {
+        let limit = total - total / 4;
+        tracing::info!(
+            detected_mb = total / (1024 * 1024),
+            limit_mb = limit / (1024 * 1024),
+            "Auto-detected system memory, using 75% for DataFusion memory pool"
+        );
+        return Ok(limit);
+    }
+
+    tracing::warn!(
+        "Could not detect system memory. DataFusion will run without a memory pool limit."
+    );
+    Ok(0)
+}
+
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
@@ -234,12 +380,43 @@ async fn main() -> Result<()> {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
     let config = SessionConfig::new().with_information_schema(true);
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
+
+    let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
+
+    let state = if memory_limit_bytes > 0 {
+        const TOP_CONSUMERS: std::num::NonZeroUsize = const {
+            // 5 is non-zero; verified at compile time.
+            std::num::NonZeroUsize::new(5).unwrap()
+        };
+        let pool = Arc::new(TrackConsumersPool::new(
+            FairSpillPool::new(memory_limit_bytes),
+            TOP_CONSUMERS,
+        ));
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()
+            .context("failed to build DataFusion RuntimeEnv with memory pool")?;
+
+        tracing::info!(
+            memory_limit_mb = memory_limit_bytes / (1024 * 1024),
+            "DataFusion memory pool configured"
+        );
+
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime_env)
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build()
+    } else {
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build()
+    };
     let ctx = SessionContext::new_with_state(state);
 
     ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
@@ -3221,6 +3398,80 @@ mod tests {
     fn parse_duration_rejects_too_short() {
         let result = parse_duration("d");
         assert!(result.is_err(), "'d' alone should be rejected");
+    }
+
+    // -- parse_memory_size tests --
+
+    #[test]
+    fn parse_memory_size_gigabytes() {
+        let bytes = parse_memory_size("3G").expect("should parse 3G");
+        assert_eq!(
+            bytes,
+            3 * 1024 * 1024 * 1024,
+            "3G should be 3 * 1024^3 bytes"
+        );
+    }
+
+    #[test]
+    fn parse_memory_size_megabytes() {
+        let bytes = parse_memory_size("512M").expect("should parse 512M");
+        assert_eq!(
+            bytes,
+            512 * 1024 * 1024,
+            "512M should be 512 * 1024^2 bytes"
+        );
+    }
+
+    #[test]
+    fn parse_memory_size_bare_bytes() {
+        let bytes = parse_memory_size("1024").expect("should parse bare number");
+        assert_eq!(bytes, 1024, "bare 1024 should be 1024 bytes");
+    }
+
+    #[test]
+    fn parse_memory_size_decimal() {
+        let bytes = parse_memory_size("1.5G").expect("should parse 1.5G");
+        let expected = (1.5 * 1024.0 * 1024.0 * 1024.0) as usize;
+        assert_eq!(bytes, expected, "1.5G should be 1.5 * 1024^3 bytes");
+    }
+
+    #[test]
+    fn parse_memory_size_kilobytes() {
+        let bytes = parse_memory_size("100k").expect("should parse 100k (lowercase)");
+        assert_eq!(bytes, 100 * 1024, "100k should be 100 * 1024 bytes");
+    }
+
+    #[test]
+    fn parse_memory_size_terabytes() {
+        let bytes = parse_memory_size("1T").expect("should parse 1T");
+        assert_eq!(
+            bytes,
+            1024 * 1024 * 1024 * 1024,
+            "1T should be 1024^4 bytes"
+        );
+    }
+
+    #[test]
+    fn parse_memory_size_rejects_invalid_suffix() {
+        let result = parse_memory_size("100X");
+        assert!(result.is_err(), "unknown suffix X should be rejected");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("unknown memory size suffix"),
+            "error should mention unknown suffix, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_memory_size_rejects_empty() {
+        let result = parse_memory_size("");
+        assert!(result.is_err(), "empty string should be rejected");
+    }
+
+    #[test]
+    fn parse_memory_size_rejects_non_numeric() {
+        let result = parse_memory_size("abcG");
+        assert!(result.is_err(), "non-numeric value should be rejected");
     }
 
     // -- format_duration tests --
