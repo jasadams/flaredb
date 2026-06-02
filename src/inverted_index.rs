@@ -254,6 +254,37 @@ impl InvertedIndex {
     pub fn indexed_columns(&self) -> Vec<&str> {
         self.columns.keys().map(String::as_str).collect()
     }
+
+    /// Estimate the in-memory byte size of this inverted index.
+    ///
+    /// Accounts for string heap allocations, `RoaringBitmap` serialized sizes,
+    /// and `HashMap` per-entry overhead. The estimate is an approximation
+    /// (`serialized_size()` can both over- and under-count depending on
+    /// container types) but avoids expensive exact measurement.
+    pub fn estimated_byte_size(&self) -> usize {
+        /// Rough per-entry overhead for a `HashMap` bucket (pointer + hash +
+        /// control byte, rounded up). Exact overhead depends on the allocator
+        /// and load factor, but 48 bytes is a reasonable conservative estimate.
+        const HASHMAP_ENTRY_OVERHEAD: usize = 48;
+
+        let mut total: usize = 0;
+
+        for (col_name, value_map) in &self.columns {
+            total += col_name.len() + std::mem::size_of::<String>();
+            for (val, bitmap) in value_map {
+                total += val.len() + std::mem::size_of::<String>();
+                total += bitmap.serialized_size();
+                total += std::mem::size_of::<RoaringBitmap>();
+            }
+            // Inner HashMap per-entry overhead.
+            total += value_map.len() * HASHMAP_ENTRY_OVERHEAD;
+        }
+
+        // Outer HashMap per-entry overhead.
+        total += self.columns.len() * HASHMAP_ENTRY_OVERHEAD;
+
+        total
+    }
 }
 
 // ---------------------------------------------------------------------------

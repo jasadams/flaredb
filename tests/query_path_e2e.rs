@@ -251,7 +251,10 @@ async fn load_csv_segment_with_transforms(
 }
 
 fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
-    let olap_schema = OlapSchema::new(Arc::clone(catalog));
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,

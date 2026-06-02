@@ -797,7 +797,10 @@ mod tests {
             .expect("create table");
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
+        let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache);
 
         let config = SessionConfig::new().with_information_schema(true);
         let session_state = SessionStateBuilder::new()
