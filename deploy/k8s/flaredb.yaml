@@ -159,7 +159,7 @@ spec:
     spec:
       containers:
       - name: flaredb
-        image: ghcr.io/jasadams/arcstream/flaredb:1.0.27
+        image: ghcr.io/jasadams/arcstream/flaredb:1.0.28
         imagePullPolicy: Always
         args:
         - --data-dir
@@ -187,7 +187,7 @@ spec:
             memory: 512Mi
           limits:
             cpu: "2"
-            memory: 4Gi
+            memory: 6Gi
         livenessProbe:
           httpGet:
             path: /health
