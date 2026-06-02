@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::ingestion::config::{IngestionConfig, MessageFormat};
 use crate::ingestion::transform::{TransformConfig, compute_full_schema};
@@ -42,6 +43,54 @@ const fn default_fpp() -> f64 {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_default_fpp(fpp: &f64) -> bool {
     (*fpp - 0.01).abs() < f64::EPSILON
+}
+
+// ---------------------------------------------------------------------------
+// Config hash helpers
+// ---------------------------------------------------------------------------
+
+/// Compute a deterministic SHA-256 hash of an inverted index column list.
+///
+/// Sorts the column names to produce a stable hash regardless of the order
+/// the user specified them. Returns the full 64-char hex digest.
+pub fn compute_inverted_index_hash(columns: &[String]) -> String {
+    let mut sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let canonical = sorted.join(",");
+    sha256_hex(canonical.as_bytes())
+}
+
+/// Compute a deterministic SHA-256 hash of bloom filter column configs.
+///
+/// Sorts configs by column name, then serializes each to a stable string
+/// representation. Returns the full 64-char hex digest.
+pub fn compute_bloom_filter_hash(configs: &[BloomFilterColumnConfig]) -> String {
+    let mut sorted: Vec<&BloomFilterColumnConfig> = configs.iter().collect();
+    sorted.sort_by(|a, b| a.column.cmp(&b.column));
+
+    // Build a canonical string: "col=fpp=ndv;col=fpp=ndv;..."
+    let canonical = sorted
+        .iter()
+        .map(|c| {
+            c.ndv.map_or_else(
+                || format!("{}={:.10}", c.column, c.fpp),
+                |ndv| format!("{}={:.10}={ndv}", c.column, c.fpp),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+
+    sha256_hex(canonical.as_bytes())
+}
+
+/// Hex-encode a SHA-256 digest of the given bytes.
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    digest.iter().fold(String::with_capacity(64), |mut acc, b| {
+        use std::fmt::Write;
+        write!(acc, "{b:02x}").expect("writing to String is infallible");
+        acc
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +338,15 @@ pub struct SegmentMetadata {
     /// background compaction task to decide which segments need rewriting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid_row_count: Option<usize>,
+    /// Hash of the inverted index column config used to build this segment's
+    /// inverted index. Used to detect config changes that require a rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverted_index_hash: Option<String>,
+    /// Hash of the bloom filter column config used to write this segment's
+    /// Parquet with bloom filters. Used to detect config changes that require
+    /// a Parquet rewrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_filter_hash: Option<String>,
 }
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
@@ -1184,6 +1242,56 @@ impl Catalog {
         Ok(())
     }
 
+    /// Update the inverted index hash for a specific segment after building
+    /// its inverted index in the background.
+    ///
+    /// Returns an error if the table or segment does not exist.
+    pub fn update_segment_inverted_index(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let segment = table
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+
+        segment.inverted_index_hash = Some(hash.to_owned());
+        Ok(())
+    }
+
+    /// Update the bloom filter hash for a specific segment after rewriting
+    /// its Parquet with bloom filter properties in the background.
+    ///
+    /// Returns an error if the table or segment does not exist.
+    pub fn update_segment_bloom_filter(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let segment = table
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+
+        segment.bloom_filter_hash = Some(hash.to_owned());
+        Ok(())
+    }
+
     /// Clear the star-tree index configuration for a table (e.g. when running
     /// `.index drop`).
     ///
@@ -1423,6 +1531,8 @@ mod tests {
             index_size_bytes: None,
             indexed_at: None,
             invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
         }
     }
 
@@ -2632,6 +2742,8 @@ mod tests {
             index_size_bytes: Some(8_192),
             indexed_at: Some(indexed_at),
             invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
         };
 
         let json = serde_json::to_string(&segment).expect("should serialize");

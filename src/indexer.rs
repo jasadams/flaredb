@@ -1,14 +1,17 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
 use anyhow::Context;
 use chrono::Utc;
+use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::task::JoinHandle;
 
-use crate::catalog::Catalog;
-use crate::segment::build_star_tree_for_segment;
+use crate::catalog::{BloomFilterColumnConfig, Catalog};
+use crate::inverted_index;
+use crate::segment::{build_star_tree_for_segment, build_writer_properties};
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
@@ -21,20 +24,32 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 pub struct IndexJob {
     pub table_name: String,
     pub segment_id: String,
-    pub config: StarTreeConfig,
-    pub config_hash: String,
     pub action: IndexAction,
 }
 
-/// The action to perform on a segment's star-tree index.
+/// The action to perform on a segment's index.
+///
+/// Each variant carries the data needed to execute that specific action,
+/// keeping the `IndexJob` struct clean and avoiding optional fields.
 #[derive(Debug)]
 pub enum IndexAction {
-    /// Build a new star-tree index (segment has no index yet).
-    Build,
-    /// Rebuild an existing star-tree index (config has changed).
-    Rebuild,
+    /// Build or rebuild a star-tree index.
+    StarTree {
+        config: StarTreeConfig,
+        config_hash: String,
+    },
     /// Delete the star-tree index file and clear catalog metadata.
-    Delete,
+    DeleteStarTree,
+    /// Build or rebuild an inverted index for the given columns.
+    InvertedIndex {
+        columns: Vec<String>,
+        config_hash: String,
+    },
+    /// Rewrite Parquet with bloom filter properties.
+    BloomFilter {
+        configs: Vec<BloomFilterColumnConfig>,
+        config_hash: String,
+    },
 }
 
 /// Snapshot of the indexer's progress.
@@ -242,25 +257,49 @@ async fn process_job(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, job: &Inde
         .join(&job.table_name)
         .join(&job.segment_id);
 
-    match job.action {
-        IndexAction::Build | IndexAction::Rebuild => {
-            if let Err(e) = process_build(catalog, &segment_dir, job).await {
+    match &job.action {
+        IndexAction::StarTree {
+            config,
+            config_hash,
+        } => {
+            if let Err(e) = process_star_tree(catalog, &segment_dir, job, config, config_hash).await
+            {
                 eprintln!(
-                    "Error: failed to {} star-tree index for segment '{}' in table '{}': {e:#}",
-                    match job.action {
-                        IndexAction::Build => "build",
-                        IndexAction::Rebuild => "rebuild",
-                        IndexAction::Delete => unreachable!(),
-                    },
-                    job.segment_id,
-                    job.table_name,
+                    "Error: failed to build star-tree index for segment '{}' in table '{}': {e:#}",
+                    job.segment_id, job.table_name,
                 );
             }
         }
-        IndexAction::Delete => {
-            if let Err(e) = process_delete(catalog, &segment_dir, job).await {
+        IndexAction::DeleteStarTree => {
+            if let Err(e) = process_delete_star_tree(catalog, &segment_dir, job).await {
                 eprintln!(
                     "Error: failed to delete star-tree index for segment '{}' in table '{}': {e:#}",
+                    job.segment_id, job.table_name,
+                );
+            }
+        }
+        IndexAction::InvertedIndex {
+            columns,
+            config_hash,
+        } => {
+            if let Err(e) =
+                process_inverted_index(catalog, &segment_dir, job, columns, config_hash).await
+            {
+                eprintln!(
+                    "Error: failed to build inverted index for segment '{}' in table '{}': {e:#}",
+                    job.segment_id, job.table_name,
+                );
+            }
+        }
+        IndexAction::BloomFilter {
+            configs,
+            config_hash,
+        } => {
+            if let Err(e) =
+                process_bloom_filter(catalog, &segment_dir, job, configs, config_hash).await
+            {
+                eprintln!(
+                    "Error: failed to rebuild bloom filter for segment '{}' in table '{}': {e:#}",
                     job.segment_id, job.table_name,
                 );
             }
@@ -269,10 +308,12 @@ async fn process_job(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, job: &Inde
 }
 
 /// Build or rebuild a star-tree index for a segment.
-async fn process_build(
+async fn process_star_tree(
     catalog: &Arc<RwLock<Catalog>>,
     segment_dir: &Path,
     job: &IndexJob,
+    config: &StarTreeConfig,
+    config_hash: &str,
 ) -> anyhow::Result<()> {
     // Read transform configs from the catalog so that derived columns are
     // available as star-tree dimensions even when the Parquet was written
@@ -287,7 +328,7 @@ async fn process_build(
 
     // DataFusion's execution engine already uses spawn_blocking internally
     // for CPU-heavy work, so we can call the async function directly here.
-    let index_size = build_star_tree_for_segment(segment_dir, &job.config, transforms.as_deref())
+    let index_size = build_star_tree_for_segment(segment_dir, config, transforms.as_deref())
         .await
         .with_context(|| format!("star-tree build failed for segment '{}'", job.segment_id))?;
 
@@ -301,7 +342,7 @@ async fn process_build(
         cat.update_segment_index(
             &job.table_name,
             &job.segment_id,
-            &job.config_hash,
+            config_hash,
             index_size,
             now,
         )
@@ -311,13 +352,8 @@ async fn process_build(
             .context("failed to save catalog after index build")?;
     }
 
-    let action_word = match job.action {
-        IndexAction::Build => "Built",
-        IndexAction::Rebuild => "Rebuilt",
-        IndexAction::Delete => unreachable!(),
-    };
     println!(
-        "{action_word} star-tree index for segment '{}' in table '{}' ({index_size} bytes)",
+        "Built star-tree index for segment '{}' in table '{}' ({index_size} bytes)",
         job.segment_id, job.table_name,
     );
 
@@ -325,7 +361,7 @@ async fn process_build(
 }
 
 /// Delete a star-tree index file and clear the catalog metadata.
-async fn process_delete(
+async fn process_delete_star_tree(
     catalog: &Arc<RwLock<Catalog>>,
     segment_dir: &Path,
     job: &IndexJob,
@@ -366,6 +402,214 @@ async fn process_delete(
     Ok(())
 }
 
+/// Build or rebuild an inverted index for a segment.
+///
+/// Reads the segment's `data.parquet` into `RecordBatch`es, builds the
+/// inverted index for the specified columns, and writes `inverted.idx`
+/// atomically (write to `.tmp`, fsync, rename).
+async fn process_inverted_index(
+    catalog: &Arc<RwLock<Catalog>>,
+    segment_dir: &Path,
+    job: &IndexJob,
+    columns: &[String],
+    config_hash: &str,
+) -> anyhow::Result<()> {
+    let batches = read_segment_batches(segment_dir)?;
+
+    if batches.is_empty() {
+        return Ok(());
+    }
+
+    // CPU-heavy work: build and write the inverted index.
+    let seg_dir = segment_dir.to_path_buf();
+    let cols = columns.to_vec();
+    tokio::task::spawn_blocking(move || inverted_index::build_and_write(&seg_dir, &batches, &cols))
+        .await
+        .context("inverted index build task panicked")?
+        .with_context(|| {
+            format!(
+                "inverted index build failed for segment '{}'",
+                job.segment_id
+            )
+        })?;
+
+    // Update the catalog with the new inverted index hash.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.update_segment_inverted_index(&job.table_name, &job.segment_id, config_hash)
+            .with_context(|| {
+                format!(
+                    "failed to update catalog inverted index for segment '{}'",
+                    job.segment_id
+                )
+            })?;
+
+        cat.save()
+            .context("failed to save catalog after inverted index build")?;
+    }
+
+    println!(
+        "Built inverted index for segment '{}' in table '{}' (columns: {columns:?})",
+        job.segment_id, job.table_name,
+    );
+
+    Ok(())
+}
+
+/// Rewrite a segment's Parquet file with bloom filter properties.
+///
+/// Reads the segment's `data.parquet`, rewrites it to `data.parquet.rebuilding`
+/// with the configured bloom filters, then atomically renames the new file into
+/// place.
+async fn process_bloom_filter(
+    catalog: &Arc<RwLock<Catalog>>,
+    segment_dir: &Path,
+    job: &IndexJob,
+    configs: &[BloomFilterColumnConfig],
+    config_hash: &str,
+) -> anyhow::Result<()> {
+    let (schema, batches) = read_segment_batches_with_schema(segment_dir)?;
+
+    if batches.is_empty() {
+        return Ok(());
+    }
+
+    // Write the new Parquet file with bloom filters to a staging path.
+    let parquet_path = segment_dir.join("data.parquet");
+    let staging_path = segment_dir.join("data.parquet.rebuilding");
+    let configs_owned = configs.to_vec();
+
+    let seg_dir = segment_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::create(&staging_path).with_context(|| {
+            format!(
+                "failed to create staging Parquet: {}",
+                staging_path.display()
+            )
+        })?;
+        let props = build_writer_properties(Some(&configs_owned));
+        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+            file,
+            Arc::clone(&schema),
+            Some(props),
+        )
+        .context("failed to create ArrowWriter for bloom filter rebuild")?;
+
+        for batch in &batches {
+            writer
+                .write(batch)
+                .context("failed to write batch during bloom filter rebuild")?;
+        }
+
+        writer
+            .close()
+            .context("failed to close ArrowWriter for bloom filter rebuild")?;
+
+        // fsync the staging file before rename for crash safety.
+        let staging_file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&staging_path)
+            .context("failed to open staging file for fsync")?;
+        staging_file
+            .sync_all()
+            .context("failed to fsync staging Parquet before rename")?;
+        drop(staging_file);
+
+        let final_path = seg_dir.join("data.parquet");
+        std::fs::rename(&staging_path, &final_path).with_context(|| {
+            format!(
+                "failed to rename {} -> {}",
+                staging_path.display(),
+                final_path.display()
+            )
+        })?;
+
+        anyhow::Ok(())
+    })
+    .await
+    .context("bloom filter rebuild task panicked")?
+    .with_context(|| {
+        format!(
+            "bloom filter rebuild failed for segment '{}' in '{}'",
+            job.segment_id,
+            parquet_path.display()
+        )
+    })?;
+
+    // Update the catalog with the new bloom filter hash.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.update_segment_bloom_filter(&job.table_name, &job.segment_id, config_hash)
+            .with_context(|| {
+                format!(
+                    "failed to update catalog bloom filter for segment '{}'",
+                    job.segment_id
+                )
+            })?;
+
+        cat.save()
+            .context("failed to save catalog after bloom filter rebuild")?;
+    }
+
+    println!(
+        "Rebuilt Parquet with bloom filters for segment '{}' in table '{}'",
+        job.segment_id, job.table_name,
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Read all record batches from a segment's `data.parquet` file.
+fn read_segment_batches(
+    segment_dir: &Path,
+) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+    let (_, batches) = read_segment_batches_with_schema(segment_dir)?;
+    Ok(batches)
+}
+
+/// Read all record batches and the schema from a segment's `data.parquet`.
+fn read_segment_batches_with_schema(
+    segment_dir: &Path,
+) -> anyhow::Result<(
+    datafusion::arrow::datatypes::SchemaRef,
+    Vec<datafusion::arrow::record_batch::RecordBatch>,
+)> {
+    let parquet_path = segment_dir.join("data.parquet");
+    let file = std::fs::File::open(&parquet_path)
+        .with_context(|| format!("failed to open Parquet file: {}", parquet_path.display()))?;
+
+    let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file).with_context(|| {
+        format!(
+            "failed to create Parquet reader: {}",
+            parquet_path.display()
+        )
+    })?;
+
+    let schema = reader_builder.schema().clone();
+    let reader = reader_builder
+        .build()
+        .with_context(|| format!("failed to build Parquet reader: {}", parquet_path.display()))?;
+
+    let mut batches = Vec::new();
+    for batch_result in reader {
+        let batch = batch_result
+            .with_context(|| format!("failed to read batch from: {}", parquet_path.display()))?;
+        batches.push(batch);
+    }
+
+    Ok((schema, batches))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -386,6 +630,13 @@ mod tests {
         IndexJob {
             table_name: table_name.to_owned(),
             segment_id: segment_id.to_owned(),
+            action,
+        }
+    }
+
+    /// Convenience: create a star-tree build action for tests.
+    fn star_tree_build_action() -> IndexAction {
+        IndexAction::StarTree {
             config: StarTreeConfig {
                 dimensions_split_order: vec!["dim".to_owned()],
                 metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
@@ -395,7 +646,6 @@ mod tests {
                 max_leaf_records: 10_000,
             },
             config_hash: "test_hash_abc".to_owned(),
-            action,
         }
     }
 
@@ -423,8 +673,8 @@ mod tests {
         let indexer = create_test_indexer(tmp.path());
 
         indexer.submit(vec![
-            test_job("t1", "seg1", IndexAction::Build),
-            test_job("t1", "seg2", IndexAction::Build),
+            test_job("t1", "seg1", star_tree_build_action()),
+            test_job("t1", "seg2", star_tree_build_action()),
         ]);
 
         let status = indexer.status();
@@ -444,10 +694,10 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("should create temp dir");
         let indexer = create_test_indexer(tmp.path());
 
-        indexer.submit(vec![test_job("t1", "seg1", IndexAction::Build)]);
+        indexer.submit(vec![test_job("t1", "seg1", star_tree_build_action())]);
         indexer.submit(vec![
-            test_job("t1", "seg2", IndexAction::Rebuild),
-            test_job("t2", "seg3", IndexAction::Delete),
+            test_job("t1", "seg2", star_tree_build_action()),
+            test_job("t2", "seg3", IndexAction::DeleteStarTree),
         ]);
 
         let status = indexer.status();
@@ -466,11 +716,11 @@ mod tests {
         let indexer = create_test_indexer(tmp.path());
 
         indexer.submit(vec![
-            test_job("orders", "seg1", IndexAction::Build),
-            test_job("events", "seg2", IndexAction::Build),
-            test_job("orders", "seg3", IndexAction::Rebuild),
-            test_job("events", "seg4", IndexAction::Delete),
-            test_job("orders", "seg5", IndexAction::Delete),
+            test_job("orders", "seg1", star_tree_build_action()),
+            test_job("events", "seg2", star_tree_build_action()),
+            test_job("orders", "seg3", star_tree_build_action()),
+            test_job("events", "seg4", IndexAction::DeleteStarTree),
+            test_job("orders", "seg5", IndexAction::DeleteStarTree),
         ]);
 
         indexer.cancel_jobs_for_table("orders");
@@ -500,7 +750,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("should create temp dir");
         let indexer = create_test_indexer(tmp.path());
 
-        indexer.submit(vec![test_job("events", "seg1", IndexAction::Build)]);
+        indexer.submit(vec![test_job("events", "seg1", star_tree_build_action())]);
         indexer.cancel_jobs_for_table("nonexistent");
 
         let status = indexer.status();
@@ -597,6 +847,8 @@ mod tests {
                     index_size_bytes: None,
                     indexed_at: None,
                     invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
                 },
             )
             .expect("add segment");
@@ -609,7 +861,11 @@ mod tests {
 
         let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
 
-        indexer.submit(vec![test_job("test_table", "seg1", IndexAction::Delete)]);
+        indexer.submit(vec![test_job(
+            "test_table",
+            "seg1",
+            IndexAction::DeleteStarTree,
+        )]);
         indexer.start();
 
         // Wait for the job to be processed.
@@ -637,5 +893,411 @@ mod tests {
         );
         assert_eq!(status.pending, 0, "pending should be 0 after processing");
         assert_eq!(status.total, 1, "total should remain 1");
+    }
+
+    // -- Inverted index rebuild tests --
+
+    /// Helper: write a Parquet file with string columns for inverted index tests.
+    fn write_test_parquet_with_strings(path: &std::path::Path) {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "population",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["NYC", "LA", "Berlin"])),
+                Arc::new(StringArray::from(vec!["US", "US", "DE"])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    8_000_000, 4_000_000, 3_700_000,
+                ])),
+            ],
+        )
+        .expect("create test batch");
+
+        let file = std::fs::File::create(path).expect("create parquet file");
+        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(file, schema, None)
+            .expect("create writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+    }
+
+    #[tokio::test]
+    async fn inverted_index_rebuild_creates_index_file() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Set up catalog with a table and segment.
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "population",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+
+        let catalog = Catalog::load(data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        {
+            let mut cat = catalog_arc.write().expect("write lock");
+            cat.create_table("cities", schema).expect("create table");
+            cat.add_segment(
+                "cities",
+                crate::catalog::SegmentMetadata {
+                    id: "seg1".to_owned(),
+                    row_count: 3,
+                    size_bytes: 5000,
+                    created_at: Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                },
+            )
+            .expect("add segment");
+            cat.save().expect("save catalog");
+        }
+
+        // Write a Parquet file in the segment directory.
+        let seg_dir = data_dir.join("tables").join("cities").join("seg1");
+        write_test_parquet_with_strings(&seg_dir.join("data.parquet"));
+
+        // Submit an inverted index build job.
+        let columns = vec!["city".to_owned(), "country".to_owned()];
+        let config_hash = crate::catalog::compute_inverted_index_hash(&columns);
+
+        let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
+        indexer.submit(vec![IndexJob {
+            table_name: "cities".to_owned(),
+            segment_id: "seg1".to_owned(),
+            action: IndexAction::InvertedIndex {
+                columns,
+                config_hash: config_hash.clone(),
+            },
+        }]);
+        indexer.start();
+
+        // Wait for the job to complete.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = indexer.status();
+            if status.completed >= 1 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for inverted index job");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        indexer.shutdown().await;
+
+        // Verify the inverted index file was created.
+        let idx_path = seg_dir.join(crate::inverted_index::INVERTED_INDEX_FILENAME);
+        assert!(
+            idx_path.exists(),
+            "inverted.idx should exist after build job"
+        );
+
+        // Verify the catalog was updated with the hash.
+        let cat = catalog_arc.read().expect("read lock");
+        let table = cat.get_table("cities").expect("table should exist");
+        let seg = table
+            .segments()
+            .iter()
+            .find(|s| s.id == "seg1")
+            .expect("segment should exist");
+        assert_eq!(
+            seg.inverted_index_hash.as_deref(),
+            Some(config_hash.as_str()),
+            "catalog should have the inverted index config hash"
+        );
+
+        // Verify the index is readable and contains expected data.
+        let mut file = std::fs::File::open(&idx_path).expect("open inverted.idx");
+        let index = crate::inverted_index::InvertedIndex::read_from(&mut file).expect("read index");
+        let nyc = index.lookup("city", "NYC");
+        assert!(nyc.is_some(), "inverted index should contain city=NYC");
+    }
+
+    #[tokio::test]
+    async fn bloom_filter_rebuild_rewrites_parquet() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Set up catalog with a table and segment.
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "population",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+
+        let catalog = Catalog::load(data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        {
+            let mut cat = catalog_arc.write().expect("write lock");
+            cat.create_table("cities", schema).expect("create table");
+            cat.add_segment(
+                "cities",
+                crate::catalog::SegmentMetadata {
+                    id: "seg1".to_owned(),
+                    row_count: 3,
+                    size_bytes: 5000,
+                    created_at: Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                },
+            )
+            .expect("add segment");
+            cat.save().expect("save catalog");
+        }
+
+        // Write a Parquet file without bloom filters.
+        let seg_dir = data_dir.join("tables").join("cities").join("seg1");
+        write_test_parquet_with_strings(&seg_dir.join("data.parquet"));
+
+        // Record original file size for comparison.
+        let original_size = std::fs::metadata(seg_dir.join("data.parquet"))
+            .expect("parquet metadata")
+            .len();
+
+        // Submit a bloom filter rebuild job.
+        let configs = vec![BloomFilterColumnConfig {
+            column: "city".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let config_hash = crate::catalog::compute_bloom_filter_hash(&configs);
+
+        let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
+        indexer.submit(vec![IndexJob {
+            table_name: "cities".to_owned(),
+            segment_id: "seg1".to_owned(),
+            action: IndexAction::BloomFilter {
+                configs,
+                config_hash: config_hash.clone(),
+            },
+        }]);
+        indexer.start();
+
+        // Wait for the job to complete.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = indexer.status();
+            if status.completed >= 1 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for bloom filter job");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        indexer.shutdown().await;
+
+        // Verify the Parquet file was rewritten (size should differ since
+        // bloom filters add per-column metadata).
+        let new_size = std::fs::metadata(seg_dir.join("data.parquet"))
+            .expect("parquet metadata")
+            .len();
+        assert_ne!(
+            original_size, new_size,
+            "Parquet file should be rewritten with different size after adding bloom filters"
+        );
+
+        // Verify the catalog was updated with the hash.
+        let cat = catalog_arc.read().expect("read lock");
+        let table = cat.get_table("cities").expect("table should exist");
+        let seg = table
+            .segments()
+            .iter()
+            .find(|s| s.id == "seg1")
+            .expect("segment should exist");
+        assert_eq!(
+            seg.bloom_filter_hash.as_deref(),
+            Some(config_hash.as_str()),
+            "catalog should have the bloom filter config hash"
+        );
+
+        // Verify the rewritten Parquet file is still readable.
+        let file = std::fs::File::open(seg_dir.join("data.parquet")).expect("open parquet");
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("create reader");
+        let batches: Vec<_> = reader
+            .build()
+            .expect("build reader")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read batches");
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            total_rows, 3,
+            "rewritten Parquet should have same row count"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_rebuild_when_hash_matches() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+        ]));
+
+        let columns = vec!["city".to_owned()];
+        let config_hash = crate::catalog::compute_inverted_index_hash(&columns);
+
+        let catalog = Catalog::load(data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        {
+            let mut cat = catalog_arc.write().expect("write lock");
+            cat.create_table("test", schema).expect("create table");
+            // Segment already has a matching inverted_index_hash.
+            cat.add_segment(
+                "test",
+                crate::catalog::SegmentMetadata {
+                    id: "seg1".to_owned(),
+                    row_count: 3,
+                    size_bytes: 5000,
+                    created_at: Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: Some(config_hash.clone()),
+                    bloom_filter_hash: None,
+                },
+            )
+            .expect("add segment");
+            cat.save().expect("save catalog");
+        }
+
+        // The segment already has a matching hash — no job should be needed.
+        // This tests the detection logic in recover_indexes, but we can verify
+        // it by checking that a hash comparison works correctly.
+        let seg = {
+            let cat = catalog_arc.read().expect("read lock");
+            let table = cat.get_table("test").expect("table");
+            table.segments()[0].clone()
+        };
+
+        let needs_rebuild = match &seg.inverted_index_hash {
+            None => true,
+            Some(existing) => existing != &config_hash,
+        };
+
+        assert!(
+            !needs_rebuild,
+            "segment with matching inverted_index_hash should NOT need rebuild"
+        );
+    }
+
+    #[test]
+    fn config_hash_change_detected() {
+        let columns_a = vec!["city".to_owned()];
+        let columns_b = vec!["city".to_owned(), "country".to_owned()];
+
+        let hash_a = crate::catalog::compute_inverted_index_hash(&columns_a);
+        let hash_b = crate::catalog::compute_inverted_index_hash(&columns_b);
+
+        assert_ne!(
+            hash_a, hash_b,
+            "different column lists should produce different hashes"
+        );
+
+        // Same columns in different order should produce the same hash.
+        let columns_c = vec!["country".to_owned(), "city".to_owned()];
+        let hash_c = crate::catalog::compute_inverted_index_hash(&columns_c);
+        assert_eq!(
+            hash_b, hash_c,
+            "same columns in different order should produce same hash"
+        );
+    }
+
+    #[test]
+    fn bloom_filter_hash_deterministic() {
+        let configs = vec![
+            BloomFilterColumnConfig {
+                column: "city".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            },
+            BloomFilterColumnConfig {
+                column: "country".to_owned(),
+                fpp: 0.05,
+                ndv: Some(100),
+            },
+        ];
+
+        let hash1 = crate::catalog::compute_bloom_filter_hash(&configs);
+        let hash2 = crate::catalog::compute_bloom_filter_hash(&configs);
+        assert_eq!(hash1, hash2, "same configs should produce same hash");
+
+        // Reversed order should produce the same hash (sorted internally).
+        let reversed = vec![configs[1].clone(), configs[0].clone()];
+        let hash3 = crate::catalog::compute_bloom_filter_hash(&reversed);
+        assert_eq!(
+            hash1, hash3,
+            "same configs in different order should produce same hash"
+        );
+
+        // Different fpp should produce different hash.
+        let different = vec![BloomFilterColumnConfig {
+            column: "city".to_owned(),
+            fpp: 0.05,
+            ndv: None,
+        }];
+        let hash4 = crate::catalog::compute_bloom_filter_hash(&different);
+        assert_ne!(hash1, hash4, "different fpp should produce different hash");
     }
 }

@@ -186,16 +186,18 @@ async fn background_indexer_builds_indexes_for_submitted_jobs() {
         IndexJob {
             table_name: "cities".to_owned(),
             segment_id: seg1_id.clone(),
-            config: config.clone(),
-            config_hash: config_hash.clone(),
-            action: IndexAction::Build,
+            action: IndexAction::StarTree {
+                config: config.clone(),
+                config_hash: config_hash.clone(),
+            },
         },
         IndexJob {
             table_name: "cities".to_owned(),
             segment_id: seg2_id.clone(),
-            config: config.clone(),
-            config_hash: config_hash.clone(),
-            action: IndexAction::Build,
+            action: IndexAction::StarTree {
+                config: config.clone(),
+                config_hash: config_hash.clone(),
+            },
         },
     ]);
 
@@ -284,9 +286,7 @@ async fn background_indexer_deletes_index_files() {
     indexer.submit(vec![IndexJob {
         table_name: "cities".to_owned(),
         segment_id: seg1_id.clone(),
-        config: config.clone(),
-        config_hash: config_hash.clone(),
-        action: IndexAction::Delete,
+        action: IndexAction::DeleteStarTree,
     }]);
 
     drain_indexer(&mut indexer).await;
@@ -372,9 +372,10 @@ async fn background_indexer_rebuilds_with_new_config() {
     indexer.submit(vec![IndexJob {
         table_name: "cities".to_owned(),
         segment_id: seg1_id.clone(),
-        config: config_b.clone(),
-        config_hash: hash_b.clone(),
-        action: IndexAction::Rebuild,
+        action: IndexAction::StarTree {
+            config: config_b.clone(),
+            config_hash: hash_b.clone(),
+        },
     }]);
 
     drain_indexer(&mut indexer).await;
@@ -429,23 +430,26 @@ async fn cancel_jobs_removes_only_target_table() {
         IndexJob {
             table_name: "orders".to_owned(),
             segment_id: "seg1".to_owned(),
-            config: config.clone(),
-            config_hash: hash.clone(),
-            action: IndexAction::Build,
+            action: IndexAction::StarTree {
+                config: config.clone(),
+                config_hash: hash.clone(),
+            },
         },
         IndexJob {
             table_name: "events".to_owned(),
             segment_id: "seg2".to_owned(),
-            config: config.clone(),
-            config_hash: hash.clone(),
-            action: IndexAction::Build,
+            action: IndexAction::StarTree {
+                config: config.clone(),
+                config_hash: hash.clone(),
+            },
         },
         IndexJob {
             table_name: "orders".to_owned(),
             segment_id: "seg3".to_owned(),
-            config: config.clone(),
-            config_hash: hash.clone(),
-            action: IndexAction::Build,
+            action: IndexAction::StarTree {
+                config: config.clone(),
+                config_hash: hash.clone(),
+            },
         },
     ]);
 

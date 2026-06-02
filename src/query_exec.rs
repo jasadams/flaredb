@@ -1431,6 +1431,8 @@ mod tests {
                     index_size_bytes: None,
                     indexed_at: None,
                     invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
                 },
             )
             .expect("should add segment");
@@ -1462,6 +1464,8 @@ mod tests {
             index_size_bytes: None,
             indexed_at: None,
             invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
         }];
         let first_segments = planner
             .build_cached_segments("test_table", &segment_metas, &schema, None)
