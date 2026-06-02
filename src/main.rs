@@ -387,8 +387,12 @@ async fn main() -> Result<()> {
     );
 
     // Parse index cache size and create the shared LRU cache.
-    let index_cache_bytes = parse_memory_size(&cli.index_cache_size)
-        .with_context(|| format!("invalid --index-cache-size value: '{}'", cli.index_cache_size))?;
+    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
+        format!(
+            "invalid --index-cache-size value: '{}'",
+            cli.index_cache_size
+        )
+    })?;
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         index_cache_bytes,
     ));
@@ -402,12 +406,9 @@ async fn main() -> Result<()> {
     // star-tree indexes when available. The planner gets the mutable segments
     // registry so it can include in-flight streaming data.
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
-    let segment_query_planner = SegmentQueryPlanner::new(
-        Arc::clone(&catalog_arc),
-        data_dir.clone(),
-        index_cache,
-    )
-    .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
+    let segment_query_planner =
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache)
+            .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -1530,12 +1531,9 @@ fn load_table_configs(
         };
 
         if exists {
-            let updated =
-                sync_index_config_from_file(catalog, &config).with_context(|| {
-                    format!(
-                        "failed to sync index config for existing table '{table_name}'"
-                    )
-                })?;
+            let updated = sync_index_config_from_file(catalog, &config).with_context(|| {
+                format!("failed to sync index config for existing table '{table_name}'")
+            })?;
             if updated {
                 println!("Table '{table_name}' already exists, index config updated");
             } else {
@@ -1617,7 +1615,8 @@ fn sync_index_config_from_file(
     }
 
     if changed {
-        cat.save().context("failed to save catalog after index config sync")?;
+        cat.save()
+            .context("failed to save catalog after index config sync")?;
     }
 
     Ok(changed)
@@ -3101,7 +3100,9 @@ mod tests {
         let olap_schema = OlapSchema::new(Arc::clone(catalog));
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
+        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
         let segment_query_planner =
             SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache);
         let query_planner = StarTreeQueryPlanner {
@@ -3471,7 +3472,9 @@ mod tests {
 
         // Set up DataFusion session with star-tree optimizer.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
-        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
+        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
         let segment_query_planner =
             SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache);
         let query_planner = StarTreeQueryPlanner {

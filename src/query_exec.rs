@@ -1461,7 +1461,9 @@ mod tests {
         let catalog = Arc::new(std::sync::RwLock::new(
             Catalog::load(&data_dir).expect("should reload catalog"),
         ));
-        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
+        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
         let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache);
 
         // Verify cache starts empty.

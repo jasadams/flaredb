@@ -144,16 +144,12 @@ impl StarTreeIndexCache {
 
     /// Total bytes currently used by cached indexes.
     pub fn current_bytes(&self) -> usize {
-        self.inner
-            .lock()
-            .map_or(0, |inner| inner.current_bytes)
+        self.inner.lock().map_or(0, |inner| inner.current_bytes)
     }
 
     /// Number of indexes currently in the cache.
     pub fn entry_count(&self) -> usize {
-        self.inner
-            .lock()
-            .map_or(0, |inner| inner.entries.len())
+        self.inner.lock().map_or(0, |inner| inner.entries.len())
     }
 }
 
@@ -171,12 +167,9 @@ fn touch_access_order(order: &mut VecDeque<PathBuf>, key: &Path) {
 
 impl std::fmt::Debug for StarTreeIndexCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (entries, bytes, max) = self
-            .inner
-            .lock()
-            .map_or((0, 0, 0), |inner| {
-                (inner.entries.len(), inner.current_bytes, inner.max_bytes)
-            });
+        let (entries, bytes, max) = self.inner.lock().map_or((0, 0, 0), |inner| {
+            (inner.entries.len(), inner.current_bytes, inner.max_bytes)
+        });
         f.debug_struct("StarTreeIndexCache")
             .field("entries", &entries)
             .field("current_bytes", &bytes)
@@ -242,10 +235,9 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) =
-            write_segment(&csv_path, "cities", &data_dir, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (_schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
 
@@ -329,10 +321,7 @@ mod tests {
             .get_or_load(&idx_path)
             .expect("load should succeed");
         assert_eq!(tiny_cache.entry_count(), 1, "cache should hold one entry");
-        assert!(
-            !loaded.nodes.is_empty(),
-            "loaded index should be valid"
-        );
+        assert!(!loaded.nodes.is_empty(), "loaded index should be valid");
     }
 
     /// Write a different CSV so `write_segment` produces a distinct segment
@@ -409,7 +398,11 @@ mod tests {
         let first = cache
             .get_or_load(&idx_path_a)
             .expect("load A should succeed");
-        assert_eq!(cache.entry_count(), 1, "cache should have one entry after A");
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should have one entry after A"
+        );
         assert!(!first.nodes.is_empty(), "index A should be valid");
 
         // Load second index — should evict the first.

@@ -107,8 +107,8 @@ impl ParquetSegment {
         cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
     ) -> Self {
-        let has_star_tree_file = star_tree_config.is_some()
-            && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+        let has_star_tree_file =
+            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
 
         let star_tree_index = if star_tree_config.is_some() {
             let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
@@ -153,8 +153,8 @@ impl ParquetSegment {
         valid_doc_ids: Option<RoaringBitmap>,
         index_cache: Arc<StarTreeIndexCache>,
     ) -> Self {
-        let has_star_tree_file = star_tree_config.is_some()
-            && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+        let has_star_tree_file =
+            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
 
         Self {
             segment_dir,
@@ -2511,10 +2511,9 @@ mod tests {
 
         let csv_path = write_test_csv_alt(&csv_dir);
 
-        let (schema, seg_meta) =
-            write_segment(&csv_path, "countries", &data_dir, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, seg_meta) = write_segment(&csv_path, "countries", &data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
 
@@ -2545,13 +2544,9 @@ mod tests {
         let idx_path_b = seg_dir_b.join(STAR_TREE_INDEX_FILENAME);
 
         let probe_cache = crate::index_cache::StarTreeIndexCache::new(usize::MAX);
-        probe_cache
-            .get_or_load(&idx_path_a)
-            .expect("probe load A");
+        probe_cache.get_or_load(&idx_path_a).expect("probe load A");
         let size_a = probe_cache.current_bytes();
-        probe_cache
-            .get_or_load(&idx_path_b)
-            .expect("probe load B");
+        probe_cache.get_or_load(&idx_path_b).expect("probe load B");
         let size_b = probe_cache.current_bytes() - size_a;
 
         // Create a cache that can hold only one index.
