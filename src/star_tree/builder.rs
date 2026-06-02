@@ -1,18 +1,35 @@
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array,
 };
 use datafusion::arrow::compute::{SortColumn, SortOptions, lexsort_to_indices};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::aggregate::{AggregatedResult, sort_and_aggregate};
 use super::config::{AggregationFunction, StarTreeConfig};
 use super::dictionary::DimensionDictionary;
 use super::dictionary::STAR_VALUE;
+use super::format::{bits_for_cardinality, unpack_bits};
 use crate::hll::HyperLogLog;
+
+// ─── Constants ──────────────────────────────────────────────────────────
+
+/// Number of documents per metric chunk. Each chunk covers this many
+/// sequential doc IDs and is independently LZ4-compressed on disk.
+pub const DOCS_PER_CHUNK: usize = 1000;
+
+/// Maximum bytes for the per-index chunk cache (1 MB).
+const CHUNK_CACHE_MAX_BYTES: usize = 1024 * 1024;
+
+// ─── Metric column type tags ────────────────────────────────────────────
+
+pub const METRIC_TAG_INT64: u8 = 0;
+pub const METRIC_TAG_FLOAT64: u8 = 1;
+pub const METRIC_TAG_BINARY: u8 = 2;
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -54,48 +71,441 @@ pub struct StarTreeNode {
     pub last_child_id: i32,
 }
 
+/// A bit-packed dimension column. Dimension dictionary IDs are packed at
+/// the minimum bit width needed for the cardinality, keeping them always
+/// resident in memory (small).
+pub struct BitPackedColumn {
+    /// Packed bit data.
+    pub data: Vec<u8>,
+    /// Bits per value.
+    pub bit_width: u8,
+    /// Dictionary cardinality (for STAR decode).
+    pub cardinality: usize,
+}
+
+impl std::fmt::Debug for BitPackedColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitPackedColumn")
+            .field("data_len", &self.data.len())
+            .field("bit_width", &self.bit_width)
+            .field("cardinality", &self.cardinality)
+            .finish()
+    }
+}
+
+impl BitPackedColumn {
+    /// Unpack a single dimension value by doc ID.
+    ///
+    /// Values equal to `cardinality` are decoded back to `STAR_VALUE` (−1).
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    pub fn value(&self, doc_id: usize) -> i32 {
+        let bit_offset = doc_id * self.bit_width as usize;
+        let encoded = unpack_bits(&self.data, bit_offset, self.bit_width);
+        if encoded == self.cardinality as u32 {
+            STAR_VALUE
+        } else {
+            encoded as i32
+        }
+    }
+}
+
+/// Metric store: either in-memory (during build) or file-backed (after
+/// deserialization). Provides a uniform interface for reading metric
+/// values by column index and doc ID.
+pub enum MetricStore {
+    /// Used during build — holds raw column data in memory.
+    InMemory(InMemoryMetrics),
+    /// Used after `read_from` — lazy by-doc-ID reads from disk.
+    File(FileMetricReader),
+}
+
+impl std::fmt::Debug for MetricStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InMemory(m) => f
+                .debug_struct("MetricStore::InMemory")
+                .field("num_columns", &m.columns.len())
+                .finish(),
+            Self::File(r) => f
+                .debug_struct("MetricStore::File")
+                .field("num_columns", &r.columns.len())
+                .finish(),
+        }
+    }
+}
+
+impl MetricStore {
+    /// Read an i64 metric value.
+    pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
+        match self {
+            Self::InMemory(m) => {
+                let MetricValue::Int64(v) = m.columns[col][doc_id] else {
+                    bail!("type mismatch: expected Int64 at col {col} doc {doc_id}");
+                };
+                Ok(v)
+            }
+            Self::File(r) => r.read_i64(col, doc_id),
+        }
+    }
+
+    /// Read an f64 metric value.
+    pub fn read_f64(&self, col: usize, doc_id: usize) -> Result<f64> {
+        match self {
+            Self::InMemory(m) => {
+                let MetricValue::Float64(v) = m.columns[col][doc_id] else {
+                    bail!("type mismatch: expected Float64 at col {col} doc {doc_id}");
+                };
+                Ok(v)
+            }
+            Self::File(r) => r.read_f64(col, doc_id),
+        }
+    }
+
+    /// Read a binary metric value.
+    pub fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::InMemory(m) => {
+                let MetricValue::Binary(ref v) = m.columns[col][doc_id] else {
+                    bail!("type mismatch: expected Binary at col {col} doc {doc_id}");
+                };
+                Ok(v.clone())
+            }
+            Self::File(r) => r.read_bytes(col, doc_id),
+        }
+    }
+
+    /// Estimated in-memory byte size of the metric store.
+    pub fn estimated_byte_size(&self) -> usize {
+        match self {
+            Self::InMemory(m) => m.estimated_byte_size(),
+            Self::File(r) => r.estimated_byte_size(),
+        }
+    }
+}
+
+/// In-memory metric storage used during star-tree construction.
+#[derive(Debug)]
+pub struct InMemoryMetrics {
+    pub columns: Vec<Vec<MetricValue>>,
+}
+
+impl InMemoryMetrics {
+    fn estimated_byte_size(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|col| {
+                col.iter()
+                    .map(|v| match v {
+                        MetricValue::Int64(_) | MetricValue::Float64(_) => 8,
+                        MetricValue::Binary(b) => 4 + b.len(),
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+}
+
+/// File-backed lazy metric reader. Reads and decompresses individual
+/// chunks on demand, caching recently used chunks in a bounded LRU cache.
+#[derive(Debug)]
+pub struct FileMetricReader {
+    file: std::fs::File,
+    pub columns: Vec<MetricColumnMeta>,
+    chunk_cache: Mutex<ChunkCache>,
+}
+
+impl FileMetricReader {
+    /// Create a new file metric reader.
+    pub fn new(file: std::fs::File, columns: Vec<MetricColumnMeta>) -> Self {
+        Self {
+            file,
+            columns,
+            chunk_cache: Mutex::new(ChunkCache::new(CHUNK_CACHE_MAX_BYTES)),
+        }
+    }
+
+    /// Read an i64 value at the given column and doc ID.
+    fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
+        let chunk_data = self.ensure_chunk(col, doc_id)?;
+        let meta = &self.columns[col];
+        if meta.tag != METRIC_TAG_INT64 {
+            bail!(
+                "type mismatch: expected Int64 (tag {METRIC_TAG_INT64}), got tag {}",
+                meta.tag
+            );
+        }
+        let offset_in_chunk = (doc_id % DOCS_PER_CHUNK) * 8;
+        if offset_in_chunk + 8 > chunk_data.len() {
+            bail!(
+                "Int64 read out of bounds: doc {doc_id}, chunk offset {offset_in_chunk}, \
+                 chunk len {}",
+                chunk_data.len()
+            );
+        }
+        let bytes: [u8; 8] = chunk_data[offset_in_chunk..offset_in_chunk + 8]
+            .try_into()
+            .context("Int64 slice should be 8 bytes")?;
+        Ok(i64::from_le_bytes(bytes))
+    }
+
+    /// Read an f64 value at the given column and doc ID.
+    fn read_f64(&self, col: usize, doc_id: usize) -> Result<f64> {
+        let chunk_data = self.ensure_chunk(col, doc_id)?;
+        let meta = &self.columns[col];
+        if meta.tag != METRIC_TAG_FLOAT64 {
+            bail!(
+                "type mismatch: expected Float64 (tag {METRIC_TAG_FLOAT64}), got tag {}",
+                meta.tag
+            );
+        }
+        let offset_in_chunk = (doc_id % DOCS_PER_CHUNK) * 8;
+        if offset_in_chunk + 8 > chunk_data.len() {
+            bail!(
+                "Float64 read out of bounds: doc {doc_id}, chunk offset {offset_in_chunk}, \
+                 chunk len {}",
+                chunk_data.len()
+            );
+        }
+        let bytes: [u8; 8] = chunk_data[offset_in_chunk..offset_in_chunk + 8]
+            .try_into()
+            .context("Float64 slice should be 8 bytes")?;
+        Ok(f64::from_le_bytes(bytes))
+    }
+
+    /// Read a binary value at the given column and doc ID.
+    fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
+        let chunk_data = self.ensure_chunk(col, doc_id)?;
+        let meta = &self.columns[col];
+        if meta.tag != METRIC_TAG_BINARY {
+            bail!(
+                "type mismatch: expected Binary (tag {METRIC_TAG_BINARY}), got tag {}",
+                meta.tag
+            );
+        }
+        // Binary chunk format: length-prefixed values (u32 len + bytes).
+        // We must scan from the beginning of the chunk to find the right doc.
+        let doc_in_chunk = doc_id % DOCS_PER_CHUNK;
+        let mut offset = 0;
+        for _ in 0..doc_in_chunk {
+            if offset + 4 > chunk_data.len() {
+                bail!("truncated binary chunk scanning to doc {doc_id}");
+            }
+            let vlen = u32::from_le_bytes(
+                chunk_data[offset..offset + 4]
+                    .try_into()
+                    .context("binary value length should be 4 bytes")?,
+            ) as usize;
+            offset += 4 + vlen;
+        }
+        if offset + 4 > chunk_data.len() {
+            bail!("truncated binary chunk at doc {doc_id}");
+        }
+        let vlen = u32::from_le_bytes(
+            chunk_data[offset..offset + 4]
+                .try_into()
+                .context("binary value length should be 4 bytes")?,
+        ) as usize;
+        offset += 4;
+        if offset + vlen > chunk_data.len() {
+            bail!("truncated binary value at doc {doc_id}");
+        }
+        Ok(chunk_data[offset..offset + vlen].to_vec())
+    }
+
+    /// Ensure the chunk containing `doc_id` for column `col` is in the
+    /// cache, reading and decompressing from disk if necessary. Returns
+    /// a reference to the decompressed chunk data via `Ref`.
+    #[allow(clippy::significant_drop_tightening)]
+    fn ensure_chunk(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
+        let chunk_idx = doc_id / DOCS_PER_CHUNK;
+        let key = (col, chunk_idx);
+
+        // Check cache first.
+        {
+            let cache = self
+                .chunk_cache
+                .lock()
+                .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
+            if let Some(data) = cache.get(&key) {
+                return Ok(data.clone());
+            }
+        }
+
+        // Cache miss: read from file.
+        let meta = &self.columns[col];
+        if chunk_idx >= meta.chunks.len() {
+            bail!(
+                "chunk index {chunk_idx} out of bounds for col {col} \
+                 (num chunks = {})",
+                meta.chunks.len()
+            );
+        }
+        let entry = &meta.chunks[chunk_idx];
+        let file_offset = meta.base_offset + u64::from(entry.compressed_offset);
+        let compressed_len = entry.compressed_len as usize;
+
+        let mut compressed = vec![0u8; compressed_len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file
+                .read_at(&mut compressed, file_offset)
+                .with_context(|| {
+                    format!(
+                        "failed to read chunk data at offset {file_offset}, len {compressed_len}"
+                    )
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            bail!("FileMetricReader requires Unix (read_at support)");
+        }
+
+        let decompressed = lz4_flex::decompress(&compressed, entry.uncompressed_len as usize)
+            .context("failed to LZ4-decompress metric chunk")?;
+
+        // Insert into cache.
+        let mut cache = self
+            .chunk_cache
+            .lock()
+            .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
+        cache.insert(key, decompressed.clone());
+
+        Ok(decompressed)
+    }
+
+    fn estimated_byte_size(&self) -> usize {
+        // Chunk directory metadata + cache budget.
+        let dir_bytes: usize = self
+            .columns
+            .iter()
+            .map(|c| c.chunks.len() * std::mem::size_of::<ChunkEntry>())
+            .sum();
+        dir_bytes + CHUNK_CACHE_MAX_BYTES
+    }
+}
+
+/// Metadata for a single metric column in the chunked format.
+#[derive(Debug)]
+pub struct MetricColumnMeta {
+    /// Type tag (`METRIC_TAG_INT64`, etc.).
+    pub tag: u8,
+    /// File offset where chunk data starts (absolute).
+    pub base_offset: u64,
+    /// Chunk directory entries.
+    pub chunks: Vec<ChunkEntry>,
+}
+
+/// Directory entry for a single chunk within a metric column.
+#[derive(Debug)]
+pub struct ChunkEntry {
+    /// Byte offset from `base_offset` to the start of this chunk's
+    /// compressed data.
+    pub compressed_offset: u32,
+    /// Size of the compressed chunk data in bytes.
+    pub compressed_len: u32,
+    /// Size of the uncompressed chunk data in bytes (for alloc).
+    pub uncompressed_len: u32,
+}
+
+/// Bounded LRU cache for decompressed metric chunks.
+#[derive(Debug)]
+struct ChunkCache {
+    entries: HashMap<(usize, usize), Vec<u8>>,
+    order: VecDeque<(usize, usize)>,
+    current_bytes: usize,
+    max_bytes: usize,
+}
+
+impl ChunkCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            current_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &(usize, usize)) -> Option<&Vec<u8>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: (usize, usize), data: Vec<u8>) {
+        let data_len = data.len();
+
+        // Evict LRU entries until there is room.
+        while self.current_bytes + data_len > self.max_bytes
+            && let Some(evict_key) = self.order.pop_front()
+        {
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.current_bytes -= evicted.len();
+            }
+        }
+
+        // Only insert if it fits (single chunk may exceed budget).
+        if self.current_bytes + data_len <= self.max_bytes {
+            self.current_bytes += data_len;
+            self.order.push_back(key);
+            self.entries.insert(key, data);
+        }
+    }
+}
+
 /// The complete in-memory star-tree index, ready for querying or
 /// serialization.
-#[derive(Debug)]
+///
+/// After deserialization via `read_from`, dimension columns are always
+/// resident (bit-packed, small) while metric data is read lazily from
+/// disk via the `metric_store`.
 pub struct StarTreeIndex {
     /// All tree nodes in order. Index 0 is always the root.
     pub nodes: Vec<StarTreeNode>,
 
-    /// The aggregated record batch. Contains the initial aggregated rows
-    /// plus star-node rows and per-node aggregated documents appended during
-    /// construction.
-    pub records: RecordBatch,
-
     /// One dictionary per dimension column, in split order.
     pub dictionaries: Vec<DimensionDictionary>,
 
-    /// The `(column_name, function)` pairs that describe each metric column
-    /// in `records`, in the order they appear after the dimension columns.
+    /// The `(column_name, function)` pairs that describe each metric column,
+    /// in the order they appear after the dimension columns.
     pub metric_specs: Vec<(String, AggregationFunction)>,
+
+    /// Bit-packed dimension data, always resident in memory.
+    pub dim_columns: Vec<BitPackedColumn>,
+
+    /// Number of documents in the index.
+    pub num_docs: usize,
+
+    /// Metric data — in-memory during build, file-backed after read.
+    pub metric_store: MetricStore,
+}
+
+impl std::fmt::Debug for StarTreeIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StarTreeIndex")
+            .field("nodes", &self.nodes.len())
+            .field("dictionaries", &self.dictionaries.len())
+            .field("metric_specs", &self.metric_specs)
+            .field("dim_columns", &self.dim_columns.len())
+            .field("num_docs", &self.num_docs)
+            .field("metric_store", &self.metric_store)
+            .finish()
+    }
 }
 
 impl StarTreeIndex {
     /// Estimate the in-memory byte size of this index.
     ///
     /// Used by the [`crate::index_cache::StarTreeIndexCache`] to track its
-    /// byte budget. The estimate accounts for tree nodes, the aggregated
-    /// `RecordBatch` column buffers, and the dimension dictionaries.
+    /// byte budget. The estimate accounts for tree nodes, bit-packed
+    /// dimension data, chunk directories, chunk cache budget, and
+    /// dictionaries. For `MetricStore::File`, the full metric data is NOT
+    /// counted (it lives on disk).
     pub fn estimated_byte_size(&self) -> usize {
         let nodes_bytes = self.nodes.len() * std::mem::size_of::<StarTreeNode>();
 
-        // Use the logical slice size, NOT `get_buffer_memory_size()`. After an
-        // Arrow IPC read every column's buffers are zero-copy slices into one
-        // shared allocation, and `get_buffer_memory_size()` reports that shared
-        // allocation's full capacity once per buffer — inflating the total by
-        // the buffer count (e.g. 13x for an 8-dim + COUNT + 2 HLL schema).
-        // `get_slice_memory_size()` sums each buffer's actual slice length, so
-        // the shared allocation is counted once.
-        let records_bytes: usize = self
-            .records
-            .columns()
-            .iter()
-            .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
-            .sum();
+        let dim_bytes: usize = self.dim_columns.iter().map(|c| c.data.len()).sum();
+
+        let metric_store_bytes = self.metric_store.estimated_byte_size();
 
         let dict_bytes: usize = self
             .dictionaries
@@ -113,7 +523,7 @@ impl StarTreeIndex {
             })
             .sum();
 
-        nodes_bytes + records_bytes + dict_bytes
+        nodes_bytes + dim_bytes + metric_store_bytes + dict_bytes
     }
 }
 
@@ -140,9 +550,6 @@ pub struct StarTreeBuilder {
     dim_columns: Vec<Vec<i32>>,
     metric_columns: Vec<Vec<MetricValue>>,
 
-    /// Schema of the aggregated output (dimensions + metrics).
-    schema: SchemaRef,
-
     /// Number of dimension columns.
     num_dimensions: usize,
 
@@ -162,7 +569,7 @@ type AggregatedColumns = (Vec<Vec<i32>>, Vec<Vec<MetricValue>>);
 /// Tagged value for metric columns. After the initial `sort_and_aggregate`,
 /// all integer metrics are widened to `Int64` and all float metrics to `Float64`.
 #[derive(Debug, Clone)]
-enum MetricValue {
+pub enum MetricValue {
     Int64(i64),
     Float64(f64),
     Binary(Vec<u8>),
@@ -198,7 +605,6 @@ impl StarTreeBuilder {
             config: config.clone(),
             dim_columns,
             metric_columns,
-            schema,
             num_dimensions,
             nodes: Vec::new(),
             dictionaries,
@@ -236,14 +642,49 @@ impl StarTreeBuilder {
         // Phase 3: Create aggregated docs (bottom-up).
         builder.create_aggregated_docs(0)?;
 
-        // Assemble the final RecordBatch from the column Vecs.
-        let records = builder.assemble_batch()?;
+        // Build bit-packed dimension columns.
+        let dim_columns: Vec<BitPackedColumn> = (0..num_dimensions)
+            .map(|d| {
+                let cardinality = builder.dictionaries[d].len();
+                let bit_width = bits_for_cardinality(cardinality);
+                let values = &builder.dim_columns[d];
+
+                let num_values = values.len();
+                let total_bits = num_values * bit_width as usize;
+                let num_bytes = total_bits.div_ceil(8);
+                let mut buf = vec![0u8; num_bytes];
+                #[allow(clippy::cast_possible_truncation)]
+                let star_encoded = cardinality as u32;
+
+                for (i, &val) in values.iter().enumerate() {
+                    #[allow(clippy::cast_sign_loss)]
+                    let encoded = if val < 0 { star_encoded } else { val as u32 };
+                    let bit_offset = i * bit_width as usize;
+                    super::format::pack_bits(&mut buf, bit_offset, encoded, bit_width);
+                }
+
+                BitPackedColumn {
+                    data: buf,
+                    bit_width,
+                    cardinality,
+                }
+            })
+            .collect();
+
+        let num_docs = builder.dim_columns[0].len();
+
+        // Create in-memory metric store from the builder's metric columns.
+        let metric_store = MetricStore::InMemory(InMemoryMetrics {
+            columns: builder.metric_columns,
+        });
 
         Ok(StarTreeIndex {
             nodes: builder.nodes,
-            records,
             dictionaries: builder.dictionaries,
             metric_specs: builder.metric_specs,
+            dim_columns,
+            num_docs,
+            metric_store,
         })
     }
 
@@ -566,78 +1007,6 @@ impl StarTreeBuilder {
         }
 
         Ok(new_doc_id)
-    }
-
-    /// Assemble the final `RecordBatch` from the column-oriented Vecs.
-    fn assemble_batch(&self) -> Result<RecordBatch> {
-        let mut fields: Vec<Field> =
-            Vec::with_capacity(self.num_dimensions + self.metric_specs.len());
-        let mut columns: Vec<ArrayRef> =
-            Vec::with_capacity(self.num_dimensions + self.metric_specs.len());
-
-        // Dimension columns.
-        for d in 0..self.num_dimensions {
-            let field = self.schema.field(d);
-            fields.push(field.as_ref().clone());
-            columns.push(Arc::new(Int32Array::from(self.dim_columns[d].clone())));
-        }
-
-        // Metric columns.
-        for (m_idx, _spec) in self.metric_specs.iter().enumerate() {
-            let field_idx = self.num_dimensions + m_idx;
-            let field = self.schema.field(field_idx);
-            fields.push(field.as_ref().clone());
-
-            let col = &self.metric_columns[m_idx];
-            let array: ArrayRef = match field.data_type() {
-                DataType::Int64 => {
-                    let values: Vec<i64> = col
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| match v {
-                            MetricValue::Int64(val) => Ok(*val),
-                            _ => {
-                                bail!("type mismatch at row {i}: expected Int64 metric value")
-                            }
-                        })
-                        .collect::<Result<_>>()?;
-                    Arc::new(Int64Array::from(values))
-                }
-                DataType::Float64 => {
-                    let values: Vec<f64> = col
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| match v {
-                            MetricValue::Float64(val) => Ok(*val),
-                            _ => {
-                                bail!("type mismatch at row {i}: expected Float64 metric value")
-                            }
-                        })
-                        .collect::<Result<_>>()?;
-                    Arc::new(Float64Array::from(values))
-                }
-                DataType::Binary => {
-                    let values: Vec<Vec<u8>> = col
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| match v {
-                            MetricValue::Binary(val) => Ok(val.clone()),
-                            _ => {
-                                bail!("type mismatch at row {i}: expected Binary metric value")
-                            }
-                        })
-                        .collect::<Result<_>>()?;
-                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-                    Arc::new(BinaryArray::from(refs))
-                }
-                other => bail!("unexpected metric data type: {other}"),
-            };
-            columns.push(array);
-        }
-
-        let output_schema = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(output_schema, columns)
-            .context("failed to assemble final star-tree RecordBatch")
     }
 }
 
@@ -977,10 +1346,8 @@ fn aggregate_metric_docs(
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{AsArray, Float64Array, Int64Array, StringArray};
-    use datafusion::arrow::datatypes::{
-        DataType, Field, Float64Type, Int32Type, Int64Type, Schema,
-    };
+    use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
 
     use super::*;
@@ -1040,14 +1407,12 @@ mod tests {
         None
     }
 
-    /// Helper: get a metric value (Int64) from a specific row in the records batch.
+    /// Helper: get a metric value (Int64) from a specific row via the metric store.
     fn get_i64_metric(index: &StarTreeIndex, row: usize, col_offset: usize) -> i64 {
-        let col_idx = index.dictionaries.len() + col_offset;
         index
-            .records
-            .column(col_idx)
-            .as_primitive::<Int64Type>()
-            .value(row)
+            .metric_store
+            .read_i64(col_offset, row)
+            .expect("should read i64 metric")
     }
 
     // ─── Acceptance test: cities with country/city dimensions ─────────
@@ -1184,10 +1549,9 @@ mod tests {
 
         // Star node should aggregate all rows at this dimension level.
         // The star records should have STAR_VALUE for the country dimension.
-        let country_col = index.records.column(0).as_primitive::<Int32Type>();
         for row in star_node.start_doc_id..star_node.end_doc_id {
             assert_eq!(
-                country_col.value(row as usize),
+                index.dim_columns[0].value(row as usize),
                 STAR_VALUE,
                 "star node records should have STAR_VALUE for country dimension"
             );
@@ -1395,57 +1759,52 @@ mod tests {
         let root = &index.nodes[0];
         let agg_row = root.aggregated_doc_id as usize;
 
-        // revenue_SUM (Float64)
+        // revenue_SUM (Float64) — metric column 0
         let rev_sum = index
-            .records
-            .column(1)
-            .as_primitive::<Float64Type>()
-            .value(agg_row);
+            .metric_store
+            .read_f64(0, agg_row)
+            .expect("read revenue_SUM");
         assert!(
             (rev_sum - 600.0).abs() < f64::EPSILON,
             "root revenue_SUM should be 600.0, got {rev_sum}"
         );
 
-        // revenue_MIN (Float64)
+        // revenue_MIN (Float64) — metric column 1
         let rev_min = index
-            .records
-            .column(2)
-            .as_primitive::<Float64Type>()
-            .value(agg_row);
+            .metric_store
+            .read_f64(1, agg_row)
+            .expect("read revenue_MIN");
         assert!(
             (rev_min - 100.0).abs() < f64::EPSILON,
             "root revenue_MIN should be 100.0, got {rev_min}"
         );
 
-        // revenue_MAX (Float64)
+        // revenue_MAX (Float64) — metric column 2
         let rev_max = index
-            .records
-            .column(3)
-            .as_primitive::<Float64Type>()
-            .value(agg_row);
+            .metric_store
+            .read_f64(2, agg_row)
+            .expect("read revenue_MAX");
         assert!(
             (rev_max - 300.0).abs() < f64::EPSILON,
             "root revenue_MAX should be 300.0, got {rev_max}"
         );
 
-        // revenue_COUNT (Int64)
-        let rev_count = index
-            .records
-            .column(4)
-            .as_primitive::<Int64Type>()
-            .value(agg_row);
+        // revenue_COUNT (Int64) — metric column 3
         // After sort_and_aggregate, US has count=2, DE has count=1, so star agg = 2+1 = 3
+        let rev_count = index
+            .metric_store
+            .read_i64(3, agg_row)
+            .expect("read revenue_COUNT");
         assert_eq!(
             rev_count, 3,
             "root revenue_COUNT should be 3, got {rev_count}"
         );
 
-        // *_COUNT (Int64)
+        // *_COUNT (Int64) — metric column 4
         let star_count = index
-            .records
-            .column(5)
-            .as_primitive::<Int64Type>()
-            .value(agg_row);
+            .metric_store
+            .read_i64(4, agg_row)
+            .expect("read *_COUNT");
         assert_eq!(star_count, 3, "root *_COUNT should be 3, got {star_count}");
     }
 
@@ -1470,7 +1829,7 @@ mod tests {
 
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
 
-        let total_records = index.records.num_rows();
+        let total_docs = index.num_docs;
 
         for (i, node) in index.nodes.iter().enumerate() {
             assert_ne!(
@@ -1478,8 +1837,8 @@ mod tests {
                 "node {i} should have an aggregated_doc_id"
             );
             assert!(
-                (node.aggregated_doc_id as usize) < total_records,
-                "node {i} aggregated_doc_id {} should be < total records {total_records}",
+                (node.aggregated_doc_id as usize) < total_docs,
+                "node {i} aggregated_doc_id {} should be < total docs {total_docs}",
                 node.aggregated_doc_id
             );
         }
@@ -1553,10 +1912,6 @@ mod tests {
             find_child(&index.nodes, 0, STAR_VALUE).expect("star child should exist");
 
         // Star node records should have STAR_VALUE for country dimension.
-        let country_col = index.records.column(0).as_primitive::<Int32Type>();
-        let city_col = index.records.column(1).as_primitive::<Int32Type>();
-        let pop_col = index.records.column(2).as_primitive::<Int64Type>();
-
         let star_start = star_node.start_doc_id as usize;
         let star_end = star_node.end_doc_id as usize;
         let star_count = star_end - star_start;
@@ -1569,7 +1924,7 @@ mod tests {
 
         for row in star_start..star_end {
             assert_eq!(
-                country_col.value(row),
+                index.dim_columns[0].value(row),
                 STAR_VALUE,
                 "star record country should be STAR_VALUE"
             );
@@ -1578,7 +1933,12 @@ mod tests {
         // Verify star records are sorted by city and have correct populations.
         // City dict: Berlin=0, LA=1, Munich=2, NYC=3
         let mut star_rows: Vec<(i32, i64)> = (star_start..star_end)
-            .map(|r| (city_col.value(r), pop_col.value(r)))
+            .map(|r| {
+                (
+                    index.dim_columns[1].value(r),
+                    index.metric_store.read_i64(0, r).expect("read pop"),
+                )
+            })
             .collect();
         star_rows.sort_by_key(|(city, _)| *city);
 
@@ -1670,18 +2030,31 @@ mod tests {
     // ─── Records batch schema is correct ─────────────────────────────
 
     #[test]
-    fn records_batch_has_correct_schema() {
+    fn index_has_correct_structure() {
         let batch = make_batch(&["US", "DE"], &["NYC", "Berlin"], &[100, 200]);
         let config = simple_config();
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
 
-        let schema = index.records.schema();
-        assert_eq!(schema.field(0).name(), "country");
-        assert_eq!(schema.field(0).data_type(), &DataType::Int32);
-        assert_eq!(schema.field(1).name(), "city");
-        assert_eq!(schema.field(1).data_type(), &DataType::Int32);
-        assert_eq!(schema.field(2).name(), "population_SUM");
-        assert_eq!(schema.field(2).data_type(), &DataType::Int64);
+        // 2 dimension columns (country, city).
+        assert_eq!(index.dim_columns.len(), 2, "should have 2 dim columns");
+        assert_eq!(
+            index.dictionaries[0].column_name(),
+            "country",
+            "first dim should be country"
+        );
+        assert_eq!(
+            index.dictionaries[1].column_name(),
+            "city",
+            "second dim should be city"
+        );
+
+        // 1 metric spec (population_SUM).
+        assert_eq!(index.metric_specs.len(), 1, "should have 1 metric spec");
+        assert_eq!(index.metric_specs[0].0, "population");
+        assert_eq!(index.metric_specs[0].1, AggregationFunction::Sum);
+
+        // num_docs should be positive.
+        assert!(index.num_docs > 0, "num_docs should be positive");
     }
 
     // ─── Aggregated doc for star child matches parent ────────────────

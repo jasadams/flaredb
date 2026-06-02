@@ -3173,6 +3173,7 @@ dependencies = [
  "crc32fast",
  "datafusion",
  "futures",
+ "lz4_flex",
  "metrics",
  "metrics-exporter-prometheus",
  "parquet",

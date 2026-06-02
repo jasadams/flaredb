@@ -398,13 +398,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn estimated_byte_size_tracks_on_disk_not_buffer_count() {
-        // Regression: after an Arrow IPC read, every column buffer is a
-        // zero-copy slice of one shared allocation. The old estimate used
-        // `get_buffer_memory_size()`, which counts that allocation once per
-        // buffer, inflating the size by the buffer count (~4-13x) and making
-        // the LRU cache refuse to store large indexes. The estimate must track
-        // the real resident size (≈ on-disk, since IPC here is uncompressed).
+    async fn estimated_byte_size_reflects_lazy_model() {
+        // With the lazy chunked format (v4), the estimated in-memory size
+        // reflects only the resident data: tree nodes, bit-packed dimension
+        // columns, chunk directories, chunk cache budget (1 MB), and
+        // dictionaries. The full metric data lives on disk and is NOT
+        // counted in the estimate.
+        //
+        // The estimate will be dominated by the 1 MB chunk cache budget for
+        // small indexes, and by tree + dim data for large indexes.
         use std::fmt::Write as _;
 
         let tmp = TempDir::new().expect("temp dir");
@@ -412,8 +414,6 @@ mod tests {
         let csv_dir = tmp.path().join("csvs");
         std::fs::create_dir_all(&csv_dir).expect("csv dir");
 
-        // Enough rows + an HLL metric so the record buffers dominate IPC
-        // framing, making a per-buffer multiplier unmistakable.
         let mut csv = String::from("city,country,population\n");
         for i in 0..10_000 {
             let _ = writeln!(csv, "city{i},C{},{}", i % 200, 1000 + i);
@@ -445,18 +445,23 @@ mod tests {
             .expect("build star-tree should succeed");
 
         let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-        let file_size =
-            usize::try_from(std::fs::metadata(&idx_path).expect("stat idx").len()).expect("fits");
 
         let cache = StarTreeIndexCache::new(usize::MAX);
         cache.get_or_load(&idx_path).expect("load should succeed");
         let estimated = cache.current_bytes();
 
         assert!(estimated > 0, "estimate must be non-zero");
+
+        // The estimate should be modest: tree nodes + bit-packed dims +
+        // chunk directories + 1 MB cache budget + dict overhead. For this
+        // test data, the on-disk size is ~30KB and the in-memory resident
+        // size is dominated by the 1 MB chunk cache budget, so the estimate
+        // should be roughly 1-2 MB.
+        let max_reasonable = 3 * 1024 * 1024; // 3 MB
         assert!(
-            estimated <= file_size * 2,
-            "estimated size {estimated} must track on-disk size {file_size}, \
-             not inflate by buffer count (old bug gave ~4-13x)",
+            estimated <= max_reasonable,
+            "estimated in-memory size {estimated} should be <= {max_reasonable} \
+             (lazy model: tree + dims + cache budget, not full metric data)",
         );
     }
 
