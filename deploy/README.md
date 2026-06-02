@@ -53,14 +53,11 @@ You should see 3 running jobs: Identity Resolution, Profile Updater, Sessionizat
 
 ```bash
 cd ..  # back to repo root
-cargo run -- --data-dir /tmp/flaredb-arcstream
+cargo run -- --data-dir /tmp/flaredb-arcstream --load-tables deploy/config
 ```
 
-### 3. Create tables and start ingestion
-
-Paste the commands from `config/flaredb-setup.sh` into the FlareDB REPL. The
-commands create three tables with appropriate schemas, indexes, and transforms,
-then start Kafka ingestion for each.
+Table configs are loaded automatically from `deploy/config/*.json`. These are the
+single source of truth for schemas, indexes, transforms, and ingestion settings.
 
 ### 4. Verify data is flowing
 

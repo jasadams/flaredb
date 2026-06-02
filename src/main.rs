@@ -87,6 +87,12 @@ struct Cli {
         env = "FLAREDB_INVERTED_INDEX_CACHE_SIZE"
     )]
     inverted_index_cache_size: String,
+
+    /// Override the Kafka broker address for all tables loaded via --load-tables.
+    /// Lets the same JSON config files work across environments (e.g. Docker
+    /// Compose vs k8s) without duplication.
+    #[arg(long, env = "FLAREDB_BROKERS")]
+    brokers: Option<String>,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -531,7 +537,14 @@ async fn main() -> Result<()> {
 
     // Auto-load table configs from a directory if --load-tables was specified.
     if let Some(ref tables_dir) = cli.load_tables {
-        load_table_configs(&ctx, tables_dir, &data_dir, &catalog_arc, &mut repl_state)?;
+        load_table_configs(
+            &ctx,
+            tables_dir,
+            &data_dir,
+            &catalog_arc,
+            &mut repl_state,
+            cli.brokers.as_deref(),
+        )?;
     }
 
     let http_addr: Option<SocketAddr> = cli
@@ -1520,6 +1533,7 @@ fn load_table_configs(
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
+    broker_override: Option<&str>,
 ) -> Result<()> {
     let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
         .with_context(|| {
@@ -1556,8 +1570,14 @@ fn load_table_configs(
     for config_path in &configs {
         let contents = std::fs::read_to_string(config_path)
             .with_context(|| format!("failed to read config: {}", config_path.display()))?;
-        let config: TableConfig = serde_json::from_str(&contents)
+        let mut config: TableConfig = serde_json::from_str(&contents)
             .with_context(|| format!("failed to parse config: {}", config_path.display()))?;
+
+        if let Some(brokers) = broker_override {
+            if let Some(ref mut ingestion) = config.ingestion_config {
+                ingestion.brokers = brokers.to_owned();
+            }
+        }
 
         let table_name = &config.table_name;
 

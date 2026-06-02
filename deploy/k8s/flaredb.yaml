@@ -9,138 +9,16 @@ spec:
     requests:
       storage: 10Gi
 ---
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: flaredb-tables
-  namespace: data-pipeline
-data:
-  events.json: |
-    {
-      "tableName": "events",
-      "schema": [
-        {"name": "event_id", "type": "Utf8", "nullable": false},
-        {"name": "event_type", "type": "Utf8", "nullable": false},
-        {"name": "tenant_id", "type": "Utf8", "nullable": false},
-        {"name": "event_time", "type": "Utf8", "nullable": false},
-        {"name": "canonical_id", "type": "Utf8", "nullable": false},
-        {"name": "anonymous_id", "type": "Utf8", "nullable": true},
-        {"name": "session_id", "type": "Utf8", "nullable": true},
-        {"name": "user_id", "type": "Utf8", "nullable": true},
-        {"name": "page_url", "type": "Utf8", "nullable": true},
-        {"name": "device_type", "type": "Utf8", "nullable": true},
-        {"name": "browser", "type": "Utf8", "nullable": true},
-        {"name": "country", "type": "Utf8", "nullable": true},
-        {"name": "referrer", "type": "Utf8", "nullable": true},
-        {"name": "element_id", "type": "Utf8", "nullable": true},
-        {"name": "feature_name", "type": "Utf8", "nullable": true},
-        {"name": "os", "type": "Utf8", "nullable": true},
-        {"name": "properties", "type": "Utf8", "nullable": true}
-      ],
-      "ingestionConfig": {
-        "topic": "unified-events",
-        "brokers": "redpanda.data-pipeline.svc.cluster.local:9092"
-      },
-      "transformConfigs": [
-        {"source_column": "event_time", "derived_column": "event_date", "function": "DATE_FROM_STRING"},
-        {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_STRING"}
-      ],
-      "indexConfig": {
-        "invertedIndexColumns": ["tenant_id", "event_type"],
-        "bloomFilterColumns": ["canonical_id"],
-        "starTreeConfig": {
-          "dimensions_split_order": ["tenant_id", "event_date", "country", "event_type", "device_type"],
-          "metric_aggregations": [
-            {"column": "*", "functions": ["COUNT"]},
-            {"column": "session_id", "functions": ["DISTINCT_COUNT_HLL"]},
-            {"column": "canonical_id", "functions": ["DISTINCT_COUNT_HLL"]}
-          ],
-          "max_leaf_records": 10000
-        }
-      }
-    }
-  profiles.json: |
-    {
-      "tableName": "profiles",
-      "schema": [
-        {"name": "canonical_id", "type": "Utf8", "nullable": false},
-        {"name": "tenant_id", "type": "Utf8", "nullable": false},
-        {"name": "user_id", "type": "Utf8", "nullable": true},
-        {"name": "first_seen", "type": "Timestamp(Millisecond, None)", "nullable": true},
-        {"name": "last_seen", "type": "Timestamp(Millisecond, None)", "nullable": true},
-        {"name": "updated_at", "type": "Timestamp(Millisecond, None)", "nullable": true},
-        {"name": "total_events", "type": "Int64", "nullable": true},
-        {"name": "total_sessions", "type": "Int64", "nullable": true},
-        {"name": "events_1d", "type": "Int64", "nullable": true},
-        {"name": "events_7d", "type": "Int64", "nullable": true},
-        {"name": "events_30d", "type": "Int64", "nullable": true},
-        {"name": "events_90d", "type": "Int64", "nullable": true},
-        {"name": "sessions_1d", "type": "Int64", "nullable": true},
-        {"name": "sessions_7d", "type": "Int64", "nullable": true},
-        {"name": "sessions_30d", "type": "Int64", "nullable": true},
-        {"name": "sessions_90d", "type": "Int64", "nullable": true},
-        {"name": "avg_session_duration_sec", "type": "Int64", "nullable": true},
-        {"name": "page_views", "type": "Int64", "nullable": true},
-        {"name": "clicks", "type": "Int64", "nullable": true},
-        {"name": "logins", "type": "Int64", "nullable": true},
-        {"name": "feature_uses", "type": "Int64", "nullable": true},
-        {"name": "last_page", "type": "Utf8", "nullable": true},
-        {"name": "last_country", "type": "Utf8", "nullable": true},
-        {"name": "last_device", "type": "Utf8", "nullable": true},
-        {"name": "last_browser", "type": "Utf8", "nullable": true},
-        {"name": "action", "type": "Utf8", "nullable": true},
-        {"name": "timestamp", "type": "Utf8", "nullable": true},
-        {"name": "trigger", "type": "Utf8", "nullable": true}
-      ],
-      "upsertConfig": {
-        "mode": "FULL",
-        "primary_key_columns": ["tenant_id", "canonical_id"]
-      },
-      "ingestionConfig": {
-        "topic": "profile-updates",
-        "brokers": "redpanda.data-pipeline.svc.cluster.local:9092"
-      },
-      "indexConfig": {
-        "invertedIndexColumns": ["tenant_id"],
-        "bloomFilterColumns": ["canonical_id"]
-      }
-    }
-  sessions.json: |
-    {
-      "tableName": "sessions",
-      "schema": [
-        {"name": "session_id", "type": "Utf8", "nullable": false},
-        {"name": "canonical_id", "type": "Utf8", "nullable": false},
-        {"name": "tenant_id", "type": "Utf8", "nullable": false},
-        {"name": "start_time", "type": "Utf8", "nullable": false},
-        {"name": "end_time", "type": "Utf8", "nullable": true},
-        {"name": "duration_sec", "type": "Int64", "nullable": true},
-        {"name": "event_count", "type": "Int64", "nullable": true},
-        {"name": "device_type", "type": "Utf8", "nullable": true},
-        {"name": "browser", "type": "Utf8", "nullable": true},
-        {"name": "country", "type": "Utf8", "nullable": true}
-      ],
-      "ingestionConfig": {
-        "topic": "session-events",
-        "brokers": "redpanda.data-pipeline.svc.cluster.local:9092"
-      },
-      "transformConfigs": [
-        {"source_column": "start_time", "derived_column": "session_date", "function": "DATE_FROM_STRING"},
-        {"source_column": "start_time", "derived_column": "session_hour", "function": "HOUR_FROM_STRING"}
-      ],
-      "indexConfig": {
-        "invertedIndexColumns": ["tenant_id"],
-        "starTreeConfig": {
-          "dimensions_split_order": ["tenant_id", "session_date", "country", "device_type"],
-          "metric_aggregations": [
-            {"column": "duration_sec", "functions": ["SUM"]},
-            {"column": "event_count", "functions": ["SUM"]},
-            {"column": "*", "functions": ["COUNT"]}
-          ],
-          "max_leaf_records": 10000
-        }
-      }
-    }
+# ConfigMap is generated from the canonical JSON files in deploy/config/:
+#
+#   kubectl create configmap flaredb-tables \
+#     --from-file=deploy/config/events.json \
+#     --from-file=deploy/config/profiles.json \
+#     --from-file=deploy/config/sessions.json \
+#     -n data-pipeline --dry-run=client -o yaml | kubectl apply -f -
+#
+# The JSON files use Docker Compose broker addresses (redpanda:9092).
+# The --brokers flag below overrides this for the k8s environment.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -159,7 +37,7 @@ spec:
     spec:
       containers:
       - name: flaredb
-        image: ghcr.io/jasadams/arcstream/flaredb:1.0.29
+        image: ghcr.io/jasadams/arcstream/flaredb:1.0.31
         imagePullPolicy: Always
         args:
         - --data-dir
@@ -170,6 +48,8 @@ spec:
         - /config
         - --memory-limit
         - 8G
+        - --brokers
+        - redpanda.data-pipeline.svc.cluster.local:9092
         ports:
         - containerPort: 8099
           name: http
