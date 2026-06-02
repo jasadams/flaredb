@@ -43,6 +43,8 @@ pub struct SqlRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryResponse {
     result_table: ResultTable,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query_stats: Option<rust_olap::query_exec::QueryStats>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -113,6 +115,7 @@ pub fn record_batches_to_response(batches: &[RecordBatch]) -> QueryResponse {
             },
             rows,
         },
+        query_stats: None,
     }
 }
 
@@ -486,10 +489,16 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn query_sql(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SqlRequest>,
 ) -> impl IntoResponse {
+    let include_stats = headers
+        .get("X-Include-Stats")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
     let start = Instant::now();
-    let (result, path_label) = rust_olap::query_exec::QUERY_STATS
+    let (result, path_label, captured_stats) = rust_olap::query_exec::QUERY_STATS
         .scope(std::cell::RefCell::new(None), async {
             let r = match tokio::time::timeout(
                 state.query_timeout,
@@ -500,17 +509,25 @@ async fn query_sql(
                 Ok(inner) => inner,
                 Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
             };
-            let path = rust_olap::query_exec::QUERY_STATS
-                .with(|slot| slot.borrow().as_ref().map(|s| s.path.clone()))
-                .unwrap_or_else(|| "unknown".to_owned());
-            (r, path)
+            let captured = rust_olap::query_exec::QUERY_STATS.with(|slot| slot.borrow().clone());
+            let path = captured
+                .as_ref()
+                .map_or_else(|| "unknown".to_owned(), |s| s.path.clone());
+            (r, path, captured)
         })
         .await;
-    let elapsed = start.elapsed().as_secs_f64();
-    metrics::histogram!("flaredb_query_duration_seconds", "path" => path_label).record(elapsed);
+    let elapsed = start.elapsed();
+    metrics::histogram!("flaredb_query_duration_seconds", "path" => path_label)
+        .record(elapsed.as_secs_f64());
 
     match result {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Ok(mut response) => {
+            if include_stats && let Some(mut qs) = captured_stats {
+                qs.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                response.query_stats = Some(qs);
+            }
+            (StatusCode::OK, Json(response)).into_response()
+        }
         Err(QueryError::Planning(e)) => (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -1201,6 +1218,83 @@ mod tests {
         assert!(
             text.contains("flaredb_test_counter"),
             "response should contain registered metric name, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn include_stats_header_omits_stats_for_non_segment_queries() {
+        let ctx = SessionContext::new();
+        let router = create_router(test_state_with_ctx(ctx));
+
+        let body = serde_json::json!({ "sql": "SELECT 1 AS num" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .header("X-Include-Stats", "true")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot should work");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "valid SQL with X-Include-Stats should return 200"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize response");
+
+        assert!(
+            json["result_table"].is_object(),
+            "response should contain result_table"
+        );
+        // Non-segment queries (like SELECT 1) have no QueryStats populated
+        // by the SegmentQueryPlanner — stats are correctly omitted.
+        // Full E2E stats verification with segment tables is covered in
+        // query_path_e2e tests.
+        assert!(
+            json.get("query_stats").is_none(),
+            "non-segment queries should not have query_stats, got: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_include_stats_header_omits_query_stats() {
+        let ctx = SessionContext::new();
+        let router = create_router(test_state_with_ctx(ctx));
+
+        let body = serde_json::json!({ "sql": "SELECT 1 AS num" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot should work");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "valid SQL without X-Include-Stats should return 200"
+        );
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize response");
+
+        assert!(
+            json["result_table"].is_object(),
+            "response should contain result_table"
+        );
+        assert!(
+            json.get("query_stats").is_none(),
+            "response should NOT contain query_stats without the header, got: {json}"
         );
     }
 }
