@@ -862,3 +862,37 @@ async fn index_not_eq_with_range_predicate() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Tests: X-Include-Stats HTTP header (FLA-68)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segment_query_populates_query_stats_for_http_include_stats() {
+    use rust_olap::query_exec::QUERY_STATS;
+
+    let h = build_indexed_harness().await;
+
+    let sql = "SELECT country, SUM(duration_ms) FROM t GROUP BY country";
+    let stats = QUERY_STATS
+        .scope(std::cell::RefCell::new(None), async {
+            let df = h.ctx.sql(sql).await.expect("SQL parse");
+            let _batches = df.collect().await.expect("collect");
+            QUERY_STATS.with(|slot| slot.borrow().clone())
+        })
+        .await;
+
+    let qs = stats.expect("QUERY_STATS should be populated for segment queries");
+    assert!(
+        qs.segments_total > 0,
+        "segments_total should be > 0 for a real segment query"
+    );
+    assert!(
+        qs.segments_indexed > 0,
+        "segments_indexed should be > 0 for an indexed query"
+    );
+    assert!(
+        qs.elapsed_ms > 0 || qs.rows_scanned > 0,
+        "stats should contain meaningful data: {qs:?}"
+    );
+}

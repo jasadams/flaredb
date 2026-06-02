@@ -522,11 +522,9 @@ async fn query_sql(
 
     match result {
         Ok(mut response) => {
-            if include_stats {
-                if let Some(mut qs) = captured_stats {
-                    qs.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                    response.query_stats = Some(qs);
-                }
+            if include_stats && let Some(mut qs) = captured_stats {
+                qs.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                response.query_stats = Some(qs);
             }
             (StatusCode::OK, Json(response)).into_response()
         }
