@@ -87,7 +87,7 @@ impl StarTreeIndex {
             .records
             .columns()
             .iter()
-            .map(|col| col.get_buffer_memory_size())
+            .map(datafusion::arrow::array::Array::get_buffer_memory_size)
             .sum();
 
         let dict_bytes: usize = self
