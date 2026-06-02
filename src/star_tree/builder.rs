@@ -74,6 +74,42 @@ pub struct StarTreeIndex {
     pub metric_specs: Vec<(String, AggregationFunction)>,
 }
 
+impl StarTreeIndex {
+    /// Estimate the in-memory byte size of this index.
+    ///
+    /// Used by the [`crate::index_cache::StarTreeIndexCache`] to track its
+    /// byte budget. The estimate accounts for tree nodes, the aggregated
+    /// `RecordBatch` column buffers, and the dimension dictionaries.
+    pub fn estimated_byte_size(&self) -> usize {
+        let nodes_bytes = self.nodes.len() * std::mem::size_of::<StarTreeNode>();
+
+        let records_bytes: usize = self
+            .records
+            .columns()
+            .iter()
+            .map(datafusion::arrow::array::Array::get_buffer_memory_size)
+            .sum();
+
+        let dict_bytes: usize = self
+            .dictionaries
+            .iter()
+            .map(|d| {
+                // Column name string.
+                d.column_name().len()
+                    // Sorted values vector.
+                    + d.values()
+                        .iter()
+                        .map(|v| v.len() + std::mem::size_of::<String>())
+                        .sum::<usize>()
+                    // HashMap overhead: each entry is roughly (String, i32) + bucket.
+                    + d.values().len() * (std::mem::size_of::<String>() + std::mem::size_of::<i32>() + 8)
+            })
+            .sum();
+
+        nodes_bytes + records_bytes + dict_bytes
+    }
+}
+
 // ─── Builder ─────────────────────────────────────────────────────────────
 
 /// Builds a [`StarTreeIndex`] from raw `RecordBatch`es and a

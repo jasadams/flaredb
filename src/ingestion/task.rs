@@ -1056,6 +1056,7 @@ impl IngestionTask {
         latest_offset: i64,
     ) -> Result<()> {
         let new_segment_id = meta.id.clone();
+        let flushed_row_count = meta.row_count;
 
         // Update catalog under a write lock.
         {
@@ -1068,9 +1069,30 @@ impl IngestionTask {
             cat.save().context("failed to save catalog")?;
         }
 
-        // For upsert tables: remap all PK index entries that pointed at the
-        // mutable segment to the newly-created immutable segment.
+        // For upsert tables: write an initial all-valid bitmap for the new
+        // segment so later upserts can invalidate individual rows, then remap
+        // PK index entries from the mutable segment to the new immutable one.
         if let Some(ref upsert_mutex) = ctx.upsert_manager {
+            let segment_dir = ctx
+                .data_dir
+                .join("tables")
+                .join(&ctx.config.table_name)
+                .join(&new_segment_id);
+            let mut bitmap = roaring::RoaringBitmap::new();
+            bitmap.insert_range(0..flushed_row_count as u32);
+            let bitmap_path = segment_dir.join("valid_docs.bitmap");
+            let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
+            let mut writer = std::io::BufWriter::new(
+                std::fs::File::create(&tmp_path)
+                    .with_context(|| format!("failed to create bitmap: {}", tmp_path.display()))?,
+            );
+            bitmap
+                .serialize_into(&mut writer)
+                .context("failed to serialize initial validity bitmap")?;
+            drop(writer);
+            std::fs::rename(&tmp_path, &bitmap_path)
+                .context("failed to rename initial validity bitmap")?;
+
             let mut mgr = upsert_mutex
                 .lock()
                 .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;

@@ -1,0 +1,468 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+
+use crate::star_tree::builder::StarTreeIndex;
+
+// ─── StarTreeIndexCache ─────────────────────────────────────────────────
+
+/// Shared LRU cache for star-tree indexes across all segments.
+///
+/// Indexes are loaded lazily on first query and evicted (least-recently-used
+/// first) when the total byte budget is exceeded. Thread-safe via a `Mutex`
+/// over the inner state. The lock is NOT held during disk I/O — cache misses
+/// release the lock before loading, then re-acquire to insert (with
+/// deduplication against concurrent loads of the same index).
+///
+/// When an index is evicted, the next query on the owning `ParquetSegment`
+/// re-loads it from disk (cache miss). Scan fallback only occurs when no
+/// index file exists on disk.
+pub struct StarTreeIndexCache {
+    inner: Mutex<CacheInner>,
+}
+
+struct CacheInner {
+    /// Cached indexes keyed by the absolute path of the `.startree.idx` file.
+    entries: HashMap<PathBuf, CacheEntry>,
+
+    /// LRU ordering: the back of the deque is the most-recently-used entry.
+    /// On access, the entry is moved to the back. On eviction, entries are
+    /// removed from the front via `pop_front()` (O(1) with `VecDeque`).
+    ///
+    /// Note: `touch_access_order` still does a linear scan to find and
+    /// remove the existing position before pushing to the back. A
+    /// `LinkedHashMap` would make this O(1), but at typical cache sizes
+    /// (tens of segments) the linear scan is acceptable.
+    access_order: VecDeque<PathBuf>,
+
+    /// Sum of `byte_size` across all cached entries.
+    current_bytes: usize,
+
+    /// Maximum total bytes allowed in the cache.
+    max_bytes: usize,
+}
+
+struct CacheEntry {
+    index: Arc<StarTreeIndex>,
+    byte_size: usize,
+}
+
+impl StarTreeIndexCache {
+    /// Create a new cache with the given byte budget.
+    ///
+    /// A `max_bytes` of 0 means every load is a cache miss — the index is
+    /// read from disk each time but still returned as an `Arc`.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(CacheInner {
+                entries: HashMap::new(),
+                access_order: VecDeque::new(),
+                current_bytes: 0,
+                max_bytes,
+            }),
+        }
+    }
+
+    /// Return a cached index or load it from disk, evicting LRU entries as
+    /// needed to stay within the byte budget.
+    ///
+    /// The returned `Arc<StarTreeIndex>` is safe to hold across queries — it
+    /// remains valid even if the cache evicts the entry later.
+    ///
+    /// Uses a two-phase approach to avoid holding the mutex during disk I/O:
+    /// 1. Check cache under lock, return immediately on hit.
+    /// 2. Drop lock, load from disk (potentially slow).
+    /// 3. Re-acquire lock, check if another thread loaded it (dedup), insert.
+    pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<StarTreeIndex>> {
+        // Phase 1: Check cache (fast path).
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|e| anyhow::anyhow!("index cache lock poisoned: {e}"))?;
+
+            if let Some(entry) = inner.entries.get(idx_path) {
+                let arc = Arc::clone(&entry.index);
+                touch_access_order(&mut inner.access_order, idx_path);
+                drop(inner);
+                return Ok(arc);
+            }
+        } // Lock dropped here.
+
+        // Phase 2: Load from disk without holding the lock.
+        let index = StarTreeIndex::read_from(idx_path)
+            .with_context(|| format!("failed to load star-tree index: {}", idx_path.display()))?;
+        let byte_size = index.estimated_byte_size();
+        let arc = Arc::new(index);
+
+        // Phase 3: Re-acquire lock and insert (check for concurrent load).
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|e| anyhow::anyhow!("index cache lock poisoned: {e}"))?;
+
+        // Another thread may have loaded this while we were reading.
+        if let Some(entry) = inner.entries.get(idx_path) {
+            let existing = Arc::clone(&entry.index);
+            touch_access_order(&mut inner.access_order, idx_path);
+            return Ok(existing);
+        }
+
+        // Evict LRU entries until there is room for the new entry.
+        while inner.current_bytes + byte_size > inner.max_bytes && !inner.access_order.is_empty() {
+            if let Some(evict_key) = inner.access_order.pop_front()
+                && let Some(evicted) = inner.entries.remove(&evict_key)
+            {
+                inner.current_bytes -= evicted.byte_size;
+                tracing::debug!(
+                    path = %evict_key.display(),
+                    freed_bytes = evicted.byte_size,
+                    "evicted star-tree index from cache"
+                );
+            }
+        }
+
+        // Only insert if the entry fits within the budget (it may not if
+        // the single entry exceeds max_bytes, e.g. max_bytes=0).
+        if inner.current_bytes + byte_size <= inner.max_bytes {
+            inner.current_bytes += byte_size;
+            inner.access_order.push_back(idx_path.to_path_buf());
+            inner.entries.insert(
+                idx_path.to_path_buf(),
+                CacheEntry {
+                    index: Arc::clone(&arc),
+                    byte_size,
+                },
+            );
+        }
+        drop(inner);
+
+        Ok(arc)
+    }
+
+    /// Total bytes currently used by cached indexes.
+    pub fn current_bytes(&self) -> usize {
+        self.inner.lock().map_or(0, |inner| inner.current_bytes)
+    }
+
+    /// Number of indexes currently in the cache.
+    pub fn entry_count(&self) -> usize {
+        self.inner.lock().map_or(0, |inner| inner.entries.len())
+    }
+}
+
+/// Move `key` to the back of the access order deque (most recently used).
+///
+/// The linear scan via `position()` is O(n) but acceptable at typical cache
+/// sizes (tens of segments). A `LinkedHashMap` would make this O(1) if
+/// cache sizes grow significantly.
+fn touch_access_order(order: &mut VecDeque<PathBuf>, key: &Path) {
+    if let Some(pos) = order.iter().position(|p| p == key) {
+        order.remove(pos);
+    }
+    order.push_back(key.to_path_buf());
+}
+
+impl std::fmt::Debug for StarTreeIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (entries, bytes, max) = self.inner.lock().map_or((0, 0, 0), |inner| {
+            (inner.entries.len(), inner.current_bytes, inner.max_bytes)
+        });
+        f.debug_struct("StarTreeIndexCache")
+            .field("entries", &entries)
+            .field("current_bytes", &bytes)
+            .field("max_bytes", &max)
+            .finish()
+    }
+}
+
+// ─── Tests ──────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::segment::build_star_tree_for_segment;
+    use crate::segment::write_segment;
+    use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+
+    fn test_star_tree_config() -> StarTreeConfig {
+        StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "population".to_owned(),
+                    functions: vec![AggregationFunction::Sum],
+                },
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 1,
+        }
+    }
+
+    fn write_test_csv(dir: &std::path::Path) -> std::path::PathBuf {
+        let csv_path = dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\n\
+             NYC,US,8000000\n\
+             LA,US,4000000\n\
+             Chicago,US,2700000\n\
+             Berlin,DE,3700000\n\
+             Munich,DE,1500000\n\
+             Tokyo,JP,14000000\n",
+        )
+        .expect("write CSV");
+        csv_path
+    }
+
+    /// Set up a segment directory with a Parquet file and a star-tree index.
+    /// Returns (tmp_dir_guard, index_file_path).
+    async fn setup_indexed_segment() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv(&csv_dir);
+
+        let (_schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+
+        let config = test_star_tree_config();
+        build_star_tree_for_segment(&segment_dir, &config, None)
+            .await
+            .expect("build star-tree should succeed");
+
+        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        assert!(idx_path.exists(), "star-tree index file should exist");
+
+        (tmp, idx_path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_loads_on_first_access() {
+        let (_tmp, idx_path) = setup_indexed_segment().await;
+
+        let cache = StarTreeIndexCache::new(100 * 1024 * 1024); // 100 MB budget
+        assert_eq!(cache.entry_count(), 0, "cache should start empty");
+
+        let index = cache
+            .get_or_load(&idx_path)
+            .expect("get_or_load should succeed");
+
+        assert_eq!(cache.entry_count(), 1, "cache should have one entry");
+        assert!(
+            cache.current_bytes() > 0,
+            "cache should track non-zero bytes"
+        );
+        assert!(
+            !index.nodes.is_empty(),
+            "loaded index should have tree nodes"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_returns_same_arc_on_second_access() {
+        let (_tmp, idx_path) = setup_indexed_segment().await;
+
+        let cache = StarTreeIndexCache::new(100 * 1024 * 1024);
+
+        let first = cache
+            .get_or_load(&idx_path)
+            .expect("first load should succeed");
+        let second = cache
+            .get_or_load(&idx_path)
+            .expect("second load should succeed");
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second access should return the same Arc (cache hit)"
+        );
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should still have just one entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eviction_under_budget() {
+        let (_tmp, idx_path) = setup_indexed_segment().await;
+
+        // First load to determine actual byte size.
+        let probe_cache = StarTreeIndexCache::new(usize::MAX);
+        probe_cache
+            .get_or_load(&idx_path)
+            .expect("probe load should succeed");
+        let single_index_bytes = probe_cache.current_bytes();
+        assert!(
+            single_index_bytes > 0,
+            "index should have non-zero byte size"
+        );
+
+        // Create a cache that can hold exactly one index.
+        // Loading the same path twice won't trigger eviction (same key),
+        // so we verify by checking the budget is respected.
+        let tiny_cache = StarTreeIndexCache::new(single_index_bytes);
+        let loaded = tiny_cache
+            .get_or_load(&idx_path)
+            .expect("load should succeed");
+        assert_eq!(tiny_cache.entry_count(), 1, "cache should hold one entry");
+        assert!(!loaded.nodes.is_empty(), "loaded index should be valid");
+    }
+
+    /// Write a different CSV so `write_segment` produces a distinct segment
+    /// directory (different table name) with its own star-tree index file.
+    fn write_test_csv_alt(dir: &std::path::Path) -> std::path::PathBuf {
+        let csv_path = dir.join("countries.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\n\
+             Paris,FR,2200000\n\
+             Lyon,FR,500000\n\
+             Madrid,ES,3200000\n\
+             Barcelona,ES,1600000\n",
+        )
+        .expect("write CSV alt");
+        csv_path
+    }
+
+    /// Set up a second, distinct segment directory with a Parquet file and
+    /// a star-tree index. Uses a different table name so the index file path
+    /// is different from `setup_indexed_segment()`.
+    async fn setup_indexed_segment_alt() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv_alt(&csv_dir);
+
+        let (_schema, seg_meta) =
+            write_segment(&csv_path, "countries", &data_dir, None, None, None)
+                .await
+                .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
+
+        let config = test_star_tree_config();
+        build_star_tree_for_segment(&segment_dir, &config, None)
+            .await
+            .expect("build star-tree should succeed");
+
+        let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        assert!(idx_path.exists(), "star-tree index file should exist");
+
+        (tmp, idx_path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eviction_cross_entry_evicts_first_when_second_loaded() {
+        let (_tmp_a, idx_path_a) = setup_indexed_segment().await;
+        let (_tmp_b, idx_path_b) = setup_indexed_segment_alt().await;
+
+        // Probe to determine index byte sizes.
+        let probe_cache = StarTreeIndexCache::new(usize::MAX);
+        probe_cache
+            .get_or_load(&idx_path_a)
+            .expect("probe load A should succeed");
+        let size_a = probe_cache.current_bytes();
+
+        probe_cache
+            .get_or_load(&idx_path_b)
+            .expect("probe load B should succeed");
+        let size_b = probe_cache.current_bytes() - size_a;
+
+        assert!(size_a > 0, "index A should have non-zero byte size");
+        assert!(size_b > 0, "index B should have non-zero byte size");
+
+        // Create a cache sized to hold only one index (the larger of the
+        // two, so whichever is loaded second will fit but NOT both).
+        let max_bytes = std::cmp::max(size_a, size_b);
+        let cache = StarTreeIndexCache::new(max_bytes);
+
+        // Load first index.
+        let first = cache
+            .get_or_load(&idx_path_a)
+            .expect("load A should succeed");
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should have one entry after A"
+        );
+        assert!(!first.nodes.is_empty(), "index A should be valid");
+
+        // Load second index — should evict the first.
+        let second = cache
+            .get_or_load(&idx_path_b)
+            .expect("load B should succeed");
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should still have exactly one entry after eviction"
+        );
+        assert!(!second.nodes.is_empty(), "index B should be valid");
+
+        // The surviving entry should be the second index (B), not the first.
+        let reloaded_b = cache
+            .get_or_load(&idx_path_b)
+            .expect("reload B should succeed");
+        assert!(
+            Arc::ptr_eq(&second, &reloaded_b),
+            "B should still be in cache (not re-loaded from disk)"
+        );
+
+        // Loading A again should require a disk load (not a cache hit).
+        let reloaded_a = cache
+            .get_or_load(&idx_path_a)
+            .expect("reload A should succeed");
+        assert!(
+            !Arc::ptr_eq(&first, &reloaded_a),
+            "A was evicted and re-loaded, so it should be a different Arc"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_does_not_load_indexes() {
+        let (_tmp, idx_path) = setup_indexed_segment().await;
+        let segment_dir = idx_path.parent().expect("idx_path should have parent");
+
+        let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
+
+        // Create a ParquetSegment with the cache — should NOT load the index.
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let config = test_star_tree_config();
+        let _segment = crate::parquet_segment::ParquetSegment::with_index_cache(
+            segment_dir.to_path_buf(),
+            schema,
+            Some(config),
+            None,
+            None,
+            Arc::clone(&cache),
+        );
+
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "creating a segment with cache should NOT eagerly load the index"
+        );
+        assert_eq!(
+            cache.current_bytes(),
+            0,
+            "no bytes should be used before any query"
+        );
+    }
+}

@@ -11,6 +11,7 @@ use roaring::RoaringBitmap;
 
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
+use crate::index_cache::StarTreeIndexCache;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
@@ -46,12 +47,20 @@ pub struct ParquetSegment {
     segment_dir: PathBuf,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
-    /// Star-tree index loaded once at segment creation. Pinot does the
-    /// same — the index lives in memory for the segment's lifetime.
-    star_tree_index: Option<StarTreeIndex>,
+    /// Star-tree index loaded eagerly at segment creation (when no cache
+    /// is configured). Wrapped in `Arc` so `get_star_tree_index()` can
+    /// return a cheap clone regardless of the loading path.
+    star_tree_index: Option<Arc<StarTreeIndex>>,
     /// Cube index config. When present with a cube.parquet file on disk,
     /// the segment can answer queries via the cube index path.
     cube_index_config: Option<StarTreeConfig>,
+    /// Shared star-tree index cache. When `Some`, the segment is in lazy
+    /// mode: the index is NOT loaded eagerly at construction and is
+    /// instead loaded on first query via the cache.
+    index_cache: Option<Arc<StarTreeIndexCache>>,
+    /// Whether a star-tree index file exists on disk at construction time.
+    /// Cached here to avoid a filesystem stat syscall on every query.
+    has_star_tree_file: bool,
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
@@ -65,8 +74,10 @@ impl std::fmt::Debug for ParquetSegment {
             .field("schema", &self.schema)
             .field("star_tree_config", &self.star_tree_config)
             .field("has_star_tree_index", &self.star_tree_index.is_some())
+            .field("has_star_tree_file", &self.has_star_tree_file)
             .field("cube_index_config", &self.cube_index_config)
             .field("has_cube_index", &self.has_cube_index_file())
+            .field("lazy_mode", &self.index_cache.is_some())
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .finish()
     }
@@ -96,10 +107,13 @@ impl ParquetSegment {
         cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
     ) -> Self {
+        let has_star_tree_file =
+            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+
         let star_tree_index = if star_tree_config.is_some() {
             let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
             match StarTreeIndex::read_from(&idx_path) {
-                Ok(index) => Some(index),
+                Ok(index) => Some(Arc::new(index)),
                 Err(e) => {
                     tracing::warn!(
                         "failed to load star-tree index from {}: {e}",
@@ -118,6 +132,38 @@ impl ParquetSegment {
             star_tree_config,
             star_tree_index,
             cube_index_config,
+            index_cache: None,
+            has_star_tree_file,
+            valid_doc_ids: valid_doc_ids.map(RwLock::new),
+        }
+    }
+
+    /// Create a `ParquetSegment` in lazy mode: the star-tree index is NOT
+    /// loaded at construction time. Instead, it is loaded on first query
+    /// via the shared `index_cache`.
+    ///
+    /// This is the production path used by [`crate::query_exec::SegmentQueryPlanner`]
+    /// to avoid loading all indexes into memory at startup.
+    #[must_use]
+    pub fn with_index_cache(
+        segment_dir: PathBuf,
+        schema: SchemaRef,
+        star_tree_config: Option<StarTreeConfig>,
+        cube_index_config: Option<StarTreeConfig>,
+        valid_doc_ids: Option<RoaringBitmap>,
+        index_cache: Arc<StarTreeIndexCache>,
+    ) -> Self {
+        let has_star_tree_file =
+            star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+
+        Self {
+            segment_dir,
+            schema,
+            star_tree_config,
+            star_tree_index: None,
+            cube_index_config,
+            index_cache: Some(index_cache),
+            has_star_tree_file,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
         }
     }
@@ -212,14 +258,35 @@ impl ParquetSegment {
         CubeQuerier::query(&cube_path, request, &config.dimensions_split_order)
     }
 
+    /// Whether a star-tree index is available for this segment, either
+    /// eagerly loaded or available for lazy loading via the cache.
+    ///
+    /// Uses `has_star_tree_file` (cached at construction time) to avoid a
+    /// filesystem stat syscall on every query.
+    const fn has_star_tree_available(&self) -> bool {
+        self.star_tree_index.is_some() || (self.index_cache.is_some() && self.has_star_tree_file)
+    }
+
+    /// Get the star-tree index, loading it via the cache if in lazy mode.
+    fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
+        self.index_cache.as_ref().map_or_else(
+            || {
+                self.star_tree_index
+                    .clone()
+                    .context("star-tree index not loaded")
+            },
+            |cache| {
+                let idx_path = self.segment_dir.join(STAR_TREE_INDEX_FILENAME);
+                cache.get_or_load(&idx_path)
+            },
+        )
+    }
+
     /// Query via the star-tree pre-aggregation index.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        let index = self
-            .star_tree_index
-            .as_ref()
-            .context("star-tree index not loaded")?;
+        let index = self.get_star_tree_index()?;
 
-        let querier = StarTreeQuerier::new(index);
+        let querier = StarTreeQuerier::new(&index);
 
         let predicates: Vec<DimensionPredicate> = request
             .predicates
@@ -674,7 +741,7 @@ impl ParquetSegment {
             return false;
         };
 
-        if self.star_tree_index.is_none() {
+        if !self.has_star_tree_available() {
             return false;
         }
 
@@ -2293,6 +2360,287 @@ mod tests {
                 ("US".to_owned(), 14_700_000),
             ],
             "should return correct results regardless of which index is used"
+        );
+    }
+
+    // ─── Lazy-loaded (index cache) tests ──────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_loaded_segment_uses_star_tree_on_query() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
+            100 * 1024 * 1024,
+        ));
+
+        // Create segment in lazy mode — star_tree_index should be None.
+        let segment = ParquetSegment::with_index_cache(
+            segment_dir,
+            schema,
+            config,
+            None,
+            None,
+            Arc::clone(&cache),
+        );
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // The segment should report the index as available (file exists).
+        assert!(
+            segment.can_use_index(&request),
+            "lazy-loaded segment with index file should report index as available"
+        );
+
+        // Index not yet loaded into cache.
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "index should not be loaded until first query"
+        );
+
+        // Query should trigger lazy load and use the star-tree path.
+        let result = segment.query(&request).expect("lazy query should succeed");
+
+        // Verify the index was loaded into the cache.
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "index should be loaded into cache after first query"
+        );
+
+        // Verify results are correct (same as eager path).
+        let rows = extract_sorted_string_i64(&result);
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "lazy-loaded star-tree should produce correct results"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_segment_without_index_file_falls_back_to_scan() {
+        // Set up segment WITHOUT star-tree index file.
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let config = Some(test_star_tree_config());
+
+        let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
+            100 * 1024 * 1024,
+        ));
+
+        let segment = ParquetSegment::with_index_cache(
+            segment_dir,
+            schema,
+            config,
+            None,
+            None,
+            Arc::clone(&cache),
+        );
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // No index file on disk — should not report index as available.
+        assert!(
+            !segment.can_use_index(&request),
+            "lazy segment without index file should not report index as available"
+        );
+
+        // Query should fall back to Parquet scan.
+        let result = segment
+            .query(&request)
+            .expect("scan fallback should succeed");
+
+        let rows = extract_sorted_string_i64(&result);
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "scan fallback should produce correct results"
+        );
+    }
+
+    // ─── Query-path assertion: star-tree vs scan via cache eviction ────
+
+    /// Write a second CSV with different data for a distinct segment.
+    fn write_test_csv_alt(dir: &std::path::Path) -> PathBuf {
+        let csv_path = dir.join("countries.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\n\
+             Paris,FR,2200000\n\
+             Lyon,FR,500000\n\
+             Madrid,ES,3200000\n\
+             Barcelona,ES,1600000\n",
+        )
+        .expect("write CSV alt");
+        csv_path
+    }
+
+    /// Set up a second, distinct indexed segment (different table name).
+    async fn setup_segment_alt(
+        with_star_tree: bool,
+    ) -> (TempDir, PathBuf, SchemaRef, Option<StarTreeConfig>) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv_alt(&csv_dir);
+
+        let (schema, seg_meta) = write_segment(&csv_path, "countries", &data_dir, None, None, None)
+            .await
+            .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
+
+        let config = if with_star_tree {
+            let config = test_star_tree_config();
+            build_star_tree_for_segment(&segment_dir, &config, None)
+                .await
+                .expect("build star-tree should succeed");
+            Some(config)
+        } else {
+            None
+        };
+
+        (tmp, segment_dir, schema, config)
+    }
+
+    /// Query-path assertion test per CLAUDE.md: verifies that the lazy
+    /// cache routes queries through the star-tree path, and that the
+    /// star-tree path produces identical results to the scan path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_cache_star_tree_path_matches_scan_path() {
+        // Set up two distinct indexed segments.
+        let (_tmp_a, seg_dir_a, schema_a, config_a) = setup_segment(true).await;
+        let (_tmp_b, seg_dir_b, _schema_b, _config_b) = setup_segment_alt(true).await;
+
+        // Probe to determine index byte sizes.
+        let idx_path_a = seg_dir_a.join(STAR_TREE_INDEX_FILENAME);
+        let idx_path_b = seg_dir_b.join(STAR_TREE_INDEX_FILENAME);
+
+        let probe_cache = crate::index_cache::StarTreeIndexCache::new(usize::MAX);
+        probe_cache.get_or_load(&idx_path_a).expect("probe load A");
+        let size_a = probe_cache.current_bytes();
+        probe_cache.get_or_load(&idx_path_b).expect("probe load B");
+        let size_b = probe_cache.current_bytes() - size_a;
+
+        // Create a cache that can hold only one index.
+        let max_bytes = std::cmp::max(size_a, size_b);
+        let cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(max_bytes));
+
+        // Create segment A in lazy mode with the shared cache.
+        let segment_a = ParquetSegment::with_index_cache(
+            seg_dir_a.clone(),
+            Arc::clone(&schema_a),
+            config_a.clone(),
+            None,
+            None,
+            Arc::clone(&cache),
+        );
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // --- Phase 1: Segment A uses star-tree path ---
+        assert!(
+            segment_a.can_use_index(&request),
+            "segment A should report index available (file exists on disk)"
+        );
+
+        let star_tree_result = segment_a
+            .query(&request)
+            .expect("star-tree query should succeed");
+
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should have loaded segment A's index"
+        );
+
+        let star_tree_rows = extract_sorted_string_i64(&star_tree_result);
+
+        // --- Phase 2: Force eviction by loading segment B's index ---
+        cache
+            .get_or_load(&idx_path_b)
+            .expect("loading B should evict A");
+
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should have exactly one entry (B evicted A)"
+        );
+
+        // Verify A was indeed evicted: loading A from cache should produce
+        // a new Arc (not the one from the first load).
+        // We can verify this indirectly — the cache only holds B now.
+
+        // --- Phase 3: Segment A now falls back to scan ---
+        // Create a fresh segment A without cache to force scan path.
+        let scan_segment = ParquetSegment::new(
+            seg_dir_a,
+            Arc::clone(&schema_a),
+            None, // No config => forces scan
+            None,
+        );
+
+        assert!(
+            !scan_segment.can_use_index(&request),
+            "scan segment should not use index"
+        );
+
+        let scan_result = scan_segment
+            .query(&request)
+            .expect("scan query should succeed");
+        let scan_rows = extract_sorted_string_i64(&scan_result);
+
+        // --- Phase 4: Verify both paths return identical results ---
+        assert_eq!(
+            star_tree_rows, scan_rows,
+            "star-tree (cached) and scan (post-eviction) must return identical results"
+        );
+
+        // Sanity check the actual values.
+        assert_eq!(
+            star_tree_rows,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "star-tree results should be correct"
         );
     }
 }

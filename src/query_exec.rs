@@ -21,6 +21,7 @@ use datafusion::physical_plan::{
 use rayon::prelude::*;
 
 use crate::catalog::Catalog;
+use crate::index_cache::StarTreeIndexCache;
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
@@ -804,16 +805,25 @@ pub struct SegmentQueryPlanner {
     /// every query. Entries are evicted when a segment disappears from the
     /// catalog (e.g., after compaction replaces it).
     segment_cache: RwLock<HashMap<String, Arc<ParquetSegment>>>,
+    /// Shared LRU cache for star-tree indexes. Segments created via this
+    /// planner use lazy loading: indexes are loaded on first query and
+    /// evicted under memory pressure.
+    index_cache: Arc<StarTreeIndexCache>,
 }
 
 impl SegmentQueryPlanner {
-    /// Create a new `SegmentQueryPlanner`.
-    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    /// Create a new `SegmentQueryPlanner` with a shared star-tree index cache.
+    pub fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        data_dir: PathBuf,
+        index_cache: Arc<StarTreeIndexCache>,
+    ) -> Self {
         Self {
             catalog,
             data_dir,
             mutable_segments: None,
             segment_cache: RwLock::new(HashMap::new()),
+            index_cache,
         }
     }
 
@@ -855,11 +865,13 @@ impl SegmentQueryPlanner {
                         None
                     }
                 };
-                Arc::new(ParquetSegment::new(
+                Arc::new(ParquetSegment::with_index_cache(
                     seg_dir,
                     Arc::clone(table_schema),
                     star_tree_config.cloned(),
+                    None,
                     bitmap,
+                    Arc::clone(&self.index_cache),
                 )) as Arc<dyn Segment>
             })
             .collect()
@@ -925,11 +937,12 @@ impl SegmentQueryPlanner {
             .iter()
             .map(|seg| {
                 let key = format!("{table_name}/{}", seg.id);
+                let index_cache = &self.index_cache;
                 let entry = cache.entry(key).or_insert_with(|| {
                     tracing::debug!(
                         table = %table_name,
                         segment_id = %seg.id,
-                        "segment cache miss — loading star-tree index from disk"
+                        "segment cache miss — creating lazy-loaded segment"
                     );
                     let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
                     let bitmap = match ParquetSegment::load_bitmap(&seg_dir) {
@@ -943,11 +956,13 @@ impl SegmentQueryPlanner {
                             None
                         }
                     };
-                    Arc::new(ParquetSegment::new(
+                    Arc::new(ParquetSegment::with_index_cache(
                         seg_dir,
                         Arc::clone(table_schema),
                         star_tree_config.cloned(),
+                        None,
                         bitmap,
+                        Arc::clone(index_cache),
                     ))
                 });
                 Arc::clone(entry) as Arc<dyn Segment>
@@ -1446,7 +1461,10 @@ mod tests {
         let catalog = Arc::new(std::sync::RwLock::new(
             Catalog::load(&data_dir).expect("should reload catalog"),
         ));
-        let planner = SegmentQueryPlanner::new(catalog, data_dir);
+        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache);
 
         // Verify cache starts empty.
         assert!(

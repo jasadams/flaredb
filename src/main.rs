@@ -71,6 +71,12 @@ struct Cli {
     /// Defaults to 75% of available system memory.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     memory_limit: Option<String>,
+
+    /// Maximum memory for the star-tree index LRU cache (e.g. 512M, 1G).
+    /// Default: 256M. Indexes are loaded lazily on first query and evicted
+    /// under memory pressure.
+    #[arg(long, default_value = "256M", env = "FLAREDB_INDEX_CACHE_SIZE")]
+    index_cache_size: String,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -380,13 +386,28 @@ async fn main() -> Result<()> {
         Arc::clone(&task_health),
     );
 
+    // Parse index cache size and create the shared LRU cache.
+    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
+        format!(
+            "invalid --index-cache-size value: '{}'",
+            cli.index_cache_size
+        )
+    })?;
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        index_cache_bytes,
+    ));
+    tracing::info!(
+        index_cache_mb = index_cache_bytes / (1024 * 1024),
+        "Star-tree index LRU cache configured"
+    );
+
     // Build a custom SessionState with the star-tree optimizer rule and
     // extension planner so aggregation queries can be served from pre-computed
     // star-tree indexes when available. The planner gets the mutable segments
     // registry so it can include in-flight streaming data.
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
     let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone())
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache)
             .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1510,7 +1531,14 @@ fn load_table_configs(
         };
 
         if exists {
-            println!("Table '{table_name}' already exists, skipping");
+            let updated = sync_index_config_from_file(catalog, &config).with_context(|| {
+                format!("failed to sync index config for existing table '{table_name}'")
+            })?;
+            if updated {
+                println!("Table '{table_name}' already exists, index config updated");
+            } else {
+                println!("Table '{table_name}' already exists, config unchanged");
+            }
             skipped += 1;
             continue;
         }
@@ -1528,6 +1556,70 @@ fn load_table_configs(
 
     println!("Table configs: {loaded} loaded, {skipped} already existed");
     Ok(())
+}
+
+/// Compare index configs from a config file against the catalog and update if
+/// they differ. Returns `true` if any config was changed.
+fn sync_index_config_from_file(
+    catalog: &Arc<RwLock<Catalog>>,
+    config: &TableConfig,
+) -> Result<bool> {
+    let table_name = &config.table_name;
+    let mut cat = catalog
+        .write()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    let Some(ref ic) = config.index_config else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+
+    let desired_inverted = ic.inverted_index_columns.clone();
+    let current_inverted = {
+        let table = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.inverted_index_columns().map(<[String]>::to_vec)
+    };
+    if desired_inverted != current_inverted {
+        if let Some(ref cols) = desired_inverted {
+            println!("  Updating inverted indexes: {}", cols.join(", "));
+            cat.set_inverted_index_columns(table_name, cols.clone())?;
+        } else {
+            println!("  Clearing inverted indexes");
+            cat.clear_inverted_index_columns(table_name)?;
+        }
+        changed = true;
+    }
+
+    let desired_bloom = ic.bloom_filter_column_configs();
+    let current_bloom = {
+        let table = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table
+            .bloom_filter_columns()
+            .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec)
+    };
+    if desired_bloom != current_bloom {
+        if let Some(configs) = desired_bloom {
+            let col_names: Vec<String> = configs.iter().map(|c| c.column.clone()).collect();
+            println!("  Updating bloom filters: {}", col_names.join(", "));
+            cat.set_bloom_filter_columns(table_name, configs)?;
+        } else {
+            println!("  Clearing bloom filters");
+            cat.clear_bloom_filter_columns(table_name)?;
+        }
+        changed = true;
+    }
+
+    if changed {
+        cat.save()
+            .context("failed to save catalog after index config sync")?;
+    }
+
+    Ok(changed)
 }
 
 fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
@@ -3008,8 +3100,11 @@ mod tests {
         let olap_schema = OlapSchema::new(Arc::clone(catalog));
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
         let segment_query_planner =
-            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf());
+            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache);
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
@@ -3377,8 +3472,11 @@ mod tests {
 
         // Set up DataFusion session with star-tree optimizer.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
         let segment_query_planner =
-            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone());
+            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache);
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
