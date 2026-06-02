@@ -4,11 +4,58 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
+use crate::inverted_index::InvertedIndex;
 use crate::star_tree::builder::StarTreeIndex;
 
-// ─── StarTreeIndexCache ─────────────────────────────────────────────────
+// ─── CacheableIndex trait ──────────────────────────────────────────────
 
-/// Shared LRU cache for star-tree indexes across all segments.
+/// Trait for types that can be loaded from a file path and cached.
+pub trait CacheableIndex: Send + Sync + 'static {
+    /// Load the index from the file at `path`.
+    fn load_from_path(path: &Path) -> Result<Self>
+    where
+        Self: Sized;
+
+    /// Estimated in-memory byte size for cache accounting.
+    fn estimated_byte_size(&self) -> usize;
+
+    /// Human-readable name for log messages (e.g., "star-tree", "inverted").
+    fn cache_name() -> &'static str;
+}
+
+impl CacheableIndex for StarTreeIndex {
+    fn load_from_path(path: &Path) -> Result<Self> {
+        Self::read_from(path)
+    }
+
+    fn estimated_byte_size(&self) -> usize {
+        self.estimated_byte_size()
+    }
+
+    fn cache_name() -> &'static str {
+        "star-tree"
+    }
+}
+
+impl CacheableIndex for InvertedIndex {
+    fn load_from_path(path: &Path) -> Result<Self> {
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open inverted index: {}", path.display()))?;
+        Self::read_from(&mut file)
+    }
+
+    fn estimated_byte_size(&self) -> usize {
+        self.estimated_byte_size()
+    }
+
+    fn cache_name() -> &'static str {
+        "inverted"
+    }
+}
+
+// ─── IndexLruCache<T> ──────────────────────────────────────────────────
+
+/// Generic LRU cache for index types.
 ///
 /// Indexes are loaded lazily on first query and evicted (least-recently-used
 /// first) when the total byte budget is exceeded. Thread-safe via a `Mutex`
@@ -16,16 +63,16 @@ use crate::star_tree::builder::StarTreeIndex;
 /// release the lock before loading, then re-acquire to insert (with
 /// deduplication against concurrent loads of the same index).
 ///
-/// When an index is evicted, the next query on the owning `ParquetSegment`
-/// re-loads it from disk (cache miss). Scan fallback only occurs when no
-/// index file exists on disk.
-pub struct StarTreeIndexCache {
-    inner: Mutex<CacheInner>,
+/// When an index is evicted, the next query on the owning segment re-loads it
+/// from disk (cache miss). Scan fallback only occurs when no index file exists
+/// on disk.
+pub struct IndexLruCache<T: CacheableIndex> {
+    inner: Mutex<LruCacheInner<T>>,
 }
 
-struct CacheInner {
-    /// Cached indexes keyed by the absolute path of the `.startree.idx` file.
-    entries: HashMap<PathBuf, CacheEntry>,
+struct LruCacheInner<T> {
+    /// Cached indexes keyed by the absolute path of the index file.
+    entries: HashMap<PathBuf, LruEntry<T>>,
 
     /// LRU ordering: the back of the deque is the most-recently-used entry.
     /// On access, the entry is moved to the back. On eviction, entries are
@@ -44,19 +91,19 @@ struct CacheInner {
     max_bytes: usize,
 }
 
-struct CacheEntry {
-    index: Arc<StarTreeIndex>,
+struct LruEntry<T> {
+    value: Arc<T>,
     byte_size: usize,
 }
 
-impl StarTreeIndexCache {
+impl<T: CacheableIndex> IndexLruCache<T> {
     /// Create a new cache with the given byte budget.
     ///
     /// A `max_bytes` of 0 means every load is a cache miss — the index is
     /// read from disk each time but still returned as an `Arc`.
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            inner: Mutex::new(CacheInner {
+            inner: Mutex::new(LruCacheInner {
                 entries: HashMap::new(),
                 access_order: VecDeque::new(),
                 current_bytes: 0,
@@ -68,23 +115,25 @@ impl StarTreeIndexCache {
     /// Return a cached index or load it from disk, evicting LRU entries as
     /// needed to stay within the byte budget.
     ///
-    /// The returned `Arc<StarTreeIndex>` is safe to hold across queries — it
-    /// remains valid even if the cache evicts the entry later.
+    /// The returned `Arc<T>` is safe to hold across queries — it remains
+    /// valid even if the cache evicts the entry later.
     ///
     /// Uses a two-phase approach to avoid holding the mutex during disk I/O:
     /// 1. Check cache under lock, return immediately on hit.
     /// 2. Drop lock, load from disk (potentially slow).
     /// 3. Re-acquire lock, check if another thread loaded it (dedup), insert.
-    pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<StarTreeIndex>> {
+    pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<T>> {
+        let cache_name = T::cache_name();
+
         // Phase 1: Check cache (fast path).
         {
             let mut inner = self
                 .inner
                 .lock()
-                .map_err(|e| anyhow::anyhow!("index cache lock poisoned: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
 
             if let Some(entry) = inner.entries.get(idx_path) {
-                let arc = Arc::clone(&entry.index);
+                let arc = Arc::clone(&entry.value);
                 touch_access_order(&mut inner.access_order, idx_path);
                 drop(inner);
                 return Ok(arc);
@@ -92,8 +141,9 @@ impl StarTreeIndexCache {
         } // Lock dropped here.
 
         // Phase 2: Load from disk without holding the lock.
-        let index = StarTreeIndex::read_from(idx_path)
-            .with_context(|| format!("failed to load star-tree index: {}", idx_path.display()))?;
+        let index = T::load_from_path(idx_path).with_context(|| {
+            format!("failed to load {cache_name} index: {}", idx_path.display())
+        })?;
         let byte_size = index.estimated_byte_size();
         let arc = Arc::new(index);
 
@@ -101,11 +151,11 @@ impl StarTreeIndexCache {
         let mut inner = self
             .inner
             .lock()
-            .map_err(|e| anyhow::anyhow!("index cache lock poisoned: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
 
         // Another thread may have loaded this while we were reading.
         if let Some(entry) = inner.entries.get(idx_path) {
-            let existing = Arc::clone(&entry.index);
+            let existing = Arc::clone(&entry.value);
             touch_access_order(&mut inner.access_order, idx_path);
             return Ok(existing);
         }
@@ -119,7 +169,7 @@ impl StarTreeIndexCache {
                 tracing::debug!(
                     path = %evict_key.display(),
                     freed_bytes = evicted.byte_size,
-                    "evicted star-tree index from cache"
+                    "evicted {cache_name} index from cache"
                 );
             }
         }
@@ -131,8 +181,8 @@ impl StarTreeIndexCache {
             inner.access_order.push_back(idx_path.to_path_buf());
             inner.entries.insert(
                 idx_path.to_path_buf(),
-                CacheEntry {
-                    index: Arc::clone(&arc),
+                LruEntry {
+                    value: Arc::clone(&arc),
                     byte_size,
                 },
             );
@@ -140,6 +190,21 @@ impl StarTreeIndexCache {
         drop(inner);
 
         Ok(arc)
+    }
+
+    /// Remove a cached entry, forcing re-load on next access.
+    ///
+    /// Called by the background indexer after rebuilding an index file
+    /// to ensure queries pick up the new version.
+    pub fn invalidate(&self, idx_path: &Path) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.entries.remove(idx_path)
+        {
+            inner.current_bytes -= entry.byte_size;
+            if let Some(pos) = inner.access_order.iter().position(|p| p == idx_path) {
+                inner.access_order.remove(pos);
+            }
+        }
     }
 
     /// Total bytes currently used by cached indexes.
@@ -165,18 +230,27 @@ fn touch_access_order(order: &mut VecDeque<PathBuf>, key: &Path) {
     order.push_back(key.to_path_buf());
 }
 
-impl std::fmt::Debug for StarTreeIndexCache {
+impl<T: CacheableIndex> std::fmt::Debug for IndexLruCache<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (entries, bytes, max) = self.inner.lock().map_or((0, 0, 0), |inner| {
             (inner.entries.len(), inner.current_bytes, inner.max_bytes)
         });
-        f.debug_struct("StarTreeIndexCache")
+        f.debug_struct("IndexLruCache")
+            .field("type", &T::cache_name())
             .field("entries", &entries)
             .field("current_bytes", &bytes)
             .field("max_bytes", &max)
             .finish()
     }
 }
+
+// ─── Type aliases ──────────────────────────────────────────────────────
+
+/// Shared LRU cache for star-tree indexes across all segments.
+pub type StarTreeIndexCache = IndexLruCache<StarTreeIndex>;
+
+/// Shared LRU cache for inverted indexes across all segments.
+pub type InvertedIndexCache = IndexLruCache<InvertedIndex>;
 
 // ─── Tests ──────────────────────────────────────────────────────────────
 
@@ -464,5 +538,259 @@ mod tests {
             0,
             "no bytes should be used before any query"
         );
+    }
+
+    // ─── InvertedIndexCache tests ──────────────────────────────────────
+
+    use crate::inverted_index::INVERTED_INDEX_FILENAME;
+
+    /// Set up a segment directory with a Parquet file and an inverted index.
+    /// Returns (tmp_dir_guard, inverted_index_file_path).
+    async fn setup_inverted_indexed_segment() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv(&csv_dir);
+
+        let (_schema, seg_meta) = write_segment(
+            &csv_path,
+            "cities",
+            &data_dir,
+            None,
+            Some(&["city".to_owned(), "country".to_owned()]),
+            None,
+        )
+        .await
+        .expect("write_segment with inverted index should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
+        assert!(idx_path.exists(), "inverted index file should exist");
+
+        (tmp, idx_path)
+    }
+
+    /// Set up a second, distinct segment with an inverted index (different
+    /// table name) so the index file path is different.
+    async fn setup_inverted_indexed_segment_alt() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv_alt(&csv_dir);
+
+        let (_schema, seg_meta) = write_segment(
+            &csv_path,
+            "countries",
+            &data_dir,
+            None,
+            Some(&["city".to_owned(), "country".to_owned()]),
+            None,
+        )
+        .await
+        .expect("write_segment with inverted index should succeed");
+
+        let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
+        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
+        assert!(idx_path.exists(), "inverted index file should exist");
+
+        (tmp, idx_path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inverted_cache_loads_on_first_access() {
+        let (_tmp, idx_path) = setup_inverted_indexed_segment().await;
+
+        let cache = InvertedIndexCache::new(100 * 1024 * 1024); // 100 MB budget
+        assert_eq!(cache.entry_count(), 0, "cache should start empty");
+
+        let index = cache
+            .get_or_load(&idx_path)
+            .expect("get_or_load should succeed");
+
+        assert_eq!(cache.entry_count(), 1, "cache should have one entry");
+        assert!(
+            cache.current_bytes() > 0,
+            "cache should track non-zero bytes"
+        );
+        // Verify the loaded index has content — the CSV has city and country columns.
+        assert!(
+            index.lookup("city", "NYC").is_some(),
+            "loaded inverted index should have city=NYC"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inverted_cache_returns_same_arc_on_second_access() {
+        let (_tmp, idx_path) = setup_inverted_indexed_segment().await;
+
+        let cache = InvertedIndexCache::new(100 * 1024 * 1024);
+
+        let first = cache
+            .get_or_load(&idx_path)
+            .expect("first load should succeed");
+        let second = cache
+            .get_or_load(&idx_path)
+            .expect("second load should succeed");
+
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second access should return the same Arc (cache hit)"
+        );
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should still have just one entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inverted_cache_evicts_under_budget() {
+        let (_tmp_a, idx_path_a) = setup_inverted_indexed_segment().await;
+        let (_tmp_b, idx_path_b) = setup_inverted_indexed_segment_alt().await;
+
+        // Probe to determine index byte sizes.
+        let probe_cache = InvertedIndexCache::new(usize::MAX);
+        probe_cache
+            .get_or_load(&idx_path_a)
+            .expect("probe load A should succeed");
+        let size_a = probe_cache.current_bytes();
+
+        probe_cache
+            .get_or_load(&idx_path_b)
+            .expect("probe load B should succeed");
+        let size_b = probe_cache.current_bytes() - size_a;
+
+        assert!(size_a > 0, "index A should have non-zero byte size");
+        assert!(size_b > 0, "index B should have non-zero byte size");
+
+        // Create a cache sized to hold only one index (the larger of the
+        // two, so whichever is loaded second will fit but NOT both).
+        let max_bytes = std::cmp::max(size_a, size_b);
+        let cache = InvertedIndexCache::new(max_bytes);
+
+        // Load first index.
+        let first = cache
+            .get_or_load(&idx_path_a)
+            .expect("load A should succeed");
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should have one entry after A"
+        );
+        assert!(
+            first.lookup("city", "NYC").is_some(),
+            "index A should be valid"
+        );
+
+        // Load second index — should evict the first.
+        let second = cache
+            .get_or_load(&idx_path_b)
+            .expect("load B should succeed");
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "cache should still have exactly one entry after eviction"
+        );
+        assert!(
+            second.lookup("city", "Paris").is_some(),
+            "index B should be valid"
+        );
+
+        // The surviving entry should be the second index (B), not the first.
+        let reloaded_b = cache
+            .get_or_load(&idx_path_b)
+            .expect("reload B should succeed");
+        assert!(
+            Arc::ptr_eq(&second, &reloaded_b),
+            "B should still be in cache (not re-loaded from disk)"
+        );
+
+        // Loading A again should require a disk load (not a cache hit).
+        let reloaded_a = cache
+            .get_or_load(&idx_path_a)
+            .expect("reload A should succeed");
+        assert!(
+            !Arc::ptr_eq(&first, &reloaded_a),
+            "A was evicted and re-loaded, so it should be a different Arc"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inverted_cache_zero_budget_still_returns() {
+        let (_tmp, idx_path) = setup_inverted_indexed_segment().await;
+
+        let cache = InvertedIndexCache::new(0);
+
+        // Even with a zero budget, the index should be loaded and returned.
+        let index = cache
+            .get_or_load(&idx_path)
+            .expect("get_or_load with zero budget should succeed");
+
+        assert!(
+            index.lookup("city", "NYC").is_some(),
+            "loaded index should be usable even with zero-budget cache"
+        );
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "zero-budget cache should not retain entries"
+        );
+        assert_eq!(
+            cache.current_bytes(),
+            0,
+            "zero-budget cache should have zero bytes used"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidate_removes_cached_entry() {
+        let (_tmp, idx_path) = setup_indexed_segment().await;
+
+        let cache = StarTreeIndexCache::new(100 * 1024 * 1024);
+
+        let first = cache
+            .get_or_load(&idx_path)
+            .expect("first load should succeed");
+        assert_eq!(cache.entry_count(), 1);
+        assert!(cache.current_bytes() > 0);
+
+        // Invalidate the entry.
+        cache.invalidate(&idx_path);
+
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "cache should be empty after invalidation"
+        );
+        assert_eq!(
+            cache.current_bytes(),
+            0,
+            "bytes should be zero after invalidation"
+        );
+
+        // Re-load should give a different Arc (disk re-read).
+        let second = cache
+            .get_or_load(&idx_path)
+            .expect("reload after invalidation should succeed");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "re-loaded index should be a new Arc after invalidation"
+        );
+        assert_eq!(cache.entry_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidate_noop_for_missing_key() {
+        let cache = StarTreeIndexCache::new(100 * 1024 * 1024);
+
+        // Invalidating a key that was never cached should not panic.
+        cache.invalidate(Path::new("/nonexistent/path/star_tree.idx"));
+
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.current_bytes(), 0);
     }
 }

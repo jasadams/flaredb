@@ -60,7 +60,10 @@ fn test_star_tree_config() -> StarTreeConfig {
 /// Set up a DataFusion SessionContext with the star-tree optimizer wired in,
 /// backed by a real catalog and real Parquet segments on disk.
 fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
-    let olap_schema = OlapSchema::new(Arc::clone(catalog));
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,

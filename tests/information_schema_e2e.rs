@@ -26,7 +26,10 @@ use rust_olap::segment::write_segment;
 /// Create a `SessionContext` with `information_schema` enabled and the
 /// `OlapSchema` registered under the `public` schema.
 fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>) -> SessionContext {
-    let olap_schema = OlapSchema::new(Arc::clone(catalog));
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
     let config = SessionConfig::new().with_information_schema(true);
     let state = SessionStateBuilder::new()
         .with_config(config)

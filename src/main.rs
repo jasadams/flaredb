@@ -77,6 +77,16 @@ struct Cli {
     /// under memory pressure.
     #[arg(long, default_value = "256M", env = "FLAREDB_INDEX_CACHE_SIZE")]
     index_cache_size: String,
+
+    /// Maximum memory for the inverted index LRU cache (e.g. 256M, 1G).
+    /// Default: 256M. Inverted indexes are loaded lazily on first query and
+    /// evicted under memory pressure.
+    #[arg(
+        long,
+        default_value = "256M",
+        env = "FLAREDB_INVERTED_INDEX_CACHE_SIZE"
+    )]
+    inverted_index_cache_size: String,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -377,7 +387,23 @@ async fn main() -> Result<()> {
     let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
 
-    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc));
+    // Parse inverted index cache size and create the shared LRU cache.
+    let inverted_cache_bytes =
+        parse_memory_size(&cli.inverted_index_cache_size).with_context(|| {
+            format!(
+                "invalid --inverted-index-cache-size value: '{}'",
+                cli.inverted_index_cache_size
+            )
+        })?;
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        inverted_cache_bytes,
+    ));
+    tracing::info!(
+        inverted_cache_mb = inverted_cache_bytes / (1024 * 1024),
+        "Inverted index LRU cache configured"
+    );
+
+    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), Arc::clone(&inverted_cache));
 
     let mut repl_state = ReplState::new(
         Arc::clone(&catalog_arc),
@@ -3097,7 +3123,10 @@ mod tests {
     /// Helper: set up a session context with the star-tree optimizer and
     /// planner. Does not wire mutable segments (tests here use Parquet only).
     fn create_star_tree_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
-        let olap_schema = OlapSchema::new(Arc::clone(catalog));
+        let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
         let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
