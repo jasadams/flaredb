@@ -71,6 +71,12 @@ struct Cli {
     /// Defaults to 75% of available system memory.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     memory_limit: Option<String>,
+
+    /// Maximum memory for the star-tree index LRU cache (e.g. 512M, 1G).
+    /// Default: 256M. Indexes are loaded lazily on first query and evicted
+    /// under memory pressure.
+    #[arg(long, default_value = "256M", env = "FLAREDB_INDEX_CACHE_SIZE")]
+    index_cache_size: String,
 }
 
 /// Tracks the state of a single active streaming ingestion pipeline.
@@ -380,14 +386,28 @@ async fn main() -> Result<()> {
         Arc::clone(&task_health),
     );
 
+    // Parse index cache size and create the shared LRU cache.
+    let index_cache_bytes = parse_memory_size(&cli.index_cache_size)
+        .with_context(|| format!("invalid --index-cache-size value: '{}'", cli.index_cache_size))?;
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        index_cache_bytes,
+    ));
+    tracing::info!(
+        index_cache_mb = index_cache_bytes / (1024 * 1024),
+        "Star-tree index LRU cache configured"
+    );
+
     // Build a custom SessionState with the star-tree optimizer rule and
     // extension planner so aggregation queries can be served from pre-computed
     // star-tree indexes when available. The planner gets the mutable segments
     // registry so it can include in-flight streaming data.
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
-    let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone())
-            .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog_arc),
+        data_dir.clone(),
+        index_cache,
+    )
+    .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -3081,8 +3101,9 @@ mod tests {
         let olap_schema = OlapSchema::new(Arc::clone(catalog));
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
         let segment_query_planner =
-            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf());
+            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache);
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
@@ -3450,8 +3471,9 @@ mod tests {
 
         // Set up DataFusion session with star-tree optimizer.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+        let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
         let segment_query_planner =
-            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone());
+            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache);
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };

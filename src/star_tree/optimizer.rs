@@ -1640,8 +1640,9 @@ mod tests {
 
         // Build a SessionContext with our optimizer and SegmentQueryPlanner.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
         let segment_query_planner =
-            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog), data_dir.clone());
+            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog), data_dir.clone(), index_cache);
 
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
@@ -2117,8 +2118,9 @@ mod tests {
 
         // Build SessionContext with optimizer and planner.
         let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(256 * 1024 * 1024));
         let planner =
-            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog), data_dir.clone());
+            crate::query_exec::SegmentQueryPlanner::new(Arc::clone(&catalog), data_dir.clone(), index_cache);
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };

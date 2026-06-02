@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod cube_index;
 pub mod health;
 pub mod hll;
+pub mod index_cache;
 pub mod indexer;
 pub mod ingestion;
 pub mod inverted_index;
