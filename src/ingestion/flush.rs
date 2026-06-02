@@ -272,6 +272,8 @@ pub async fn flush_batches_with_cube(
         index_size_bytes,
         indexed_at,
         invalid_row_count: None,
+        inverted_index_hash: None,
+        bloom_filter_hash: None,
     }))
 }
 

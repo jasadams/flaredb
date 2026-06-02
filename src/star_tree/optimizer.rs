@@ -2101,6 +2101,8 @@ mod tests {
             index_size_bytes: None,
             indexed_at: None,
             invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
         };
 
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");

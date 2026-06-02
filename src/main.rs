@@ -14,7 +14,9 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
-use rust_olap::catalog::{Catalog, FieldDef};
+use rust_olap::catalog::{
+    Catalog, FieldDef, compute_bloom_filter_hash, compute_inverted_index_hash,
+};
 use rust_olap::compaction::BackgroundCompactionTask;
 use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
 use rust_olap::indexer::{BackgroundIndexer, IndexAction, IndexJob};
@@ -843,17 +845,126 @@ async fn handle_input(
 /// builds (e.g. from a crash during index construction).
 ///
 /// Called once during startup, after the background indexer is started.
+struct TableIndexInfo {
+    name: String,
+    star_tree_config: Option<StarTreeConfig>,
+    inverted_columns: Option<Vec<String>>,
+    bloom_configs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>>,
+    segments: Vec<rust_olap::catalog::SegmentMetadata>,
+}
+
+fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref config) = table.star_tree_config else {
+        return Vec::new();
+    };
+    let config_hash = config.config_hash();
+    let mut jobs = Vec::new();
+    for seg in &table.segments {
+        let seg_dir = table_dir.join(&seg.id);
+        let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
+        if tmp_path.exists() {
+            if let Err(e) = std::fs::remove_file(&tmp_path) {
+                eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
+            }
+        }
+        let needs_build = match &seg.index_config_hash {
+            None => true,
+            Some(existing_hash) if existing_hash != &config_hash => true,
+            Some(_) => !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
+        };
+        if needs_build {
+            jobs.push(IndexJob {
+                table_name: table.name.clone(),
+                segment_id: seg.id.clone(),
+                action: IndexAction::StarTree {
+                    config: config.clone(),
+                    config_hash: config_hash.clone(),
+                },
+            });
+        }
+    }
+    jobs
+}
+
+fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref columns) = table.inverted_columns else {
+        return Vec::new();
+    };
+    let config_hash = compute_inverted_index_hash(columns);
+    let mut jobs = Vec::new();
+    for seg in &table.segments {
+        let seg_dir = table_dir.join(&seg.id);
+        let tmp_path = seg_dir.join(format!(
+            "{}.tmp",
+            rust_olap::inverted_index::INVERTED_INDEX_FILENAME
+        ));
+        if tmp_path.exists() {
+            if let Err(e) = std::fs::remove_file(&tmp_path) {
+                eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
+            }
+        }
+        let needs_build = match &seg.inverted_index_hash {
+            None => true,
+            Some(existing_hash) if existing_hash != &config_hash => true,
+            Some(_) => !seg_dir
+                .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
+                .exists(),
+        };
+        if needs_build {
+            jobs.push(IndexJob {
+                table_name: table.name.clone(),
+                segment_id: seg.id.clone(),
+                action: IndexAction::InvertedIndex {
+                    columns: columns.clone(),
+                    config_hash: config_hash.clone(),
+                },
+            });
+        }
+    }
+    jobs
+}
+
+fn collect_bloom_filter_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
+    let Some(ref configs) = table.bloom_configs else {
+        return Vec::new();
+    };
+    let config_hash = compute_bloom_filter_hash(configs);
+    let mut jobs = Vec::new();
+    for seg in &table.segments {
+        let seg_dir = table_dir.join(&seg.id);
+        let rebuilding_path = seg_dir.join("data.parquet.rebuilding");
+        if rebuilding_path.exists() {
+            if let Err(e) = std::fs::remove_file(&rebuilding_path) {
+                eprintln!(
+                    "Warning: failed to clean up {}: {e}",
+                    rebuilding_path.display()
+                );
+            }
+        }
+        let needs_build = seg
+            .bloom_filter_hash
+            .as_ref()
+            .map_or(true, |existing_hash| existing_hash != &config_hash);
+        if needs_build {
+            jobs.push(IndexJob {
+                table_name: table.name.clone(),
+                segment_id: seg.id.clone(),
+                action: IndexAction::BloomFilter {
+                    configs: configs.clone(),
+                    config_hash: config_hash.clone(),
+                },
+            });
+        }
+    }
+    jobs
+}
+
 fn recover_indexes(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     repl_state: &ReplState,
 ) -> Result<()> {
-    // Collect tables that have star-tree configs (brief read lock).
-    let tables_with_config: Vec<(
-        String,
-        StarTreeConfig,
-        Vec<rust_olap::catalog::SegmentMetadata>,
-    )> = {
+    let tables: Vec<TableIndexInfo> = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -861,64 +972,35 @@ fn recover_indexes(
             .into_iter()
             .filter_map(|name| {
                 let table = cat.get_table(name)?;
-                let config = table.star_tree_config()?.clone();
-                let segments = table.segments().to_vec();
-                Some((name.to_owned(), config, segments))
+                let has_any_index = table.star_tree_config().is_some()
+                    || table.inverted_index_columns().is_some()
+                    || table.bloom_filter_columns().is_some();
+                if !has_any_index {
+                    return None;
+                }
+                Some(TableIndexInfo {
+                    name: name.to_owned(),
+                    star_tree_config: table.star_tree_config().cloned(),
+                    inverted_columns: table.inverted_index_columns().map(<[String]>::to_vec),
+                    bloom_configs: table
+                        .bloom_filter_columns()
+                        .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec),
+                    segments: table.segments().to_vec(),
+                })
             })
             .collect()
     };
 
-    if tables_with_config.is_empty() {
+    if tables.is_empty() {
         return Ok(());
     }
 
     let mut all_jobs: Vec<IndexJob> = Vec::new();
-    let mut tables_needing_indexing = 0;
-
-    for (table_name, config, segments) in &tables_with_config {
-        let config_hash = config.config_hash();
-        let table_dir = data_dir.join("tables").join(table_name);
-        let mut table_jobs: Vec<IndexJob> = Vec::new();
-
-        for seg in segments {
-            let seg_dir = table_dir.join(&seg.id);
-
-            // Clean up orphaned .tmp files from incomplete builds.
-            let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-            if tmp_path.exists()
-                && let Err(e) = std::fs::remove_file(&tmp_path)
-            {
-                eprintln!(
-                    "Warning: failed to clean up orphaned temp file {}: {e}",
-                    tmp_path.display()
-                );
-            }
-
-            // Check if this segment needs (re)building.
-            let needs_build = match &seg.index_config_hash {
-                None => true,
-                Some(existing_hash) if existing_hash != &config_hash => true,
-                Some(_) => {
-                    // Hash matches — verify the file actually exists on disk.
-                    !seg_dir.join(STAR_TREE_INDEX_FILENAME).exists()
-                }
-            };
-
-            if needs_build {
-                table_jobs.push(IndexJob {
-                    table_name: table_name.clone(),
-                    segment_id: seg.id.clone(),
-                    config: config.clone(),
-                    config_hash: config_hash.clone(),
-                    action: IndexAction::Build,
-                });
-            }
-        }
-
-        if !table_jobs.is_empty() {
-            tables_needing_indexing += 1;
-            all_jobs.append(&mut table_jobs);
-        }
+    for table in &tables {
+        let table_dir = data_dir.join("tables").join(&table.name);
+        all_jobs.extend(collect_star_tree_jobs(table, &table_dir));
+        all_jobs.extend(collect_inverted_index_jobs(table, &table_dir));
+        all_jobs.extend(collect_bloom_filter_jobs(table, &table_dir));
     }
 
     if all_jobs.is_empty() {
@@ -926,10 +1008,15 @@ fn recover_indexes(
     }
 
     let job_count = all_jobs.len();
+    let tables_needing_indexing = all_jobs
+        .iter()
+        .map(|j| j.table_name.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     repl_state.indexer.submit(all_jobs);
 
     println!(
-        "Index recovery: {job_count} segments need indexing for {tables_needing_indexing} tables"
+        "Index recovery: {job_count} segments need indexing across {tables_needing_indexing} tables",
     );
 
     Ok(())
@@ -1600,9 +1687,10 @@ async fn handle_load(
         repl_state.indexer.submit(vec![IndexJob {
             table_name: table_name.to_owned(),
             segment_id: segment_id.clone(),
-            config,
-            config_hash,
-            action: IndexAction::Build,
+            action: IndexAction::StarTree {
+                config,
+                config_hash,
+            },
         }]);
     }
 
@@ -1736,30 +1824,25 @@ fn handle_index_set(
             .segments()
             .iter()
             .filter_map(|seg| {
-                if is_rebuild {
-                    // Config changed — rebuild ALL segments unconditionally.
-                    Some(IndexJob {
-                        table_name: table_name.to_owned(),
-                        segment_id: seg.id.clone(),
-                        config: config.clone(),
-                        config_hash: config_hash.clone(),
-                        action: IndexAction::Rebuild,
-                    })
-                } else {
-                    // First-time set — only build segments without a matching hash.
-                    let action = match &seg.index_config_hash {
-                        None => IndexAction::Build,
-                        Some(existing) if existing != &config_hash => IndexAction::Rebuild,
-                        Some(_) => return None,
-                    };
-                    Some(IndexJob {
-                        table_name: table_name.to_owned(),
-                        segment_id: seg.id.clone(),
-                        config: config.clone(),
-                        config_hash: config_hash.clone(),
-                        action,
-                    })
+                // On rebuild (config changed), ALL segments are rebuilt.
+                // On first-time set, skip segments whose hash already matches.
+                if !is_rebuild
+                    && seg
+                        .index_config_hash
+                        .as_ref()
+                        .is_some_and(|h| h == &config_hash)
+                {
+                    return None;
                 }
+
+                Some(IndexJob {
+                    table_name: table_name.to_owned(),
+                    segment_id: seg.id.clone(),
+                    action: IndexAction::StarTree {
+                        config: config.clone(),
+                        config_hash: config_hash.clone(),
+                    },
+                })
             })
             .collect();
         drop(cat);
@@ -1792,8 +1875,8 @@ fn handle_index_drop(
     table_name: &str,
     repl_state: &ReplState,
 ) -> Result<()> {
-    // Read phase: collect segment info and config under a read lock.
-    let (config, indexed_segment_ids) = {
+    // Read phase: collect segment info under a read lock.
+    let indexed_segment_ids = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -1802,19 +1885,17 @@ fn handle_index_drop(
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
 
-        let config = table_meta
-            .star_tree_config()
-            .cloned()
-            .with_context(|| format!("no star-tree index configured for '{table_name}'"))?;
+        // Verify the table actually has a star-tree config to drop.
+        if table_meta.star_tree_config().is_none() {
+            anyhow::bail!("no star-tree index configured for '{table_name}'");
+        }
 
-        let ids: Vec<String> = table_meta
+        table_meta
             .segments()
             .iter()
             .filter(|seg| seg.index_config_hash.is_some())
             .map(|seg| seg.id.clone())
-            .collect();
-
-        (config, ids)
+            .collect::<Vec<String>>()
     };
 
     // Write phase: clear config and save (minimal lock hold time).
@@ -1828,15 +1909,12 @@ fn handle_index_drop(
     }
 
     // Build jobs from the collected data (no lock held).
-    let config_hash = config.config_hash();
     let jobs: Vec<IndexJob> = indexed_segment_ids
         .into_iter()
         .map(|seg_id| IndexJob {
             table_name: table_name.to_owned(),
             segment_id: seg_id,
-            config: config.clone(),
-            config_hash: config_hash.clone(),
-            action: IndexAction::Delete,
+            action: IndexAction::DeleteStarTree,
         })
         .collect();
 
