@@ -181,6 +181,27 @@ impl MetricStore {
             Self::File(r) => r.estimated_byte_size(),
         }
     }
+
+    /// Fetch a decompressed chunk by column and chunk index. For the
+    /// `InMemory` variant, synthesizes a chunk from the in-memory data.
+    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+        match self {
+            Self::File(r) => r.get_chunk(col, chunk_idx),
+            Self::InMemory(m) => m.get_chunk(col, chunk_idx),
+        }
+    }
+
+    /// Return the metric type tag for a column.
+    pub fn metric_tag(&self, col: usize) -> Result<u8> {
+        match self {
+            Self::File(r) => Ok(r.columns[col].tag),
+            Self::InMemory(m) => match m.columns[col].first().context("empty metric column")? {
+                MetricValue::Int64(_) => Ok(METRIC_TAG_INT64),
+                MetricValue::Float64(_) => Ok(METRIC_TAG_FLOAT64),
+                MetricValue::Binary(_) => Ok(METRIC_TAG_BINARY),
+            },
+        }
+    }
 }
 
 /// In-memory metric storage used during star-tree construction.
@@ -202,6 +223,73 @@ impl InMemoryMetrics {
                     .sum::<usize>()
             })
             .sum()
+    }
+
+    /// Synthesize a chunk from in-memory data for the given column and
+    /// chunk index. The format matches what `FileMetricReader` produces:
+    /// - Int64/Float64: raw LE bytes, 8 bytes per value
+    /// - Binary: indexed format with offset table (matching the on-disk v4
+    ///   Binary chunk format)
+    #[allow(clippy::cast_possible_truncation)]
+    fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+        let col_data = &self.columns[col];
+        let start = chunk_idx * DOCS_PER_CHUNK;
+        let end = (start + DOCS_PER_CHUNK).min(col_data.len());
+        if start >= col_data.len() {
+            bail!(
+                "chunk index {chunk_idx} out of bounds for in-memory col {col} \
+                 ({} docs)",
+                col_data.len()
+            );
+        }
+        let chunk_slice = &col_data[start..end];
+
+        match chunk_slice.first().context("empty chunk slice")? {
+            MetricValue::Int64(_) => {
+                let mut buf = Vec::with_capacity(chunk_slice.len() * 8);
+                for v in chunk_slice {
+                    let MetricValue::Int64(val) = v else {
+                        bail!("type mismatch in Int64 chunk");
+                    };
+                    buf.extend_from_slice(&val.to_le_bytes());
+                }
+                Ok(buf.into())
+            }
+            MetricValue::Float64(_) => {
+                let mut buf = Vec::with_capacity(chunk_slice.len() * 8);
+                for v in chunk_slice {
+                    let MetricValue::Float64(val) = v else {
+                        bail!("type mismatch in Float64 chunk");
+                    };
+                    buf.extend_from_slice(&val.to_le_bytes());
+                }
+                Ok(buf.into())
+            }
+            MetricValue::Binary(_) => {
+                // Build indexed Binary chunk: offset table + values area.
+                let num_docs = chunk_slice.len();
+                // First pass: collect all binary values to compute offsets.
+                let mut values_area = Vec::new();
+                let mut offsets = Vec::with_capacity(num_docs);
+                for v in chunk_slice {
+                    let MetricValue::Binary(bytes) = v else {
+                        bail!("type mismatch in Binary chunk");
+                    };
+                    offsets.push(values_area.len() as u32);
+                    values_area.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    values_area.extend_from_slice(bytes);
+                }
+
+                // Build chunk: [num_docs u32][offsets][values_area]
+                let mut buf = Vec::with_capacity(4 + num_docs * 4 + values_area.len());
+                buf.extend_from_slice(&(num_docs as u32).to_le_bytes());
+                for &off in &offsets {
+                    buf.extend_from_slice(&off.to_le_bytes());
+                }
+                buf.extend_from_slice(&values_area);
+                Ok(buf.into())
+            }
+        }
     }
 }
 
@@ -273,6 +361,8 @@ impl FileMetricReader {
     }
 
     /// Read a binary value at the given column and doc ID.
+    ///
+    /// Uses the per-doc offset table for O(1) access (no linear scan).
     fn read_bytes(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
         let chunk_data = self.ensure_chunk(col, doc_id)?;
         let meta = &self.columns[col];
@@ -282,42 +372,23 @@ impl FileMetricReader {
                 meta.tag
             );
         }
-        // Binary chunk format: length-prefixed values (u32 len + bytes).
-        // We must scan from the beginning of the chunk to find the right doc.
         let doc_in_chunk = doc_id % DOCS_PER_CHUNK;
-        let mut offset = 0;
-        for _ in 0..doc_in_chunk {
-            if offset + 4 > chunk_data.len() {
-                bail!("truncated binary chunk scanning to doc {doc_id}");
-            }
-            let vlen = u32::from_le_bytes(
-                chunk_data[offset..offset + 4]
-                    .try_into()
-                    .context("binary value length should be 4 bytes")?,
-            ) as usize;
-            offset += 4 + vlen;
-        }
-        if offset + 4 > chunk_data.len() {
-            bail!("truncated binary chunk at doc {doc_id}");
-        }
-        let vlen = u32::from_le_bytes(
-            chunk_data[offset..offset + 4]
-                .try_into()
-                .context("binary value length should be 4 bytes")?,
-        ) as usize;
-        offset += 4;
-        if offset + vlen > chunk_data.len() {
-            bail!("truncated binary value at doc {doc_id}");
-        }
-        Ok(chunk_data[offset..offset + vlen].to_vec())
+        Self::read_bytes_from_chunk(&chunk_data, doc_in_chunk).map(<[u8]>::to_vec)
     }
 
     /// Ensure the chunk containing `doc_id` for column `col` is in the
     /// cache, reading and decompressing from disk if necessary. Returns
-    /// a reference to the decompressed chunk data via `Ref`.
+    /// an `Arc<[u8]>` — cheap to clone (refcount bump only).
     #[allow(clippy::significant_drop_tightening)]
-    fn ensure_chunk(&self, col: usize, doc_id: usize) -> Result<Vec<u8>> {
+    fn ensure_chunk(&self, col: usize, doc_id: usize) -> Result<Arc<[u8]>> {
         let chunk_idx = doc_id / DOCS_PER_CHUNK;
+        self.ensure_chunk_by_idx(col, chunk_idx)
+    }
+
+    /// Ensure the chunk at `(col, chunk_idx)` is in the cache, reading and
+    /// decompressing from disk if necessary. Returns an `Arc<[u8]>`.
+    #[allow(clippy::significant_drop_tightening)]
+    fn ensure_chunk_by_idx(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
         let key = (col, chunk_idx);
 
         // Check cache first.
@@ -327,7 +398,7 @@ impl FileMetricReader {
                 .lock()
                 .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
             if let Some(data) = cache.get(&key) {
-                return Ok(data.clone());
+                return Ok(Arc::clone(data));
             }
         }
 
@@ -361,27 +432,131 @@ impl FileMetricReader {
             bail!("FileMetricReader requires Unix (read_at support)");
         }
 
-        let decompressed = lz4_flex::decompress(&compressed, entry.uncompressed_len as usize)
-            .context("failed to LZ4-decompress metric chunk")?;
+        let decompressed: Arc<[u8]> =
+            lz4_flex::decompress(&compressed, entry.uncompressed_len as usize)
+                .context("failed to LZ4-decompress metric chunk")?
+                .into();
 
         // Insert into cache.
         let mut cache = self
             .chunk_cache
             .lock()
             .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
-        cache.insert(key, decompressed.clone());
+        cache.insert(key, Arc::clone(&decompressed));
 
         Ok(decompressed)
     }
 
     fn estimated_byte_size(&self) -> usize {
-        // Chunk directory metadata + cache budget.
+        // Chunk directory metadata + cache budget + Arc overhead per entry.
         let dir_bytes: usize = self
             .columns
             .iter()
             .map(|c| c.chunks.len() * std::mem::size_of::<ChunkEntry>())
             .sum();
+        // Arc<[u8]> has 2×usize overhead (strong + weak count) per allocation.
         dir_bytes + CHUNK_CACHE_MAX_BYTES
+    }
+
+    // ── Chunk-level batch-read methods ─────────────────────────────────
+
+    /// Fetch a decompressed chunk by column and chunk index. Returns an
+    /// `Arc<[u8]>` — cheap to clone (refcount bump only).
+    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+        self.ensure_chunk_by_idx(col, chunk_idx)
+    }
+
+    /// Read an i64 value directly from a decompressed chunk buffer.
+    /// `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
+    pub fn read_i64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<i64> {
+        let offset = doc_in_chunk * 8;
+        if offset + 8 > chunk.len() {
+            bail!(
+                "Int64 read out of bounds: doc_in_chunk {doc_in_chunk}, \
+                 chunk len {}",
+                chunk.len()
+            );
+        }
+        let bytes: [u8; 8] = chunk[offset..offset + 8]
+            .try_into()
+            .context("Int64 slice should be 8 bytes")?;
+        Ok(i64::from_le_bytes(bytes))
+    }
+
+    /// Read an f64 value directly from a decompressed chunk buffer.
+    /// `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
+    pub fn read_f64_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<f64> {
+        let offset = doc_in_chunk * 8;
+        if offset + 8 > chunk.len() {
+            bail!(
+                "Float64 read out of bounds: doc_in_chunk {doc_in_chunk}, \
+                 chunk len {}",
+                chunk.len()
+            );
+        }
+        let bytes: [u8; 8] = chunk[offset..offset + 8]
+            .try_into()
+            .context("Float64 slice should be 8 bytes")?;
+        Ok(f64::from_le_bytes(bytes))
+    }
+
+    /// Read a binary value directly from a decompressed chunk buffer using
+    /// the per-doc offset table (v4 indexed Binary chunk format).
+    /// `doc_in_chunk` is `doc_id % DOCS_PER_CHUNK`.
+    ///
+    /// Binary chunk layout:
+    /// ```text
+    /// [u32 num_docs_in_chunk]
+    /// [u32 offset_0] [u32 offset_1] ... [u32 offset_{n-1}]
+    /// [values area: len-prefixed binary values]
+    /// ```
+    pub fn read_bytes_from_chunk(chunk: &[u8], doc_in_chunk: usize) -> Result<&[u8]> {
+        if chunk.len() < 4 {
+            bail!("Binary chunk too short for header");
+        }
+        let num_docs = u32::from_le_bytes(
+            chunk[0..4]
+                .try_into()
+                .context("num_docs should be 4 bytes")?,
+        ) as usize;
+
+        if doc_in_chunk >= num_docs {
+            bail!("doc_in_chunk {doc_in_chunk} >= num_docs_in_chunk {num_docs}");
+        }
+
+        let offsets_start = 4;
+        let offsets_end = offsets_start + num_docs * 4;
+        if offsets_end > chunk.len() {
+            bail!("Binary chunk too short for offset table");
+        }
+
+        let values_area_start = offsets_end;
+
+        // Read the offset for this doc.
+        let off_pos = offsets_start + doc_in_chunk * 4;
+        let value_offset = u32::from_le_bytes(
+            chunk[off_pos..off_pos + 4]
+                .try_into()
+                .context("offset should be 4 bytes")?,
+        ) as usize;
+
+        let abs_offset = values_area_start + value_offset;
+        if abs_offset + 4 > chunk.len() {
+            bail!("Binary chunk truncated at doc {doc_in_chunk} length prefix");
+        }
+
+        let vlen = u32::from_le_bytes(
+            chunk[abs_offset..abs_offset + 4]
+                .try_into()
+                .context("binary value length should be 4 bytes")?,
+        ) as usize;
+
+        let data_start = abs_offset + 4;
+        if data_start + vlen > chunk.len() {
+            bail!("Binary chunk truncated at doc {doc_in_chunk} value data");
+        }
+
+        Ok(&chunk[data_start..data_start + vlen])
     }
 }
 
@@ -409,9 +584,12 @@ pub struct ChunkEntry {
 }
 
 /// Bounded LRU cache for decompressed metric chunks.
+///
+/// Stores `Arc<[u8]>` so callers get a cheap refcount bump instead of
+/// cloning the entire decompressed buffer on every access.
 #[derive(Debug)]
 struct ChunkCache {
-    entries: HashMap<(usize, usize), Vec<u8>>,
+    entries: HashMap<(usize, usize), Arc<[u8]>>,
     order: VecDeque<(usize, usize)>,
     current_bytes: usize,
     max_bytes: usize,
@@ -427,11 +605,11 @@ impl ChunkCache {
         }
     }
 
-    fn get(&self, key: &(usize, usize)) -> Option<&Vec<u8>> {
+    fn get(&self, key: &(usize, usize)) -> Option<&Arc<[u8]>> {
         self.entries.get(key)
     }
 
-    fn insert(&mut self, key: (usize, usize), data: Vec<u8>) {
+    fn insert(&mut self, key: (usize, usize), data: Arc<[u8]>) {
         let data_len = data.len();
 
         // Evict LRU entries until there is room.

@@ -268,6 +268,11 @@ impl ParquetSegment {
     }
 
     /// Get the star-tree index, loading it via the cache if in lazy mode.
+    ///
+    /// If the index file is unreadable (e.g., wrong format version after an
+    /// upgrade), logs a warning and returns an error. The query layer
+    /// propagates this error, causing the segment to fall back to a Parquet
+    /// scan on the next query attempt.
     fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
         self.index_cache.as_ref().map_or_else(
             || {
@@ -277,7 +282,14 @@ impl ParquetSegment {
             },
             |cache| {
                 let idx_path = self.segment_dir.join(STAR_TREE_INDEX_FILENAME);
-                cache.get_or_load(&idx_path)
+                cache.get_or_load(&idx_path).map_err(|e| {
+                    tracing::warn!(
+                        "star-tree index unreadable at {} ({}), will fall back to scan",
+                        idx_path.display(),
+                        e,
+                    );
+                    anyhow::anyhow!("star-tree index unreadable: {e}")
+                })
             },
         )
     }

@@ -78,7 +78,14 @@ impl StarTreeConfig {
         // serde_json::to_string is deterministic for a given struct with fixed
         // field order — the JSON keys follow Rust struct declaration order.
         let json = serde_json::to_string(self).expect("StarTreeConfig serialization is infallible");
-        let digest = Sha256::digest(json.as_bytes());
+        // Include the on-disk format version in the hash so that a format
+        // version bump (e.g., v3 → v4) automatically triggers index rebuild
+        // even if the config itself hasn't changed.
+        let mut hasher = Sha256::new();
+        hasher.update(json.as_bytes());
+        hasher.update(b":format_version:");
+        hasher.update(super::format::VERSION.to_le_bytes());
+        let digest = hasher.finalize();
         // Format each byte as two lowercase hex chars.
         digest.iter().fold(String::with_capacity(64), |mut acc, b| {
             use std::fmt::Write;

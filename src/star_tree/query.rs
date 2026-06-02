@@ -7,7 +7,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::builder::{
-    METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64, MetricStore, StarTreeIndex,
+    DOCS_PER_CHUNK, FileMetricReader, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64,
+    MetricStore, StarTreeIndex,
 };
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
@@ -96,6 +97,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// - A predicate value is not found in the dimension's dictionary
     /// - A `group_by` dimension is not in the index
     /// - A requested `(column, function)` pair is not in the index's `metric_specs`
+    #[allow(clippy::cast_sign_loss)]
     pub fn query(
         &self,
         predicates: &[DimensionPredicate],
@@ -209,6 +211,7 @@ impl<'a> StarTreeQuerier<'a> {
     ///
     /// Returns an empty `Vec` if any range predicate resolves to an empty
     /// range (no values match), signalling the query is unsatisfiable.
+    #[allow(clippy::option_if_let_else)]
     fn resolve_range_predicates(
         &self,
         range_predicates: &[DimensionRangePredicate],
@@ -403,6 +406,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// Handle traversal for a dimension with a range predicate: visit only
     /// children whose dict ID falls in `[start, end)`. Uses the star node
     /// when the range covers all non-star children (Pinot optimization).
+    #[allow(clippy::too_many_arguments)]
     fn traverse_range_children(
         &self,
         ctx: &TraversalContext<'_>,
@@ -457,6 +461,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// IDs and leaf ranges. For leaf nodes with remaining group-by or
     /// predicate dimensions, records the range `[start_doc_id, end_doc_id)`
     /// instead of iterating per row.
+    #[allow(clippy::too_many_lines)]
     fn traverse_node(
         &self,
         ctx: &TraversalContext<'_>,
@@ -683,80 +688,154 @@ impl<'a> StarTreeQuerier<'a> {
                     key_prefix,
                     next_dim,
                 } => {
-                    let remaining_preds: Vec<&ResolvedPredicate> = ctx
-                        .predicates
-                        .iter()
-                        .filter(|p| p.dimension_idx >= *next_dim)
-                        .collect();
-
-                    let remaining_ranges: Vec<&ResolvedRangePredicate> = ctx
-                        .range_predicates
-                        .iter()
-                        .filter(|rp| rp.dimension_idx >= *next_dim)
-                        .collect();
-
-                    let remaining_exclusions: Vec<&ResolvedExclusionPredicate> = ctx
-                        .exclusion_predicates
-                        .iter()
-                        .filter(|ep| ep.dimension_idx >= *next_dim)
-                        .collect();
-
-                    let remaining_gb_indices: Vec<usize> = resolved_group_by
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &dim_idx)| dim_idx >= *next_dim)
-                        .map(|(pos, _)| pos)
-                        .collect();
-
-                    let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
-
-                    for row in (*start as usize)..(*end as usize) {
-                        // Check equality predicates using dim_columns.
-                        if remaining_preds.iter().any(|p| {
-                            self.index.dim_columns[p.dimension_idx].value(row) != p.encoded_value
-                        }) {
-                            continue;
-                        }
-                        // Check range predicates.
-                        if remaining_ranges.iter().any(|rp| {
-                            let v = self.index.dim_columns[rp.dimension_idx].value(row);
-                            v < rp.start_dict_id || v >= rp.end_dict_id
-                        }) {
-                            continue;
-                        }
-                        // Check exclusion predicates.
-                        if remaining_exclusions.iter().any(|ep| {
-                            let v = self.index.dim_columns[ep.dimension_idx].value(row);
-                            !ep.matching_dict_ids.contains(&v)
-                        }) {
-                            continue;
-                        }
-
-                        // Build packed key inline.
-                        let packed = pack_key_inline(
-                            &key_prefix[..prefix_gb_count],
-                            &remaining_gb_indices,
-                            resolved_group_by,
-                            row,
-                            &self.index.dim_columns,
-                        );
-
-                        let acc = groups.entry(packed).or_insert_with(|| {
-                            let mut key = Vec::with_capacity(resolved_group_by.len());
-                            key.extend_from_slice(&key_prefix[..prefix_gb_count]);
-                            for &gb_pos in &remaining_gb_indices {
-                                let dim_idx = resolved_group_by[gb_pos];
-                                key.push(self.index.dim_columns[dim_idx].value(row));
-                            }
-                            GroupAccumulator::new(key, resolved_metrics.len())
-                        });
-                        acc.add_row(row, &self.index.metric_store, resolved_metrics)?;
-                    }
+                    self.process_leaf_range(
+                        *start,
+                        *end,
+                        key_prefix,
+                        *next_dim,
+                        ctx,
+                        resolved_group_by,
+                        resolved_metrics,
+                        &mut groups,
+                    )?;
                 }
             }
         }
 
         self.build_output_from_accumulators(&groups, resolved_group_by, resolved_metrics)
+    }
+
+    /// Process a single `LeafRange` item by sweeping docs chunk-by-chunk.
+    ///
+    /// Instead of calling `store.read_*(col, doc_id)` per doc per metric
+    /// (which locks the cache and fetches the chunk on each call), this
+    /// method groups the doc range by chunk index, fetches each metric
+    /// column's chunk once, and reads values directly from the buffer.
+    #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
+    fn process_leaf_range(
+        &self,
+        start: i32,
+        end: i32,
+        key_prefix: &[i32],
+        next_dim: usize,
+        ctx: &TraversalContext<'_>,
+        resolved_group_by: &[usize],
+        resolved_metrics: &[ResolvedMetric],
+        groups: &mut HashMap<u128, GroupAccumulator>,
+    ) -> Result<()> {
+        let remaining_preds: Vec<&ResolvedPredicate> = ctx
+            .predicates
+            .iter()
+            .filter(|p| p.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_ranges: Vec<&ResolvedRangePredicate> = ctx
+            .range_predicates
+            .iter()
+            .filter(|rp| rp.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_exclusions: Vec<&ResolvedExclusionPredicate> = ctx
+            .exclusion_predicates
+            .iter()
+            .filter(|ep| ep.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_gb_indices: Vec<usize> = resolved_group_by
+            .iter()
+            .enumerate()
+            .filter(|&(_, &dim_idx)| dim_idx >= next_dim)
+            .map(|(pos, _)| pos)
+            .collect();
+
+        let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
+
+        let range_start = start as usize;
+        let range_end = end as usize;
+
+        if range_start >= range_end {
+            return Ok(());
+        }
+
+        // Pre-resolve metric tags so we don't look them up per chunk.
+        let metric_tags: Vec<u8> = resolved_metrics
+            .iter()
+            .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
+            .collect::<Result<_>>()?;
+
+        // Group docs by chunk index and sweep each chunk.
+        let first_chunk = range_start / DOCS_PER_CHUNK;
+        let last_chunk = (range_end - 1) / DOCS_PER_CHUNK;
+
+        for chunk_idx in first_chunk..=last_chunk {
+            // Fetch each metric column's chunk once.
+            let metric_chunks: Vec<Arc<[u8]>> = resolved_metrics
+                .iter()
+                .map(|rm| {
+                    self.index
+                        .metric_store
+                        .get_chunk(rm.metric_col_idx, chunk_idx)
+                })
+                .collect::<Result<_>>()?;
+
+            // Determine the doc range within this chunk.
+            let chunk_start = chunk_idx * DOCS_PER_CHUNK;
+            let chunk_end = (chunk_idx + 1) * DOCS_PER_CHUNK;
+            let scan_start = range_start.max(chunk_start);
+            let scan_end = range_end.min(chunk_end);
+
+            for row in scan_start..scan_end {
+                // Check equality predicates using dim_columns.
+                if remaining_preds
+                    .iter()
+                    .any(|p| self.index.dim_columns[p.dimension_idx].value(row) != p.encoded_value)
+                {
+                    continue;
+                }
+                // Check range predicates.
+                if remaining_ranges.iter().any(|rp| {
+                    let v = self.index.dim_columns[rp.dimension_idx].value(row);
+                    v < rp.start_dict_id || v >= rp.end_dict_id
+                }) {
+                    continue;
+                }
+                // Check exclusion predicates.
+                if remaining_exclusions.iter().any(|ep| {
+                    let v = self.index.dim_columns[ep.dimension_idx].value(row);
+                    !ep.matching_dict_ids.contains(&v)
+                }) {
+                    continue;
+                }
+
+                // Build packed key inline.
+                let packed = pack_key_inline(
+                    &key_prefix[..prefix_gb_count],
+                    &remaining_gb_indices,
+                    resolved_group_by,
+                    row,
+                    &self.index.dim_columns,
+                );
+
+                let acc = groups.entry(packed).or_insert_with(|| {
+                    let mut key = Vec::with_capacity(resolved_group_by.len());
+                    key.extend_from_slice(&key_prefix[..prefix_gb_count]);
+                    for &gb_pos in &remaining_gb_indices {
+                        let dim_idx = resolved_group_by[gb_pos];
+                        key.push(self.index.dim_columns[dim_idx].value(row));
+                    }
+                    GroupAccumulator::new(key, resolved_metrics.len())
+                });
+
+                let doc_in_chunk = row % DOCS_PER_CHUNK;
+                acc.add_row_from_chunks(
+                    doc_in_chunk,
+                    &metric_chunks,
+                    &metric_tags,
+                    resolved_metrics,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Build output `RecordBatch` from accumulated groups.
@@ -976,7 +1055,6 @@ fn pack_key_inline(
         if slot < 4 {
             let dim_idx = resolved_group_by[gb_pos];
             #[allow(clippy::cast_sign_loss)]
-            #[allow(clippy::cast_sign_loss)]
             let bits = u128::from(dim_columns[dim_idx].value(row) as u32);
             packed |= bits << (slot * 32);
         }
@@ -1016,58 +1094,104 @@ impl GroupAccumulator {
             match rm.data_type {
                 DataType::Int64 => {
                     let v = store.read_i64(rm.metric_col_idx, row)?;
-                    if !self.initialized {
-                        self.i64_values[i] = v;
-                    } else {
-                        match rm.function {
-                            AggregationFunction::Sum | AggregationFunction::Count => {
-                                self.i64_values[i] += v;
-                            }
-                            AggregationFunction::Min => {
-                                self.i64_values[i] = self.i64_values[i].min(v);
-                            }
-                            AggregationFunction::Max => {
-                                self.i64_values[i] = self.i64_values[i].max(v);
-                            }
-                            AggregationFunction::DistinctCountHll => {}
-                        }
-                    }
+                    self.accumulate_i64(i, v, rm.function);
                 }
                 DataType::Float64 => {
                     let v = store.read_f64(rm.metric_col_idx, row)?;
-                    if !self.initialized {
-                        self.f64_values[i] = v;
-                    } else {
-                        match rm.function {
-                            AggregationFunction::Sum | AggregationFunction::Count => {
-                                self.f64_values[i] += v;
-                            }
-                            AggregationFunction::Min => {
-                                self.f64_values[i] = self.f64_values[i].min(v);
-                            }
-                            AggregationFunction::Max => {
-                                self.f64_values[i] = self.f64_values[i].max(v);
-                            }
-                            AggregationFunction::DistinctCountHll => {}
-                        }
-                    }
+                    self.accumulate_f64(i, v, rm.function);
                 }
                 DataType::Binary => {
                     let bytes = store.read_bytes(rm.metric_col_idx, row)?;
-                    if let Ok(sketch) = HyperLogLog::deserialize(&bytes) {
-                        match self.hll_values[i] {
-                            Some(ref mut m) => {
-                                let _ = m.merge(&sketch);
-                            }
-                            None => self.hll_values[i] = Some(sketch),
-                        }
-                    }
+                    self.accumulate_binary(i, &bytes);
                 }
                 _ => {}
             }
         }
         self.initialized = true;
         Ok(())
+    }
+
+    /// Accumulate metrics from pre-fetched chunk buffers. This avoids
+    /// per-row cache lookups by reading values directly from the chunk.
+    fn add_row_from_chunks(
+        &mut self,
+        doc_in_chunk: usize,
+        metric_chunks: &[Arc<[u8]>],
+        metric_tags: &[u8],
+        metrics: &[ResolvedMetric],
+    ) -> Result<()> {
+        for (i, rm) in metrics.iter().enumerate() {
+            let chunk = &metric_chunks[i];
+            match metric_tags[i] {
+                METRIC_TAG_INT64 => {
+                    let v = FileMetricReader::read_i64_from_chunk(chunk, doc_in_chunk)?;
+                    self.accumulate_i64(i, v, rm.function);
+                }
+                METRIC_TAG_FLOAT64 => {
+                    let v = FileMetricReader::read_f64_from_chunk(chunk, doc_in_chunk)?;
+                    self.accumulate_f64(i, v, rm.function);
+                }
+                METRIC_TAG_BINARY => {
+                    let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
+                    self.accumulate_binary(i, bytes);
+                }
+                _ => {}
+            }
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// Accumulate an i64 value for metric slot `i`.
+    fn accumulate_i64(&mut self, i: usize, v: i64, function: AggregationFunction) {
+        if self.initialized {
+            match function {
+                AggregationFunction::Sum | AggregationFunction::Count => {
+                    self.i64_values[i] += v;
+                }
+                AggregationFunction::Min => {
+                    self.i64_values[i] = self.i64_values[i].min(v);
+                }
+                AggregationFunction::Max => {
+                    self.i64_values[i] = self.i64_values[i].max(v);
+                }
+                AggregationFunction::DistinctCountHll => {}
+            }
+        } else {
+            self.i64_values[i] = v;
+        }
+    }
+
+    /// Accumulate an f64 value for metric slot `i`.
+    fn accumulate_f64(&mut self, i: usize, v: f64, function: AggregationFunction) {
+        if self.initialized {
+            match function {
+                AggregationFunction::Sum | AggregationFunction::Count => {
+                    self.f64_values[i] += v;
+                }
+                AggregationFunction::Min => {
+                    self.f64_values[i] = self.f64_values[i].min(v);
+                }
+                AggregationFunction::Max => {
+                    self.f64_values[i] = self.f64_values[i].max(v);
+                }
+                AggregationFunction::DistinctCountHll => {}
+            }
+        } else {
+            self.f64_values[i] = v;
+        }
+    }
+
+    /// Accumulate a binary (HLL sketch) value for metric slot `i`.
+    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) {
+        if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
+            match self.hll_values[i] {
+                Some(ref mut m) => {
+                    let _ = m.merge(&sketch);
+                }
+                None => self.hll_values[i] = Some(sketch),
+            }
+        }
     }
 }
 

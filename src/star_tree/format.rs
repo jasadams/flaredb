@@ -23,7 +23,7 @@ const MAGIC: u64 = 0x5354_4152_5452_4545;
 /// - Metric columns: per-column chunked LZ4-compressed forward indexes.
 ///
 /// Replaces v3's single-blob ZSTD-compressed metric columns.
-const VERSION: u32 = 4;
+pub const VERSION: u32 = 4;
 
 /// Header: 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8 = 44 bytes.
 const HEADER_SIZE: u64 = 44;
@@ -197,19 +197,42 @@ fn compress_numeric_chunk(values: &[MetricValue], tag: u8) -> Result<(Vec<u8>, u
     Ok((compressed, uncompressed_len))
 }
 
-/// Serialize a single chunk of Binary metric values as length-prefixed
-/// bytes, then LZ4 compress.
+/// Serialize a single chunk of Binary metric values with a per-doc offset
+/// table for O(1) access, then LZ4 compress.
+///
+/// Indexed Binary chunk format:
+/// ```text
+/// [u32 num_docs_in_chunk]
+/// [u32 offset_0] [u32 offset_1] ... [u32 offset_{n-1}]
+/// [values area: len-prefixed binary values]
+/// ```
+#[allow(clippy::cast_possible_truncation)]
 fn compress_binary_chunk(values: &[MetricValue]) -> Result<(Vec<u8>, usize)> {
-    let mut raw = Vec::new();
+    let num_docs = values.len();
+
+    // First pass: collect all binary values to compute offsets and build
+    // the values area.
+    let mut values_area = Vec::new();
+    let mut offsets = Vec::with_capacity(num_docs);
+
     for val in values {
         let MetricValue::Binary(bytes) = val else {
             bail!("expected Binary metric value during chunk compression");
         };
-        #[allow(clippy::cast_possible_truncation)]
+        offsets.push(values_area.len() as u32);
         let vlen = bytes.len() as u32;
-        raw.extend_from_slice(&vlen.to_le_bytes());
-        raw.extend_from_slice(bytes);
+        values_area.extend_from_slice(&vlen.to_le_bytes());
+        values_area.extend_from_slice(bytes);
     }
+
+    // Build the chunk: header + offset table + values area.
+    let mut raw = Vec::with_capacity(4 + num_docs * 4 + values_area.len());
+    raw.extend_from_slice(&(num_docs as u32).to_le_bytes());
+    for &off in &offsets {
+        raw.extend_from_slice(&off.to_le_bytes());
+    }
+    raw.extend_from_slice(&values_area);
+
     let uncompressed_len = raw.len();
     let compressed = lz4_flex::compress(&raw);
     Ok((compressed, uncompressed_len))
