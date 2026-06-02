@@ -208,9 +208,15 @@ async fn pk_lookup_returns_correct_row() {
         "should use PkLookup path for full PK equality query"
     );
 
-    // Assert correct result.
+    // Assert sub-millisecond execution (generous 10ms bound for test overhead).
     let df = ctx.sql(sql).await.expect("SQL should parse");
+    let t0 = std::time::Instant::now();
     let results = df.collect().await.expect("collect");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(10),
+        "PK lookup should be sub-millisecond; took {elapsed:?}"
+    );
     assert_eq!(results.len(), 1, "should have one batch");
     let batch = &results[0];
     assert_eq!(batch.num_rows(), 1, "should have exactly one row");
