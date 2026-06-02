@@ -253,6 +253,10 @@ impl ColumnBuilders {
         self.builders.first().map_or(0, |b| b.len())
     }
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Estimate the actual in-memory size of builder contents by calling
     /// `finish_cloned()` on each builder and summing `get_array_memory_size()`.
     ///
@@ -440,6 +444,54 @@ impl MutableSegment {
         Ok(())
     }
 
+    /// Read a single row by `doc_id` from the mutable segment.
+    ///
+    /// Returns `None` if the row has been invalidated or the `doc_id` is
+    /// beyond the current data. Used by the PK index optimizer for point
+    /// lookups on in-flight streaming data.
+    pub fn read_row(&self, doc_id: u32) -> Result<Option<RecordBatch>> {
+        // Check validity bitmap first.
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let bitmap = bitmap_lock
+                .read()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on read_row: {e}"))?;
+            if !bitmap.contains(doc_id) {
+                return Ok(None);
+            }
+        }
+
+        // Snapshot the raw batches (frozen + builder).
+        let raw_batches = {
+            let guard = self
+                .buffer
+                .read()
+                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on read_row: {e}"))?;
+
+            let mut result = guard.frozen.clone();
+            if !guard.builders.is_empty() {
+                result.push(guard.builders.snapshot()?);
+            }
+            result
+        };
+
+        // Walk batches to find the row at the given doc_id offset.
+        let mut cumulative: u32 = 0;
+        for batch in &raw_batches {
+            let batch_rows =
+                u32::try_from(batch.num_rows()).context("batch row count exceeds u32")?;
+            if doc_id >= cumulative && doc_id < cumulative + batch_rows {
+                let offset = usize::try_from(doc_id - cumulative).context("row offset overflow")?;
+                let sliced = batch.slice(offset, 1);
+                // Cast dict-encoded columns back to the table schema.
+                let casted = cast_to_table_schema(&sliced, &self.schema)?;
+                return Ok(Some(casted));
+            }
+            cumulative += batch_rows;
+        }
+
+        Ok(None)
+    }
+
     /// Return a snapshot: frozen batches plus in-flight builder rows.
     /// Dictionary-encoded columns are cast back to the table schema types
     /// so downstream consumers (DataFusion SQL, table providers) get Utf8.
@@ -460,7 +512,7 @@ impl MutableSegment {
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
 
             let mut result = guard.frozen.clone();
-            if guard.builders.len() > 0 {
+            if !guard.builders.is_empty() {
                 result.push(guard.builders.snapshot()?);
             }
             result
@@ -539,7 +591,7 @@ impl MutableSegment {
                 None
             };
 
-            if guard.builders.len() > 0 {
+            if !guard.builders.is_empty() {
                 let batch = guard.builders.finish()?;
                 guard.frozen.push(batch);
             }

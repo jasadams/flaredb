@@ -1,4 +1,7 @@
-pub(crate) mod manager;
+pub mod manager;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, bail};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
@@ -87,6 +90,24 @@ impl UpsertConfig {
 
         Ok(())
     }
+}
+
+/// Registry mapping table names to their PK index managers.
+///
+/// Shared between the ingestion pipeline (writes) and the query optimizer
+/// (reads). Each table has at most one `PartitionUpsertManager` registered
+/// (single-partition for now; multi-partition would use a `Vec`).
+///
+/// The outer `RwLock` protects the map itself (add/remove tables).
+/// The inner `Mutex` protects each per-table manager (concurrent read-only
+/// lookups still need a lock because `PartitionUpsertManager` is mutable
+/// during ingestion).
+pub type PkIndexRegistry =
+    Arc<RwLock<HashMap<String, Arc<Mutex<manager::PartitionUpsertManager>>>>>;
+
+/// Create an empty PK index registry.
+pub fn new_pk_index_registry() -> PkIndexRegistry {
+    Arc::new(RwLock::new(HashMap::new()))
 }
 
 #[cfg(test)]

@@ -120,6 +120,9 @@ struct ReplState {
     /// Shared flag set by the memory pressure monitor. Ingestion tasks poll
     /// this to decide whether to trigger emergency flushes.
     memory_pressure_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared PK index registry for upsert tables. Ingestion tasks register
+    /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
+    pk_index_registry: rust_olap::upsert::PkIndexRegistry,
 }
 
 impl ReplState {
@@ -139,6 +142,7 @@ impl ReplState {
             task_health,
             memory_pressure_monitor: None,
             memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pk_index_registry: rust_olap::upsert::new_pk_index_registry(),
         }
     }
 }
@@ -427,16 +431,21 @@ async fn main() -> Result<()> {
         "Star-tree index LRU cache configured"
     );
 
-    // Build a custom SessionState with the star-tree optimizer rule and
-    // extension planner so aggregation queries can be served from pre-computed
-    // star-tree indexes when available. The planner gets the mutable segments
-    // registry so it can include in-flight streaming data.
+    // Build a custom SessionState with the star-tree optimizer rule and PK
+    // index optimizer, plus extension planners so aggregation queries can be
+    // served from pre-computed star-tree indexes and point lookups on upsert
+    // tables can use the in-memory PK index.
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+    let pk_optimizer = rust_olap::pk_optimizer::PkIndexOptimizer::new(Arc::clone(&catalog_arc));
     let segment_query_planner =
         SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache)
             .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
+    let pk_lookup_planner = rust_olap::pk_optimizer::PkLookupPlanner::new(
+        Arc::clone(&repl_state.pk_index_registry),
+        data_dir.clone(),
+    );
     let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(segment_query_planner)],
+        extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],
     };
     let config = SessionConfig::new().with_information_schema(true);
 
@@ -465,6 +474,7 @@ async fn main() -> Result<()> {
             .with_config(config)
             .with_runtime_env(runtime_env)
             .with_default_features()
+            .with_optimizer_rule(Arc::new(pk_optimizer))
             .with_optimizer_rule(Arc::new(optimizer))
             .with_query_planner(Arc::new(query_planner))
             .build()
@@ -472,6 +482,7 @@ async fn main() -> Result<()> {
         SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
+            .with_optimizer_rule(Arc::new(pk_optimizer))
             .with_optimizer_rule(Arc::new(optimizer))
             .with_query_planner(Arc::new(query_planner))
             .build()
@@ -1263,6 +1274,7 @@ fn start_ingestion_pipeline(
         Arc::clone(&repl_state.health_registry),
         Arc::clone(&repl_state.memory_pressure_flag),
         Arc::clone(&repl_state.mutable_segments_registry),
+        Some(Arc::clone(&repl_state.pk_index_registry)),
     )
     .context("failed to start ingestion task")?;
 
