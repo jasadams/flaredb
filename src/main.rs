@@ -1510,7 +1510,17 @@ fn load_table_configs(
         };
 
         if exists {
-            println!("Table '{table_name}' already exists, skipping");
+            let updated =
+                sync_index_config_from_file(catalog, &config).with_context(|| {
+                    format!(
+                        "failed to sync index config for existing table '{table_name}'"
+                    )
+                })?;
+            if updated {
+                println!("Table '{table_name}' already exists, index config updated");
+            } else {
+                println!("Table '{table_name}' already exists, config unchanged");
+            }
             skipped += 1;
             continue;
         }
@@ -1528,6 +1538,69 @@ fn load_table_configs(
 
     println!("Table configs: {loaded} loaded, {skipped} already existed");
     Ok(())
+}
+
+/// Compare index configs from a config file against the catalog and update if
+/// they differ. Returns `true` if any config was changed.
+fn sync_index_config_from_file(
+    catalog: &Arc<RwLock<Catalog>>,
+    config: &TableConfig,
+) -> Result<bool> {
+    let table_name = &config.table_name;
+    let mut cat = catalog
+        .write()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    let Some(ref ic) = config.index_config else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+
+    let desired_inverted = ic.inverted_index_columns.clone();
+    let current_inverted = {
+        let table = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table.inverted_index_columns().map(<[String]>::to_vec)
+    };
+    if desired_inverted != current_inverted {
+        if let Some(ref cols) = desired_inverted {
+            println!("  Updating inverted indexes: {}", cols.join(", "));
+            cat.set_inverted_index_columns(table_name, cols.clone())?;
+        } else {
+            println!("  Clearing inverted indexes");
+            cat.clear_inverted_index_columns(table_name)?;
+        }
+        changed = true;
+    }
+
+    let desired_bloom = ic.bloom_filter_column_configs();
+    let current_bloom = {
+        let table = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+        table
+            .bloom_filter_columns()
+            .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec)
+    };
+    if desired_bloom != current_bloom {
+        if let Some(configs) = desired_bloom {
+            let col_names: Vec<String> = configs.iter().map(|c| c.column.clone()).collect();
+            println!("  Updating bloom filters: {}", col_names.join(", "));
+            cat.set_bloom_filter_columns(table_name, configs)?;
+        } else {
+            println!("  Clearing bloom filters");
+            cat.clear_bloom_filter_columns(table_name)?;
+        }
+        changed = true;
+    }
+
+    if changed {
+        cat.save().context("failed to save catalog after index config sync")?;
+    }
+
+    Ok(changed)
 }
 
 fn handle_create(catalog: &Arc<RwLock<Catalog>>, args: &str) -> Result<()> {
