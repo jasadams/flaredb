@@ -65,6 +65,9 @@ pub struct ParquetSegment {
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
     valid_doc_ids: Option<RwLock<RoaringBitmap>>,
+    /// Row count from the catalog metadata. Used by the metadata-only
+    /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
+    catalog_row_count: usize,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -79,6 +82,7 @@ impl std::fmt::Debug for ParquetSegment {
             .field("has_cube_index", &self.has_cube_index_file())
             .field("lazy_mode", &self.index_cache.is_some())
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
+            .field("catalog_row_count", &self.catalog_row_count)
             .finish()
     }
 }
@@ -95,8 +99,16 @@ impl ParquetSegment {
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
+        catalog_row_count: usize,
     ) -> Self {
-        Self::with_cube_config(segment_dir, schema, star_tree_config, None, valid_doc_ids)
+        Self::with_cube_config(
+            segment_dir,
+            schema,
+            star_tree_config,
+            None,
+            valid_doc_ids,
+            catalog_row_count,
+        )
     }
 
     #[must_use]
@@ -106,6 +118,7 @@ impl ParquetSegment {
         star_tree_config: Option<StarTreeConfig>,
         cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
+        catalog_row_count: usize,
     ) -> Self {
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
@@ -135,6 +148,7 @@ impl ParquetSegment {
             index_cache: None,
             has_star_tree_file,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
+            catalog_row_count,
         }
     }
 
@@ -151,6 +165,7 @@ impl ParquetSegment {
         star_tree_config: Option<StarTreeConfig>,
         cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
+        catalog_row_count: usize,
         index_cache: Arc<StarTreeIndexCache>,
     ) -> Self {
         let has_star_tree_file =
@@ -165,6 +180,7 @@ impl ParquetSegment {
             index_cache: Some(index_cache),
             has_star_tree_file,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
+            catalog_row_count,
         }
     }
 
@@ -708,6 +724,17 @@ impl Segment for ParquetSegment {
         self.can_use_star_tree(request) || self.can_use_cube_index(request)
     }
 
+    fn row_count(&self) -> Option<usize> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            // Upsert segment: return count of live (valid) rows from bitmap.
+            let bitmap = bitmap_lock.read().ok()?;
+            usize::try_from(bitmap.len()).ok()
+        } else {
+            // Append-only segment: return catalog row count.
+            Some(self.catalog_row_count)
+        }
+    }
+
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let seg_name = self
             .segment_dir
@@ -972,7 +999,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_when_index_exists_and_covers_request() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -995,7 +1022,7 @@ mod tests {
     async fn can_use_index_returns_false_without_config() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(true).await;
         // Create segment without star-tree config.
-        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1019,7 +1046,7 @@ mod tests {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
         // Has config but no actual index file.
         let config = Some(test_star_tree_config());
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1041,7 +1068,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_agg() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1063,7 +1090,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_group_by() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["population".to_owned()], // Not a dimension.
@@ -1085,7 +1112,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_uncovered_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1110,7 +1137,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_for_dimension_range_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1138,7 +1165,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_non_dimension_range_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1168,7 +1195,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_true_for_dimension_exclusion_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1193,7 +1220,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn can_use_index_returns_false_for_non_dimension_exclusion_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1220,8 +1247,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         // Exclude DE — the dashboard use case of filtering out empty strings
         // or specific values.
@@ -1280,7 +1307,7 @@ mod tests {
     async fn query_via_scan_with_exclusion_predicate() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
         // No star-tree config — forces scan path.
-        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1322,7 +1349,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_star_tree_returns_correct_group_by_country() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1374,7 +1401,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_star_tree_with_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        let segment = ParquetSegment::new(segment_dir, schema, config, None);
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1406,7 +1433,7 @@ mod tests {
     async fn query_via_scan_returns_correct_group_by_country() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
         // No star-tree config — forces scan path.
-        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1452,7 +1479,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_with_predicate() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1481,7 +1508,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_via_scan_count_star() {
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
-        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1533,8 +1560,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1591,8 +1618,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["city".to_owned()],
@@ -1637,8 +1664,8 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
 
         let star_tree_segment =
-            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None);
-        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None);
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1713,6 +1740,7 @@ mod tests {
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             None,
+            0,
         );
         assert!(
             !segment.has_invalidated_rows(),
@@ -1732,6 +1760,7 @@ mod tests {
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             Some(bitmap),
+            0,
         );
         assert!(
             !segment.has_invalidated_rows(),
@@ -1752,6 +1781,7 @@ mod tests {
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             None,
             Some(bitmap),
+            0,
         );
         assert!(
             segment.has_invalidated_rows(),
@@ -1770,7 +1800,7 @@ mod tests {
         }
         bitmap.remove(2); // Invalidate row 2 (Chicago).
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap));
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1800,7 +1830,7 @@ mod tests {
             bitmap.insert(i);
         }
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap));
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1839,7 +1869,7 @@ mod tests {
         bitmap.remove(1); // LA, US, 4000000
         bitmap.remove(4); // Munich, DE, 1500000
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap));
+        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap), 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1886,7 +1916,7 @@ mod tests {
         bitmap.remove(0); // NYC
         bitmap.remove(5); // Tokyo
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap));
+        let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap), 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -1922,7 +1952,7 @@ mod tests {
         // Verify append-only (no bitmap) path is unaffected by bitmap changes.
         let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
 
-        let segment = ParquetSegment::new(segment_dir, schema, None, None);
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -1953,7 +1983,7 @@ mod tests {
         }
         bitmap.remove(3); // Invalidate Berlin (DE, 3700000).
 
-        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap));
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2049,7 +2079,7 @@ mod tests {
     async fn cube_can_use_index_returns_true_when_covered() {
         let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
         let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2072,7 +2102,7 @@ mod tests {
     async fn cube_query_group_by_country() {
         let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
         let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2110,7 +2140,7 @@ mod tests {
     async fn cube_query_with_predicate() {
         let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
         let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2140,7 +2170,7 @@ mod tests {
     async fn cube_query_total() {
         let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
         let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2173,7 +2203,7 @@ mod tests {
     async fn cube_count_star_group_by() {
         let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
         let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2219,9 +2249,10 @@ mod tests {
             Arc::clone(&schema),
             config.clone(),
             None,
+            0,
         );
         let cube_segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2256,9 +2287,10 @@ mod tests {
             Arc::clone(&schema),
             config.clone(),
             None,
+            0,
         );
         let cube_segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec![],
@@ -2305,9 +2337,10 @@ mod tests {
             Arc::clone(&schema),
             config.clone(),
             None,
+            0,
         );
         let cube_segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None);
+            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["city".to_owned()],
@@ -2341,7 +2374,7 @@ mod tests {
         build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
 
         let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, config.clone(), config, None);
+            ParquetSegment::with_cube_config(segment_dir, schema, config.clone(), config, None, 0);
 
         let request = AggregationRequest {
             group_by: vec!["country".to_owned()],
@@ -2397,6 +2430,7 @@ mod tests {
             config,
             None,
             None,
+            0,
             Arc::clone(&cache),
         );
 
@@ -2463,6 +2497,7 @@ mod tests {
             config,
             None,
             None,
+            0,
             Arc::clone(&cache),
         );
 
@@ -2577,6 +2612,7 @@ mod tests {
             config_a.clone(),
             None,
             None,
+            0,
             Arc::clone(&cache),
         );
 
@@ -2631,6 +2667,7 @@ mod tests {
             Arc::clone(&schema_a),
             None, // No config => forces scan
             None,
+            0,
         );
 
         assert!(

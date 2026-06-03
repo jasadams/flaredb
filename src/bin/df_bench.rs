@@ -455,6 +455,7 @@ async fn main() {
                     Arc::clone(&schema),
                     Some(star_tree_config.clone()),
                     None,
+                    0,
                 );
                 parquet_segments.push(Arc::new(ps));
             }
@@ -463,7 +464,7 @@ async fn main() {
     }
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let mutable_rows = active_seg.row_count();
+    let mutable_rows = active_seg.num_rows();
     let parquet_count = parquet_segments.len();
     let parquet_rows = total_rows - mutable_rows;
     println!(
@@ -552,6 +553,7 @@ async fn main() {
                     None,
                     Some(cube_config.clone()),
                     None,
+                    0,
                 );
                 cube_segments.push(Arc::new(ps));
             }
@@ -560,7 +562,7 @@ async fn main() {
     }
     let cube_ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let cube_mutable_rows = cube_active_seg.row_count();
+    let cube_mutable_rows = cube_active_seg.num_rows();
     let cube_parquet_count = cube_segments.len();
     let cube_parquet_rows = total_rows - cube_mutable_rows;
     println!(

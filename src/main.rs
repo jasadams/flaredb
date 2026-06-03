@@ -3039,7 +3039,7 @@ fn handle_status(repl_state: &ReplState) {
             let guard = active.mutable_segments.read();
             match guard {
                 Ok(segs) => {
-                    let r: usize = segs.iter().map(|s| s.row_count()).sum();
+                    let r: usize = segs.iter().map(|s| s.num_rows()).sum();
                     let age = segs
                         .first()
                         .map_or(0.0, |s| s.created_at().elapsed().as_secs_f64());
@@ -3831,9 +3831,21 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new("city", datafusion::arrow::datatypes::DataType::Utf8, false),
-            datafusion::arrow::datatypes::Field::new("country", datafusion::arrow::datatypes::DataType::Utf8, false),
-            datafusion::arrow::datatypes::Field::new("pop", datafusion::arrow::datatypes::DataType::Int64, false),
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "pop",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
         ]));
 
         let old_stc = StarTreeConfig {
@@ -3877,13 +3889,15 @@ mod tests {
             retention_config: None,
         };
 
-        let updated = sync_index_config_from_file(&catalog_arc, &table_config)
-            .expect("sync should succeed");
+        let updated =
+            sync_index_config_from_file(&catalog_arc, &table_config).expect("sync should succeed");
         assert!(updated, "config change should be detected");
 
         let cat = catalog_arc.read().unwrap();
         let table = cat.get_table("test_table").expect("table exists");
-        let stored_stc = table.star_tree_config().expect("star-tree config should exist");
+        let stored_stc = table
+            .star_tree_config()
+            .expect("star-tree config should exist");
         assert_eq!(
             stored_stc.dimensions_split_order,
             vec!["city", "country"],
@@ -3903,8 +3917,16 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new("city", datafusion::arrow::datatypes::DataType::Utf8, false),
-            datafusion::arrow::datatypes::Field::new("pop", datafusion::arrow::datatypes::DataType::Int64, false),
+            datafusion::arrow::datatypes::Field::new(
+                "city",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "pop",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
         ]));
 
         let old_stc = StarTreeConfig {
@@ -3925,10 +3947,7 @@ mod tests {
                 .expect("set old star-tree config");
         }
 
-        let seg_dir = data_dir
-            .join("tables")
-            .join("test_table")
-            .join("seg_001");
+        let seg_dir = data_dir.join("tables").join("test_table").join("seg_001");
         std::fs::create_dir_all(&seg_dir).expect("create segment dir");
         std::fs::write(seg_dir.join("data.parquet"), b"fake").expect("write parquet");
 
@@ -3979,8 +3998,7 @@ mod tests {
             retention_config: None,
         };
 
-        sync_index_config_from_file(&catalog_arc, &table_config)
-            .expect("sync should succeed");
+        sync_index_config_from_file(&catalog_arc, &table_config).expect("sync should succeed");
 
         // Now collect_star_tree_jobs should detect the mismatch
         let table_info = {
@@ -4007,7 +4025,10 @@ mod tests {
         assert_eq!(jobs[0].segment_id, "seg_001");
         match &jobs[0].action {
             IndexAction::StarTree { config_hash, .. } => {
-                assert_eq!(config_hash, &new_hash, "job should carry the new config hash");
+                assert_eq!(
+                    config_hash, &new_hash,
+                    "job should carry the new config hash"
+                );
             }
             other => panic!("expected StarTree action, got {other:?}"),
         }

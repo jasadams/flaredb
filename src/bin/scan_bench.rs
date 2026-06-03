@@ -57,7 +57,7 @@ async fn main() {
             if !link.exists() {
                 std::os::unix::fs::symlink(&path, &link).unwrap();
             }
-            let ps = ParquetSegment::new(tmp, Arc::clone(&schema), None, None);
+            let ps = ParquetSegment::new(tmp, Arc::clone(&schema), None, None, 0);
             segments.push(Arc::new(ps));
         }
     }

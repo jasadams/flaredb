@@ -71,6 +71,22 @@ pub struct AggregationRequest {
     pub exclusion_predicates: Vec<ExclusionPredicate>,
 }
 
+// ─── Metadata-only detection ────────────────────────────────────────────
+
+/// Detect an unfiltered, ungrouped `COUNT(*)` request.
+///
+/// Returns `true` when the request can be answered from segment metadata
+/// alone, without touching the star-tree index or scanning Parquet data.
+pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
+    request.group_by.is_empty()
+        && request.predicates.is_empty()
+        && request.range_predicates.is_empty()
+        && request.exclusion_predicates.is_empty()
+        && request.aggregates.len() == 1
+        && request.aggregates[0].function == AggFunction::Count
+        && request.aggregates[0].column == "*"
+}
+
 // ─── Segment trait ───────────────────────────────────────────────────────
 
 /// A queryable segment — the segment decides how to answer a query.
@@ -82,8 +98,18 @@ pub trait Segment: Send + Sync {
     /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;
 
+    /// Return the segment's total live row count from metadata, if available.
+    ///
+    /// Used by the metadata-only `COUNT(*)` path to avoid star-tree or scan
+    /// execution entirely. Returns `None` when the count is unavailable
+    /// (e.g. the segment doesn't track it), which causes the caller to
+    /// fall through to the normal query path.
+    fn row_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Path to the backing parquet file, if this segment supports being
-    /// included in a batched DataFusion scan plan. Returns `None` for
+    /// included in a batched `DataFusion` scan plan. Returns `None` for
     /// in-memory segments (e.g. `MutableSegment`).
     fn parquet_path(&self) -> Option<std::path::PathBuf> {
         None
@@ -1383,6 +1409,138 @@ mod tests {
             names,
             vec!["user_id"],
             "duplicated column should appear only once"
+        );
+    }
+
+    // ─── is_metadata_count_star tests ─────────────────────────────────
+
+    fn count_star_request() -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    #[test]
+    fn metadata_count_star_true_for_unfiltered_count_star() {
+        assert!(
+            is_metadata_count_star(&count_star_request()),
+            "unfiltered COUNT(*) with no group-by should match"
+        );
+    }
+
+    #[test]
+    fn metadata_count_star_false_with_where_predicate() {
+        let mut req = count_star_request();
+        req.predicates.push(EqualityPredicate {
+            column: "country".to_owned(),
+            value: "US".to_owned(),
+        });
+        assert!(
+            !is_metadata_count_star(&req),
+            "COUNT(*) with WHERE predicate should NOT match"
+        );
+    }
+
+    #[test]
+    fn metadata_count_star_false_with_group_by() {
+        let mut req = count_star_request();
+        req.group_by.push("country".to_owned());
+        assert!(
+            !is_metadata_count_star(&req),
+            "COUNT(*) with GROUP BY should NOT match"
+        );
+    }
+
+    #[test]
+    fn metadata_count_star_false_for_sum() {
+        let req = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "revenue".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        assert!(!is_metadata_count_star(&req), "SUM(x) should NOT match");
+    }
+
+    #[test]
+    fn metadata_count_star_false_for_count_column() {
+        let req = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "user_id".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        assert!(
+            !is_metadata_count_star(&req),
+            "COUNT(column) should NOT match — only COUNT(*) qualifies"
+        );
+    }
+
+    #[test]
+    fn metadata_count_star_false_for_multiple_aggregates() {
+        let req = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+                AggregateExpr {
+                    column: "revenue".to_owned(),
+                    function: AggFunction::Sum,
+                },
+            ],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        assert!(
+            !is_metadata_count_star(&req),
+            "multiple aggregates should NOT match"
+        );
+    }
+
+    #[test]
+    fn metadata_count_star_false_with_range_predicate() {
+        let mut req = count_star_request();
+        req.range_predicates.push(RangePredicate {
+            column: "date".to_owned(),
+            lower: Some("2026-01-01".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        });
+        assert!(
+            !is_metadata_count_star(&req),
+            "COUNT(*) with range predicate should NOT match"
+        );
+    }
+
+    #[test]
+    fn metadata_count_star_false_with_exclusion_predicate() {
+        let mut req = count_star_request();
+        req.exclusion_predicates.push(ExclusionPredicate {
+            column: "country".to_owned(),
+            values: vec!["US".to_owned()],
+        });
+        assert!(
+            !is_metadata_count_star(&req),
+            "COUNT(*) with exclusion predicate should NOT match"
         );
     }
 }

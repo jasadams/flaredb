@@ -198,7 +198,7 @@ fn basic_upsert_dedup_within_mutable_segment() {
         .expect("invalidate should succeed");
 
     // Verify: segment has 3 physical rows but only 2 are valid.
-    assert_eq!(seg.row_count(), 3, "physical row count should be 3");
+    assert_eq!(seg.num_rows(), 3, "physical row count should be 3");
 
     let snap = seg.snapshot().expect("snapshot should succeed");
     let rows = extract_rows(&snap);
@@ -277,7 +277,7 @@ fn upsert_dedup_across_freeze_boundary() {
     );
 
     // After freeze, segment should be empty and ready for new data.
-    assert_eq!(seg.row_count(), 0, "row count should be 0 after freeze");
+    assert_eq!(seg.num_rows(), 0, "row count should be 0 after freeze");
 
     let snap_after = seg.snapshot().expect("snapshot should succeed");
     assert!(
@@ -291,7 +291,7 @@ fn upsert_dedup_across_freeze_boundary() {
         .append(batch3, 30)
         .expect("post-freeze append should succeed");
     assert_eq!(start, 0, "new data after freeze should start at row 0");
-    assert_eq!(seg.row_count(), 1);
+    assert_eq!(seg.num_rows(), 1);
 
     let snap_new = seg.snapshot().expect("snapshot should succeed");
     let new_rows = extract_rows(&snap_new);
@@ -615,7 +615,7 @@ fn multiple_upserts_on_same_pk() {
     seg.invalidate_row(1).expect("invalidate row 1");
 
     // Physical row count is 3, but only 1 is valid.
-    assert_eq!(seg.row_count(), 3);
+    assert_eq!(seg.num_rows(), 3);
 
     let snap = seg.snapshot().expect("snapshot should succeed");
     let rows = extract_rows(&snap);

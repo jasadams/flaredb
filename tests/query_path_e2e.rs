@@ -98,6 +98,35 @@ impl OptimizationTestHarness {
             info.scan_segments
         );
     }
+
+    async fn assert_metadata_only(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::MetadataOnly,
+            "expected MetadataOnly path for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    async fn assert_not_metadata_only(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_ne!(
+            info.path,
+            QueryPath::MetadataOnly,
+            "expected non-MetadataOnly path for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    async fn execute_sql(&self, sql: &str) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+        let df = self
+            .ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+        df.collect()
+            .await
+            .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
+    }
 }
 
 struct HarnessBuilder {
@@ -363,7 +392,8 @@ async fn index_total_sum() {
 #[tokio::test]
 async fn index_count_star() {
     let h = build_indexed_harness().await;
-    h.assert_uses_index("SELECT COUNT(*) FROM t").await;
+    // Unfiltered COUNT(*) now uses the metadata-only path (FLA-47).
+    h.assert_metadata_only("SELECT COUNT(*) FROM t").await;
 }
 
 #[tokio::test]
@@ -900,5 +930,92 @@ async fn segment_query_populates_query_stats_for_http_include_stats() {
     assert!(
         qs.elapsed_ms > 0 || qs.rows_scanned > 0,
         "stats should contain meaningful data: {qs:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: metadata-only COUNT(*) (FLA-47)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_count_star_uses_metadata_path() {
+    let h = build_indexed_harness().await;
+    h.assert_metadata_only("SELECT COUNT(*) FROM t").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_count_star_with_filter_is_not_metadata() {
+    let h = build_indexed_harness().await;
+    h.assert_not_metadata_only("SELECT COUNT(*) FROM t WHERE country = 'US'")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_count_star_with_group_by_is_not_metadata() {
+    let h = build_indexed_harness().await;
+    h.assert_not_metadata_only("SELECT COUNT(*) FROM t GROUP BY country")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_count_star_result_matches_star_tree_path() {
+    let h = build_indexed_harness().await;
+
+    // Get COUNT(*) via metadata path.
+    let metadata_batches = h.execute_sql("SELECT COUNT(*) FROM t").await;
+    assert_eq!(metadata_batches.len(), 1, "should produce one batch");
+    let metadata_count = metadata_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("count column should be Int64")
+        .value(0);
+
+    // Get the same count via a star-tree grouped query and sum.
+    let grouped_batches = h
+        .execute_sql("SELECT country, COUNT(*) FROM t GROUP BY country")
+        .await;
+    let total_from_groups: i64 = grouped_batches
+        .iter()
+        .map(|b| {
+            let counts = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("count column should be Int64");
+            (0..counts.len()).map(|i| counts.value(i)).sum::<i64>()
+        })
+        .sum();
+
+    assert_eq!(
+        metadata_count, total_from_groups,
+        "metadata COUNT(*) should match sum of per-group counts"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_count_star_multi_segment_result_correct() {
+    // Build harness with two segments.
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await;
+
+    h.assert_metadata_only("SELECT COUNT(*) FROM t").await;
+
+    let batches = h.execute_sql("SELECT COUNT(*) FROM t").await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("count column should be Int64")
+        .value(0);
+
+    // CLICKSTREAM_CSV has 10 data rows, CLICKSTREAM_BATCH2 has 3.
+    assert_eq!(
+        count, 13,
+        "COUNT(*) across two segments should be 10 + 3 = 13"
     );
 }
