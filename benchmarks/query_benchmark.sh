@@ -1,0 +1,177 @@
+#!/bin/bash
+# Query Benchmark: Pinot vs FlareDB
+# Runs all 45 dashboard queries 30 times each against both backends.
+# Results logged to benchmarks/results/<timestamp>.md
+#
+# Usage:
+#   ./benchmarks/query_benchmark.sh [--runs N]
+#
+# Prerequisites:
+#   kubectl port-forward svc/pinot-broker 18099:8099 -n data-pipeline &
+#   kubectl port-forward svc/flaredb 28099:8099 -n data-pipeline &
+
+set -e
+
+RUNS=${1:-30}
+RESULTS_DIR="$(dirname "$0")/results"
+mkdir -p "$RESULTS_DIR"
+
+TIMESTAMP=$(date -u +"%Y%m%d-%H%M%S")
+FLARE_VERSION=$(curl -s http://localhost:28099/health 2>/dev/null | jq -r '.version // "unknown"' 2>/dev/null || echo "unknown")
+OUTFILE="$RESULTS_DIR/${TIMESTAMP}.md"
+
+# Fetch dynamic values from Pinot
+CANONICAL=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT canonical_id FROM events WHERE tenant_id = '\''acme-corp'\'' LIMIT 1"}' | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
+EVENT_ROW=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT event_id, event_time FROM events WHERE tenant_id = '\''acme-corp'\'' ORDER BY event_time DESC LIMIT 1"}')
+EVENT_ID=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
+EVENT_TIME=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][1]' 2>/dev/null)
+
+T30M=$(date -u -d "30 minutes ago" +"%Y-%m-%d %H:%M:%S.000")
+T24H=$(date -u -d "24 hours ago" +"%Y-%m-%d %H:%M:%S.000")
+T7D=$(date -u -d "7 days ago" +"%Y-%m-%d %H:%M:%S.000")
+T30D=$(date -u -d "30 days ago" +"%Y-%m-%d %H:%M:%S.000")
+T90D=$(date -u -d "90 days ago" +"%Y-%m-%d %H:%M:%S.000")
+
+echo "Benchmark: $TIMESTAMP | FlareDB: $FLARE_VERSION | Runs: $RUNS" >&2
+echo "canonical_id=$CANONICAL event_id=$EVENT_ID" >&2
+
+run_median() {
+  local endpoint="$1"
+  local sql="$2"
+  local header="$3"
+  local times=()
+  for i in $(seq 1 $RUNS); do
+    local t
+    if [ -n "$header" ]; then
+      t=$(curl -s -o /dev/null -w '%{time_total}' -X POST "$endpoint" \
+        -H 'Content-Type: application/json' -H "$header" \
+        -d "{\"sql\":\"$sql\"}")
+    else
+      t=$(curl -s -o /dev/null -w '%{time_total}' -X POST "$endpoint" \
+        -H 'Content-Type: application/json' \
+        -d "{\"sql\":\"$sql\"}")
+    fi
+    local ms=$(echo "$t * 1000" | bc | cut -d. -f1)
+    times+=("$ms")
+  done
+  IFS=$'\n' sorted=($(sort -n <<<"${times[*]}")); unset IFS
+  echo "${sorted[$((RUNS/2))]}"
+}
+
+run_query() {
+  local num="$1"
+  local cat="$2"
+  local sql="$3"
+
+  local p=$(run_median "http://localhost:18099/query/sql" "$sql" "")
+  local f=$(run_median "http://localhost:28099/query/sql" "$sql" "X-Include-Stats: true")
+
+  local ratio="N/A"
+  if [ "$p" -gt 0 ] 2>/dev/null; then
+    ratio=$(echo "scale=1; $f / $p" | bc 2>/dev/null || echo "N/A")
+  fi
+
+  echo "| $num | $cat | $p | $f | ${ratio}x |"
+  echo "| $num | $cat | $p | $f | ${ratio}x |" >> "$OUTFILE"
+}
+
+# Write header
+cat > "$OUTFILE" <<HEADER
+# Query Benchmark — $TIMESTAMP
+
+- FlareDB version: $FLARE_VERSION
+- Runs per query: $RUNS
+- canonical_id: $CANONICAL
+- event_id: $EVENT_ID
+
+| # | Category | Pinot (ms) | Flare (ms) | Ratio |
+|---|----------|-----------|-----------|-------|
+HEADER
+
+# Warm up
+for i in 1 2 3; do
+  curl -s http://localhost:18099/query/sql -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) FROM events"}' > /dev/null
+  curl -s http://localhost:28099/query/sql -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) FROM events"}' > /dev/null
+done
+
+# Cat 1: Global Stats
+run_query "Q01" "Global" "SELECT COUNT(*) AS total_users FROM profiles"
+run_query "Q02" "Global" "SELECT COUNT(*) AS total_events FROM events"
+run_query "Q03" "Global" "SELECT DISTINCTCOUNTHLL(session_id) AS active_sessions FROM events WHERE event_time > '$T30M'"
+
+# Cat 2: Tenant Overview
+run_query "Q04" "Tenant" "SELECT tenant_id, COUNT(*) as total_events FROM events GROUP BY tenant_id ORDER BY total_events DESC"
+run_query "Q05" "Tenant" "SELECT tenant_id, COUNT(*) as unique_users FROM profiles GROUP BY tenant_id"
+run_query "Q06" "Tenant" "SELECT tenant_id, COUNT(*) as total_events FROM events WHERE tenant_id = 'acme-corp' GROUP BY tenant_id"
+run_query "Q07" "Tenant" "SELECT COUNT(*) as unique_users FROM profiles WHERE tenant_id = 'acme-corp'"
+run_query "Q08" "Tenant" "SELECT DISTINCTCOUNTHLL(session_id) AS active_sessions FROM events WHERE tenant_id = 'acme-corp' AND event_time > '$T30M'"
+
+# Cat 3: Day range
+run_query "Q09" "Day" "SELECT COUNT(*) AS users FROM profiles WHERE last_seen > '$T24H'"
+run_query "Q10" "Day" "SELECT COUNT(*) AS sessions FROM sessions WHERE start_time >= '$T24H'"
+run_query "Q11" "Day" "SELECT COUNT(*) AS events FROM events WHERE event_time >= '$T24H'"
+run_query "Q12" "Day" "SELECT AVG(duration_sec) AS avg_duration_sec FROM sessions WHERE start_time >= '$T24H' AND duration_sec > 0"
+
+# Cat 4: Week range
+run_query "Q13" "Week" "SELECT COUNT(*) AS users FROM profiles WHERE last_seen > '$T7D'"
+run_query "Q14" "Week" "SELECT COUNT(*) AS sessions FROM sessions WHERE start_time >= '$T7D'"
+run_query "Q15" "Week" "SELECT COUNT(*) AS events FROM events WHERE event_time >= '$T7D'"
+run_query "Q16" "Week" "SELECT AVG(duration_sec) AS avg_duration_sec FROM sessions WHERE start_time >= '$T7D' AND duration_sec > 0"
+
+# Cat 5: Time Series Day
+run_query "Q17" "TS-Day" "SELECT event_hour AS time_bucket, event_type, COUNT(*) AS value FROM events WHERE event_time >= '$T24H' GROUP BY time_bucket, event_type ORDER BY time_bucket ASC, event_type ASC LIMIT 480"
+run_query "Q18" "TS-Day" "SELECT event_hour AS time_bucket, DISTINCTCOUNTHLL(canonical_id) AS value FROM events WHERE event_time >= '$T24H' GROUP BY time_bucket ORDER BY time_bucket ASC LIMIT 24"
+run_query "Q19" "TS-Day" "SELECT session_hour AS time_bucket, COUNT(*) AS value FROM sessions WHERE start_time >= '$T24H' GROUP BY time_bucket ORDER BY time_bucket ASC LIMIT 24"
+run_query "Q20" "TS-Day" "SELECT session_hour AS time_bucket, AVG(duration_sec) AS value FROM sessions WHERE start_time >= '$T24H' AND duration_sec > 0 GROUP BY time_bucket ORDER BY time_bucket ASC LIMIT 24"
+
+# Cat 6: Time Series Week
+run_query "Q21" "TS-Week" "SELECT event_date AS time_bucket, event_type, COUNT(*) AS value FROM events WHERE event_time >= '$T7D' GROUP BY time_bucket, event_type ORDER BY time_bucket ASC, event_type ASC LIMIT 140"
+run_query "Q22" "TS-Week" "SELECT event_date AS time_bucket, DISTINCTCOUNTHLL(canonical_id) AS value FROM events WHERE event_time >= '$T7D' GROUP BY time_bucket ORDER BY time_bucket ASC LIMIT 7"
+run_query "Q23" "TS-Week" "SELECT session_date AS time_bucket, COUNT(*) AS value FROM sessions WHERE start_time >= '$T7D' GROUP BY time_bucket ORDER BY time_bucket ASC LIMIT 7"
+run_query "Q24" "TS-Week" "SELECT session_date AS time_bucket, AVG(duration_sec) AS value FROM sessions WHERE start_time >= '$T7D' AND duration_sec > 0 GROUP BY time_bucket ORDER BY time_bucket ASC LIMIT 7"
+
+# Cat 7: Breakdowns
+run_query "Q25" "Breakdown" "SELECT page_url AS label, COUNT(*) AS value FROM events WHERE event_time >= '$T7D' AND page_url != '' GROUP BY label ORDER BY value DESC LIMIT 10"
+run_query "Q26" "Breakdown" "SELECT device_type AS label, COUNT(*) AS value FROM events WHERE event_time >= '$T7D' AND device_type != '' GROUP BY label ORDER BY value DESC"
+run_query "Q27" "Breakdown" "SELECT browser AS label, COUNT(*) AS value FROM events WHERE event_time >= '$T7D' AND browser != '' GROUP BY label ORDER BY value DESC LIMIT 10"
+run_query "Q28" "Breakdown" "SELECT country AS label, COUNT(*) AS value FROM events WHERE event_time >= '$T7D' AND country != '' GROUP BY label ORDER BY value DESC LIMIT 10"
+
+# Cat 8: Tenant Event Summary
+run_query "Q29" "Summary" "SELECT event_type, COUNT(*) as total_events FROM events WHERE tenant_id = 'acme-corp' GROUP BY event_type ORDER BY total_events DESC"
+
+# Cat 9: User List
+run_query "Q30" "UserList" "SELECT tenant_id, canonical_id, first_seen, last_seen, total_events, total_sessions, page_views, clicks, logins, feature_uses, last_country, last_device, last_browser, events_1d, events_7d, events_30d, events_90d, sessions_1d, sessions_7d, sessions_30d, sessions_90d, avg_session_duration_sec FROM profiles WHERE tenant_id = 'acme-corp' ORDER BY last_seen DESC LIMIT 25"
+run_query "Q31" "UserList" "SELECT tenant_id, canonical_id, first_seen, last_seen, total_events, total_sessions, page_views, clicks, logins, feature_uses, last_country, last_device, last_browser, events_1d, events_7d, events_30d, events_90d, sessions_1d, sessions_7d, sessions_30d, sessions_90d, avg_session_duration_sec FROM profiles WHERE tenant_id = 'acme-corp' ORDER BY last_seen DESC LIMIT 25 OFFSET 100"
+run_query "Q32" "UserList" "SELECT COUNT(*) AS total FROM profiles WHERE tenant_id = 'acme-corp'"
+run_query "Q33" "UserList" "SELECT tenant_id, canonical_id, first_seen, last_seen, total_events, total_sessions, page_views, clicks, logins, feature_uses, last_country, last_device, last_browser, events_1d, events_7d, events_30d, events_90d, sessions_1d, sessions_7d, sessions_30d, sessions_90d, avg_session_duration_sec FROM profiles ORDER BY first_seen DESC LIMIT 25"
+run_query "Q34" "UserList" "SELECT COUNT(*) AS total FROM profiles"
+
+# Cat 10: Event List
+run_query "Q35" "EventList" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' ORDER BY event_time DESC LIMIT 50"
+run_query "Q36" "EventList" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND event_type = 'page_view' ORDER BY event_time DESC LIMIT 50"
+run_query "Q37" "EventList" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND canonical_id = '$CANONICAL' ORDER BY event_time DESC LIMIT 50"
+
+# Cat 11: Event Detail
+run_query "Q38" "Detail" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND event_id = '$EVENT_ID' AND event_time = '$EVENT_TIME' LIMIT 1"
+
+# Cat 12: Nearby Events
+run_query "Q39" "Nearby" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND canonical_id = '$CANONICAL' AND event_time <= '$EVENT_TIME' ORDER BY event_time DESC LIMIT 25"
+run_query "Q40" "Nearby" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND canonical_id = '$CANONICAL' AND event_time > '$EVENT_TIME' ORDER BY event_time ASC LIMIT 25"
+
+# Cat 13: User Detail Recent
+run_query "Q41" "UserEvt" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND canonical_id = '$CANONICAL' AND event_time >= '$T7D' ORDER BY event_time DESC LIMIT 50"
+
+# Cat 14: Tenant Aggregate
+run_query "Q42" "TenantAgg" "SELECT country as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND country != '' GROUP BY key ORDER BY count DESC LIMIT 100"
+run_query "Q43" "TenantAgg" "SELECT device_type as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND device_type != '' GROUP BY key ORDER BY count DESC LIMIT 100"
+run_query "Q44" "TenantAgg" "SELECT browser as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND browser != '' GROUP BY key ORDER BY count DESC LIMIT 100"
+run_query "Q45" "TenantAgg" "SELECT page_url as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND page_url != '' GROUP BY key ORDER BY count DESC LIMIT 100"
+
+# Summary
+echo "" >> "$OUTFILE"
+echo "Measured with curl wall-clock time (includes network round-trip to k8s pod)." >> "$OUTFILE"
+
+echo "" >&2
+echo "Results saved to: $OUTFILE" >&2
