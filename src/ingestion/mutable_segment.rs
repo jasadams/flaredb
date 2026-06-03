@@ -2284,6 +2284,136 @@ mod tests {
         );
     }
 
+    /// Regression test: aggregation/snapshot time must scale with `total_rows`,
+    /// NOT with `batches × cardinality`. Before the dict-ID snapshot fix, a
+    /// high-cardinality column spread across many frozen batches caused the
+    /// snapshot to rebuild the dictionary per-batch, leading to O(batches ×
+    /// cardinality) cost instead of O(rows).
+    ///
+    /// The test creates two segments with identical total rows and cardinality:
+    /// - **Wide**: 15 batches × 10K rows (≈150K distinct sessions)
+    /// - **Narrow**: 1 batch × 150K rows (same 150K distinct sessions)
+    ///
+    /// If the optimization holds, both take roughly the same time. The
+    /// regression would show the wide segment being ≫3x slower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aggregation_snapshot_scales_with_rows_not_batches_times_cardinality() {
+        use std::time::Instant;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session", DataType::Utf8, false),
+            Field::new("country", DataType::Utf8, false),
+        ]));
+
+        let batch_size = 10_000;
+        let num_batches = 15;
+        let total_rows = batch_size * num_batches;
+
+        // ── Wide segment: many batches, high cardinality ────────────────
+        // Each batch has unique session values → ~150K distinct total.
+        let wide_seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        for b in 0..num_batches {
+            let sessions: Vec<String> = (0..batch_size)
+                .map(|i| format!("sess_{}_{}", b, i))
+                .collect();
+            let countries: Vec<&str> = (0..batch_size)
+                .map(|i| if i % 2 == 0 { "US" } else { "DE" })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(
+                        sessions.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(countries)),
+                ],
+            )
+            .unwrap();
+            wide_seg
+                .append(batch, i64::try_from(b * batch_size).unwrap())
+                .unwrap();
+        }
+
+        // ── Narrow segment: 1 batch, same total rows, same cardinality ──
+        let narrow_seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        {
+            let sessions: Vec<String> = (0..total_rows)
+                .map(|i| format!("sess_{}_{}", i / batch_size, i % batch_size))
+                .collect();
+            let countries: Vec<&str> = (0..total_rows)
+                .map(|i| if i % 2 == 0 { "US" } else { "DE" })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(
+                        sessions.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(countries)),
+                ],
+            )
+            .unwrap();
+            narrow_seg
+                .append(batch, i64::try_from(total_rows - 1).unwrap())
+                .unwrap();
+        }
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "session".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // Warm up
+        for _ in 0..3 {
+            std::hint::black_box(wide_seg.query(&request).unwrap());
+            std::hint::black_box(narrow_seg.query(&request).unwrap());
+        }
+
+        let iterations = 10;
+
+        let wide_start = Instant::now();
+        for _ in 0..iterations {
+            let r = wide_seg.query(&request).unwrap();
+            std::hint::black_box(&r);
+        }
+        let wide_elapsed = wide_start.elapsed();
+
+        let narrow_start = Instant::now();
+        for _ in 0..iterations {
+            let r = narrow_seg.query(&request).unwrap();
+            std::hint::black_box(&r);
+        }
+        let narrow_elapsed = narrow_start.elapsed();
+
+        // Correctness: both should return same counts
+        let wide_result = wide_seg.query(&request).unwrap();
+        let narrow_result = narrow_seg.query(&request).unwrap();
+        assert_eq!(wide_result.num_rows(), 2, "should have 2 groups (US, DE)");
+        assert_eq!(
+            narrow_result.num_rows(),
+            2,
+            "should have 2 groups (US, DE)"
+        );
+
+        // Performance: wide segment should NOT be dramatically slower than narrow.
+        // Before the fix, wide was ~15x slower (batches × cardinality).
+        // After the fix, it should be within 3x (just slightly more overhead
+        // from multiple frozen chunks vs one large batch).
+        let ratio = wide_elapsed.as_nanos() as f64 / narrow_elapsed.as_nanos() as f64;
+        assert!(
+            ratio < 3.0,
+            "Wide segment (15 batches × 10K cardinality) took {ratio:.2}x vs narrow \
+             (1 batch, same cardinality). wide: {wide_elapsed:?}, narrow: {narrow_elapsed:?}. \
+             Expected < 3.0x — snapshot should scale with rows, not batches × cardinality."
+        );
+    }
+
     // ─── Estimated byte-size tracking tests ─────────────────────────────
 
     #[test]
