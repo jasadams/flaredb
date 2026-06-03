@@ -20,6 +20,7 @@ pub mod query_path;
 pub mod retention;
 pub mod schema_provider;
 pub mod segment;
+pub mod segment_indexes;
 pub mod segment_query;
 pub mod star_tree;
 pub mod table_config;
