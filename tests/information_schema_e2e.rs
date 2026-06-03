@@ -29,7 +29,10 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>) -> SessionContext 
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache);
     let config = SessionConfig::new().with_information_schema(true);
     let state = SessionStateBuilder::new()
         .with_config(config)

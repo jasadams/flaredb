@@ -156,7 +156,10 @@ fn setup_upsert_env() -> (SessionContext, PkIndexRegistry, TempDir) {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache);
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache);
 
     let star_tree_optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
     let pk_optimizer = PkIndexOptimizer::new(Arc::clone(&catalog_arc));
@@ -164,7 +167,7 @@ fn setup_upsert_env() -> (SessionContext, PkIndexRegistry, TempDir) {
         256 * 1024 * 1024,
     ));
     let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache);
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache, None, None);
     let pk_lookup_planner = PkLookupPlanner::new(Arc::clone(&pk_registry), data_dir);
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],
@@ -353,14 +356,17 @@ async fn non_upsert_table_uses_scan_path() {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache);
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache);
 
     let pk_optimizer = PkIndexOptimizer::new(Arc::clone(&catalog_arc));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
     let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache);
+        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache, None, None);
     let pk_lookup_planner = PkLookupPlanner::new(Arc::clone(&pk_registry), data_dir);
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],

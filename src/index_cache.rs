@@ -623,6 +623,8 @@ mod tests {
             None,
             None,
             Arc::clone(&cache),
+            None,
+            None,
         );
 
         assert_eq!(

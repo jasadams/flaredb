@@ -101,6 +101,15 @@ impl TableProvider for MutableTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        eprintln!(
+            "MutableTableProvider::scan filters={} limit={:?} projection={:?}",
+            filters.len(),
+            limit,
+            projection.map(|p| p.len()),
+        );
+        for (i, f) in filters.iter().enumerate() {
+            eprintln!("  filter[{i}]: {f}");
+        }
         // Clone the immutable table Arc under a brief read lock, then scan
         // outside the lock to avoid holding it across async work.
         let immutable = {
@@ -253,17 +262,20 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_path = data_dir
+        let seg_dir = data_dir
             .join("tables")
             .join("hybrid_test")
-            .join(&meta.id)
-            .join("data.parquet");
+            .join(&meta.id);
 
+        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+        ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
-            vec![seg_path],
-            vec![],
-            std::collections::HashMap::new(),
+            vec![seg],
         ));
 
         // Create a mutable segment with different data.
@@ -325,17 +337,20 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_path = data_dir
+        let seg_dir = data_dir
             .join("tables")
             .join("filter_hybrid")
-            .join(&meta.id)
-            .join("data.parquet");
+            .join(&meta.id);
 
+        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+        ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
-            vec![seg_path],
-            vec![],
-            std::collections::HashMap::new(),
+            vec![seg],
         ));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -372,8 +387,6 @@ mod tests {
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
             vec![],
-            vec![],
-            std::collections::HashMap::new(),
         ));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -407,8 +420,6 @@ mod tests {
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
             vec![],
-            vec![],
-            std::collections::HashMap::new(),
         ));
         let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
@@ -443,8 +454,6 @@ mod tests {
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
             vec![],
-            vec![],
-            std::collections::HashMap::new(),
         ));
 
         // Create two mutable segments (simulating two Kafka partitions).

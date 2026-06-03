@@ -21,7 +21,7 @@ use datafusion::physical_plan::{
 use rayon::prelude::*;
 
 use crate::catalog::Catalog;
-use crate::index_cache::StarTreeIndexCache;
+use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
@@ -840,14 +840,20 @@ pub struct SegmentQueryPlanner {
     /// planner use lazy loading: indexes are loaded on first query and
     /// evicted under memory pressure.
     index_cache: Arc<StarTreeIndexCache>,
+    /// Shared LRU cache for inverted indexes.
+    inverted_cache: Option<Arc<InvertedIndexCache>>,
+    /// Shared LRU cache for bloom filters.
+    bloom_cache: Option<Arc<BloomFilterCache>>,
 }
 
 impl SegmentQueryPlanner {
-    /// Create a new `SegmentQueryPlanner` with a shared star-tree index cache.
+    /// Create a new `SegmentQueryPlanner` with shared index caches.
     pub fn new(
         catalog: Arc<RwLock<Catalog>>,
         data_dir: PathBuf,
         index_cache: Arc<StarTreeIndexCache>,
+        inverted_cache: Option<Arc<InvertedIndexCache>>,
+        bloom_cache: Option<Arc<BloomFilterCache>>,
     ) -> Self {
         Self {
             catalog,
@@ -855,6 +861,8 @@ impl SegmentQueryPlanner {
             mutable_segments: None,
             segment_cache: RwLock::new(HashMap::new()),
             index_cache,
+            inverted_cache,
+            bloom_cache,
         }
     }
 
@@ -903,6 +911,8 @@ impl SegmentQueryPlanner {
                     None,
                     bitmap,
                     Arc::clone(&self.index_cache),
+                    self.inverted_cache.as_ref().map(Arc::clone),
+                    self.bloom_cache.as_ref().map(Arc::clone),
                 )) as Arc<dyn Segment>
             })
             .collect()
@@ -969,6 +979,8 @@ impl SegmentQueryPlanner {
             .map(|seg| {
                 let key = format!("{table_name}/{}", seg.id);
                 let index_cache = &self.index_cache;
+                let inverted_cache = &self.inverted_cache;
+                let bloom_cache = &self.bloom_cache;
                 let entry = cache.entry(key).or_insert_with(|| {
                     tracing::debug!(
                         table = %table_name,
@@ -994,6 +1006,8 @@ impl SegmentQueryPlanner {
                         None,
                         bitmap,
                         Arc::clone(index_cache),
+                        inverted_cache.as_ref().map(Arc::clone),
+                        bloom_cache.as_ref().map(Arc::clone),
                     ))
                 });
                 Arc::clone(entry) as Arc<dyn Segment>
@@ -1495,7 +1509,7 @@ mod tests {
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache);
+        let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None);
 
         // Verify cache starts empty.
         assert!(

@@ -1143,24 +1143,28 @@ impl IngestionTask {
                 .read()
                 .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
             if let Some(table_meta) = cat.get_table(&ctx.config.table_name) {
-                let segment_paths: Vec<std::path::PathBuf> = table_meta
+                use crate::parquet_segment::ParquetSegment;
+
+                let data_dir = cat.data_dir().to_path_buf();
+                let segments: Vec<Arc<ParquetSegment>> = table_meta
                     .segments()
                     .iter()
                     .map(|seg| {
-                        cat.data_dir()
+                        let seg_dir = data_dir
                             .join("tables")
                             .join(&ctx.config.table_name)
-                            .join(&seg.id)
-                            .join("data.parquet")
+                            .join(&seg.id);
+                        Arc::new(ParquetSegment::new(
+                            seg_dir,
+                            Arc::clone(&ctx.schema),
+                            None,
+                            None,
+                        ))
                     })
                     .collect();
-                let bloom_filter_columns = table_meta.bloom_filter_column_names();
-                let inverted_indexes = crate::table_provider::load_inverted_indexes(&segment_paths);
                 let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
                     Arc::clone(&ctx.schema),
-                    segment_paths,
-                    bloom_filter_columns,
-                    inverted_indexes,
+                    segments,
                 ));
                 ctx.table_provider.swap_immutable(new_immutable);
             }

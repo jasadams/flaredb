@@ -800,7 +800,10 @@ mod tests {
         let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache);
+        let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+            64 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache);
 
         let config = SessionConfig::new().with_information_schema(true);
         let session_state = SessionStateBuilder::new()

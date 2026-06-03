@@ -63,13 +63,16 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache);
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
     let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache);
+        SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache, None, None);
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
