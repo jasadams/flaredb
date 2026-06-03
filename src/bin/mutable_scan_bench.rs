@@ -85,7 +85,7 @@ async fn main() {
 
     println!(
         "MutableSegment: {} rows, {} columns",
-        seg.row_count(),
+        seg.num_rows(),
         schema.fields().len()
     );
 

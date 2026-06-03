@@ -392,6 +392,15 @@ impl SegmentQueryExec {
         })
     }
 
+    /// Whether this exec will take the metadata-only `COUNT(*)` short-circuit.
+    ///
+    /// Used by [`crate::query_path::extract_query_path`] for plan
+    /// introspection.
+    pub(crate) fn is_metadata_only(&self) -> bool {
+        crate::segment_query::is_metadata_count_star(&self.request)
+            && self.segments.iter().all(|s| s.row_count().is_some())
+    }
+
     /// Count how many segments will use an index vs scan for this request.
     ///
     /// Used by [`crate::query_path::extract_query_path`] for plan
@@ -450,6 +459,45 @@ impl ExecutionPlan for SegmentQueryExec {
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let query_start = std::time::Instant::now();
+
+        // Metadata-only COUNT(*): sum row counts from segment metadata without
+        // touching star-tree or Parquet.
+        if crate::segment_query::is_metadata_count_star(&self.request) {
+            let total: Option<i64> = self.segments.iter().try_fold(0i64, |acc, seg| {
+                seg.row_count()
+                    .and_then(|n| i64::try_from(n).ok())
+                    .and_then(|n| acc.checked_add(n))
+            });
+            if let Some(count) = total {
+                let count_col: datafusion::arrow::array::ArrayRef =
+                    Arc::new(datafusion::arrow::array::Int64Array::from(vec![count]));
+                let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![count_col])
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!("metadata count batch: {e}"))
+                    })?;
+
+                let elapsed = query_start.elapsed();
+                tracing::info!(
+                    "METADATA  | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
+                    table = self.table_name,
+                    seg_count = self.segments.len(),
+                );
+
+                let _ = QUERY_STATS.try_with(|slot| {
+                    *slot.borrow_mut() = Some(QueryStats {
+                        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                        path: "METADATA".to_owned(),
+                        segments_total: self.segments.len(),
+                        segments_indexed: 0,
+                        rows_scanned: 0,
+                    });
+                });
+
+                let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
+                return Ok(Box::pin(stream));
+            }
+            // If any segment returned None, fall through to normal path
+        }
 
         // Split segments into three groups:
         // 1. Star-tree indexed → query via rayon (sub-ms each)
@@ -902,6 +950,7 @@ impl SegmentQueryPlanner {
                     star_tree_config.cloned(),
                     None,
                     bitmap,
+                    seg.row_count,
                     Arc::clone(&self.index_cache),
                 )) as Arc<dyn Segment>
             })
@@ -993,6 +1042,7 @@ impl SegmentQueryPlanner {
                         star_tree_config.cloned(),
                         None,
                         bitmap,
+                        seg.row_count,
                         Arc::clone(index_cache),
                     ))
                 });
@@ -1547,5 +1597,250 @@ mod tests {
             "second call should return the same Arc (cache hit), \
              but got different pointers: first={first_ptr:?}, second={second_ptr:?}"
         );
+    }
+
+    // ─── Metadata-only COUNT(*) tests ────────────────────────────────
+
+    fn count_star_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(
+            "count(Int64(1))",
+            DataType::Int64,
+            true,
+        )]))
+    }
+
+    fn count_star_request() -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    /// Stub segment that panics on `query()` but returns a known row count
+    /// via `row_count()`. Used to prove the metadata path avoids star-tree/scan.
+    #[derive(Debug)]
+    struct MetadataOnlySegment {
+        rows: usize,
+    }
+
+    impl Segment for MetadataOnlySegment {
+        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+            panic!("query() should NOT be called on metadata-only path")
+        }
+
+        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+            false
+        }
+
+        fn row_count(&self) -> Option<usize> {
+            Some(self.rows)
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_count_star_avoids_query() {
+        let seg1 = Arc::new(MetadataOnlySegment { rows: 100 }) as Arc<dyn Segment>;
+        let seg2 = Arc::new(MetadataOnlySegment { rows: 250 }) as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg1, seg2],
+            count_star_request(),
+            count_star_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+
+                assert_eq!(batches.len(), 1, "should produce one output batch");
+                let result = &batches[0];
+                assert_eq!(result.num_rows(), 1, "COUNT(*) should produce one row");
+
+                let count = result
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("count column should be Int64")
+                    .value(0);
+                assert_eq!(count, 350, "COUNT(*) should be 100 + 250 = 350");
+
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let qs = stats.expect("stats should be populated");
+        assert_eq!(qs.path, "METADATA", "path should be METADATA");
+        assert_eq!(qs.segments_total, 2, "should report 2 segments");
+        assert_eq!(qs.rows_scanned, 0, "metadata path scans zero rows");
+    }
+
+    /// Segment whose `row_count()` returns `None` — should fall through
+    /// to the normal query path.
+    #[derive(Debug)]
+    struct NoMetadataSegment;
+
+    impl Segment for NoMetadataSegment {
+        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+            let schema = count_star_schema();
+            Ok(
+                RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![42]))])
+                    .expect("should create batch"),
+            )
+        }
+
+        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+            false
+        }
+        // row_count() deliberately NOT implemented — uses default (None)
+    }
+
+    #[tokio::test]
+    async fn metadata_count_star_falls_through_when_row_count_unavailable() {
+        let seg = Arc::new(NoMetadataSegment) as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![seg],
+            count_star_request(),
+            count_star_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+
+                assert_eq!(batches.len(), 1, "should produce one output batch");
+                let result = &batches[0];
+                let count = result
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("count column should be Int64")
+                    .value(0);
+                assert_eq!(count, 42, "should fall through to normal query() path");
+
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let qs = stats.expect("stats should be populated");
+        assert_ne!(
+            qs.path, "METADATA",
+            "path should NOT be METADATA when row_count returns None"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_count_star_with_mutable_segment() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let ms = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch");
+        ms.append(batch, 10).expect("append");
+
+        let stub = Arc::new(MetadataOnlySegment { rows: 50 }) as Arc<dyn Segment>;
+        let mutable = ms as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![stub, mutable],
+            count_star_request(),
+            count_star_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+
+                let count = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .value(0);
+                assert_eq!(count, 53, "50 from stub + 3 from mutable = 53");
+
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let qs = stats.expect("stats should be populated");
+        assert_eq!(qs.path, "METADATA", "mixed segments should use METADATA path");
+    }
+
+    #[tokio::test]
+    async fn metadata_count_star_upsert_mutable_excludes_invalidated() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let ms = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50]))],
+        )
+        .expect("batch");
+        ms.append(batch, 10).expect("append");
+        ms.invalidate_row(1).expect("invalidate row 1");
+        ms.invalidate_row(3).expect("invalidate row 3");
+
+        let mutable = ms as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![mutable],
+            count_star_request(),
+            count_star_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+
+                let count = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .value(0);
+                assert_eq!(
+                    count, 3,
+                    "5 rows - 2 invalidated = 3 live rows"
+                );
+
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let qs = stats.expect("stats should be populated");
+        assert_eq!(qs.path, "METADATA", "upsert mutable should use METADATA path");
+        assert_eq!(qs.rows_scanned, 0, "metadata path scans zero rows");
     }
 }

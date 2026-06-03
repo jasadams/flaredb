@@ -19,6 +19,10 @@ pub enum QueryPath {
     /// The optimizer did not match — the query went through `DataFusion`'s
     /// normal execution path (Parquet scan, projection, etc.).
     DataFusionScan,
+
+    /// Unfiltered `COUNT(*)` answered from segment metadata alone — no
+    /// star-tree traversal, no Parquet scan. Sub-millisecond.
+    MetadataOnly,
 }
 
 /// Detailed information about the execution path chosen for a query.
@@ -55,6 +59,7 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
     let mut total = 0usize;
     let mut found = false;
     let mut pk_lookup_found = false;
+    let mut metadata_only_found = false;
 
     walk_plan(
         plan.as_ref(),
@@ -62,9 +67,17 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
         &mut indexed,
         &mut total,
         &mut pk_lookup_found,
+        &mut metadata_only_found,
     );
 
-    if pk_lookup_found {
+    if metadata_only_found {
+        QueryPathInfo {
+            path: QueryPath::MetadataOnly,
+            indexed_segments: 0,
+            scan_segments: 0,
+            total_segments: total,
+        }
+    } else if pk_lookup_found {
         QueryPathInfo {
             path: QueryPath::PkLookup,
             indexed_segments: 0,
@@ -88,16 +101,19 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
     }
 }
 
-/// Whether a PK lookup exec was found during plan walking.
 fn walk_plan(
     plan: &dyn ExecutionPlan,
     found: &mut bool,
     indexed: &mut usize,
     total: &mut usize,
     pk_lookup_found: &mut bool,
+    metadata_only_found: &mut bool,
 ) {
     if let Some(exec) = plan.as_any().downcast_ref::<SegmentQueryExec>() {
         *found = true;
+        if exec.is_metadata_only() {
+            *metadata_only_found = true;
+        }
         let (idx, tot) = exec.segment_index_counts();
         *indexed += idx;
         *total += tot;
@@ -108,7 +124,14 @@ fn walk_plan(
     }
 
     for child in plan.children() {
-        walk_plan(child.as_ref(), found, indexed, total, pk_lookup_found);
+        walk_plan(
+            child.as_ref(),
+            found,
+            indexed,
+            total,
+            pk_lookup_found,
+            metadata_only_found,
+        );
     }
 }
 

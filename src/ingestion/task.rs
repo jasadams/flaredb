@@ -623,7 +623,7 @@ impl IngestionTask {
             // Precision loss is acceptable: Prometheus gauges use f64, and
             // mutable segment row counts won't exceed 2^52 in practice.
             #[allow(clippy::cast_precision_loss)]
-            let row_count_f64 = ctx.mutable_segment.row_count() as f64;
+            let row_count_f64 = ctx.mutable_segment.num_rows() as f64;
             metrics::gauge!("flaredb_mutable_segment_rows", "table" => ctx.config.table_name.clone())
                 .set(row_count_f64);
 
@@ -646,7 +646,7 @@ impl IngestionTask {
                 }
             });
 
-            let mut should_flush = ctx.mutable_segment.row_count()
+            let mut should_flush = ctx.mutable_segment.num_rows()
                 >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
@@ -684,13 +684,13 @@ impl IngestionTask {
                 }
 
                 if !should_flush
-                    && ctx.mutable_segment.row_count() > 0
+                    && ctx.mutable_segment.num_rows() > 0
                     && Self::is_largest_segment(&ctx)
                 {
                     should_flush = true;
                     tracing::warn!(
                         table = ctx.config.table_name,
-                        rows = ctx.mutable_segment.row_count(),
+                        rows = ctx.mutable_segment.num_rows(),
                         estimated_bytes = ctx.mutable_segment.estimated_bytes(),
                         "memory pressure: emergency flush triggered (largest segment)",
                     );
@@ -800,7 +800,7 @@ impl IngestionTask {
         }
 
         // Final flush on shutdown: persist any remaining buffered data.
-        if ctx.mutable_segment.row_count() > 0 {
+        if ctx.mutable_segment.num_rows() > 0 {
             match Self::flush_segment(&ctx).await {
                 Ok(()) => {
                     Self::update_health(&ctx, |h| {
@@ -1461,10 +1461,10 @@ mod tests {
         // Simulate: pressure is on, both segments have data.
         // Only the largest should be targeted for flush.
         let big_should_flush = pressure.load(Ordering::Relaxed)
-            && big_seg.row_count() > 0
+            && big_seg.num_rows() > 0
             && segment_is_largest(&big_seg, &registry);
         let small_should_flush = pressure.load(Ordering::Relaxed)
-            && small_seg.row_count() > 0
+            && small_seg.num_rows() > 0
             && segment_is_largest(&small_seg, &registry);
 
         assert!(
@@ -1497,6 +1497,6 @@ mod tests {
             "estimated_bytes must drop to zero after freeze — \
              this is what makes memory pressure flush effective"
         );
-        assert_eq!(seg.row_count(), 0, "row count should reset after freeze");
+        assert_eq!(seg.num_rows(), 0, "row count should reset after freeze");
     }
 }

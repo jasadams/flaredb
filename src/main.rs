@@ -3061,7 +3061,7 @@ fn handle_status(repl_state: &ReplState) {
             let guard = active.mutable_segments.read();
             match guard {
                 Ok(segs) => {
-                    let r: usize = segs.iter().map(|s| s.row_count()).sum();
+                    let r: usize = segs.iter().map(|s| s.num_rows()).sum();
                     let age = segs
                         .first()
                         .map_or(0.0, |s| s.created_at().elapsed().as_secs_f64());
