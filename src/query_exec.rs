@@ -1722,4 +1722,105 @@ mod tests {
             "path should NOT be METADATA when row_count returns None"
         );
     }
+
+    #[tokio::test]
+    async fn metadata_count_star_with_mutable_segment() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let ms = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch");
+        ms.append(batch, 10).expect("append");
+
+        let stub = Arc::new(MetadataOnlySegment { rows: 50 }) as Arc<dyn Segment>;
+        let mutable = ms as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![stub, mutable],
+            count_star_request(),
+            count_star_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+
+                let count = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .value(0);
+                assert_eq!(count, 53, "50 from stub + 3 from mutable = 53");
+
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let qs = stats.expect("stats should be populated");
+        assert_eq!(qs.path, "METADATA", "mixed segments should use METADATA path");
+    }
+
+    #[tokio::test]
+    async fn metadata_count_star_upsert_mutable_excludes_invalidated() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let ms = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50]))],
+        )
+        .expect("batch");
+        ms.append(batch, 10).expect("append");
+        ms.invalidate_row(1).expect("invalidate row 1");
+        ms.invalidate_row(3).expect("invalidate row 3");
+
+        let mutable = ms as Arc<dyn Segment>;
+
+        let exec = Arc::new(SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![mutable],
+            count_star_request(),
+            count_star_schema(),
+        ));
+
+        let stats = QUERY_STATS
+            .scope(std::cell::RefCell::new(None), async {
+                let ctx = Arc::new(TaskContext::default());
+                let batches = datafusion::physical_plan::collect(exec, ctx)
+                    .await
+                    .expect("collect should succeed");
+
+                let count = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+                    .value(0);
+                assert_eq!(
+                    count, 3,
+                    "5 rows - 2 invalidated = 3 live rows"
+                );
+
+                QUERY_STATS.with(|slot| slot.borrow().clone())
+            })
+            .await;
+
+        let qs = stats.expect("stats should be populated");
+        assert_eq!(qs.path, "METADATA", "upsert mutable should use METADATA path");
+        assert_eq!(qs.rows_scanned, 0, "metadata path scans zero rows");
+    }
 }

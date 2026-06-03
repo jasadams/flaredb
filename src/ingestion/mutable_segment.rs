@@ -1928,4 +1928,44 @@ mod tests {
             "builder memory should include frozen batches + active builder"
         );
     }
+
+    // ─── Segment::row_count() tests ──────────────────────────────────
+
+    #[test]
+    fn row_count_append_only_returns_num_rows() {
+        use crate::segment_query::Segment;
+
+        let schema = test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        assert_eq!(seg.row_count(), Some(0));
+
+        seg.append(make_batch(&schema, &[1, 2, 3]), 10)
+            .expect("append should succeed");
+        assert_eq!(seg.row_count(), Some(3));
+    }
+
+    #[test]
+    fn row_count_upsert_reflects_live_rows_after_invalidation() {
+        use crate::segment_query::Segment;
+
+        let schema = test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        seg.append(make_batch(&schema, &[10, 20, 30, 40, 50]), 10)
+            .expect("append should succeed");
+        assert_eq!(
+            seg.row_count(),
+            Some(5),
+            "all 5 rows valid before invalidation"
+        );
+
+        seg.invalidate_row(1).expect("invalidate should succeed");
+        seg.invalidate_row(3).expect("invalidate should succeed");
+        assert_eq!(
+            seg.row_count(),
+            Some(3),
+            "only 3 live rows after invalidating rows 1 and 3"
+        );
+    }
 }
