@@ -205,6 +205,23 @@ impl SegmentQueryExec {
             Boundedness::Bounded,
         ));
 
+        // Prune segments whose column statistics prove no rows match.
+        let pre_prune = segments.len();
+        let segments: Vec<Arc<dyn Segment>> = segments
+            .into_iter()
+            .filter(|seg| !seg.stats_prune(&request))
+            .collect();
+        let pruned_count = pre_prune - segments.len();
+        if pruned_count > 0 {
+            tracing::debug!(
+                target: "query_profile",
+                table = %table_name,
+                pruned = pruned_count,
+                remaining = segments.len(),
+                "column stats segment pruning",
+            );
+        }
+
         // Collect cube index paths from segments that have cube indexes
         // covering this query (but NOT star-tree — star-tree is faster
         // and handled via rayon).
@@ -1788,7 +1805,10 @@ mod tests {
             .await;
 
         let qs = stats.expect("stats should be populated");
-        assert_eq!(qs.path, "METADATA", "mixed segments should use METADATA path");
+        assert_eq!(
+            qs.path, "METADATA",
+            "mixed segments should use METADATA path"
+        );
     }
 
     #[tokio::test]
@@ -1830,17 +1850,17 @@ mod tests {
                     .downcast_ref::<Int64Array>()
                     .expect("Int64")
                     .value(0);
-                assert_eq!(
-                    count, 3,
-                    "5 rows - 2 invalidated = 3 live rows"
-                );
+                assert_eq!(count, 3, "5 rows - 2 invalidated = 3 live rows");
 
                 QUERY_STATS.with(|slot| slot.borrow().clone())
             })
             .await;
 
         let qs = stats.expect("stats should be populated");
-        assert_eq!(qs.path, "METADATA", "upsert mutable should use METADATA path");
+        assert_eq!(
+            qs.path, "METADATA",
+            "upsert mutable should use METADATA path"
+        );
         assert_eq!(qs.rows_scanned, 0, "metadata path scans zero rows");
     }
 }
