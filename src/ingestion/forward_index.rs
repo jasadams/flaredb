@@ -100,10 +100,7 @@ impl DictColumn {
     /// via the validity buffer).
     pub(crate) fn keys_slice(&self, start: usize, len: usize) -> Int32Array {
         let slice = &self.keys[start..start + len];
-        slice
-            .iter()
-            .map(|&k| (k != NULL_ID).then_some(k))
-            .collect()
+        slice.iter().map(|&k| (k != NULL_ID).then_some(k)).collect()
     }
 
     /// Approximate in-memory size: forward-index keys plus the dictionary.
@@ -131,7 +128,6 @@ impl DictColumn {
         DictionaryArray::try_new(keys, Arc::clone(values))
             .context("failed to build DictionaryArray from forward index")
     }
-
 }
 
 #[cfg(test)]
@@ -176,7 +172,9 @@ mod tests {
         let col = col_of(&want.map(Some));
         assert_eq!(
             materialize(&col, 0, 5),
-            want.iter().map(|s| Some((*s).to_owned())).collect::<Vec<_>>()
+            want.iter()
+                .map(|s| Some((*s).to_owned()))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -202,7 +200,10 @@ mod tests {
     fn nulls_reconstruct_and_mark_keys() {
         let col = col_of(&[Some("x"), None, Some("x"), None]);
         let keys = col.keys_slice(0, 4);
-        assert!(keys.is_null(1) && keys.is_null(3), "null rows have null keys");
+        assert!(
+            keys.is_null(1) && keys.is_null(3),
+            "null rows have null keys"
+        );
         assert!(keys.is_valid(0) && keys.is_valid(2));
         assert_eq!(
             materialize(&col, 0, 4),

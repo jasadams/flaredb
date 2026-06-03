@@ -17,9 +17,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder,
-    Int32Array, Int64Array, Int64Builder, RecordBatch, StringArray, StringBuilder,
-    StringDictionaryBuilder,
+    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, Int32Array,
+    Int64Array, Int64Builder, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
@@ -404,7 +403,8 @@ impl SegmentBuffer {
             offset += len;
         }
         if self.active_rows > 0 {
-            let ns_cols: Vec<ArrayRef> = self.ns_builders.iter().map(|b| b.finish_cloned()).collect();
+            let ns_cols: Vec<ArrayRef> =
+                self.ns_builders.iter().map(|b| b.finish_cloned()).collect();
             out.push(self.assemble(&ns_cols, offset, self.active_rows, &dict_values)?);
         }
         Ok(out)
@@ -1065,12 +1065,10 @@ impl MutableSegment {
                         let as_int32 = int32_candidates.contains(name.as_str())
                             && !keep_utf8.contains(name.as_str());
                         if as_int32 {
-                            out_fields
-                                .push(Field::new(name, DataType::Int32, field.is_nullable()));
+                            out_fields.push(Field::new(name, DataType::Int32, field.is_nullable()));
                             emit_plan.push(AggColEmit::DictAsInt32(d));
                         } else {
-                            out_fields
-                                .push(Field::new(name, DataType::Utf8, field.is_nullable()));
+                            out_fields.push(Field::new(name, DataType::Utf8, field.is_nullable()));
                             emit_plan.push(AggColEmit::DictAsUtf8(d));
                         }
                     }
@@ -1840,14 +1838,26 @@ mod tests {
 
         let mut got: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for i in 0..result.num_rows() {
-            let hll =
-                crate::hll::HyperLogLog::deserialize(sketches.value(i)).expect("deserialize sketch");
+            let hll = crate::hll::HyperLogLog::deserialize(sketches.value(i))
+                .expect("deserialize sketch");
             got.insert(country_col.value(i).to_owned(), hll.count());
         }
 
-        assert!((9..=11).contains(&got["US"]), "US ~10 distinct, got {}", got["US"]);
-        assert!((2..=4).contains(&got["DE"]), "DE ~3 distinct, got {}", got["DE"]);
-        assert!((1..=2).contains(&got["JP"]), "JP ~1 distinct, got {}", got["JP"]);
+        assert!(
+            (9..=11).contains(&got["US"]),
+            "US ~10 distinct, got {}",
+            got["US"]
+        );
+        assert!(
+            (2..=4).contains(&got["DE"]),
+            "DE ~3 distinct, got {}",
+            got["DE"]
+        );
+        assert!(
+            (1..=2).contains(&got["JP"]),
+            "JP ~1 distinct, got {}",
+            got["JP"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2404,11 +2414,7 @@ mod tests {
         let wide_result = wide_seg.query(&request).unwrap();
         let narrow_result = narrow_seg.query(&request).unwrap();
         assert_eq!(wide_result.num_rows(), 2, "should have 2 groups (US, DE)");
-        assert_eq!(
-            narrow_result.num_rows(),
-            2,
-            "should have 2 groups (US, DE)"
-        );
+        assert_eq!(narrow_result.num_rows(), 2, "should have 2 groups (US, DE)");
 
         // Performance: wide segment should NOT be dramatically slower than narrow.
         // Before the fix, wide was ~15x slower (batches × cardinality).

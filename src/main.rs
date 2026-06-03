@@ -420,13 +420,12 @@ async fn main() -> Result<()> {
     );
 
     // Parse bloom filter cache size and create the shared LRU cache.
-    let bloom_cache_bytes =
-        parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
-            format!(
-                "invalid --bloom-filter-cache-size value: '{}'",
-                cli.bloom_filter_cache_size
-            )
-        })?;
+    let bloom_cache_bytes = parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
+        format!(
+            "invalid --bloom-filter-cache-size value: '{}'",
+            cli.bloom_filter_cache_size
+        )
+    })?;
     let _bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         bloom_cache_bytes,
     ));
