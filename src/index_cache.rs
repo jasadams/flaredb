@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
+use crate::bloom_filter::BloomFilterSet;
 use crate::inverted_index::InvertedIndex;
 use crate::star_tree::builder::StarTreeIndex;
 
@@ -276,6 +277,9 @@ pub type StarTreeIndexCache = IndexLruCache<StarTreeIndex>;
 
 /// Shared LRU cache for inverted indexes across all segments.
 pub type InvertedIndexCache = IndexLruCache<InvertedIndex>;
+
+/// Shared LRU cache for bloom filters across all segments.
+pub type BloomFilterCache = IndexLruCache<BloomFilterSet>;
 
 // ─── Tests ──────────────────────────────────────────────────────────────
 

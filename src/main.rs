@@ -88,6 +88,12 @@ struct Cli {
     )]
     inverted_index_cache_size: String,
 
+    /// Maximum memory for the bloom filter LRU cache (e.g. 64M, 256M).
+    /// Default: 64M. Bloom filters are loaded lazily on first query and
+    /// evicted under memory pressure.
+    #[arg(long, default_value = "64M", env = "FLAREDB_BLOOM_FILTER_CACHE_SIZE")]
+    bloom_filter_cache_size: String,
+
     /// Override the Kafka broker address for all tables loaded via --load-tables.
     /// Lets the same JSON config files work across environments (e.g. Docker
     /// Compose vs k8s) without duplication.
@@ -411,6 +417,22 @@ async fn main() -> Result<()> {
     tracing::info!(
         inverted_cache_mb = inverted_cache_bytes / (1024 * 1024),
         "Inverted index LRU cache configured"
+    );
+
+    // Parse bloom filter cache size and create the shared LRU cache.
+    let bloom_cache_bytes =
+        parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
+            format!(
+                "invalid --bloom-filter-cache-size value: '{}'",
+                cli.bloom_filter_cache_size
+            )
+        })?;
+    let _bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        bloom_cache_bytes,
+    ));
+    tracing::info!(
+        bloom_cache_mb = bloom_cache_bytes / (1024 * 1024),
+        "Bloom filter LRU cache configured"
     );
 
     let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), Arc::clone(&inverted_cache));
