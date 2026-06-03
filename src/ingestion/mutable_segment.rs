@@ -630,7 +630,7 @@ impl MutableSegment {
     }
 
     /// Current row count across all accumulated batches (relaxed read).
-    pub fn row_count(&self) -> usize {
+    pub fn num_rows(&self) -> usize {
         self.num_rows.load(Ordering::Relaxed)
     }
 
@@ -712,8 +712,17 @@ impl Segment for MutableSegment {
         false
     }
 
+    fn row_count(&self) -> Option<usize> {
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let bitmap = bitmap_lock.read().ok()?;
+            usize::try_from(bitmap.len()).ok()
+        } else {
+            Some(self.num_rows())
+        }
+    }
+
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        tracing::debug!(rows = self.row_count(), "memory scan");
+        tracing::debug!(rows = self.num_rows(), "memory scan");
         let handle = tokio::runtime::Handle::try_current()
             .context("MutableSegment::query requires an active tokio runtime")?;
         tokio::task::block_in_place(|| handle.block_on(self.query_async(request)))
@@ -966,15 +975,15 @@ mod tests {
         let schema = test_schema();
         let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
 
-        assert_eq!(seg.row_count(), 0);
+        assert_eq!(seg.num_rows(), 0);
 
         seg.append(make_batch(&schema, &[1, 2, 3]), 10)
             .expect("append should succeed");
-        assert_eq!(seg.row_count(), 3);
+        assert_eq!(seg.num_rows(), 3);
 
         seg.append(make_batch(&schema, &[4, 5]), 15)
             .expect("append should succeed");
-        assert_eq!(seg.row_count(), 5);
+        assert_eq!(seg.num_rows(), 5);
         assert_eq!(seg.latest_offset(), 15);
     }
 
@@ -993,7 +1002,7 @@ mod tests {
         let total_rows: usize = snap.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 3);
 
-        assert_eq!(seg.row_count(), 3, "row count unchanged after snapshot");
+        assert_eq!(seg.num_rows(), 3, "row count unchanged after snapshot");
 
         let snap2 = seg.snapshot().expect("snapshot should succeed");
         let total_rows2: usize = snap2.iter().map(RecordBatch::num_rows).sum();
@@ -1010,7 +1019,7 @@ mod tests {
         seg.append(make_batch(&schema, &[5, 6]), 115)
             .expect("append should succeed");
 
-        assert_eq!(seg.row_count(), 6);
+        assert_eq!(seg.num_rows(), 6);
 
         let (frozen, offset) = seg.freeze().expect("freeze should succeed");
         assert_eq!(offset, 115, "frozen offset should match last append");
@@ -1018,7 +1027,7 @@ mod tests {
         let frozen_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(frozen_rows, 6);
 
-        assert_eq!(seg.row_count(), 0, "row count should be 0 after freeze");
+        assert_eq!(seg.num_rows(), 0, "row count should be 0 after freeze");
         let snap = seg.snapshot().expect("snapshot should succeed");
         assert!(snap.is_empty(), "snapshot after freeze should be empty");
     }
@@ -1028,29 +1037,29 @@ mod tests {
         let schema = test_schema();
         let seg = MutableSegment::new(Arc::clone(&schema), 2, 50);
 
-        assert_eq!(seg.row_count(), 0);
+        assert_eq!(seg.num_rows(), 0);
         assert_eq!(seg.partition(), 2);
         assert_eq!(seg.start_offset(), 50);
         assert_eq!(seg.latest_offset(), 50);
 
         seg.append(make_batch(&schema, &[1]), 51)
             .expect("append should succeed");
-        assert_eq!(seg.row_count(), 1);
+        assert_eq!(seg.num_rows(), 1);
 
         seg.append(make_batch(&schema, &[2, 3]), 53)
             .expect("append should succeed");
-        assert_eq!(seg.row_count(), 3);
+        assert_eq!(seg.num_rows(), 3);
 
         seg.append(make_batch(&schema, &[4, 5, 6, 7]), 57)
             .expect("append should succeed");
-        assert_eq!(seg.row_count(), 7);
+        assert_eq!(seg.num_rows(), 7);
 
         let (_batches, _offset) = seg.freeze().expect("freeze should succeed");
-        assert_eq!(seg.row_count(), 0);
+        assert_eq!(seg.num_rows(), 0);
 
         seg.append(make_batch(&schema, &[8, 9]), 60)
             .expect("append should succeed");
-        assert_eq!(seg.row_count(), 2);
+        assert_eq!(seg.num_rows(), 2);
     }
 
     #[test]
@@ -1077,7 +1086,7 @@ mod tests {
                 for _ in 0..50 {
                     let snap = reader_seg.snapshot().expect("snapshot should succeed");
                     let _total: usize = snap.iter().map(RecordBatch::num_rows).sum();
-                    let _count = reader_seg.row_count();
+                    let _count = reader_seg.num_rows();
                 }
             }));
         }
@@ -1087,7 +1096,7 @@ mod tests {
             r.join().expect("reader should complete");
         }
 
-        assert_eq!(seg.row_count(), 100);
+        assert_eq!(seg.num_rows(), 100);
     }
 
     // ─── Segment trait tests ────────────────────────────────────────────
@@ -1403,7 +1412,7 @@ mod tests {
         seg.append(make_batch(&schema, &[40, 50]), 2)
             .expect("append should succeed");
 
-        assert_eq!(seg.row_count(), 5);
+        assert_eq!(seg.num_rows(), 5);
 
         // Invalidate rows 1 (value=20) and 3 (value=40).
         seg.invalidate_row(1).expect("invalidate should succeed");
@@ -1468,7 +1477,7 @@ mod tests {
         );
 
         // After freeze, segment should be empty and bitmap should be reset.
-        assert_eq!(seg.row_count(), 0, "row count should be 0 after freeze");
+        assert_eq!(seg.num_rows(), 0, "row count should be 0 after freeze");
         let snap = seg.snapshot().expect("snapshot should succeed");
         assert!(snap.is_empty(), "snapshot after freeze should be empty");
     }
@@ -1829,7 +1838,7 @@ mod tests {
             seg.append(batch, i64::try_from(i).unwrap())
                 .expect("append should succeed");
 
-            let should_flush_rows = seg.row_count() >= max_rows;
+            let should_flush_rows = seg.num_rows() >= max_rows;
             let should_flush_bytes = seg.estimated_bytes() >= max_bytes;
 
             if should_flush_rows || should_flush_bytes {
@@ -1838,7 +1847,7 @@ mod tests {
                     "byte-size threshold ({} bytes >= {max_bytes}) should fire before \
                      row-count threshold ({} rows < {max_rows})",
                     seg.estimated_bytes(),
-                    seg.row_count(),
+                    seg.num_rows(),
                 );
                 assert!(
                     !should_flush_rows,

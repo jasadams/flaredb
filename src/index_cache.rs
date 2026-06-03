@@ -613,6 +613,7 @@ mod tests {
             Some(config),
             None,
             None,
+            0,
             Arc::clone(&cache),
         );
 
