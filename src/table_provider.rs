@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,10 +18,10 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
 use roaring::RoaringBitmap;
 
-use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 
-use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
+use crate::parquet_segment::ParquetSegment;
+use crate::segment_query::Segment;
 
 /// A `DataFusion` [`TableProvider`] backed by one or more Parquet segment files.
 ///
@@ -30,42 +29,30 @@ use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
 /// `SegmentTable` presents all segments as a single logical table, with
 /// `DataFusion` handling projection pushdown, filter pushdown, and parallel
 /// scanning across segments.
+///
+/// Index-based pruning (bloom filters, inverted indexes) is delegated to
+/// each segment's own [`Segment`] trait methods, keeping the table provider
+/// free from standalone pruning logic.
 pub struct SegmentTable {
     schema: SchemaRef,
-    segment_paths: Vec<PathBuf>,
-    bloom_filter_columns: Vec<String>,
-    inverted_indexes: HashMap<PathBuf, Arc<InvertedIndex>>,
+    segments: Vec<Arc<ParquetSegment>>,
 }
 
 impl fmt::Debug for SegmentTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SegmentTable")
             .field("schema", &self.schema)
-            .field("segment_count", &self.segment_paths.len())
-            .field("segment_paths", &self.segment_paths)
-            .field("bloom_filter_columns", &self.bloom_filter_columns)
-            .field("inverted_index_count", &self.inverted_indexes.len())
+            .field("segment_count", &self.segments.len())
             .finish()
     }
 }
 
 impl SegmentTable {
-    /// Create a new `SegmentTable` from the table schema, paths to segment
-    /// Parquet files, the list of columns that have bloom filters for
-    /// segment-level pruning, and pre-loaded inverted indexes keyed by
-    /// `data.parquet` path.
-    pub const fn new(
-        schema: SchemaRef,
-        segment_paths: Vec<PathBuf>,
-        bloom_filter_columns: Vec<String>,
-        inverted_indexes: HashMap<PathBuf, Arc<InvertedIndex>>,
-    ) -> Self {
-        Self {
-            schema,
-            segment_paths,
-            bloom_filter_columns,
-            inverted_indexes,
-        }
+    /// Create a new `SegmentTable` from the table schema and a list of
+    /// `ParquetSegment`s. Each segment owns its bloom filter and inverted
+    /// index handles, so index-based pruning is delegated to the segments.
+    pub fn new(schema: SchemaRef, segments: Vec<Arc<ParquetSegment>>) -> Self {
+        Self { schema, segments }
     }
 }
 
@@ -101,8 +88,18 @@ impl TableProvider for SegmentTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let t_scan_total = std::time::Instant::now();
+
+        tracing::debug!(
+            target: "query_profile",
+            segments = self.segments.len(),
+            filters = filters.len(),
+            ?limit,
+            "SegmentTable::scan",
+        );
+
         // If there are no segments, return an empty plan with the projected schema.
-        if self.segment_paths.is_empty() {
+        if self.segments.is_empty() {
             let projected_schema = match projection {
                 Some(indices) => Arc::new(self.schema.project(indices)?),
                 None => Arc::clone(&self.schema),
@@ -111,54 +108,53 @@ impl TableProvider for SegmentTable {
         }
 
         // Extract equality predicates (column = 'literal') from the filters
-        // for inverted index segment pruning.
+        // for bloom filter and inverted index segment pruning.
         let equality_predicates = extract_equality_predicates(filters);
 
-        // Determine which segments survive inverted-index pruning.
-        // Each surviving segment carries an optional bitmap of matching row positions.
-        let surviving_segments: Vec<(PathBuf, Option<RoaringBitmap>)> =
-            if equality_predicates.is_empty() {
-                self.segment_paths
-                    .iter()
-                    .map(|p| (p.clone(), None))
-                    .collect()
-            } else {
-                prune_segments_with_inverted_index(
-                    &self.segment_paths,
-                    &equality_predicates,
-                    &self.inverted_indexes,
-                )
-            };
-
-        // Preserve original segment ordering for deterministic query plans.
-        let surviving_paths: Vec<PathBuf> =
-            surviving_segments.iter().map(|(p, _)| p.clone()).collect();
-
-        // Build a map from path to bitmap so we can look up bitmaps after
-        // bloom filter pruning (which operates on paths only).
-        let bitmap_map: HashMap<PathBuf, Option<RoaringBitmap>> =
-            surviving_segments.into_iter().collect();
-
-        // Apply bloom filter pruning on surviving segments.
-        let surviving_paths =
-            if !self.bloom_filter_columns.is_empty() && !equality_predicates.is_empty() {
-                prune_segments_with_bloom_filter(
-                    &surviving_paths,
-                    &equality_predicates,
-                    &self.bloom_filter_columns,
-                )
-            } else {
-                surviving_paths
-            };
+        // Prune via segment-owned indexes: bloom filters first, then inverted
+        // index. Each surviving segment carries an optional bitmap of matching
+        // row positions from the inverted index.
+        let t_prune = std::time::Instant::now();
+        let total_segments = self.segments.len();
+        let surviving: Vec<(PathBuf, Option<RoaringBitmap>)> = self
+            .segments
+            .iter()
+            .filter(|seg| {
+                // Skip bloom pruning when there are no predicates.
+                if equality_predicates.is_empty() {
+                    return true;
+                }
+                !seg.bloom_prune(&equality_predicates)
+            })
+            .filter_map(|seg| {
+                let path = seg.parquet_path()?;
+                let bitmap = if equality_predicates.is_empty() {
+                    None
+                } else {
+                    seg.inverted_match(&equality_predicates)
+                };
+                // If inverted index says zero matches, prune this segment.
+                if let Some(ref bm) = bitmap {
+                    if bm.is_empty() {
+                        return None;
+                    }
+                }
+                Some((path, bitmap))
+            })
+            .collect();
+        let prune_us = t_prune.elapsed().as_micros();
+        let after_prune = surviving.len();
 
         // All segments were pruned — no rows can match.
-        if surviving_paths.is_empty() {
+        if surviving.is_empty() {
             let projected_schema = match projection {
                 Some(indices) => Arc::new(self.schema.project(indices)?),
                 None => Arc::clone(&self.schema),
             };
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
+
+        let t_plan = std::time::Instant::now();
 
         // Convert logical filter expressions to a single physical predicate
         // that the Parquet reader can use for row-group and page pruning.
@@ -192,7 +188,7 @@ impl TableProvider for SegmentTable {
         let mut builder =
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source));
 
-        for path in &surviving_paths {
+        for (path, bitmap) in &surviving {
             let path_str = path.to_str().ok_or_else(|| {
                 datafusion::common::DataFusionError::Execution(format!(
                     "segment path is not valid UTF-8: {}",
@@ -214,8 +210,8 @@ impl TableProvider for SegmentTable {
             // If the inverted index produced a match bitmap for this segment,
             // use it to build a ParquetAccessPlan that skips row groups with
             // zero matching rows.
-            if let Some(Some(bitmap)) = bitmap_map.get(path)
-                && let Some(access_plan) = build_access_plan_from_bitmap(path, bitmap)
+            if let Some(bm) = bitmap
+                && let Some(access_plan) = build_access_plan_from_bitmap(path, bm)
             {
                 file = file.with_extensions(Arc::new(access_plan));
             }
@@ -232,53 +228,25 @@ impl TableProvider for SegmentTable {
         builder = builder.with_limit(limit);
 
         let config = builder.build();
+        let plan_us = t_plan.elapsed().as_micros();
+
+        tracing::debug!(
+            target: "query_profile",
+            total_segments,
+            after_prune,
+            prune_us,
+            plan_us,
+            total_us = t_scan_total.elapsed().as_micros(),
+            predicates = equality_predicates.len(),
+            "TableProvider::scan pruning",
+        );
+
         Ok(DataSourceExec::from_data_source(config))
     }
 }
 
 // ---------------------------------------------------------------------------
-// Inverted index pre-loading
-// ---------------------------------------------------------------------------
-
-/// Load inverted indexes from disk for the given segment `data.parquet` paths.
-///
-/// For each path, checks whether an `inverted.idx` file exists in the parent
-/// (segment) directory and deserializes it into memory. Segments without an
-/// inverted index are silently skipped (they simply won't appear in the map).
-///
-/// This is the standalone, non-caching variant. For the cached version used by
-/// `OlapSchema`, see `OlapSchema::load_inverted_indexes`.
-pub fn load_inverted_indexes(segment_paths: &[PathBuf]) -> HashMap<PathBuf, Arc<InvertedIndex>> {
-    let mut result = HashMap::with_capacity(segment_paths.len());
-    for path in segment_paths {
-        let Some(segment_dir) = path.parent() else {
-            continue;
-        };
-        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-        if !idx_path.exists() {
-            continue;
-        }
-        let idx = (|| -> anyhow::Result<InvertedIndex> {
-            let mut f = std::fs::File::open(&idx_path)?;
-            InvertedIndex::read_from(&mut f)
-        })();
-        match idx {
-            Ok(idx) => {
-                result.insert(path.clone(), Arc::new(idx));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "failed to load inverted index from {}: {e:#}",
-                    idx_path.display()
-                );
-            }
-        }
-    }
-    result
-}
-
-// ---------------------------------------------------------------------------
-// Inverted index helpers
+// Filter extraction helpers
 // ---------------------------------------------------------------------------
 
 /// Extract equality predicates (`column = 'literal'`) from `DataFusion` filter
@@ -343,62 +311,6 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
         ScalarValue::Float64(Some(v)) => Some(v.to_string()),
         _ => None,
     }
-}
-
-/// Prune segment paths using pre-loaded inverted indexes.
-///
-/// For each segment, looks up the inverted index from `inverted_indexes`.
-/// Segments without a pre-loaded index are always included (no pruning
-/// possible). Segments with zero matching rows are excluded.
-///
-/// Returns `(path, Option<RoaringBitmap>)` pairs where the bitmap is:
-/// - `Some(bitmap)` when the inverted index produced a non-empty match bitmap
-/// - `None` when no inverted index is available, the predicates don't match
-///   indexed columns, or an error occurred (scan all row groups)
-fn prune_segments_with_inverted_index(
-    segment_paths: &[PathBuf],
-    equality_predicates: &[(String, String)],
-    inverted_indexes: &HashMap<PathBuf, Arc<InvertedIndex>>,
-) -> Vec<(PathBuf, Option<RoaringBitmap>)> {
-    let mut surviving = Vec::with_capacity(segment_paths.len());
-
-    for path in segment_paths {
-        let Some(index) = inverted_indexes.get(path) else {
-            surviving.push((path.clone(), None));
-            continue;
-        };
-
-        // Build predicate refs for the matching_rows call.
-        let pred_refs: Vec<(&str, &str)> = equality_predicates
-            .iter()
-            .map(|(c, v)| (c.as_str(), v.as_str()))
-            .collect();
-
-        let segment_dir = path
-            .parent()
-            .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
-
-        match index.matching_rows(&pred_refs) {
-            Some(bitmap) if bitmap.is_empty() => {
-                // No rows match — prune this segment.
-                tracing::debug!("inverted index pruned segment {segment_dir} (zero matching rows)",);
-            }
-            Some(bitmap) => {
-                tracing::debug!(
-                    "inverted index: segment {segment_dir} has {} matching rows",
-                    bitmap.len()
-                );
-                surviving.push((path.clone(), Some(bitmap)));
-            }
-            None => {
-                // Predicate references a column not in the index — cannot
-                // prune, include the segment.
-                surviving.push((path.clone(), None));
-            }
-        }
-    }
-
-    surviving
 }
 
 /// Build a [`ParquetAccessPlan`] from an inverted index match bitmap.
@@ -495,165 +407,6 @@ fn build_access_plan_from_bitmap(
 }
 
 // ---------------------------------------------------------------------------
-// Bloom filter helpers
-// ---------------------------------------------------------------------------
-
-/// Prune segment paths using Parquet bloom filters.
-///
-/// For each segment, opens the Parquet file and checks bloom filters on columns
-/// that are configured for bloom filtering. If ALL row groups in a segment
-/// report "definitely not present" for ANY predicate column's value, the segment
-/// is pruned from the result.
-///
-/// Only predicates whose column name appears in `bloom_filter_columns` are
-/// checked. Segments where the bloom filter cannot be read (missing file,
-/// no bloom filter for the column, I/O error) are always included — bloom
-/// filter pruning is strictly an optimization, never a correctness gate.
-fn prune_segments_with_bloom_filter(
-    segment_paths: &[PathBuf],
-    equality_predicates: &[(String, String)],
-    bloom_filter_columns: &[String],
-) -> Vec<PathBuf> {
-    let mut surviving = Vec::with_capacity(segment_paths.len());
-
-    // Pre-filter predicates to only those whose column has bloom filters.
-    let relevant_predicates: Vec<&(String, String)> = equality_predicates
-        .iter()
-        .filter(|(col, _)| bloom_filter_columns.contains(col))
-        .collect();
-
-    if relevant_predicates.is_empty() {
-        // No predicates target bloom-filter-enabled columns — include all.
-        return segment_paths.to_vec();
-    }
-
-    for path in segment_paths {
-        if should_prune_segment_via_bloom(path, &relevant_predicates) {
-            let segment_dir = path
-                .parent()
-                .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
-            tracing::debug!(
-                "bloom filter pruned segment {} (value definitely absent)",
-                segment_dir
-            );
-        } else {
-            surviving.push(path.clone());
-        }
-    }
-
-    surviving
-}
-
-/// Check whether a single segment can be pruned based on bloom filters.
-///
-/// Returns `true` if the segment should be pruned (i.e., at least one predicate
-/// column's value is definitively absent from ALL row groups). Returns `false`
-/// if the segment should be kept (value might be present, or an error occurred).
-fn should_prune_segment_via_bloom(
-    path: &std::path::Path,
-    relevant_predicates: &[&(String, String)],
-) -> bool {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::debug!(
-                "bloom filter: failed to open {} — including segment: {e}",
-                path.display()
-            );
-            return false;
-        }
-    };
-
-    let reader = match SerializedFileReader::new(file) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(
-                "bloom filter: failed to read Parquet metadata for {} — including segment: {e}",
-                path.display()
-            );
-            return false;
-        }
-    };
-
-    let metadata = reader.metadata();
-    let num_row_groups = metadata.num_row_groups();
-
-    if num_row_groups == 0 {
-        return false;
-    }
-
-    // Open a file handle once for bloom filter reads across all row groups.
-    let bloom_file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::debug!(
-                "bloom filter: failed to open {} for bloom reads: {e}",
-                path.display()
-            );
-            return false;
-        }
-    };
-
-    // For the segment to be pruned, we need at least one predicate column
-    // where the value is absent from ALL row groups.
-    for (col_name, value) in relevant_predicates {
-        if is_value_absent_from_all_row_groups(&bloom_file, path, metadata, col_name, value) {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// Check if a value is definitively absent from all row groups for a given column.
-///
-/// Returns `true` only if every row group's bloom filter reports the value as
-/// absent. If any row group lacks a bloom filter for the column, or if any
-/// error occurs reading a bloom filter, returns `false` (safe fallback).
-fn is_value_absent_from_all_row_groups(
-    file: &std::fs::File,
-    path: &std::path::Path,
-    metadata: &datafusion::parquet::file::metadata::ParquetMetaData,
-    col_name: &str,
-    value: &str,
-) -> bool {
-    for rg_idx in 0..metadata.num_row_groups() {
-        let rg_meta = metadata.row_group(rg_idx);
-
-        // Find the column index for the target column name.
-        let col_idx = (0..rg_meta.num_columns())
-            .find(|&i| rg_meta.column(i).column_descr().name() == col_name);
-
-        let Some(col_idx) = col_idx else {
-            return false;
-        };
-
-        let col_meta = rg_meta.column(col_idx);
-
-        let sbbf = match Sbbf::read_from_column_chunk(col_meta, file) {
-            Ok(Some(sbbf)) => sbbf,
-            Ok(None) => {
-                return false;
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "bloom filter: error reading bloom filter for column '{}' in {} row group {rg_idx}: {e}",
-                    col_name,
-                    path.display()
-                );
-                return false;
-            }
-        };
-
-        if sbbf.check(value.as_bytes()) {
-            return false;
-        }
-    }
-
-    true
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -704,21 +457,20 @@ mod tests {
             "both segments should produce the same schema"
         );
 
-        // Collect segment Parquet paths.
-        let seg1_path = data_dir
+        // Collect segment directories.
+        let seg1_dir = data_dir
             .join("tables")
             .join("test_table")
-            .join(&meta1.id)
-            .join("data.parquet");
-        let seg2_path = data_dir
+            .join(&meta1.id);
+        let seg2_dir = data_dir
             .join("tables")
             .join("test_table")
-            .join(&meta2.id)
-            .join("data.parquet");
+            .join(&meta2.id);
 
-        // Create a SegmentTable and register it with DataFusion.
-        let segment_table =
-            SegmentTable::new(schema1, vec![seg1_path, seg2_path], vec![], HashMap::new());
+        // Create ParquetSegments and wrap in a SegmentTable.
+        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema1), None, None, 0));
+        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema1), None, None, 0));
+        let segment_table = SegmentTable::new(schema1, vec![seg1, seg2]);
         let ctx = SessionContext::new();
         ctx.register_table("test_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -761,13 +513,13 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_path = data_dir
+        let seg_dir = data_dir
             .join("tables")
             .join("proj_test")
-            .join(&meta.id)
-            .join("data.parquet");
+            .join(&meta.id);
 
-        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![], HashMap::new());
+        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, 0));
+        let segment_table = SegmentTable::new(schema, vec![seg]);
         let ctx = SessionContext::new();
         ctx.register_table("proj_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -813,13 +565,13 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_path = data_dir
+        let seg_dir = data_dir
             .join("tables")
             .join("filter_test")
-            .join(&meta.id)
-            .join("data.parquet");
+            .join(&meta.id);
 
-        let segment_table = SegmentTable::new(schema, vec![seg_path], vec![], HashMap::new());
+        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, 0));
+        let segment_table = SegmentTable::new(schema, vec![seg]);
         let ctx = SessionContext::new();
         ctx.register_table("filter_test", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -848,7 +600,7 @@ mod tests {
             ),
         ]));
 
-        let segment_table = SegmentTable::new(schema, vec![], vec![], HashMap::new());
+        let segment_table = SegmentTable::new(schema, vec![]);
         let ctx = SessionContext::new();
         ctx.register_table("empty_table", Arc::new(segment_table))
             .expect("register_table should succeed");
@@ -895,19 +647,18 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg1_path = data_dir
+        let seg1_dir = data_dir
             .join("tables")
             .join("multi_test")
-            .join(&meta1.id)
-            .join("data.parquet");
-        let seg2_path = data_dir
+            .join(&meta1.id);
+        let seg2_dir = data_dir
             .join("tables")
             .join("multi_test")
-            .join(&meta2.id)
-            .join("data.parquet");
+            .join(&meta2.id);
 
-        let segment_table =
-            SegmentTable::new(schema, vec![seg1_path, seg2_path], vec![], HashMap::new());
+        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema), None, None, 0));
+        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema), None, None, 0));
+        let segment_table = SegmentTable::new(schema, vec![seg1, seg2]);
         let ctx = SessionContext::new();
         ctx.register_table("multi_test", Arc::new(segment_table))
             .expect("register_table should succeed");

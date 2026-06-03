@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -9,8 +8,8 @@ use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
 
 use crate::catalog::Catalog;
-use crate::index_cache::InvertedIndexCache;
-use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
+use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use crate::parquet_segment::ParquetSegment;
 use crate::table_provider::SegmentTable;
 
 /// A `DataFusion` [`SchemaProvider`] backed by the OLAP catalog.
@@ -31,6 +30,8 @@ pub struct OlapSchema {
     /// file path. Indexes are loaded lazily on first query and evicted under
     /// memory pressure (least-recently-used first).
     inverted_cache: Arc<InvertedIndexCache>,
+    /// LRU cache for bloom filters loaded from Parquet metadata.
+    bloom_cache: Arc<BloomFilterCache>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -43,54 +44,20 @@ impl fmt::Debug for OlapSchema {
 
 impl OlapSchema {
     /// Create a new `OlapSchema` wrapping the given shared catalog and
-    /// inverted index cache.
-    pub fn new(catalog: Arc<RwLock<Catalog>>, inverted_cache: Arc<InvertedIndexCache>) -> Self {
+    /// index caches.
+    pub fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        inverted_cache: Arc<InvertedIndexCache>,
+        bloom_cache: Arc<BloomFilterCache>,
+    ) -> Self {
         Self {
             catalog,
             overrides: RwLock::new(HashMap::new()),
             inverted_cache,
+            bloom_cache,
         }
     }
 
-    /// Load inverted indexes for the given segment paths, delegating to
-    /// the shared [`InvertedIndexCache`] for lazy loading and LRU eviction.
-    ///
-    /// Returns a map suitable for passing to [`SegmentTable::new`]. Segments
-    /// whose `inverted.idx` file does not exist or fails to load are silently
-    /// skipped (those segments simply won't benefit from inverted-index
-    /// pruning).
-    ///
-    /// Note: cached entries may become stale if the background indexer
-    /// rebuilds an `inverted.idx` file after it was cached. The indexer
-    /// should call `InvertedIndexCache::invalidate()` after a successful
-    /// rebuild to force re-load on next query.
-    fn load_inverted_indexes(
-        &self,
-        segment_paths: &[PathBuf],
-    ) -> HashMap<PathBuf, Arc<InvertedIndex>> {
-        let mut result = HashMap::with_capacity(segment_paths.len());
-        for path in segment_paths {
-            let Some(segment_dir) = path.parent() else {
-                continue;
-            };
-            let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-            if !idx_path.exists() {
-                continue;
-            }
-            match self.inverted_cache.get_or_load(&idx_path) {
-                Ok(idx) => {
-                    result.insert(path.clone(), idx);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to load inverted index from {}: {e:#}",
-                        idx_path.display()
-                    );
-                }
-            }
-        }
-        result
-    }
 }
 
 #[async_trait]
@@ -143,33 +110,33 @@ impl SchemaProvider for OlapSchema {
             return Ok(None);
         };
 
+        let data_dir = catalog.data_dir().to_path_buf();
+        let segments_meta = table_meta.segments().to_vec();
         let schema = Arc::clone(table_meta.schema());
+        drop(catalog);
 
-        let segment_paths: Vec<_> = table_meta
-            .segments()
+        // Build ParquetSegments with shared inverted and bloom caches.
+        // Star-tree is not used via the SegmentTable path (the star-tree
+        // optimizer handles that), so pass a zero-budget dummy cache.
+        let segments: Vec<Arc<ParquetSegment>> = segments_meta
             .iter()
             .map(|seg| {
-                catalog
-                    .data_dir()
-                    .join("tables")
-                    .join(name)
-                    .join(&seg.id)
-                    .join("data.parquet")
+                let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
+                Arc::new(ParquetSegment::with_index_cache(
+                    seg_dir,
+                    Arc::clone(&schema),
+                    None,
+                    None,
+                    None,
+                    seg.row_count,
+                    Arc::new(StarTreeIndexCache::new(0)),
+                    Some(Arc::clone(&self.inverted_cache)),
+                    Some(Arc::clone(&self.bloom_cache)),
+                ))
             })
             .collect();
 
-        let bloom_filter_columns = table_meta.bloom_filter_column_names();
-
-        drop(catalog);
-
-        let inverted_indexes = self.load_inverted_indexes(&segment_paths);
-
-        Ok(Some(Arc::new(SegmentTable::new(
-            schema,
-            segment_paths,
-            bloom_filter_columns,
-            inverted_indexes,
-        ))))
+        Ok(Some(Arc::new(SegmentTable::new(schema, segments))))
     }
 
     fn register_table(
@@ -221,7 +188,7 @@ impl SchemaProvider for OlapSchema {
 mod tests {
     use super::*;
     use crate::catalog::SegmentMetadata;
-    use crate::index_cache::InvertedIndexCache;
+    use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
     use crate::segment::write_segment;
     use chrono::{TimeZone, Utc};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -232,6 +199,11 @@ mod tests {
     /// Default inverted index cache for tests (256 MB budget).
     fn test_inverted_cache() -> Arc<InvertedIndexCache> {
         Arc::new(InvertedIndexCache::new(256 * 1024 * 1024))
+    }
+
+    /// Default bloom filter cache for tests (64 MB budget).
+    fn test_bloom_cache() -> Arc<BloomFilterCache> {
+        Arc::new(BloomFilterCache::new(64 * 1024 * 1024))
     }
 
     /// Helper: create a simple Arrow schema for testing.
@@ -270,7 +242,7 @@ mod tests {
     fn table_names_empty_catalog() {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load empty catalog");
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache());
+        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
 
         assert!(
             schema.table_names().is_empty(),
@@ -289,7 +261,7 @@ mod tests {
             .create_table("beta", test_schema())
             .expect("should create table");
 
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache());
+        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
         let mut names = schema.table_names();
         names.sort();
         assert_eq!(names, vec!["alpha", "beta"]);
@@ -303,7 +275,7 @@ mod tests {
             .create_table("events", test_schema())
             .expect("should create table");
 
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache());
+        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
         assert!(schema.table_exist("events"), "existing table should exist");
         assert!(
             !schema.table_exist("nonexistent"),
@@ -315,7 +287,7 @@ mod tests {
     async fn table_returns_none_for_missing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load");
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache());
+        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
 
         let result = schema
             .table("nonexistent")
@@ -335,7 +307,7 @@ mod tests {
             .add_segment("orders", test_segment("seg001"))
             .expect("should add segment");
 
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache());
+        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
 
         let result = schema
             .table("orders")
@@ -394,7 +366,7 @@ mod tests {
             .expect("should add segment 2");
 
         // Create OlapSchema and register it with DataFusion as the "public" schema.
-        let olap_schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache());
+        let olap_schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
         let ctx = SessionContext::new();
 
         let catalog_provider = ctx

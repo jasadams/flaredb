@@ -11,7 +11,7 @@ use roaring::RoaringBitmap;
 
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
-use crate::index_cache::StarTreeIndexCache;
+use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
@@ -127,15 +127,17 @@ impl ParquetSegment {
             cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
         let has_parquet_file = segment_dir.join("data.parquet").exists();
 
-        // For the non-cache (test/eager) path, create an unbounded cache
-        // so the index is loaded lazily on first query.
+        // For the non-cache (test/eager) path, create unbounded caches
+        // so indexes are loaded lazily on first query.
         let st_cache = if star_tree_config.is_some() {
             Some(Arc::new(StarTreeIndexCache::new(usize::MAX)))
         } else {
             None
         };
+        let inv_cache = Some(Arc::new(InvertedIndexCache::new(usize::MAX)));
+        let bloom_cache = Some(Arc::new(BloomFilterCache::new(usize::MAX)));
 
-        let indexes = SegmentIndexes::new(segment_dir.clone(), st_cache, None, None);
+        let indexes = SegmentIndexes::new(segment_dir.clone(), st_cache, inv_cache, bloom_cache);
 
         Self {
             segment_dir,
@@ -151,9 +153,9 @@ impl ParquetSegment {
         }
     }
 
-    /// Create a `ParquetSegment` in lazy mode: the star-tree index is NOT
-    /// loaded at construction time. Instead, it is loaded on first query
-    /// via the shared `index_cache`.
+    /// Create a `ParquetSegment` in lazy mode: indexes are NOT loaded at
+    /// construction time. Instead, they are loaded on first query via the
+    /// shared caches.
     ///
     /// This is the production path used by [`crate::query_exec::SegmentQueryPlanner`]
     /// to avoid loading all indexes into memory at startup.
@@ -165,7 +167,9 @@ impl ParquetSegment {
         cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<RoaringBitmap>,
         catalog_row_count: usize,
-        index_cache: Arc<StarTreeIndexCache>,
+        star_tree_cache: Arc<StarTreeIndexCache>,
+        inverted_cache: Option<Arc<InvertedIndexCache>>,
+        bloom_cache: Option<Arc<BloomFilterCache>>,
     ) -> Self {
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
@@ -175,9 +179,9 @@ impl ParquetSegment {
 
         let indexes = SegmentIndexes::new(
             segment_dir.clone(),
-            Some(index_cache),
-            None, // inverted cache — will be added in a future task
-            None, // bloom cache — will be added in a future task
+            Some(star_tree_cache),
+            inverted_cache,
+            bloom_cache,
         );
 
         Self {
@@ -2453,6 +2457,8 @@ mod tests {
             None,
             0,
             Arc::clone(&cache),
+            None,
+            None,
         );
 
         let request = AggregationRequest {
@@ -2520,6 +2526,8 @@ mod tests {
             None,
             0,
             Arc::clone(&cache),
+            None,
+            None,
         );
 
         let request = AggregationRequest {
@@ -2635,6 +2643,8 @@ mod tests {
             None,
             0,
             Arc::clone(&cache),
+            None,
+            None,
         );
 
         let request = AggregationRequest {
