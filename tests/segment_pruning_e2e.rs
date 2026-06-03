@@ -280,30 +280,27 @@ async fn bloom_filter_prunes_absent_segment() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: bloom_filter_safe_fallback_without_bloom_columns
+// Test 2: bloom_filter_safe_fallback_without_bloom_data
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn bloom_filter_safe_fallback_without_bloom_columns() {
+async fn bloom_filter_safe_fallback_without_bloom_data() {
     let tmp = TempDir::new().expect("create temp dir");
     let data_dir = tmp.path().join("data");
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).unwrap();
 
-    let bloom_configs = city_bloom_configs();
-
-    // Write a segment WITH bloom filters on "city".
+    // Write a segment WITHOUT bloom filters — no bloom_configs passed.
     let csv1 = write_csv(&csv_dir, "seg1.csv", SEGMENT1_CSV);
     let (schema, seg_path) = write_test_segment(
         &csv1,
         "fallback_test",
         &data_dir,
         None,
-        Some(&bloom_configs),
+        None,
     )
     .await;
 
-    // Create SegmentTable — bloom filters are loaded lazily by ParquetSegment.
     let segments: Vec<Arc<ParquetSegment>> = vec![
         Arc::new(ParquetSegment::new(seg_path, Arc::clone(&schema), None, None)),
     ];
@@ -311,7 +308,7 @@ async fn bloom_filter_safe_fallback_without_bloom_columns() {
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
-    // Query for existing value — should still return correct results via normal scan.
+    // Query for existing value — should return correct results via normal scan.
     let df = ctx
         .sql("SELECT city FROM t WHERE city = 'Tokyo'")
         .await
@@ -322,7 +319,8 @@ async fn bloom_filter_safe_fallback_without_bloom_columns() {
     let cities = collect_string_column(&results, "city");
     assert_eq!(cities, vec!["Tokyo"], "returned city should be Tokyo");
 
-    // Verify the plan is NOT an EmptyExec (no pruning happened).
+    // Without bloom filter data in the Parquet file, no pruning can happen.
+    // The plan should NOT be EmptyExec even for absent values.
     let df2 = ctx
         .sql("SELECT city FROM t WHERE city = 'NONEXISTENT'")
         .await
@@ -330,10 +328,10 @@ async fn bloom_filter_safe_fallback_without_bloom_columns() {
     let plan = df2.create_physical_plan().await.unwrap();
     assert!(
         has_no_empty_exec(plan.as_ref()),
-        "without bloom_filter_columns configured, plan should NOT be EmptyExec even for absent values (segment is scanned)"
+        "without bloom filter data in Parquet, plan should NOT be EmptyExec (segment is scanned)"
     );
 
-    // But result should still be correct (0 rows).
+    // Result should still be correct (0 rows via DataFusion's filter).
     let task_ctx = Arc::new(TaskContext::default());
     let results2 = collect(plan, task_ctx)
         .await
@@ -341,7 +339,7 @@ async fn bloom_filter_safe_fallback_without_bloom_columns() {
     assert_eq!(
         total_rows(&results2),
         0,
-        "NONEXISTENT query should still return 0 rows via normal scan"
+        "NONEXISTENT query should return 0 rows via normal scan"
     );
 }
 
