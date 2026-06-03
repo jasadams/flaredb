@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +20,6 @@ use roaring::RoaringBitmap;
 
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 
-use crate::inverted_index::{INVERTED_INDEX_FILENAME, InvertedIndex};
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
 
@@ -92,9 +90,12 @@ impl TableProvider for SegmentTable {
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let t_scan_total = std::time::Instant::now();
 
-        eprintln!(
-            "SegmentTable::scan segments={} filters={} limit={:?}",
-            self.segments.len(), filters.len(), limit,
+        tracing::debug!(
+            target: "query_profile",
+            segments = self.segments.len(),
+            filters = filters.len(),
+            ?limit,
+            "SegmentTable::scan",
         );
 
         // If there are no segments, return an empty plan with the projected schema.
@@ -229,10 +230,15 @@ impl TableProvider for SegmentTable {
         let config = builder.build();
         let plan_us = t_plan.elapsed().as_micros();
 
-        eprintln!(
-            "TableProvider::scan pruning total_segments={total_segments} after_prune={after_prune} prune_us={prune_us} plan_us={plan_us} total_us={} predicates={}",
-            t_scan_total.elapsed().as_micros(),
-            equality_predicates.len(),
+        tracing::debug!(
+            target: "query_profile",
+            total_segments,
+            after_prune,
+            prune_us,
+            plan_us,
+            total_us = t_scan_total.elapsed().as_micros(),
+            predicates = equality_predicates.len(),
+            "TableProvider::scan pruning",
         );
 
         Ok(DataSourceExec::from_data_source(config))
@@ -240,48 +246,7 @@ impl TableProvider for SegmentTable {
 }
 
 // ---------------------------------------------------------------------------
-// Inverted index pre-loading
-// ---------------------------------------------------------------------------
-
-/// Load inverted indexes from disk for the given segment `data.parquet` paths.
-///
-/// For each path, checks whether an `inverted.idx` file exists in the parent
-/// (segment) directory and deserializes it into memory. Segments without an
-/// inverted index are silently skipped (they simply won't appear in the map).
-///
-/// This is the standalone, non-caching variant. For the cached version used by
-/// `OlapSchema`, see `OlapSchema::load_inverted_indexes`.
-pub fn load_inverted_indexes(segment_paths: &[PathBuf]) -> HashMap<PathBuf, Arc<InvertedIndex>> {
-    let mut result = HashMap::with_capacity(segment_paths.len());
-    for path in segment_paths {
-        let Some(segment_dir) = path.parent() else {
-            continue;
-        };
-        let idx_path = segment_dir.join(INVERTED_INDEX_FILENAME);
-        if !idx_path.exists() {
-            continue;
-        }
-        let idx = (|| -> anyhow::Result<InvertedIndex> {
-            let mut f = std::fs::File::open(&idx_path)?;
-            InvertedIndex::read_from(&mut f)
-        })();
-        match idx {
-            Ok(idx) => {
-                result.insert(path.clone(), Arc::new(idx));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "failed to load inverted index from {}: {e:#}",
-                    idx_path.display()
-                );
-            }
-        }
-    }
-    result
-}
-
-// ---------------------------------------------------------------------------
-// Inverted index helpers
+// Filter extraction helpers
 // ---------------------------------------------------------------------------
 
 /// Extract equality predicates (`column = 'literal'`) from `DataFusion` filter
