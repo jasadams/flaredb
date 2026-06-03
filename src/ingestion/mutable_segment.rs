@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayBuilder, ArrayRef, BooleanBuilder, DictionaryArray, Float64Array, Float64Builder,
+    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder,
     Int32Array, Int64Array, Int64Builder, RecordBatch, StringArray, StringBuilder,
     StringDictionaryBuilder,
 };
@@ -171,6 +171,16 @@ enum ColSource {
     Primitive(usize),
     /// String column: index into `dicts`.
     Dict(usize),
+}
+
+/// Describes how to emit each output column in the aggregation path.
+enum AggColEmit {
+    /// Non-string column at this index in `ns_frozen` / `ns_builders`.
+    Primitive(usize),
+    /// Dict column emitted as Int32 keys (group-by / equality-predicate columns).
+    DictAsInt32(usize),
+    /// Dict column emitted as Utf8 (HLL metric, range/exclusion predicate cols).
+    DictAsUtf8(usize),
 }
 
 /// Combined buffer using the forward-index model (Pinot's consuming-segment
@@ -398,6 +408,130 @@ impl SegmentBuffer {
             out.push(self.assemble(&ns_cols, offset, self.active_rows, &dict_values)?);
         }
         Ok(out)
+    }
+
+    /// Build aggregation-specific batches directly from storage, bypassing
+    /// `raw_batches()`.
+    ///
+    /// `emit_plan` describes how each output column should be emitted:
+    /// - `DictAsInt32`: reads `keys_slice` directly — O(rows), no values array.
+    /// - `DictAsUtf8`: builds values once, creates `DictionaryArray`, casts to Utf8.
+    /// - `Primitive`: same as `raw_batches()` (from `ns_frozen` / active builders).
+    ///
+    /// Returns the batches plus a `values_map` for each `DictAsInt32` column
+    /// (keyed by column name from `out_schema`) — built once via
+    /// `DictColumn::values_array()` for the final ID→string mapping on the
+    /// (small) result.
+    fn aggregation_batches(
+        &self,
+        emit_plan: &[AggColEmit],
+        out_schema: &SchemaRef,
+    ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
+        if self.is_empty() {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+
+        // Build values arrays only for DictAsUtf8 columns (shared across batches).
+        // For DictAsInt32 columns, build values once for the final ID→string map.
+        let mut utf8_values: HashMap<usize, ArrayRef> = HashMap::new();
+        let mut values_map: HashMap<String, ArrayRef> = HashMap::new();
+        for (col_pos, emit) in emit_plan.iter().enumerate() {
+            match *emit {
+                AggColEmit::DictAsUtf8(d) => {
+                    utf8_values
+                        .entry(d)
+                        .or_insert_with(|| self.dicts[d].values_array());
+                }
+                AggColEmit::DictAsInt32(d) => {
+                    let col_name = out_schema.field(col_pos).name().clone();
+                    values_map
+                        .entry(col_name)
+                        .or_insert_with(|| self.dicts[d].values_array());
+                }
+                AggColEmit::Primitive(_) => {}
+            }
+        }
+
+        // Snapshot active builders once (if any primitive columns are needed).
+        let has_primitive = emit_plan
+            .iter()
+            .any(|e| matches!(e, AggColEmit::Primitive(_)));
+        let active_ns_cols: Vec<ArrayRef> = if has_primitive && self.active_rows > 0 {
+            self.ns_builders.iter().map(|b| b.finish_cloned()).collect()
+        } else {
+            Vec::new()
+        };
+
+        let chunk_count = self.frozen_lens.len() + usize::from(self.active_rows > 0);
+        let mut out = Vec::with_capacity(chunk_count);
+        let mut offset = 0usize;
+
+        // Helper closure: build one output batch for a given row range.
+        let build_batch = |emit_plan: &[AggColEmit],
+                           ns_cols: &[ArrayRef],
+                           start: usize,
+                           len: usize,
+                           utf8_values: &HashMap<usize, ArrayRef>,
+                           out_schema: &SchemaRef|
+         -> Result<RecordBatch> {
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(emit_plan.len());
+            for emit in emit_plan {
+                match *emit {
+                    AggColEmit::Primitive(ns_idx) => {
+                        cols.push(Arc::clone(&ns_cols[ns_idx]));
+                    }
+                    AggColEmit::DictAsInt32(d) => {
+                        cols.push(Arc::new(self.dicts[d].keys_slice(start, len)));
+                    }
+                    AggColEmit::DictAsUtf8(d) => {
+                        let values = utf8_values
+                            .get(&d)
+                            .context("missing pre-built values for DictAsUtf8 column")?;
+                        let dict_arr =
+                            self.dicts[d].dictionary_slice_with_values(start, len, values)?;
+                        cols.push(
+                            datafusion::arrow::compute::cast(&dict_arr, &DataType::Utf8)
+                                .context("failed to cast DictionaryArray to Utf8")?,
+                        );
+                    }
+                }
+            }
+            RecordBatch::try_new(Arc::clone(out_schema), cols)
+                .context("failed to build aggregation batch")
+        };
+
+        // Frozen chunks.
+        for (i, &len) in self.frozen_lens.iter().enumerate() {
+            let empty: Vec<ArrayRef> = Vec::new();
+            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
+                &empty
+            } else {
+                self.ns_frozen[i].columns()
+            };
+            out.push(build_batch(
+                emit_plan,
+                ns_cols,
+                offset,
+                len,
+                &utf8_values,
+                out_schema,
+            )?);
+            offset += len;
+        }
+
+        // Active (in-flight) tail.
+        if self.active_rows > 0 {
+            out.push(build_batch(
+                emit_plan,
+                &active_ns_cols,
+                offset,
+                self.active_rows,
+                &utf8_values,
+                out_schema,
+            )?);
+        }
+
+        Ok((out, values_map))
     }
 
     /// Assemble just the single internal-schema row at `doc_id` (point lookup).
@@ -898,81 +1032,68 @@ impl MutableSegment {
             int32_candidates.insert(p.column.as_str());
         }
 
-        let raw = {
+        let needed = crate::parquet_segment::needed_columns(request);
+
+        // Build the emit plan and output schema by consulting `sources` in the
+        // buffer. We only need a read lock briefly to inspect the schema/sources.
+        let (batches, values_map) = {
             let guard = self
                 .buffer
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
-            guard.raw_batches()?
+
+            let buf_schema = &guard.output_schema;
+            let mut emit_plan: Vec<AggColEmit> = Vec::with_capacity(needed.len());
+            let mut out_fields: Vec<Field> = Vec::with_capacity(needed.len());
+
+            for name in &needed {
+                let Ok(buf_idx) = buf_schema.index_of(name) else {
+                    continue;
+                };
+                let field = buf_schema.field(buf_idx);
+                match guard.sources[buf_idx] {
+                    ColSource::Dict(d) => {
+                        let as_int32 = int32_candidates.contains(name.as_str())
+                            && !keep_utf8.contains(name.as_str());
+                        if as_int32 {
+                            out_fields
+                                .push(Field::new(name, DataType::Int32, field.is_nullable()));
+                            emit_plan.push(AggColEmit::DictAsInt32(d));
+                        } else {
+                            out_fields
+                                .push(Field::new(name, DataType::Utf8, field.is_nullable()));
+                            emit_plan.push(AggColEmit::DictAsUtf8(d));
+                        }
+                    }
+                    ColSource::Primitive(ns_idx) => {
+                        out_fields.push(Field::new(
+                            name,
+                            field.data_type().clone(),
+                            field.is_nullable(),
+                        ));
+                        emit_plan.push(AggColEmit::Primitive(ns_idx));
+                    }
+                }
+            }
+            let out_schema = Arc::new(Schema::new(out_fields));
+
+            guard.aggregation_batches(&emit_plan, &out_schema)?
         };
+
+        // Apply bitmap filtering on the returned batches (same as before).
         let filtered = if let Some(ref bitmap_lock) = self.valid_doc_ids {
             let bitmap = bitmap_lock
                 .read()
                 .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
-            filter_batches_by_bitmap(&raw, &bitmap)?
+            filter_batches_by_bitmap(&batches, &bitmap)?
         } else {
-            raw
+            batches
         };
         if filtered.is_empty() {
             return Ok((Vec::new(), HashMap::new()));
         }
 
-        let needed = crate::parquet_segment::needed_columns(request);
-        let raw_schema = filtered[0].schema();
-
-        // Per output column: (raw index, field, emit-as-Int32-keys?).
-        let mut plan: Vec<(usize, bool)> = Vec::with_capacity(needed.len());
-        let mut out_fields: Vec<Field> = Vec::with_capacity(needed.len());
-        for name in &needed {
-            let Ok(raw_idx) = raw_schema.index_of(name) else {
-                continue;
-            };
-            let field = raw_schema.field(raw_idx);
-            let is_dict = matches!(field.data_type(), DataType::Dictionary(_, _));
-            let as_int32 = is_dict
-                && int32_candidates.contains(name.as_str())
-                && !keep_utf8.contains(name.as_str());
-            if as_int32 {
-                out_fields.push(Field::new(name, DataType::Int32, field.is_nullable()));
-            } else if is_dict {
-                out_fields.push(Field::new(name, DataType::Utf8, field.is_nullable()));
-            } else {
-                out_fields.push(field.as_ref().clone());
-            }
-            plan.push((raw_idx, as_int32));
-        }
-        let out_schema = Arc::new(Schema::new(out_fields));
-
-        let mut values_map: HashMap<String, ArrayRef> = HashMap::new();
-        let mut out_batches = Vec::with_capacity(filtered.len());
-        for batch in &filtered {
-            let mut cols: Vec<ArrayRef> = Vec::with_capacity(plan.len());
-            for (col_pos, &(raw_idx, as_int32)) in plan.iter().enumerate() {
-                let c = batch.column(raw_idx);
-                if as_int32 {
-                    let dict = c
-                        .as_any()
-                        .downcast_ref::<DictionaryArray<Int32Type>>()
-                        .context("expected Dictionary column for Int32 group-by emission")?;
-                    values_map
-                        .entry(needed[col_pos].clone())
-                        .or_insert_with(|| Arc::clone(dict.values()));
-                    cols.push(Arc::new(dict.keys().clone()));
-                } else if matches!(c.data_type(), DataType::Dictionary(_, _)) {
-                    cols.push(
-                        datafusion::arrow::compute::cast(c.as_ref(), &DataType::Utf8)
-                            .context("failed to cast dictionary column to Utf8")?,
-                    );
-                } else {
-                    cols.push(Arc::clone(c));
-                }
-            }
-            out_batches.push(
-                RecordBatch::try_new(Arc::clone(&out_schema), cols)
-                    .context("failed to build aggregation snapshot batch")?,
-            );
-        }
-        Ok((out_batches, values_map))
+        Ok((filtered, values_map))
     }
 
     /// Map `Int32` dict-ID group columns in an aggregation result back to their
