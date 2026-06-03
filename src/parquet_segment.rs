@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -58,9 +58,18 @@ pub struct ParquetSegment {
     /// mode: the index is NOT loaded eagerly at construction and is
     /// instead loaded on first query via the cache.
     index_cache: Option<Arc<StarTreeIndexCache>>,
+    /// Per-segment cached Arc after first cache load. Avoids repeated
+    /// Mutex acquisition on the shared LRU cache for subsequent queries.
+    local_index: OnceLock<Arc<StarTreeIndex>>,
     /// Whether a star-tree index file exists on disk at construction time.
     /// Cached here to avoid a filesystem stat syscall on every query.
     has_star_tree_file: bool,
+    /// Whether a cube index file exists on disk at construction time.
+    /// Cached to avoid a filesystem stat syscall on every query.
+    has_cube_index_file: bool,
+    /// Whether a data.parquet file exists on disk at construction time.
+    /// Cached to avoid a filesystem stat syscall on every query.
+    has_parquet_file: bool,
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
@@ -76,7 +85,7 @@ impl std::fmt::Debug for ParquetSegment {
             .field("has_star_tree_index", &self.star_tree_index.is_some())
             .field("has_star_tree_file", &self.has_star_tree_file)
             .field("cube_index_config", &self.cube_index_config)
-            .field("has_cube_index", &self.has_cube_index_file())
+            .field("has_cube_index", &self.has_cube_index_file)
             .field("lazy_mode", &self.index_cache.is_some())
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .finish()
@@ -109,6 +118,9 @@ impl ParquetSegment {
     ) -> Self {
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+        let has_cube_index_file =
+            cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
+        let has_parquet_file = segment_dir.join("data.parquet").exists();
 
         let star_tree_index = if star_tree_config.is_some() {
             let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
@@ -133,7 +145,10 @@ impl ParquetSegment {
             star_tree_index,
             cube_index_config,
             index_cache: None,
+            local_index: OnceLock::new(),
             has_star_tree_file,
+            has_cube_index_file,
+            has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
         }
     }
@@ -155,6 +170,9 @@ impl ParquetSegment {
     ) -> Self {
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
+        let has_cube_index_file =
+            cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
+        let has_parquet_file = segment_dir.join("data.parquet").exists();
 
         Self {
             segment_dir,
@@ -163,7 +181,10 @@ impl ParquetSegment {
             star_tree_index: None,
             cube_index_config,
             index_cache: Some(index_cache),
+            local_index: OnceLock::new(),
             has_star_tree_file,
+            has_cube_index_file,
+            has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(RwLock::new),
         }
     }
@@ -218,10 +239,6 @@ impl ParquetSegment {
         Ok(Some(bitmap))
     }
 
-    fn has_cube_index_file(&self) -> bool {
-        self.segment_dir.join(CUBE_INDEX_FILENAME).exists()
-    }
-
     fn can_use_cube_index(&self, request: &AggregationRequest) -> bool {
         if self.has_invalidated_rows() {
             return false;
@@ -239,7 +256,7 @@ impl ParquetSegment {
             return false;
         };
 
-        if !self.has_cube_index_file() {
+        if !self.has_cube_index_file {
             return false;
         }
 
@@ -269,29 +286,31 @@ impl ParquetSegment {
 
     /// Get the star-tree index, loading it via the cache if in lazy mode.
     ///
-    /// If the index file is unreadable (e.g., wrong format version after an
-    /// upgrade), logs a warning and returns an error. The query layer
-    /// propagates this error, causing the segment to fall back to a Parquet
-    /// scan on the next query attempt.
+    /// Uses a per-segment `OnceLock` to avoid repeated Mutex acquisition
+    /// on the shared LRU cache. After the first load, subsequent calls
+    /// return the locally cached Arc without touching the shared cache.
     fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
-        self.index_cache.as_ref().map_or_else(
-            || {
-                self.star_tree_index
-                    .clone()
-                    .context("star-tree index not loaded")
-            },
-            |cache| {
-                let idx_path = self.segment_dir.join(STAR_TREE_INDEX_FILENAME);
-                cache.get_or_load(&idx_path).map_err(|e| {
-                    tracing::warn!(
-                        "star-tree index unreadable at {} ({}), will fall back to scan",
-                        idx_path.display(),
-                        e,
-                    );
-                    anyhow::anyhow!("star-tree index unreadable: {e}")
-                })
-            },
-        )
+        if let Some(ref idx) = self.star_tree_index {
+            return Ok(Arc::clone(idx));
+        }
+        if let Some(idx) = self.local_index.get() {
+            return Ok(Arc::clone(idx));
+        }
+        let cache = self
+            .index_cache
+            .as_ref()
+            .context("star-tree index not loaded and no cache configured")?;
+        let idx_path = self.segment_dir.join(STAR_TREE_INDEX_FILENAME);
+        let idx = cache.get_or_load(&idx_path).map_err(|e| {
+            tracing::warn!(
+                "star-tree index unreadable at {} ({}), will fall back to scan",
+                idx_path.display(),
+                e,
+            );
+            anyhow::anyhow!("star-tree index unreadable: {e}")
+        })?;
+        let _ = self.local_index.set(Arc::clone(&idx));
+        Ok(idx)
     }
 
     /// Query via the star-tree pre-aggregation index.
@@ -739,8 +758,11 @@ impl Segment for ParquetSegment {
     }
 
     fn parquet_path(&self) -> Option<std::path::PathBuf> {
-        let path = self.segment_dir.join("data.parquet");
-        if path.exists() { Some(path) } else { None }
+        if self.has_parquet_file {
+            Some(self.segment_dir.join("data.parquet"))
+        } else {
+            None
+        }
     }
 
     fn cube_index_info(

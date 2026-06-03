@@ -456,6 +456,7 @@ impl ExecutionPlan for SegmentQueryExec {
         // 2. Cube indexed → batched into one DataFusion plan (if cube_ctx exists)
         // 3. Scan → batched into one DataFusion plan (if scan_ctx exists)
         // 4. Fallback → individual query via rayon
+        let t_classify = std::time::Instant::now();
         let mut star_tree_segments: Vec<&Arc<dyn Segment>> = Vec::new();
         let mut cube_count: usize = 0;
         let mut scan_parquet_paths: Vec<String> = Vec::new();
@@ -481,6 +482,7 @@ impl ExecutionPlan for SegmentQueryExec {
                 individual_segments.push(seg);
             }
         }
+        let classify_us = t_classify.elapsed().as_micros();
 
         let index_segments = star_tree_segments.len() + cube_count;
         let scan_segments = scan_parquet_paths.len() + individual_segments.len();
@@ -595,6 +597,7 @@ impl ExecutionPlan for SegmentQueryExec {
         // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
         // string types (Utf8 vs Utf8View). Align all batches to the first
         // non-empty schema so concat_batches in reaggregate succeeds.
+        let t_normalize = std::time::Instant::now();
         if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
             let canonical_schema = canonical.schema();
             for batch in &mut per_segment_batches {
@@ -621,13 +624,18 @@ impl ExecutionPlan for SegmentQueryExec {
                 }
             }
         }
+        let normalize_us = t_normalize.elapsed().as_micros();
 
+        let t_reagg = std::time::Instant::now();
         let merged_batch =
             crate::segment_query::reaggregate(&per_segment_batches, &self.request)
                 .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
+        let reagg_us = t_reagg.elapsed().as_micros();
 
+        let t_hll = std::time::Instant::now();
         let final_batch = crate::segment_query::finalize_hll_columns(&merged_batch, &self.request)
             .map_err(|e| DataFusionError::Execution(format!("HLL finalization failed: {e}")))?;
+        let hll_us = t_hll.elapsed().as_micros();
 
         let elapsed = query_start.elapsed();
 
@@ -647,6 +655,18 @@ impl ExecutionPlan for SegmentQueryExec {
             idx = index_segments,
             total = self.segments.len(),
             rows = final_batch.num_rows(),
+        );
+
+        tracing::debug!(
+            target: "query_profile",
+            classify_us,
+            normalize_us,
+            reagg_us,
+            hll_us,
+            total_us = elapsed.as_micros(),
+            batches = per_segment_batches.len(),
+            rows_scanned,
+            "execute phases",
         );
 
         // Store stats in the task-local if one is set by the HTTP handler.

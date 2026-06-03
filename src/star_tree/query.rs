@@ -613,30 +613,36 @@ impl<'a> StarTreeQuerier<'a> {
         } else {
             // No predicate or group-by on the current child dimension.
             //
-            // Pinot's rule (StarTreeFilterOperator lines 273-278): only use
-            // the star node when NO remaining predicate or group-by column
-            // exists at or below this child dimension. A star node aggregates
-            // across this dimension — if a deeper dimension still needs
-            // filtering or grouping, using the star merges data that should
-            // stay separate (e.g. HLL sketches from different dates get
-            // unioned, inflating cardinality estimates for a single date).
-            let has_remaining_below = ctx
+            // Pinot's rule (StarTreeFilterOperator line 276-278): only
+            // skip the star node when the IMMEDIATE child dimension has a
+            // predicate or group-by. Star nodes aggregate across their
+            // dimension, but their subtree still has properly split
+            // children at deeper levels — group-by and predicates on
+            // deeper dimensions are handled correctly by recursion.
+            //
+            // NOTE: the previous check used `> child_dim_level` (any
+            // remaining column below), which was overly conservative and
+            // caused the traversal to fan out across all values of
+            // intermediate dimensions (e.g. all tenants × all dates for
+            // GROUP BY hour). Pinot uses `.contains(childDimension)` —
+            // only the immediate child, not deeper ones.
+            let child_dim_has_remaining = ctx
                 .predicates
                 .iter()
-                .any(|p| p.dimension_idx > child_dim_level)
+                .any(|p| p.dimension_idx == child_dim_level)
                 || ctx
                     .range_predicates
                     .iter()
-                    .any(|rp| rp.dimension_idx > child_dim_level)
+                    .any(|rp| rp.dimension_idx == child_dim_level)
                 || ctx
                     .exclusion_predicates
                     .iter()
-                    .any(|ep| ep.dimension_idx > child_dim_level)
-                || ctx.group_by_dims.iter().any(|&d| d > child_dim_level);
+                    .any(|ep| ep.dimension_idx == child_dim_level)
+                || ctx.group_by_dims.contains(&child_dim_level);
 
-            if has_remaining_below {
-                // Cannot use star — iterate all non-star children so deeper
-                // dimensions stay correctly scoped.
+            if child_dim_has_remaining {
+                // Child dimension needs filtering or grouping — iterate
+                // all non-star children to preserve per-value scoping.
                 for idx in first_child..last_child {
                     let child = &self.index.nodes[idx];
                     if child.dimension_value == STAR_VALUE {
@@ -706,16 +712,26 @@ impl<'a> StarTreeQuerier<'a> {
 
         // General path: inline aggregation with packed integer keys.
         // Inline aggregation: accumulate metrics directly per group.
+        //
+        // Chunk-sweep optimization: pre-aggregated items are grouped by
+        // chunk index and metric chunks are fetched once per chunk, then
+        // values read directly from the buffer. This turns N per-item
+        // Mutex acquisitions into ~N/DOCS_PER_CHUNK chunk fetches.
+        let metric_tags: Vec<u8> = resolved_metrics
+            .iter()
+            .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
+            .collect::<Result<_>>()?;
+
         let mut groups: HashMap<u128, GroupAccumulator> = HashMap::new();
+
+        // Separate pre-aggregated items from leaf ranges.
+        let mut pre_agg_items: Vec<(i32, Vec<i32>)> = Vec::new();
+        let mut leaf_ranges: Vec<(i32, i32, Vec<i32>, usize)> = Vec::new();
 
         for item in collected {
             match item {
                 CollectedItem::PreAggregated { row_id, group_key } => {
-                    let packed = pack_key(group_key);
-                    let acc = groups.entry(packed).or_insert_with(|| {
-                        GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
-                    });
-                    acc.add_row(*row_id as usize, &self.index.metric_store, resolved_metrics)?;
+                    pre_agg_items.push((*row_id, group_key.clone()));
                 }
                 CollectedItem::LeafRange {
                     start,
@@ -723,18 +739,62 @@ impl<'a> StarTreeQuerier<'a> {
                     key_prefix,
                     next_dim,
                 } => {
-                    self.process_leaf_range(
-                        *start,
-                        *end,
-                        key_prefix,
-                        *next_dim,
-                        ctx,
-                        resolved_group_by,
-                        resolved_metrics,
-                        &mut groups,
-                    )?;
+                    leaf_ranges.push((*start, *end, key_prefix.clone(), *next_dim));
                 }
             }
+        }
+
+        // Process pre-aggregated items with chunk-sweep: sort by row_id so
+        // items in the same chunk are adjacent, then fetch each chunk once.
+        if !pre_agg_items.is_empty() {
+            pre_agg_items.sort_unstable_by_key(|(row_id, _)| *row_id);
+
+            let mut chunk_idx = usize::MAX;
+            let mut metric_chunks: Vec<Arc<[u8]>> = Vec::new();
+
+            for (row_id, group_key) in &pre_agg_items {
+                #[allow(clippy::cast_sign_loss)]
+                let doc = *row_id as usize;
+                let this_chunk = doc / DOCS_PER_CHUNK;
+
+                if this_chunk != chunk_idx {
+                    chunk_idx = this_chunk;
+                    metric_chunks = resolved_metrics
+                        .iter()
+                        .map(|rm| {
+                            self.index
+                                .metric_store
+                                .get_chunk(rm.metric_col_idx, chunk_idx)
+                        })
+                        .collect::<Result<_>>()?;
+                }
+
+                let packed = pack_key(group_key);
+                let acc = groups.entry(packed).or_insert_with(|| {
+                    GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
+                });
+                let doc_in_chunk = doc % DOCS_PER_CHUNK;
+                acc.add_row_from_chunks(
+                    doc_in_chunk,
+                    &metric_chunks,
+                    &metric_tags,
+                    resolved_metrics,
+                )?;
+            }
+        }
+
+        // Process leaf ranges (already chunk-sweep optimized).
+        for (start, end, key_prefix, next_dim) in &leaf_ranges {
+            self.process_leaf_range(
+                *start,
+                *end,
+                key_prefix,
+                *next_dim,
+                ctx,
+                resolved_group_by,
+                resolved_metrics,
+                &mut groups,
+            )?;
         }
 
         self.build_output_from_accumulators(&groups, resolved_group_by, resolved_metrics)
@@ -3040,5 +3100,124 @@ mod tests {
             )
             .expect("excluding all values should return empty, not error");
         assert_eq!(result.num_rows(), 0);
+    }
+
+    /// Mirrors the production events table shape: GROUP BY on a mid-level
+    /// dimension (hour at level 2) with multiple dimensions above it
+    /// (tenant at 0, date at 1). Tests COUNT and HLL correctness.
+    ///
+    /// Ground truth (computed from raw data):
+    ///   4 hours, each with 3 tenants × 5 dates × 20 sessions = 300 rows.
+    ///   COUNT per hour = 300.
+    ///   Distinct sessions per hour = 300 (each session is unique to
+    ///   its (tenant, date, hour) combination).
+    #[test]
+    fn group_by_mid_dim_count_and_hll_correctness() {
+        use crate::hll::HyperLogLog;
+        use datafusion::arrow::array::BinaryArray;
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3", "d4", "d5"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3", "h4"].iter().enumerate() {
+                    for s in 0..20 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 100,
+        };
+
+        // Test both in-memory and file-backed (round-trip) paths.
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+
+        let tmp_dir = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let loaded = StarTreeIndex::read_from(&path).expect("read_from");
+
+        for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
+            let querier = StarTreeQuerier::new(idx);
+
+            let result = querier
+                .query(
+                    &[],
+                    &[],
+                    &[],
+                    &["hour".to_owned()],
+                    &[
+                        ("*".to_owned(), AggregationFunction::Count),
+                        (
+                            "session_id".to_owned(),
+                            AggregationFunction::DistinctCountHll,
+                        ),
+                    ],
+                )
+                .expect("GROUP BY hour");
+
+            assert_eq!(result.num_rows(), 4, "[{label}] should have 4 hours");
+
+            let count_col = result.column(1).as_primitive::<Int64Type>();
+            let hll_col = result
+                .column(2)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL column");
+
+            for row in 0..4 {
+                let count = count_col.value(row);
+                assert_eq!(count, 300, "[{label}] hour row {row} COUNT should be 300");
+
+                let sketch = HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize HLL");
+                let hll_count = sketch.count();
+                let error_ratio = (hll_count as f64 - 300.0).abs() / 300.0;
+                assert!(
+                    error_ratio < 0.35,
+                    "[{label}] hour row {row}: HLL should be ~300 (got {hll_count}, \
+                     error {:.0}%). If ~1200, star-node scoping is wrong.",
+                    error_ratio * 100.0
+                );
+            }
+        }
     }
 }
