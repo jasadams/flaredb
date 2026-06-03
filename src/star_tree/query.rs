@@ -611,21 +611,56 @@ impl<'a> StarTreeQuerier<'a> {
                 dim_values_so_far.pop();
             }
         } else {
-            // No predicate, not group-by — follow star node.
-            for idx in first_child..last_child {
-                let child = &self.index.nodes[idx];
-                if child.dimension_value == STAR_VALUE {
+            // No predicate or group-by on the current child dimension.
+            //
+            // Pinot's rule (StarTreeFilterOperator lines 273-278): only use
+            // the star node when NO remaining predicate or group-by column
+            // exists at or below this child dimension. A star node aggregates
+            // across this dimension — if a deeper dimension still needs
+            // filtering or grouping, using the star merges data that should
+            // stay separate (e.g. HLL sketches from different dates get
+            // unioned, inflating cardinality estimates for a single date).
+            let has_remaining_below = ctx
+                .predicates
+                .iter()
+                .any(|p| p.dimension_idx > child_dim_level)
+                || ctx
+                    .range_predicates
+                    .iter()
+                    .any(|rp| rp.dimension_idx > child_dim_level)
+                || ctx
+                    .exclusion_predicates
+                    .iter()
+                    .any(|ep| ep.dimension_idx > child_dim_level)
+                || ctx.group_by_dims.iter().any(|&d| d > child_dim_level);
+
+            if has_remaining_below {
+                // Cannot use star — iterate all non-star children so deeper
+                // dimensions stay correctly scoped.
+                for idx in first_child..last_child {
+                    let child = &self.index.nodes[idx];
+                    if child.dimension_value == STAR_VALUE {
+                        continue;
+                    }
                     self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
-                    return Ok(());
                 }
-            }
-            if last_child - first_child == 1 {
-                self.traverse_node(ctx, first_child, dim_values_so_far, collected)?;
             } else {
-                bail!(
-                    "node {node_idx}: no star node found and {} children (expected 1)",
-                    last_child - first_child
-                );
+                // All predicates and group-by are resolved above this level.
+                // Safe to use the star node (or single child).
+                let star_idx = (first_child..last_child)
+                    .find(|&idx| self.index.nodes[idx].dimension_value == STAR_VALUE);
+
+                if let Some(star) = star_idx {
+                    self.traverse_node(ctx, star, dim_values_so_far, collected)?;
+                } else if last_child - first_child == 1 {
+                    self.traverse_node(ctx, first_child, dim_values_so_far, collected)?;
+                } else {
+                    // Multiple non-star children, no star node, nothing
+                    // remaining — use each child's aggregated doc.
+                    for idx in first_child..last_child {
+                        self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -2171,6 +2206,568 @@ mod tests {
         assert_eq!(result.num_rows(), 1);
         let pop = result.column(0).as_primitive::<Int64Type>();
         assert_eq!(pop.value(0), 28_700_000);
+    }
+
+    // ─── HLL correctness on filtered/grouped queries ──────────────────
+
+    /// Build an index with HLL that spans star nodes.
+    /// 3 countries × 4 cities × many sessions. max_leaf_records=10 so
+    /// the tree creates star nodes at the country level.
+    fn build_hll_index() -> StarTreeIndex {
+        use crate::hll::HyperLogLog;
+
+        // 120 rows: 3 countries × 4 cities × 10 sessions each.
+        // Each session is unique to its (country, city) — no overlap.
+        let mut countries = Vec::new();
+        let mut cities = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (c_idx, country) in ["DE", "JP", "US"].iter().enumerate() {
+            for (ci_idx, city) in ["A", "B", "C", "D"].iter().enumerate() {
+                for s in 0..10 {
+                    countries.push(*country);
+                    cities.push(*city);
+                    // Session ID encodes country+city so they're disjoint across groups.
+                    sessions.push(format!("s_{c_idx}_{ci_idx}_{s}"));
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(countries)),
+                Arc::new(StringArray::from(cities)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 10,
+        };
+
+        StarTreeBuilder::build(&[batch], &config).expect("build with HLL")
+    }
+
+    #[test]
+    fn hll_where_country_scoped_correctly() {
+        let index = build_hll_index();
+        let querier = StarTreeQuerier::new(&index);
+
+        // US has 4 cities × 10 sessions = 40 distinct sessions.
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "country".to_owned(),
+                    value: "US".to_owned(),
+                }],
+                &[],
+                &[],
+                &[],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1);
+        let count = result.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(count, 40, "US has 40 rows");
+
+        let hll_bytes = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column");
+        let sketch =
+            crate::hll::HyperLogLog::deserialize(hll_bytes.value(0)).expect("deserialize HLL");
+        let hll_count = sketch.count();
+
+        // Must be within ~30% of 40 (log2m=8 with only 40 values has high
+        // variance, but must NOT be ~120 which would indicate reading the
+        // whole-table sketch).
+        let error_ratio = (hll_count as f64 - 40.0).abs() / 40.0;
+        assert!(
+            error_ratio < 0.5,
+            "WHERE country='US' HLL should be ~40 (got {hll_count}, error {:.0}%). \
+             If ~120, the sketch is from the whole table — scoping is broken.",
+            error_ratio * 100.0
+        );
+    }
+
+    #[test]
+    fn hll_group_by_country_scoped_correctly() {
+        let index = build_hll_index();
+        let querier = StarTreeQuerier::new(&index);
+
+        // GROUP BY country: each country has 40 distinct sessions.
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[],
+                &["country".to_owned()],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 3, "should have 3 countries");
+
+        let count_col = result.column(1).as_primitive::<Int64Type>();
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column");
+
+        for row in 0..3 {
+            let count = count_col.value(row);
+            assert_eq!(count, 40, "each country should have 40 rows");
+
+            let sketch =
+                crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize HLL");
+            let hll_count = sketch.count();
+
+            let error_ratio = (hll_count as f64 - 40.0).abs() / 40.0;
+            assert!(
+                error_ratio < 0.5,
+                "GROUP BY country row {row}: HLL should be ~40 (got {hll_count}, \
+                 error {:.0}%). If ~120, the sketch is from the whole table.",
+                error_ratio * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn hll_group_by_deep_dim_with_star_node_above() {
+        // Reproduce the production bug: GROUP BY on a dimension below the
+        // tree's split depth, where the traversal follows star nodes at
+        // higher levels. This is the exact shape of the events table:
+        // split order = [tenant, date], GROUP BY event_hour (level 2).
+        //
+        // 3 tenants × 5 dates × 4 hours = 60 combos, 20 sessions each = 1200 rows.
+        // max_leaf_records=100 so the tree splits at tenant (level 0), and
+        // each tenant has 100 records → star node created at date level 1.
+        // GROUP BY hour follows star at tenant → star at date → leaf scan.
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3", "d4", "d5"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3", "h4"].iter().enumerate() {
+                    for s in 0..20 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        // Sessions unique per (tenant, date, hour).
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        let querier = StarTreeQuerier::new(&index);
+
+        // GROUP BY hour: each hour has 3 tenants × 5 dates × 20 sessions
+        // = 300 rows and 300 distinct sessions.
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[],
+                &["hour".to_owned()],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("GROUP BY hour");
+
+        assert_eq!(result.num_rows(), 4, "4 hours");
+
+        let count_col = result.column(1).as_primitive::<Int64Type>();
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column");
+
+        for row in 0..4 {
+            let count = count_col.value(row);
+            assert_eq!(count, 300, "each hour has 300 rows");
+
+            let sketch =
+                crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize HLL");
+            let hll_count = sketch.count();
+
+            // 300 distinct sessions. HLL with log2m=8 has ~6.5% std error.
+            // Allow up to 30% to be safe, but must NOT be ~1200 (whole table).
+            let error_ratio = (hll_count as f64 - 300.0).abs() / 300.0;
+            assert!(
+                error_ratio < 0.35,
+                "GROUP BY hour row {row}: HLL should be ~300 (got {hll_count}, \
+                 error {:.0}%). If ~1200, star node HLL is too broad.",
+                error_ratio * 100.0
+            );
+        }
+
+        // Filtered: WHERE tenant='acme' → 5 dates × 4 hours × 20 = 400
+        // sessions, 400 distinct.
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "tenant".to_owned(),
+                    value: "acme".to_owned(),
+                }],
+                &[],
+                &[],
+                &[],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("WHERE tenant=acme");
+
+        let count = result.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(count, 400, "acme has 400 rows");
+
+        let hll_bytes = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL");
+        let sketch = crate::hll::HyperLogLog::deserialize(hll_bytes.value(0)).expect("deserialize");
+        let hll_count = sketch.count();
+        let error_ratio = (hll_count as f64 - 400.0).abs() / 400.0;
+        assert!(
+            error_ratio < 0.35,
+            "WHERE tenant='acme' HLL should be ~400 (got {hll_count}, error {:.0}%). \
+             If ~1200, scoping is broken.",
+            error_ratio * 100.0
+        );
+    }
+
+    #[test]
+    fn hll_group_by_deep_dim_via_file_reader() {
+        // Same as above but round-trips through write_to/read_from to
+        // exercise the FileMetricReader path (the production code path).
+        use tempfile::TempDir;
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3", "d4", "d5"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3", "h4"].iter().enumerate() {
+                    for s in 0..20 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+
+        // Write to disk and read back (exercises FileMetricReader).
+        let tmp_dir = TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let loaded = StarTreeIndex::read_from(&path).expect("read_from");
+        let querier = StarTreeQuerier::new(&loaded);
+
+        // GROUP BY hour: each hour should have ~300 distinct sessions.
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[],
+                &["hour".to_owned()],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("GROUP BY hour via file reader");
+
+        assert_eq!(result.num_rows(), 4, "4 hours");
+
+        let count_col = result.column(1).as_primitive::<Int64Type>();
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL");
+
+        for row in 0..4 {
+            let count = count_col.value(row);
+            assert_eq!(count, 300, "hour {row} should have 300 rows");
+
+            let sketch =
+                crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize");
+            let hll_count = sketch.count();
+            let error_ratio = (hll_count as f64 - 300.0).abs() / 300.0;
+            assert!(
+                error_ratio < 0.35,
+                "GROUP BY hour row {row} (FILE path): HLL should be ~300 \
+                 (got {hll_count}, error {:.0}%). If ~1200, file reader scoping broken.",
+                error_ratio * 100.0
+            );
+        }
+    }
+
+    // ─── Doc-set invariant: metric choice must not change matched docs ────
+
+    #[test]
+    fn doc_set_invariant_count_and_hll_see_same_rows() {
+        // The matched doc-id set for a query must be identical regardless
+        // of which aggregation is requested. Run the same predicate+group-by
+        // once with COUNT and once with HLL, assert the row counts match.
+        // This structurally forbids per-metric scope drift.
+        use tempfile::TempDir;
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3"].iter().enumerate() {
+                    for s in 0..30 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 50,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+
+        // Also test via file reader.
+        let tmp_dir = TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let loaded = StarTreeIndex::read_from(&path).expect("read_from");
+
+        for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
+            let querier = StarTreeQuerier::new(idx);
+
+            // Query 1: COUNT only.
+            let count_result = querier
+                .query(
+                    &[DimensionPredicate {
+                        dimension: "tenant".to_owned(),
+                        value: "acme".to_owned(),
+                    }],
+                    &[],
+                    &[],
+                    &["hour".to_owned()],
+                    &[("*".to_owned(), AggregationFunction::Count)],
+                )
+                .expect("COUNT query");
+
+            // Query 2: HLL only (same predicates + group-by).
+            let hll_result = querier
+                .query(
+                    &[DimensionPredicate {
+                        dimension: "tenant".to_owned(),
+                        value: "acme".to_owned(),
+                    }],
+                    &[],
+                    &[],
+                    &["hour".to_owned()],
+                    &[(
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    )],
+                )
+                .expect("HLL query");
+
+            // Same number of output rows (same group-by keys).
+            assert_eq!(
+                count_result.num_rows(),
+                hll_result.num_rows(),
+                "[{label}] COUNT and HLL must produce same number of groups"
+            );
+
+            // For each hour group, COUNT should be 90 (3 dates × 30 sessions).
+            // HLL should be ~90 (not ~270 which would indicate star-node scope drift).
+            let count_col = count_result.column(1).as_primitive::<Int64Type>();
+            let hll_col = hll_result
+                .column(1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL column");
+
+            for row in 0..count_result.num_rows() {
+                let count = count_col.value(row);
+                assert_eq!(count, 90, "[{label}] hour row {row} should have 90 rows");
+
+                let sketch =
+                    crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize");
+                let hll_count = sketch.count();
+                let error = (hll_count as f64 - 90.0).abs() / 90.0;
+                assert!(
+                    error < 0.35,
+                    "[{label}] hour row {row}: HLL ~90 (got {hll_count}, {:.0}% error). \
+                     If ~270, star-node scope drift — COUNT and HLL see different docs.",
+                    error * 100.0
+                );
+            }
+        }
     }
 
     #[test]
