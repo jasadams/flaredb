@@ -91,17 +91,29 @@ the production query shape.
 - 30 star-tree segments: ~3ms total on 2 threads
 - reaggregate + normalize + finalize: 0.2ms
 
-## Remaining bottleneck
+## Remaining bottleneck — mutable segment (DataFusion limitation)
 
 The mutable segment (real-time ingestion buffer) accounts for 9ms of the
-12ms fan-out. It runs a full DataFusion aggregate over 353K in-memory rows
-every query. Pinot's equivalent (real-time segments) are pre-indexed, so
-they don't have this overhead.
+12ms fan-out. It runs a full DataFusion aggregate over 353K in-memory rows.
 
-Options:
-- Run mutable segment concurrently outside the rayon fan-out (overlap with star-tree work)
-- Build a star-tree index on the mutable segment periodically
-- Implement a fast in-memory aggregate that bypasses DataFusion for simple queries
+Breakdown of the 9ms:
+- **4.5ms**: Dictionary<Int32,Utf8> → Utf8 cast (materializes strings)
+- **4.5ms**: DataFusion hash aggregate on Utf8 strings
+
+The mutable segment stores strings as DictionaryArray internally. The
+obvious fix — skip the cast and let DataFusion GROUP BY on dictionary
+keys — is actually SLOWER (13.8ms) because DataFusion has no specialized
+GROUP BY path for Dictionary columns. It falls through to the generic
+`GroupValuesRows` path that hydrates dictionary values back to strings,
+does byte-wise comparisons, then re-encodes. Known open issue:
+- https://github.com/apache/datafusion/issues/7647
+- https://github.com/apache/datafusion/issues/21466
+- PR #20563 (dictionary GROUP BY builder) was auto-closed as stale
+
+**Decision (2026-06-03):** Wait for DataFusion to optimize dictionary
+GROUP BY. Not worth bypassing DataFusion for non-indexed queries —
+the complexity isn't justified for a 9ms cost that will shrink as
+DataFusion improves. Revisit when upgrading DataFusion past v53.
 
 ## Key files
 
