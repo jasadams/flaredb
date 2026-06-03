@@ -11,16 +11,59 @@
 //! the appropriate shared cache. The segment never opens index files directly
 //! — all I/O goes through the caches.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+
+use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::bloom_filter::BloomFilterSet;
 use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use crate::inverted_index::InvertedIndex;
 use crate::star_tree::builder::StarTreeIndex;
+
+// ─── Column statistics types ───────────────────────────────────────────
+
+/// A typed min/max value from Parquet column statistics.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnStatValue {
+    Int64(i64),
+    Double(f64),
+    Bytes(Vec<u8>),
+}
+
+impl PartialOrd for ColumnStatValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::Int64(a), Self::Int64(b)) => a.partial_cmp(b),
+            (Self::Double(a), Self::Double(b)) => a.partial_cmp(b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.partial_cmp(b),
+            _ => None,
+        }
+    }
+}
+
+impl ColumnStatValue {
+    pub fn parse_predicate(&self, value: &str) -> Option<Self> {
+        match self {
+            Self::Int64(_) => value.parse::<i64>().ok().map(Self::Int64),
+            Self::Double(_) => value.parse::<f64>().ok().map(Self::Double),
+            Self::Bytes(_) => Some(Self::Bytes(value.as_bytes().to_vec())),
+        }
+    }
+}
+
+/// Per-column min/max statistics for a single segment.
+#[derive(Debug, Clone)]
+pub struct ColumnStats {
+    pub min: ColumnStatValue,
+    pub max: ColumnStatValue,
+}
+
+// ─── SegmentIndexes ────────────────────────────────────────────────────
 
 /// Per-segment handle for accessing all index types through shared LRU caches.
 ///
@@ -31,6 +74,7 @@ pub struct SegmentIndexes {
     star_tree_cache: Option<Arc<StarTreeIndexCache>>,
     inverted_cache: Option<Arc<InvertedIndexCache>>,
     bloom_cache: Option<Arc<BloomFilterCache>>,
+    column_stats: Option<HashMap<String, ColumnStats>>,
 }
 
 impl SegmentIndexes {
@@ -39,17 +83,19 @@ impl SegmentIndexes {
     /// Pass `None` for any cache that the segment does not need (e.g., if the
     /// table has no star-tree config, pass `None` for `star_tree_cache`).
     #[must_use]
-    pub fn new(
+    pub const fn new(
         segment_dir: PathBuf,
         star_tree_cache: Option<Arc<StarTreeIndexCache>>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
+        column_stats: Option<HashMap<String, ColumnStats>>,
     ) -> Self {
         Self {
             segment_dir,
             star_tree_cache,
             inverted_cache,
             bloom_cache,
+            column_stats,
         }
     }
 
@@ -132,6 +178,136 @@ impl SegmentIndexes {
 
         Ok(Some(filters))
     }
+
+    /// Load per-column min/max statistics from the Parquet file in the given
+    /// segment directory.
+    ///
+    /// Opens `data.parquet`, iterates over all row groups and column chunks,
+    /// and merges min/max values across row groups to produce global statistics.
+    ///
+    /// Returns `None` if the file does not exist or contains no statistics.
+    pub fn load_column_stats(segment_dir: &Path) -> Option<HashMap<String, ColumnStats>> {
+        let parquet_path = segment_dir.join("data.parquet");
+        let file = std::fs::File::open(&parquet_path).ok()?;
+        let reader = SerializedFileReader::new(file).ok()?;
+        let metadata = reader.metadata();
+        let num_row_groups = metadata.num_row_groups();
+
+        if num_row_groups == 0 {
+            return None;
+        }
+
+        let mut stats_map: HashMap<String, (Option<ColumnStatValue>, Option<ColumnStatValue>)> =
+            HashMap::new();
+
+        for rg_idx in 0..num_row_groups {
+            let rg_meta = metadata.row_group(rg_idx);
+
+            for col_idx in 0..rg_meta.num_columns() {
+                let col_meta = rg_meta.column(col_idx);
+                let col_name = col_meta.column_descr().name().to_owned();
+
+                let Some(statistics) = col_meta.statistics() else {
+                    continue;
+                };
+
+                let (rg_min, rg_max) = extract_min_max(statistics);
+
+                let entry = stats_map.entry(col_name).or_insert((None, None));
+
+                // Merge: global min = min(all rg mins)
+                if let Some(new_min) = rg_min {
+                    entry.0 = Some(match entry.0.take() {
+                        Some(existing)
+                            if existing.partial_cmp(&new_min) == Some(std::cmp::Ordering::Less) =>
+                        {
+                            existing
+                        }
+                        Some(existing) if existing.partial_cmp(&new_min).is_none() => existing,
+                        _ => new_min,
+                    });
+                }
+
+                // Merge: global max = max(all rg maxes)
+                if let Some(new_max) = rg_max {
+                    entry.1 = Some(match entry.1.take() {
+                        Some(existing)
+                            if existing.partial_cmp(&new_max)
+                                == Some(std::cmp::Ordering::Greater) =>
+                        {
+                            existing
+                        }
+                        Some(existing) if existing.partial_cmp(&new_max).is_none() => existing,
+                        _ => new_max,
+                    });
+                }
+            }
+        }
+
+        // Convert merged (min, max) pairs into ColumnStats, dropping columns
+        // that have no valid statistics.
+        let result: HashMap<String, ColumnStats> = stats_map
+            .into_iter()
+            .filter_map(|(name, (min, max))| {
+                Some((
+                    name,
+                    ColumnStats {
+                        min: min?,
+                        max: max?,
+                    },
+                ))
+            })
+            .collect();
+
+        if result.is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+
+    /// Access the pre-loaded column statistics for this segment.
+    pub const fn column_stats(&self) -> Option<&HashMap<String, ColumnStats>> {
+        self.column_stats.as_ref()
+    }
+}
+
+/// Extract typed min/max values from Parquet column statistics.
+fn extract_min_max(
+    stats: &datafusion::parquet::file::statistics::Statistics,
+) -> (Option<ColumnStatValue>, Option<ColumnStatValue>) {
+    use datafusion::parquet::file::statistics::Statistics;
+    match stats {
+        Statistics::Int32(s) => (
+            s.min_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
+            s.max_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
+        ),
+        Statistics::Int64(s) => (
+            s.min_opt().map(|v| ColumnStatValue::Int64(*v)),
+            s.max_opt().map(|v| ColumnStatValue::Int64(*v)),
+        ),
+        Statistics::Float(s) => (
+            s.min_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),
+            s.max_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),
+        ),
+        Statistics::Double(s) => (
+            s.min_opt().map(|v| ColumnStatValue::Double(*v)),
+            s.max_opt().map(|v| ColumnStatValue::Double(*v)),
+        ),
+        Statistics::ByteArray(s) => (
+            s.min_opt()
+                .map(|v| ColumnStatValue::Bytes(v.data().to_vec())),
+            s.max_opt()
+                .map(|v| ColumnStatValue::Bytes(v.data().to_vec())),
+        ),
+        Statistics::FixedLenByteArray(s) => (
+            s.min_opt()
+                .map(|v| ColumnStatValue::Bytes(v.data().to_vec())),
+            s.max_opt()
+                .map(|v| ColumnStatValue::Bytes(v.data().to_vec())),
+        ),
+        _ => (None, None),
+    }
 }
 
 impl fmt::Debug for SegmentIndexes {
@@ -149,6 +325,13 @@ impl fmt::Debug for SegmentIndexes {
             .field(
                 "bloom_cache",
                 &self.bloom_cache.as_ref().map(|_| "configured"),
+            )
+            .field(
+                "column_stats",
+                &self
+                    .column_stats
+                    .as_ref()
+                    .map(|s| format!("{} columns", s.len())),
             )
             .finish()
     }
@@ -267,9 +450,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let result = indexes.star_tree().expect("should not error");
-        assert!(result.is_none(), "star_tree() should return None when cache is None");
+        assert!(
+            result.is_none(),
+            "star_tree() should return None when cache is None"
+        );
     }
 
     #[test]
@@ -279,9 +466,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let result = indexes.inverted().expect("should not error");
-        assert!(result.is_none(), "inverted() should return None when cache is None");
+        assert!(
+            result.is_none(),
+            "inverted() should return None when cache is None"
+        );
     }
 
     #[test]
@@ -291,9 +482,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let result = indexes.bloom().expect("should not error");
-        assert!(result.is_none(), "bloom() should return None when cache is None");
+        assert!(
+            result.is_none(),
+            "bloom() should return None when cache is None"
+        );
     }
 
     // ─── Missing-file tests ──────────────────────────────────────────
@@ -302,12 +497,7 @@ mod tests {
     fn star_tree_returns_none_when_file_missing() {
         let tmp = TempDir::new().expect("create temp dir");
         let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(
-            tmp.path().to_path_buf(),
-            Some(cache),
-            None,
-            None,
-        );
+        let indexes = SegmentIndexes::new(tmp.path().to_path_buf(), Some(cache), None, None, None);
         let result = indexes.star_tree().expect("should not error");
         assert!(
             result.is_none(),
@@ -319,12 +509,7 @@ mod tests {
     fn inverted_returns_none_when_file_missing() {
         let tmp = TempDir::new().expect("create temp dir");
         let cache = Arc::new(InvertedIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(
-            tmp.path().to_path_buf(),
-            None,
-            Some(cache),
-            None,
-        );
+        let indexes = SegmentIndexes::new(tmp.path().to_path_buf(), None, Some(cache), None, None);
         let result = indexes.inverted().expect("should not error");
         assert!(
             result.is_none(),
@@ -336,12 +521,7 @@ mod tests {
     fn bloom_returns_none_when_file_missing() {
         let tmp = TempDir::new().expect("create temp dir");
         let cache = Arc::new(BloomFilterCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(
-            tmp.path().to_path_buf(),
-            None,
-            None,
-            Some(cache),
-        );
+        let indexes = SegmentIndexes::new(tmp.path().to_path_buf(), None, None, Some(cache), None);
         let result = indexes.bloom().expect("should not error");
         assert!(
             result.is_none(),
@@ -356,15 +536,13 @@ mod tests {
         let (_tmp, segment_dir) = setup_indexed_segment().await;
 
         let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(
-            segment_dir,
-            Some(Arc::clone(&cache)),
-            None,
-            None,
-        );
+        let indexes = SegmentIndexes::new(segment_dir, Some(Arc::clone(&cache)), None, None, None);
 
         let result = indexes.star_tree().expect("should not error");
-        assert!(result.is_some(), "star_tree() should return Some when cache and file exist");
+        assert!(
+            result.is_some(),
+            "star_tree() should return Some when cache and file exist"
+        );
 
         let index = result.expect("already checked is_some");
         assert!(
@@ -384,15 +562,13 @@ mod tests {
         let (_tmp, segment_dir) = setup_inverted_indexed_segment().await;
 
         let cache = Arc::new(InvertedIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(
-            segment_dir,
-            None,
-            Some(Arc::clone(&cache)),
-            None,
-        );
+        let indexes = SegmentIndexes::new(segment_dir, None, Some(Arc::clone(&cache)), None, None);
 
         let result = indexes.inverted().expect("should not error");
-        assert!(result.is_some(), "inverted() should return Some when cache and file exist");
+        assert!(
+            result.is_some(),
+            "inverted() should return Some when cache and file exist"
+        );
 
         let index = result.expect("already checked is_some");
         assert!(
@@ -413,12 +589,7 @@ mod tests {
 
         // The segment has a data.parquet file, so bloom filters should load.
         let cache = Arc::new(BloomFilterCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(
-            segment_dir,
-            None,
-            None,
-            Some(Arc::clone(&cache)),
-        );
+        let indexes = SegmentIndexes::new(segment_dir, None, None, Some(Arc::clone(&cache)), None);
 
         let result = indexes.bloom().expect("should not error");
         assert!(
@@ -442,6 +613,7 @@ mod tests {
             Some(Arc::new(StarTreeIndexCache::new(1024))),
             None,
             Some(Arc::new(BloomFilterCache::new(1024))),
+            None,
         );
         let debug = format!("{indexes:?}");
         assert!(
@@ -455,6 +627,107 @@ mod tests {
         assert!(
             debug.contains("bloom_cache: Some(\"configured\")"),
             "debug output should show bloom_cache as configured: {debug}"
+        );
+    }
+
+    // ─── ColumnStatValue tests ──────────────────────────────────────────
+
+    #[test]
+    fn column_stat_value_int64_ordering() {
+        let a = ColumnStatValue::Int64(10);
+        let b = ColumnStatValue::Int64(20);
+        assert!(a < b);
+        assert!(b > a);
+        assert_eq!(a, ColumnStatValue::Int64(10));
+    }
+
+    #[test]
+    fn column_stat_value_double_ordering() {
+        let a = ColumnStatValue::Double(1.5);
+        let b = ColumnStatValue::Double(2.5);
+        assert!(a < b);
+        assert!(b > a);
+        assert_eq!(a, ColumnStatValue::Double(1.5));
+    }
+
+    #[test]
+    fn column_stat_value_bytes_ordering() {
+        let a = ColumnStatValue::Bytes(b"abc".to_vec());
+        let b = ColumnStatValue::Bytes(b"def".to_vec());
+        assert!(a < b);
+        assert!(b > a);
+        assert_eq!(a, ColumnStatValue::Bytes(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn column_stat_value_type_mismatch_is_none() {
+        let int_val = ColumnStatValue::Int64(42);
+        let double_val = ColumnStatValue::Double(42.0);
+        assert_eq!(
+            int_val.partial_cmp(&double_val),
+            None,
+            "comparing Int64 and Double should return None"
+        );
+    }
+
+    #[test]
+    fn parse_predicate_int64() {
+        let template = ColumnStatValue::Int64(0);
+        assert_eq!(
+            template.parse_predicate("42"),
+            Some(ColumnStatValue::Int64(42))
+        );
+        assert_eq!(
+            template.parse_predicate("abc"),
+            None,
+            "non-numeric string should fail to parse as Int64"
+        );
+    }
+
+    #[test]
+    fn parse_predicate_double() {
+        let template = ColumnStatValue::Double(0.0);
+        assert_eq!(
+            template.parse_predicate("3.14"),
+            Some(ColumnStatValue::Double(3.14))
+        );
+    }
+
+    #[test]
+    fn parse_predicate_bytes() {
+        let template = ColumnStatValue::Bytes(Vec::new());
+        assert_eq!(
+            template.parse_predicate("hello"),
+            Some(ColumnStatValue::Bytes(b"hello".to_vec()))
+        );
+    }
+
+    // ─── Column stats loading test ──────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_column_stats_from_parquet() {
+        let (_tmp, segment_dir) = setup_indexed_segment().await;
+
+        let stats = SegmentIndexes::load_column_stats(&segment_dir)
+            .expect("should load column stats from data.parquet");
+
+        // The CSV has: city (string), country (string), population (int64).
+        // population values: 8000000, 4000000, 2700000, 3700000, 1500000, 14000000
+        assert!(
+            stats.contains_key("population"),
+            "column stats should contain 'population'"
+        );
+
+        let pop_stats = &stats["population"];
+        assert_eq!(
+            pop_stats.min,
+            ColumnStatValue::Int64(1_500_000),
+            "population min should be 1,500,000 (Munich)"
+        );
+        assert_eq!(
+            pop_stats.max,
+            ColumnStatValue::Int64(14_000_000),
+            "population max should be 14,000,000 (Tokyo)"
         );
     }
 }

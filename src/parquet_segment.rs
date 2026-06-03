@@ -137,7 +137,15 @@ impl ParquetSegment {
         let inv_cache = Some(Arc::new(InvertedIndexCache::new(usize::MAX)));
         let bloom_cache = Some(Arc::new(BloomFilterCache::new(usize::MAX)));
 
-        let indexes = SegmentIndexes::new(segment_dir.clone(), st_cache, inv_cache, bloom_cache);
+        let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
+
+        let indexes = SegmentIndexes::new(
+            segment_dir.clone(),
+            st_cache,
+            inv_cache,
+            bloom_cache,
+            column_stats,
+        );
 
         Self {
             segment_dir,
@@ -177,11 +185,14 @@ impl ParquetSegment {
             cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
         let has_parquet_file = segment_dir.join("data.parquet").exists();
 
+        let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
+
         let indexes = SegmentIndexes::new(
             segment_dir.clone(),
             Some(star_tree_cache),
             inverted_cache,
             bloom_cache,
+            column_stats,
         );
 
         Self {
@@ -797,6 +808,60 @@ impl Segment for ParquetSegment {
             .map(|(c, v)| (c.as_str(), v.as_str()))
             .collect();
         idx.matching_rows(&pred_refs)
+    }
+
+    fn stats_prune(&self, request: &AggregationRequest) -> bool {
+        let Some(stats) = self.indexes.column_stats() else {
+            return false;
+        };
+
+        // Equality predicates: value outside [min, max] → prune
+        for pred in &request.predicates {
+            let Some(col_stats) = stats.get(&pred.column) else {
+                continue;
+            };
+            let Some(pred_val) = col_stats.min.parse_predicate(&pred.value) else {
+                continue;
+            };
+            if pred_val < col_stats.min || pred_val > col_stats.max {
+                return true;
+            }
+        }
+
+        // Range predicates: no overlap with [min, max] → prune
+        for rp in &request.range_predicates {
+            let Some(col_stats) = stats.get(&rp.column) else {
+                continue;
+            };
+            // Query's lower bound > segment's max → no overlap
+            if let Some(ref lower) = rp.lower
+                && let Some(lower_val) = col_stats.min.parse_predicate(lower)
+            {
+                let prune = if rp.lower_inclusive {
+                    lower_val > col_stats.max
+                } else {
+                    lower_val >= col_stats.max
+                };
+                if prune {
+                    return true;
+                }
+            }
+            // Query's upper bound < segment's min → no overlap
+            if let Some(ref upper) = rp.upper
+                && let Some(upper_val) = col_stats.min.parse_predicate(upper)
+            {
+                let prune = if rp.upper_inclusive {
+                    upper_val < col_stats.min
+                } else {
+                    upper_val <= col_stats.min
+                };
+                if prune {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 }
 
@@ -2726,6 +2791,149 @@ mod tests {
                 ("US".to_owned(), 14_700_000),
             ],
             "star-tree results should be correct"
+        );
+    }
+
+    // ─── stats_prune tests ────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_equality_outside_range() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // population range: [1500000, 14000000], query for 99999999 → outside range → prune
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "population".to_owned(),
+                value: "99999999".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            segment.stats_prune(&request),
+            "equality predicate outside [min, max] range should prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_equality_inside_range() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // population range: [1500000, 14000000], query for 8000000 → inside range → don't prune
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "population".to_owned(),
+                value: "8000000".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            !segment.stats_prune(&request),
+            "equality predicate inside [min, max] range should NOT prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_range_no_overlap() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // country range: [DE, US] (as bytes), query for >= "ZZ" → no overlap → prune
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![RangePredicate {
+                column: "country".to_owned(),
+                lower: Some("ZZ".to_owned()),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            }],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            segment.stats_prune(&request),
+            "range predicate with no overlap should prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_range_has_overlap() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // country range: [DE, US] (as bytes), query for >= "D" → overlaps → don't prune
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![RangePredicate {
+                column: "country".to_owned(),
+                lower: Some("D".to_owned()),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            }],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            !segment.stats_prune(&request),
+            "range predicate with overlap should NOT prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_no_stats_returns_false() {
+        // Construct a segment pointing at a nonexistent directory so no stats are loaded.
+        let segment = ParquetSegment::new(
+            PathBuf::from("/tmp/nonexistent-segment-dir"),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            None,
+            0,
+        );
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "population".to_owned(),
+                value: "99999999".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            !segment.stats_prune(&request),
+            "segment without stats should never prune"
         );
     }
 }

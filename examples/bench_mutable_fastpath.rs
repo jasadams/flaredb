@@ -15,7 +15,7 @@ use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::functions_aggregate::expr_fn::count;
-use datafusion::prelude::{col, lit, SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
 
@@ -70,7 +70,9 @@ async fn main() {
     let mut off = 0i64;
     while produced < N {
         let n = CHUNK.min(N - produced);
-        let vals: Vec<String> = (0..n).map(|i| format!("{:02}", (produced + i) % 24)).collect();
+        let vals: Vec<String> = (0..n)
+            .map(|i| format!("{:02}", (produced + i) % 24))
+            .collect();
         let arr = StringArray::from(vals.iter().map(String::as_str).collect::<Vec<_>>());
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).unwrap();
         seg.append(batch, off).unwrap();
@@ -105,8 +107,14 @@ async fn main() {
     let (s1, s2, s3) = pct(slow);
     println!("{:<36} {:>7} {:>7} {:>7}", "path (ms)", "min", "med", "max");
     println!("{}", "-".repeat(62));
-    println!("{:<36} {s1:>7.2} {s2:>7.2} {s3:>7.2}", "slow: snapshot+cast+DataFusion");
-    println!("{:<36} {f1:>7.3} {f2:>7.3} {f3:>7.3}", "fast: dict-ID (seg.query)");
+    println!(
+        "{:<36} {s1:>7.2} {s2:>7.2} {s3:>7.2}",
+        "slow: snapshot+cast+DataFusion"
+    );
+    println!(
+        "{:<36} {f1:>7.3} {f2:>7.3} {f3:>7.3}",
+        "fast: dict-ID (seg.query)"
+    );
     println!("{}", "-".repeat(62));
     println!("speedup (median): {:.1}x", s2 / f2);
 }

@@ -20,7 +20,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::functions_aggregate::expr_fn::count;
-use datafusion::prelude::{col, lit, SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 
 const N_ROWS: usize = 353_000;
 const N_BATCHES: usize = 8;
@@ -152,7 +152,9 @@ fn percentiles(mut v: Vec<f64>) -> (f64, f64, f64) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("Building {N_ROWS} rows across {N_BATCHES} batches (own dict each), 24 distinct hours\n");
+    println!(
+        "Building {N_ROWS} rows across {N_BATCHES} batches (own dict each), 24 distinct hours\n"
+    );
     let batches = build_dict_batches();
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
 
@@ -186,8 +188,14 @@ async fn main() -> Result<()> {
     let (d1, d2, d3) = percentiles(dict_t);
     println!("{:<46} {:>7} {:>7} {:>7}", "path (ms)", "min", "med", "max");
     println!("{}", "-".repeat(72));
-    println!("{:<46} {p1:>7.2} {p2:>7.2} {p3:>7.2}", "PROD) cast dict->Utf8 + DataFusion GROUP BY");
-    println!("{:<46} {d1:>7.3} {d2:>7.3} {d3:>7.3}", "DICT) hash-free dict-ID group-by (Pinot-style)");
+    println!(
+        "{:<46} {p1:>7.2} {p2:>7.2} {p3:>7.2}",
+        "PROD) cast dict->Utf8 + DataFusion GROUP BY"
+    );
+    println!(
+        "{:<46} {d1:>7.3} {d2:>7.3} {d3:>7.3}",
+        "DICT) hash-free dict-ID group-by (Pinot-style)"
+    );
     println!("{}", "-".repeat(72));
     println!("Speedup (median): {:.1}x", p2 / d2);
     Ok(())

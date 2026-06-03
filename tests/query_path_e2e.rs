@@ -1224,3 +1224,290 @@ async fn metadata_count_star_multi_segment_result_correct() {
         "COUNT(*) across two segments should be 10 + 3 = 13"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tests: column statistics segment pruning (FLA-XX)
+// ---------------------------------------------------------------------------
+
+const PRUNING_CSV_OLD: &str = "\
+tenant_id,event_type,event_time,country,value
+acme,page_view,2026-01-01 10:00:00,US,100
+acme,click,2026-01-01 11:00:00,US,200
+acme,page_view,2026-01-01 12:00:00,US,300
+acme,click,2026-01-01 13:00:00,US,400
+acme,page_view,2026-01-01 14:00:00,US,500
+";
+
+const PRUNING_CSV_RECENT: &str = "\
+tenant_id,event_type,event_time,country,value
+acme,page_view,2026-06-01 10:00:00,DE,600
+acme,click,2026-06-01 11:00:00,DE,700
+acme,page_view,2026-06-01 12:00:00,DE,800
+";
+
+fn pruning_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant_id".to_owned(),
+            "event_type".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+/// Star-tree config for timestamp pruning tests.
+///
+/// Uses `event_date` (derived from `event_time` via `DateFromTimestamp`)
+/// as a dimension. The optimizer translates `event_time >= '...'` range
+/// predicates to `event_date >= '...'`, and `stats_prune()` checks the
+/// Parquet column statistics on `event_date`.
+fn pruning_star_tree_config_with_time() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant_id".to_owned(),
+            "event_type".to_owned(),
+            "event_date".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+fn pruning_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_date",
+        TransformFunction::DateFromTimestamp,
+    )]
+}
+
+/// Build a two-segment harness for timestamp pruning tests.
+///
+/// Segment 1: old data (2026-01-01) → event_date = "2026-01-01"
+/// Segment 2: recent data (2026-06-01) → event_date = "2026-06-01"
+///
+/// The optimizer translates `event_time >= '2026-05-01 00:00:00'` to
+/// `event_date >= '2026-05-01'`, and `stats_prune()` checks `event_date`
+/// column statistics to prune segment 1 whose max is "2026-01-01".
+async fn build_time_pruning_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", PRUNING_CSV_OLD)
+        .extra_segment(PRUNING_CSV_RECENT)
+        .transform_configs(pruning_transform_configs())
+        .star_tree_config(pruning_star_tree_config_with_time())
+        .build()
+        .await
+}
+
+/// Build a two-segment harness for string equality pruning tests.
+///
+/// Segment 1: all rows have country = 'US'
+/// Segment 2: all rows have country = 'DE'
+async fn build_country_pruning_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", PRUNING_CSV_OLD)
+        .extra_segment(PRUNING_CSV_RECENT)
+        .star_tree_config(pruning_star_tree_config())
+        .build()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_pruning_reduces_segment_count() {
+    let h = build_time_pruning_harness().await;
+
+    // Segment 1 has event_time max = "2026-01-01 14:00:00".
+    // Segment 2 has event_time min = "2026-06-01 10:00:00".
+    // The filter event_time >= '2026-05-01 00:00:00' should prune segment 1
+    // because its max is before the filter's lower bound.
+    let sql = "SELECT tenant_id, COUNT(*) FROM events \
+               WHERE event_time >= '2026-05-01 00:00:00' GROUP BY tenant_id";
+    let info = h.query_path(sql).await;
+
+    assert_eq!(
+        info.total_segments, 1,
+        "expected 1 segment after pruning (old segment should be pruned), got: {info:?}"
+    );
+    assert_eq!(
+        info.indexed_segments, 1,
+        "the remaining segment should use the star-tree index, got: {info:?}"
+    );
+    assert_eq!(
+        info.path,
+        QueryPath::SegmentQuery,
+        "expected SegmentQuery path, got: {info:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_pruning_results_correct_after_pruning() {
+    let h = build_time_pruning_harness().await;
+
+    // Only segment 2 (recent data) should survive pruning.
+    // Segment 2 has 3 rows with values 600, 700, 800.
+    let sql = "SELECT COUNT(*), SUM(value) FROM events \
+               WHERE event_time >= '2026-05-01 00:00:00'";
+    let batches = h.execute_sql(sql).await;
+
+    assert_eq!(batches.len(), 1, "should produce one batch");
+    let batch = &batches[0];
+
+    let count = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 3,
+        "COUNT(*) should be 3 (only segment 2's rows), got {count}"
+    );
+
+    let sum = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("SUM(value) should be Int64")
+        .value(0);
+    assert_eq!(
+        sum, 2100,
+        "SUM(value) should be 600+700+800=2100 (only segment 2), got {sum}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_pruning_no_prune_when_ranges_overlap() {
+    let h = build_time_pruning_harness().await;
+
+    // A filter that covers both segments' time ranges: both should survive.
+    // Segment 1 min = "2026-01-01 10:00:00", Segment 2 min = "2026-06-01 10:00:00"
+    // Filter: event_time >= '2025-01-01 00:00:00' — well before both.
+    let sql = "SELECT tenant_id, COUNT(*) FROM events \
+               WHERE event_time >= '2025-01-01 00:00:00' GROUP BY tenant_id";
+    let info = h.query_path(sql).await;
+
+    assert_eq!(
+        info.total_segments, 2,
+        "expected 2 segments (neither pruned) when filter covers both ranges, got: {info:?}"
+    );
+
+    // Also verify the result includes all rows.
+    let batches = h.execute_sql(sql).await;
+    let total_rows: i64 = batches
+        .iter()
+        .map(|b| {
+            let counts = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("count column should be Int64");
+            (0..counts.len()).map(|i| counts.value(i)).sum::<i64>()
+        })
+        .sum();
+    assert_eq!(
+        total_rows, 8,
+        "total COUNT(*) should be 5 + 3 = 8 (all rows from both segments), got {total_rows}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_pruning_equality_prunes_string_column() {
+    let h = build_country_pruning_harness().await;
+
+    // Segment 1 has country = 'US' only (min=max='US').
+    // Segment 2 has country = 'DE' only (min=max='DE').
+    // Querying for country = 'JP' should prune both segments since 'JP'
+    // is outside both [US, US] and [DE, DE].
+    let sql = "SELECT COUNT(*) FROM events WHERE country = 'JP'";
+    let info = h.query_path(sql).await;
+
+    assert_eq!(
+        info.total_segments, 0,
+        "expected 0 segments after pruning (neither segment contains JP), got: {info:?}"
+    );
+
+    // The query should return a count of 0 since no segments survive pruning.
+    let batches = h.execute_sql(sql).await;
+    let total_count: i64 = batches
+        .iter()
+        .map(|b| {
+            let counts = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("count column should be Int64");
+            (0..counts.len()).map(|i| counts.value(i)).sum::<i64>()
+        })
+        .sum();
+    assert_eq!(
+        total_count, 0,
+        "COUNT(*) should be 0 when all segments are pruned, got {total_count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_pruning_equality_keeps_matching_segment() {
+    let h = build_country_pruning_harness().await;
+
+    // Segment 1 has country = 'US' only → kept.
+    // Segment 2 has country = 'DE' only → pruned (US is outside [DE, DE]).
+    let sql = "SELECT COUNT(*), SUM(value) FROM events WHERE country = 'US'";
+    let info = h.query_path(sql).await;
+
+    assert_eq!(
+        info.total_segments, 1,
+        "expected 1 segment after pruning (only US segment kept), got: {info:?}"
+    );
+    assert_eq!(
+        info.indexed_segments, 1,
+        "the remaining segment should use the star-tree index, got: {info:?}"
+    );
+
+    // Verify results: only segment 1's data (5 rows, values 100..500).
+    let batches = h.execute_sql(sql).await;
+    assert_eq!(batches.len(), 1, "should produce one batch");
+    let batch = &batches[0];
+
+    let count = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 5,
+        "COUNT(*) should be 5 (only US segment's rows), got {count}"
+    );
+
+    let sum = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("SUM(value) should be Int64")
+        .value(0);
+    assert_eq!(
+        sum, 1500,
+        "SUM(value) should be 100+200+300+400+500=1500 (only US segment), got {sum}"
+    );
+}

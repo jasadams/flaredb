@@ -128,11 +128,13 @@ pub trait Segment: Send + Sync {
     }
 
     /// Returns matching row bitmap from inverted index, if available.
-    fn inverted_match(
-        &self,
-        _predicates: &[(String, String)],
-    ) -> Option<roaring::RoaringBitmap> {
+    fn inverted_match(&self, _predicates: &[(String, String)]) -> Option<roaring::RoaringBitmap> {
         None
+    }
+
+    /// Returns true if column statistics prove no rows can match the request's predicates.
+    fn stats_prune(&self, _request: &AggregationRequest) -> bool {
+        false
     }
 }
 

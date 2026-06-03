@@ -74,17 +74,29 @@ impl BloomFilterSet {
 
 impl CacheableIndex for BloomFilterSet {
     fn load_from_path(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("failed to open Parquet file for bloom filters: {}", path.display()))?;
+        let file = std::fs::File::open(path).with_context(|| {
+            format!(
+                "failed to open Parquet file for bloom filters: {}",
+                path.display()
+            )
+        })?;
 
-        let reader = SerializedFileReader::new(file)
-            .with_context(|| format!("failed to read Parquet metadata for bloom filters: {}", path.display()))?;
+        let reader = SerializedFileReader::new(file).with_context(|| {
+            format!(
+                "failed to read Parquet metadata for bloom filters: {}",
+                path.display()
+            )
+        })?;
 
         let metadata = reader.metadata();
         let num_row_groups = metadata.num_row_groups();
 
-        let bloom_file = std::fs::File::open(path)
-            .with_context(|| format!("failed to open Parquet file for bloom reads: {}", path.display()))?;
+        let bloom_file = std::fs::File::open(path).with_context(|| {
+            format!(
+                "failed to open Parquet file for bloom reads: {}",
+                path.display()
+            )
+        })?;
 
         let mut columns: HashMap<String, Vec<Sbbf>> = HashMap::new();
         let mut byte_size: usize = 0;
@@ -215,7 +227,10 @@ mod tests {
         let bfs = BloomFilterSet::load_from_path(&parquet_path)
             .expect("loading bloom filters should succeed");
 
-        assert!(bfs.estimated_byte_size() > 0, "byte size should be non-zero");
+        assert!(
+            bfs.estimated_byte_size() > 0,
+            "byte size should be non-zero"
+        );
         assert!(
             !bfs.columns.is_empty(),
             "should have loaded bloom filters for at least one column"
@@ -323,7 +338,10 @@ mod tests {
             .expect("get_or_load should succeed");
 
         assert_eq!(cache.entry_count(), 1, "cache should have one entry");
-        assert!(cache.current_bytes() > 0, "cache should track non-zero bytes");
+        assert!(
+            cache.current_bytes() > 0,
+            "cache should track non-zero bytes"
+        );
 
         // Second access should be a cache hit (same Arc).
         let bfs2 = cache
