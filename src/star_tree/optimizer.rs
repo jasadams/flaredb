@@ -1647,6 +1647,8 @@ mod tests {
             Arc::clone(&catalog),
             data_dir.clone(),
             index_cache,
+            None,
+            None,
         );
 
         let query_planner = StarTreeQueryPlanner {
@@ -1662,28 +1664,25 @@ mod tests {
         let ctx = SessionContext::new_with_state(state);
 
         // Register the table using our SegmentTable provider.
-        let seg_paths: Vec<PathBuf> = catalog
-            .read()
-            .expect("read catalog")
-            .get_table("cities")
-            .expect("table should exist")
+        let cat = catalog.read().expect("read catalog");
+        let table_meta = cat.get_table("cities").expect("table should exist");
+        let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = table_meta
             .segments()
             .iter()
             .map(|seg| {
-                data_dir
-                    .join("tables")
-                    .join("cities")
-                    .join(&seg.id)
-                    .join("data.parquet")
+                let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
+                Arc::new(crate::parquet_segment::ParquetSegment::new(
+                    seg_dir,
+                    Arc::clone(&schema),
+                    None,
+                    None,
+                    0,
+                ))
             })
             .collect();
+        drop(cat);
 
-        let table = crate::table_provider::SegmentTable::new(
-            schema,
-            seg_paths,
-            vec![],
-            std::collections::HashMap::new(),
-        );
+        let table = crate::table_provider::SegmentTable::new(schema, segments);
         ctx.register_table("cities", Arc::new(table))
             .expect("register table");
 
@@ -2130,6 +2129,8 @@ mod tests {
             Arc::clone(&catalog),
             data_dir.clone(),
             index_cache,
+            None,
+            None,
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
@@ -2142,27 +2143,24 @@ mod tests {
         let ctx = SessionContext::new_with_state(state);
 
         // Register the table provider.
-        let seg_paths: Vec<PathBuf> = catalog
-            .read()
-            .expect("read catalog")
-            .get_table(table_name)
-            .expect("table exists")
+        let cat = catalog.read().expect("read catalog");
+        let table_meta = cat.get_table(table_name).expect("table exists");
+        let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = table_meta
             .segments()
             .iter()
             .map(|s| {
-                data_dir
-                    .join("tables")
-                    .join(table_name)
-                    .join(&s.id)
-                    .join("data.parquet")
+                let seg_dir = data_dir.join("tables").join(table_name).join(&s.id);
+                Arc::new(crate::parquet_segment::ParquetSegment::new(
+                    seg_dir,
+                    Arc::clone(&schema),
+                    None,
+                    None,
+                    0,
+                ))
             })
             .collect();
-        let table = crate::table_provider::SegmentTable::new(
-            schema,
-            seg_paths,
-            vec![],
-            std::collections::HashMap::new(),
-        );
+        drop(cat);
+        let table = crate::table_provider::SegmentTable::new(schema, segments);
         ctx.register_table(table_name, Arc::new(table))
             .expect("register table");
 

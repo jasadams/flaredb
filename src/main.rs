@@ -420,13 +420,14 @@ async fn main() -> Result<()> {
     );
 
     // Parse bloom filter cache size and create the shared LRU cache.
-    let bloom_cache_bytes = parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
-        format!(
-            "invalid --bloom-filter-cache-size value: '{}'",
-            cli.bloom_filter_cache_size
-        )
-    })?;
-    let _bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+    let bloom_cache_bytes =
+        parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
+            format!(
+                "invalid --bloom-filter-cache-size value: '{}'",
+                cli.bloom_filter_cache_size
+            )
+        })?;
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         bloom_cache_bytes,
     ));
     tracing::info!(
@@ -434,7 +435,11 @@ async fn main() -> Result<()> {
         "Bloom filter LRU cache configured"
     );
 
-    let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), Arc::clone(&inverted_cache));
+    let olap_schema = OlapSchema::new(
+        Arc::clone(&catalog_arc),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+    );
 
     let mut repl_state = ReplState::new(
         Arc::clone(&catalog_arc),
@@ -464,9 +469,14 @@ async fn main() -> Result<()> {
     // tables can use the in-memory PK index.
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
     let pk_optimizer = rust_olap::pk_optimizer::PkIndexOptimizer::new(Arc::clone(&catalog_arc));
-    let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache)
-            .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog_arc),
+        data_dir.clone(),
+        index_cache,
+        Some(Arc::clone(&inverted_cache)),
+        Some(Arc::clone(&bloom_cache)),
+    )
+    .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
     let pk_lookup_planner = rust_olap::pk_optimizer::PkLookupPlanner::new(
         Arc::clone(&repl_state.pk_index_registry),
         data_dir.clone(),
@@ -1221,7 +1231,7 @@ fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (schema, transform_configs, upsert_config, segment_dirs, bloom_filter_columns) = {
+    let (schema, transform_configs, upsert_config, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -1244,14 +1254,8 @@ fn start_ingestion_pipeline(
                 )
             })
             .collect();
-        let bf_cols = table_meta.bloom_filter_column_names();
-        (schema, transforms, upsert, dirs, bf_cols)
+        (schema, transforms, upsert, dirs)
     };
-
-    let segment_paths: Vec<PathBuf> = segment_dirs
-        .iter()
-        .map(|(_, dir)| dir.join("data.parquet"))
-        .collect();
 
     let checkpoint_path = data_dir
         .join("tables")
@@ -1271,13 +1275,20 @@ fn start_ingestion_pipeline(
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
         Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
 
-    let inverted_indexes = rust_olap::table_provider::load_inverted_indexes(&segment_paths);
-    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
-        Arc::clone(&schema),
-        segment_paths,
-        bloom_filter_columns,
-        inverted_indexes,
-    ));
+    let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = segment_dirs
+        .iter()
+        .map(|(_, dir)| {
+            Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
+                dir.clone(),
+                Arc::clone(&schema),
+                None,
+                None,
+                0,
+            ))
+        })
+        .collect();
+    let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
+        Arc::new(SegmentTable::new(Arc::clone(&schema), segments));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
@@ -2898,14 +2909,14 @@ async fn handle_stop(
 
     // Re-register the table with a fresh SegmentTable built from the updated
     // catalog (which now includes any segments flushed during ingestion).
-    let (table_schema, segment_paths, bloom_filter_columns) = {
+    let (table_schema, segment_dirs) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog after stop"))?;
-        let segment_paths: Vec<PathBuf> = table_meta
+        let dirs: Vec<PathBuf> = table_meta
             .segments()
             .iter()
             .map(|seg| {
@@ -2913,13 +2924,11 @@ async fn handle_stop(
                     .join("tables")
                     .join(table_name)
                     .join(&seg.id)
-                    .join("data.parquet")
             })
             .collect();
         let s = Arc::clone(table_meta.schema());
-        let bf_cols = table_meta.bloom_filter_column_names();
         drop(cat);
-        (s, segment_paths, bf_cols)
+        (s, dirs)
     };
 
     // Deregister the MutableTableProvider and register a fresh SegmentTable.
@@ -2927,13 +2936,19 @@ async fn handle_stop(
     if let Err(e) = ctx.deregister_table(&table_ref) {
         eprintln!("Warning: failed to deregister table '{table_name}' during stop: {e:#}");
     }
-    let inverted_indexes = rust_olap::table_provider::load_inverted_indexes(&segment_paths);
-    let segment_table = SegmentTable::new(
-        table_schema,
-        segment_paths,
-        bloom_filter_columns,
-        inverted_indexes,
-    );
+    let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = segment_dirs
+        .iter()
+        .map(|dir| {
+            Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
+                dir.clone(),
+                Arc::clone(&table_schema),
+                None,
+                None,
+                0,
+            ))
+        })
+        .collect();
+    let segment_table = SegmentTable::new(table_schema, segments);
     ctx.register_table(table_ref, Arc::new(segment_table))
         .context("failed to re-register SegmentTable after ingestion stop")?;
 
@@ -3200,14 +3215,26 @@ mod tests {
         let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache);
+        let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+            64 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(
+            Arc::clone(catalog),
+            Arc::clone(&inverted_cache),
+            Arc::clone(&bloom_cache),
+        );
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
         let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let segment_query_planner =
-            SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache);
+        let segment_query_planner = SegmentQueryPlanner::new(
+            Arc::clone(catalog),
+            data_dir.to_path_buf(),
+            index_cache,
+            Some(inverted_cache),
+            Some(bloom_cache),
+        );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
@@ -3578,8 +3605,13 @@ mod tests {
         let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let segment_query_planner =
-            SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache);
+        let segment_query_planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog_arc),
+            data_dir.clone(),
+            index_cache,
+            None,
+            None,
+        );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
@@ -3592,26 +3624,24 @@ mod tests {
 
         let cat = catalog_arc.read().unwrap();
         let table_meta = cat.get_table("cities").expect("table");
-        let seg_paths: Vec<std::path::PathBuf> = table_meta
+        let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = table_meta
             .segments()
             .iter()
             .map(|seg| {
-                data_dir
-                    .join("tables")
-                    .join("cities")
-                    .join(&seg.id)
-                    .join("data.parquet")
+                let seg_dir = data_dir.join("tables").join("cities").join(&seg.id);
+                Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
+                    seg_dir,
+                    Arc::clone(table_meta.schema()),
+                    None,
+                    None,
+                    seg.row_count,
+                ))
             })
             .collect();
         let schema = Arc::clone(table_meta.schema());
         drop(cat);
 
-        let table = rust_olap::table_provider::SegmentTable::new(
-            schema,
-            seg_paths,
-            vec![],
-            std::collections::HashMap::new(),
-        );
+        let table = rust_olap::table_provider::SegmentTable::new(schema, segments);
         ctx.register_table("cities", Arc::new(table))
             .expect("register");
 

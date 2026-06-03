@@ -115,6 +115,43 @@ GROUP BY. Not worth bypassing DataFusion for non-indexed queries —
 the complexity isn't justified for a 9ms cost that will shrink as
 DataFusion improves. Revisit when upgrading DataFusion past v53.
 
+## Round 3 — v1.0.44 (unified segment index framework)
+
+**Changes:**
+Unified bloom filter, inverted index, and star-tree access behind a
+per-segment `SegmentIndexes` handle with shared LRU caches. Previously
+bloom filters were re-read from Parquet metadata on every query (31
+sequential file opens). Now they're loaded once into a 64MB LRU cache
+and checked in-memory (~microseconds).
+
+Key files added/changed:
+- `src/bloom_filter.rs` — `BloomFilterSet` with `CacheableIndex` impl
+- `src/segment_indexes.rs` — per-segment handle for all index caches
+- `src/table_provider.rs` — `SegmentTable` holds `ParquetSegment`s, not paths
+- `src/parquet_segment.rs` — uses `SegmentIndexes` instead of scattered fields
+- CLI: `--bloom-filter-cache-size 64M` (default)
+
+**Scan-path query results (warm cache, 30 runs, median):**
+
+| Query | Description | Before | After | Pinot | Notes |
+|-------|------------|--------|-------|-------|-------|
+| Q38 | Event detail (event_id lookup) | 114ms | **4ms** | 4ms | Bloom prunes 30/31 segments |
+| Q35 | Event list (tenant_id) | 110ms | **16ms** | 11ms | Inverted index on tenant_id |
+| Q36 | Event list (tenant+type) | 118ms | **18ms** | 10ms | Inverted on both columns |
+| Q40 | Nearby events (after) | 94ms | **6ms** | 3ms | Bloom + inverted pruning |
+| Q37 | Events by canonical_id | 308ms | 158ms | 4ms | Bloom helps but scan still slow |
+| Q39 | Nearby events (before) | 289ms | 159ms | 4ms | Same — scan bottleneck |
+| Q41 | User recent events | 209ms | 101ms | 4ms | Same — scan bottleneck |
+
+**Q38 is the headline result:** 114ms → 4ms, Pinot parity. Bloom filters
+on `event_id` eliminate 30 of 31 segments from memory — no file I/O needed.
+
+**Q37/Q39/Q41 remain slow** despite bloom pruning on `canonical_id`. These
+queries filter to ~1 segment but still scan 500K rows with ORDER BY + LIMIT
+through DataFusion's Parquet reader. The bottleneck is now the scan itself,
+not index loading. Possible next steps: sorted column pushdown, or a
+secondary index on canonical_id within segments.
+
 ## Key files
 
 | File | What it does |
