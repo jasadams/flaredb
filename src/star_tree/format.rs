@@ -23,7 +23,7 @@ const MAGIC: u64 = 0x5354_4152_5452_4545;
 /// - Metric columns: per-column chunked LZ4-compressed forward indexes.
 ///
 /// Replaces v3's single-blob ZSTD-compressed metric columns.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Header: 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8 = 44 bytes.
 const HEADER_SIZE: u64 = 44;
@@ -1193,5 +1193,117 @@ mod tests {
                 .expect("read rest hll");
             assert_eq!(orig_hll, rest_hll, "HLL metric doc {doc_id} should match");
         }
+    }
+
+    #[test]
+    fn multi_chunk_binary_byte_equality() {
+        // 2500 raw rows with max_leaf_records=5000 → a single leaf with
+        // ~2500 aggregated docs → 3 chunks (at DOCS_PER_CHUNK=1000).
+        // Exercises chunk boundary reads (doc 999, 1000, 1001, last doc).
+        use crate::hll::HyperLogLog;
+
+        let num_rows = 2500;
+        let mut dims = Vec::with_capacity(num_rows);
+        let mut sessions = Vec::with_capacity(num_rows);
+        for i in 0..num_rows {
+            dims.push(format!("d{i}"));
+            sessions.push(format!("sess{i}"));
+        }
+        let d_refs: Vec<&str> = dims.iter().map(String::as_str).collect();
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("dim", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(d_refs)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["dim".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 5000,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        assert!(
+            index.num_docs > 2000,
+            "need >2000 docs for multi-chunk test, got {}",
+            index.num_docs
+        );
+
+        let tmp_dir = TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let restored = StarTreeIndex::read_from(&path).expect("read_from");
+
+        assert_eq!(index.num_docs, restored.num_docs);
+
+        // Check every doc — especially chunk boundaries.
+        let boundary_docs = [0, 999, 1000, 1001, 1999, 2000, index.num_docs - 1];
+        for &doc_id in &boundary_docs {
+            if doc_id >= index.num_docs {
+                continue;
+            }
+            let orig = index
+                .metric_store
+                .read_bytes(1, doc_id)
+                .unwrap_or_else(|e| panic!("read orig HLL doc {doc_id}: {e}"));
+            let rest = restored
+                .metric_store
+                .read_bytes(1, doc_id)
+                .unwrap_or_else(|e| panic!("read rest HLL doc {doc_id}: {e}"));
+            assert_eq!(
+                orig, rest,
+                "HLL bytes at doc {doc_id} (chunk boundary) must match"
+            );
+        }
+
+        // Full sweep — every doc.
+        for doc_id in 0..index.num_docs {
+            let orig_count = index.metric_store.read_i64(0, doc_id).expect("count");
+            let rest_count = restored.metric_store.read_i64(0, doc_id).expect("count");
+            assert_eq!(orig_count, rest_count, "COUNT doc {doc_id}");
+
+            let orig_hll = index.metric_store.read_bytes(1, doc_id).expect("hll");
+            let rest_hll = restored.metric_store.read_bytes(1, doc_id).expect("hll");
+            assert_eq!(
+                orig_hll, rest_hll,
+                "HLL bytes doc {doc_id} must be byte-identical"
+            );
+        }
+
+        // Verify HLL accuracy: total distinct count across all docs should
+        // be within HLL tolerance (~6%) of the number of unique sessions.
+        let mut merged = HyperLogLog::new(crate::hll::DEFAULT_LOG2M);
+        for doc_id in 0..restored.num_docs {
+            let bytes = restored.metric_store.read_bytes(1, doc_id).expect("hll");
+            let sketch = HyperLogLog::deserialize(&bytes).expect("deserialize");
+            merged.merge(&sketch).expect("merge");
+        }
+        let estimated = merged.count();
+        let exact = num_rows as u64;
+        let error_pct = ((estimated as f64 - exact as f64) / exact as f64).abs() * 100.0;
+        // log2m=8 has standard error ~6.5%; allow 2.5 sigma for test stability.
+        assert!(
+            error_pct < 17.0,
+            "HLL total estimate {estimated} vs exact {exact}: {error_pct:.1}% error \
+             (should be <17% for log2m=8 with {num_rows} distinct values)"
+        );
     }
 }
