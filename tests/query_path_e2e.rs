@@ -933,6 +933,208 @@ async fn segment_query_populates_query_stats_for_http_include_stats() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hll_multi_segment_distinct_not_rowcount() {
+    // Two segments, tenant=A, high-cardinality `bucket` (many tuples), but
+    // `session` repeats → only 10 distinct sessions total. The true
+    // DISTINCTCOUNTHLL(session) WHERE tenant='A' is ~10, NOT ~200 (rows) and
+    // NOT ~20 (per-segment summed). Reproduces the real multi-segment bug
+    // that single-segment tests miss.
+    use datafusion::arrow::array::Int64Array;
+
+    let mut csv1 = String::from("tenant,bucket,session\n");
+    for i in 0..100 {
+        csv1.push_str(&format!("A,b{i},s{}\n", i % 10));
+    }
+    let mut csv2 = String::from("tenant,bucket,session\n");
+    for i in 100..200 {
+        csv2.push_str(&format!("A,b{i},s{}\n", i % 10));
+    }
+
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "session".to_owned(),
+            functions: vec![AggregationFunction::DistinctCountHll],
+        }],
+        max_leaf_records: 10,
+    };
+
+    let h = OptimizationTestHarness::builder()
+        .table("t", &csv1)
+        .extra_segment(&csv2)
+        .star_tree_config(config)
+        .build()
+        .await;
+
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    let df = h
+        .ctx
+        .sql("SELECT DISTINCTCOUNTHLL(session) AS d FROM t WHERE tenant = 'A'")
+        .await
+        .expect("sql");
+    let batches = df.collect().await.expect("collect");
+    let est = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64 result")
+        .value(0);
+    assert!(
+        est < 20,
+        "DISTINCTCOUNTHLL(session) for tenant=A should be ~10, got {est} \
+         (~200 = row count, ~20 = per-segment summed)"
+    );
+}
+
+/// End-to-end guard that reproduces the EXACT production failure shape and
+/// self-validates: `DISTINCTCOUNTHLL` (star-tree path) must agree with
+/// `COUNT(DISTINCT ...)` (DataFusion ground truth, index-independent) for the
+/// same grouped+filtered query.
+///
+/// The bug (fixed in 25da877): the querier followed the star node even when a
+/// DEEPER dimension still had a predicate/group-by. Split order
+/// `[tenant, event_date, event_hour, country]`, query `WHERE tenant=.. AND
+/// country=.. GROUP BY event_hour` — `event_date` (level 1) is starred while
+/// `event_hour` (level 2) is grouped and `country` (level 3) is filtered. The
+/// old code merged HLL sketches across dates/countries into each hour bucket,
+/// inflating the estimate toward the row count.
+///
+/// This test is self-validating: it compares HLL to `COUNT(DISTINCT)` per
+/// bucket, so ANY future optimization that re-introduces scope drift fails
+/// here regardless of the specific wrong magnitude. It also asserts the HLL
+/// query actually uses the index path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hll_grouped_deeper_dim_matches_exact_distinct_e2e() {
+    use datafusion::arrow::array::Int64Array;
+    use std::collections::HashMap;
+
+    // tenant A, 2 dates × 2 hours × 2 countries. Sessions REPEAT across dates
+    // (so true distinct per hour is small) and DIFFER across countries (so a
+    // scoping failure that merges countries would inflate the count). Many
+    // rows per bucket so the buggy "≈ row count" result is unmistakable.
+    let mut csv = String::from("tenant,event_time,country,session_id,duration_ms\n");
+    let dates = ["2026-05-26", "2026-05-27"];
+    // (hour, country) -> its own session set, reused across both dates.
+    let buckets: [(&str, &str, &[&str]); 4] = [
+        ("10", "US", &["s_us_10_a", "s_us_10_b", "s_us_10_c"]),
+        ("11", "US", &["s_us_11_a", "s_us_11_b", "s_us_11_c"]),
+        ("10", "DE", &["s_de_10_a", "s_de_10_b"]),
+        ("11", "DE", &["s_de_11_a", "s_de_11_b"]),
+    ];
+    for date in dates {
+        for (hour, country, sessions) in buckets {
+            // Repeat each bucket's sessions several times → many rows, few distinct.
+            for _ in 0..5 {
+                for s in sessions {
+                    csv.push_str(&format!("A,{date} {hour}:30:00,{country},{s},100\n"));
+                }
+            }
+        }
+    }
+
+    let transforms = vec![
+        TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        ),
+        TransformConfig::legacy(
+            "event_time",
+            "event_hour",
+            TransformFunction::HourFromTimestamp,
+        ),
+    ];
+    let config = StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant".to_owned(),
+            "event_date".to_owned(),
+            "event_hour".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "session_id".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        // Small leaf → forces star nodes at intermediate dimensions, which is
+        // what triggers the scoping decision under test.
+        max_leaf_records: 2,
+    };
+
+    let h = OptimizationTestHarness::builder()
+        .table("events", &csv)
+        .transform_configs(transforms)
+        .star_tree_config(config)
+        .build()
+        .await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    // The HLL query must use the star-tree index path (not fall back to scan).
+    let hll_sql = "SELECT event_hour, DISTINCTCOUNTHLL(session_id) AS d FROM events \
+                   WHERE tenant = 'A' AND country = 'US' GROUP BY event_hour";
+    h.assert_uses_index(hll_sql).await;
+
+    // Ground truth via COUNT(DISTINCT) — DataFusion computes this directly from
+    // Parquet (not a star-tree metric), independent of the index.
+    let exact_sql = "SELECT event_hour, COUNT(DISTINCT session_id) AS d FROM events \
+                     WHERE tenant = 'A' AND country = 'US' GROUP BY event_hour";
+
+    let collect_map = |batches: Vec<datafusion::arrow::record_batch::RecordBatch>| {
+        let mut m: HashMap<String, i64> = HashMap::new();
+        for b in &batches {
+            let hours = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .expect("event_hour Utf8");
+            let vals = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count Int64");
+            for r in 0..b.num_rows() {
+                m.insert(hours.value(r).to_owned(), vals.value(r));
+            }
+        }
+        m
+    };
+
+    let hll = collect_map(h.ctx.sql(hll_sql).await.unwrap().collect().await.unwrap());
+    let exact = collect_map(h.ctx.sql(exact_sql).await.unwrap().collect().await.unwrap());
+
+    assert_eq!(
+        hll.keys().collect::<std::collections::HashSet<_>>(),
+        exact.keys().collect::<std::collections::HashSet<_>>(),
+        "HLL and exact must produce the same hour buckets"
+    );
+    assert!(!exact.is_empty(), "expected non-empty result");
+
+    for (hour, &exact_v) in &exact {
+        let hll_v = hll[hour];
+        // True distinct per US hour is 3. At this cardinality HLL (log2m=8,
+        // linear counting) is exact or within 1. A scoping regression would
+        // push this toward the per-bucket row count (15) or merge DE in.
+        assert_eq!(
+            exact_v, 3,
+            "ground-truth COUNT(DISTINCT) for hour {hour} should be 3, got {exact_v}"
+        );
+        assert!(
+            (hll_v - exact_v).abs() <= 1,
+            "DISTINCTCOUNTHLL({hour})={hll_v} diverged from COUNT(DISTINCT)={exact_v} \
+             (15 = row count, 5 = countries merged) — star-node scope drift regressed"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: metadata-only COUNT(*) (FLA-47)
 // ---------------------------------------------------------------------------

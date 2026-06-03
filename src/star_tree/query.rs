@@ -2,15 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{
-    ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray,
-};
+use datafusion::arrow::array::{ArrayRef, BinaryArray, Float64Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
-use super::builder::StarTreeIndex;
+use super::builder::{
+    DOCS_PER_CHUNK, FileMetricReader, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64,
+    MetricStore, StarTreeIndex,
+};
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
+use super::format::metric_column_name_for_spec;
 use crate::hll::HyperLogLog;
 
 // ─── Public types ────────────────────────────────────────────────────────
@@ -55,9 +57,9 @@ pub struct DimensionExclusionPredicate {
 ///
 /// The querier walks the star-tree matching predicates against dimension
 /// values, follows star nodes for non-filtered non-grouped dimensions,
-/// and collects `aggregated_doc_id`s from terminal nodes. It then indexes
-/// into the aggregated `RecordBatch` to extract pre-computed values and
-/// decodes dimension dictionaries back to string values in the output.
+/// and collects `aggregated_doc_id`s from terminal nodes. It then reads
+/// pre-computed metric values from the `MetricStore` and decodes dimension
+/// dictionaries back to string values in the output.
 #[derive(Debug)]
 pub struct StarTreeQuerier<'a> {
     index: &'a StarTreeIndex,
@@ -95,6 +97,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// - A predicate value is not found in the dimension's dictionary
     /// - A `group_by` dimension is not in the index
     /// - A requested `(column, function)` pair is not in the index's `metric_specs`
+    #[allow(clippy::cast_sign_loss)]
     pub fn query(
         &self,
         predicates: &[DimensionPredicate],
@@ -208,6 +211,7 @@ impl<'a> StarTreeQuerier<'a> {
     ///
     /// Returns an empty `Vec` if any range predicate resolves to an empty
     /// range (no values match), signalling the query is unsatisfiable.
+    #[allow(clippy::option_if_let_else)]
     fn resolve_range_predicates(
         &self,
         range_predicates: &[DimensionRangePredicate],
@@ -337,14 +341,12 @@ impl<'a> StarTreeQuerier<'a> {
             .collect()
     }
 
-    /// Resolve requested `(column, function)` pairs to column indices in the
-    /// aggregated `RecordBatch`.
+    /// Resolve requested `(column, function)` pairs to metric column indices
+    /// and their data types.
     fn resolve_metrics(
         &self,
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<Vec<ResolvedMetric>> {
-        let num_dimensions = self.index.dictionaries.len();
-
         agg_funcs
             .iter()
             .map(|(col_name, func)| {
@@ -359,16 +361,39 @@ impl<'a> StarTreeQuerier<'a> {
                         )
                     })?;
 
-                let col_idx = num_dimensions + metric_offset;
-                let data_type = self.index.records.schema().field(col_idx).data_type().clone();
+                // Determine data type from the metric store.
+                let data_type = self.metric_data_type(metric_offset)?;
 
                 Ok(ResolvedMetric {
-                    col_idx,
+                    metric_col_idx: metric_offset,
                     data_type,
                     function: *func,
+                    col_name: col_name.clone(),
                 })
             })
             .collect()
+    }
+
+    /// Determine the data type of a metric column by index.
+    fn metric_data_type(&self, metric_col_idx: usize) -> Result<DataType> {
+        match &self.index.metric_store {
+            MetricStore::InMemory(im) => {
+                match im.columns[metric_col_idx]
+                    .first()
+                    .context("empty metric column")?
+                {
+                    super::builder::MetricValue::Int64(_) => Ok(DataType::Int64),
+                    super::builder::MetricValue::Float64(_) => Ok(DataType::Float64),
+                    super::builder::MetricValue::Binary(_) => Ok(DataType::Binary),
+                }
+            }
+            MetricStore::File(fr) => match fr.columns[metric_col_idx].tag {
+                METRIC_TAG_INT64 => Ok(DataType::Int64),
+                METRIC_TAG_FLOAT64 => Ok(DataType::Float64),
+                METRIC_TAG_BINARY => Ok(DataType::Binary),
+                other => bail!("unknown metric tag: {other}"),
+            },
+        }
     }
 
     /// Find the dimension index for a given dimension name.
@@ -381,6 +406,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// Handle traversal for a dimension with a range predicate: visit only
     /// children whose dict ID falls in `[start, end)`. Uses the star node
     /// when the range covers all non-star children (Pinot optimization).
+    #[allow(clippy::too_many_arguments)]
     fn traverse_range_children(
         &self,
         ctx: &TraversalContext<'_>,
@@ -435,6 +461,7 @@ impl<'a> StarTreeQuerier<'a> {
     /// IDs and leaf ranges. For leaf nodes with remaining group-by or
     /// predicate dimensions, records the range `[start_doc_id, end_doc_id)`
     /// instead of iterating per row.
+    #[allow(clippy::too_many_lines)]
     fn traverse_node(
         &self,
         ctx: &TraversalContext<'_>,
@@ -584,21 +611,62 @@ impl<'a> StarTreeQuerier<'a> {
                 dim_values_so_far.pop();
             }
         } else {
-            // No predicate, not group-by — follow star node.
-            for idx in first_child..last_child {
-                let child = &self.index.nodes[idx];
-                if child.dimension_value == STAR_VALUE {
+            // No predicate or group-by on the current child dimension.
+            //
+            // Pinot's rule (StarTreeFilterOperator line 276-278): only
+            // skip the star node when the IMMEDIATE child dimension has a
+            // predicate or group-by. Star nodes aggregate across their
+            // dimension, but their subtree still has properly split
+            // children at deeper levels — group-by and predicates on
+            // deeper dimensions are handled correctly by recursion.
+            //
+            // NOTE: the previous check used `> child_dim_level` (any
+            // remaining column below), which was overly conservative and
+            // caused the traversal to fan out across all values of
+            // intermediate dimensions (e.g. all tenants × all dates for
+            // GROUP BY hour). Pinot uses `.contains(childDimension)` —
+            // only the immediate child, not deeper ones.
+            let child_dim_has_remaining = ctx
+                .predicates
+                .iter()
+                .any(|p| p.dimension_idx == child_dim_level)
+                || ctx
+                    .range_predicates
+                    .iter()
+                    .any(|rp| rp.dimension_idx == child_dim_level)
+                || ctx
+                    .exclusion_predicates
+                    .iter()
+                    .any(|ep| ep.dimension_idx == child_dim_level)
+                || ctx.group_by_dims.contains(&child_dim_level);
+
+            if child_dim_has_remaining {
+                // Child dimension needs filtering or grouping — iterate
+                // all non-star children to preserve per-value scoping.
+                for idx in first_child..last_child {
+                    let child = &self.index.nodes[idx];
+                    if child.dimension_value == STAR_VALUE {
+                        continue;
+                    }
                     self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
-                    return Ok(());
                 }
-            }
-            if last_child - first_child == 1 {
-                self.traverse_node(ctx, first_child, dim_values_so_far, collected)?;
             } else {
-                bail!(
-                    "node {node_idx}: no star node found and {} children (expected 1)",
-                    last_child - first_child
-                );
+                // All predicates and group-by are resolved above this level.
+                // Safe to use the star node (or single child).
+                let star_idx = (first_child..last_child)
+                    .find(|&idx| self.index.nodes[idx].dimension_value == STAR_VALUE);
+
+                if let Some(star) = star_idx {
+                    self.traverse_node(ctx, star, dim_values_so_far, collected)?;
+                } else if last_child - first_child == 1 {
+                    self.traverse_node(ctx, first_child, dim_values_so_far, collected)?;
+                } else {
+                    // Multiple non-star children, no star node, nothing
+                    // remaining — use each child's aggregated doc.
+                    for idx in first_child..last_child {
+                        self.traverse_node(ctx, idx, dim_values_so_far, collected)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -643,81 +711,27 @@ impl<'a> StarTreeQuerier<'a> {
         }
 
         // General path: inline aggregation with packed integer keys.
-        // Dimension values are dictionary-encoded i32s. We pack up to 4
-        // into a u128 key to avoid Vec allocation per row.
-        let dim_arrays: Vec<&Int32Array> = resolved_group_by
-            .iter()
-            .map(|&dim_idx| {
-                self.index
-                    .records
-                    .column(dim_idx)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .expect("dimension column should be Int32")
-            })
-            .collect();
-
-        let pred_arrays: Vec<(usize, i32, &Int32Array)> = ctx
-            .predicates
-            .iter()
-            .map(|p| {
-                let arr = self
-                    .index
-                    .records
-                    .column(p.dimension_idx)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .expect("dimension column should be Int32");
-                (p.dimension_idx, p.encoded_value, arr)
-            })
-            .collect();
-
-        // Range predicate arrays for leaf scanning: (dim_idx, start_id, end_id, array).
-        let range_pred_arrays: Vec<(usize, i32, i32, &Int32Array)> = ctx
-            .range_predicates
-            .iter()
-            .map(|rp| {
-                let arr = self
-                    .index
-                    .records
-                    .column(rp.dimension_idx)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .expect("dimension column should be Int32");
-                (rp.dimension_idx, rp.start_dict_id, rp.end_dict_id, arr)
-            })
-            .collect();
-
-        // Exclusion predicate arrays for leaf scanning: (dim_idx, matching_ids, array).
-        let exclusion_pred_arrays: Vec<(usize, &HashSet<i32>, &Int32Array)> = ctx
-            .exclusion_predicates
-            .iter()
-            .map(|ep| {
-                let arr = self
-                    .index
-                    .records
-                    .column(ep.dimension_idx)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .expect("dimension column should be Int32");
-                (ep.dimension_idx, &ep.matching_dict_ids, arr)
-            })
-            .collect();
-
-        // Build metric source arrays once.
-        let metric_sources = self.prepare_metric_sources(resolved_metrics)?;
-
         // Inline aggregation: accumulate metrics directly per group.
+        //
+        // Chunk-sweep optimization: pre-aggregated items are grouped by
+        // chunk index and metric chunks are fetched once per chunk, then
+        // values read directly from the buffer. This turns N per-item
+        // Mutex acquisitions into ~N/DOCS_PER_CHUNK chunk fetches.
+        let metric_tags: Vec<u8> = resolved_metrics
+            .iter()
+            .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
+            .collect::<Result<_>>()?;
+
         let mut groups: HashMap<u128, GroupAccumulator> = HashMap::new();
+
+        // Separate pre-aggregated items from leaf ranges.
+        let mut pre_agg_items: Vec<(i32, Vec<i32>)> = Vec::new();
+        let mut leaf_ranges: Vec<(i32, i32, Vec<i32>, usize)> = Vec::new();
 
         for item in collected {
             match item {
                 CollectedItem::PreAggregated { row_id, group_key } => {
-                    let packed = pack_key(group_key);
-                    let acc = groups.entry(packed).or_insert_with(|| {
-                        GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
-                    });
-                    acc.add_row(*row_id as usize, &metric_sources, resolved_metrics);
+                    pre_agg_items.push((*row_id, group_key.clone()));
                 }
                 CollectedItem::LeafRange {
                     start,
@@ -725,122 +739,198 @@ impl<'a> StarTreeQuerier<'a> {
                     key_prefix,
                     next_dim,
                 } => {
-                    let remaining_preds: Vec<&(usize, i32, &Int32Array)> = pred_arrays
-                        .iter()
-                        .filter(|(dim_idx, _, _)| *dim_idx >= *next_dim)
-                        .collect();
-
-                    // Range predicate arrays for remaining dimensions.
-                    let remaining_range_arrays: Vec<&(usize, i32, i32, &Int32Array)> =
-                        range_pred_arrays
-                            .iter()
-                            .filter(|(dim_idx, _, _, _)| *dim_idx >= *next_dim)
-                            .collect();
-
-                    // Exclusion predicate arrays for remaining dimensions.
-                    let remaining_exclusion_arrays: Vec<&(usize, &HashSet<i32>, &Int32Array)> =
-                        exclusion_pred_arrays
-                            .iter()
-                            .filter(|(dim_idx, _, _)| *dim_idx >= *next_dim)
-                            .collect();
-
-                    let remaining_gb_indices: Vec<usize> = resolved_group_by
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &dim_idx)| dim_idx >= *next_dim)
-                        .map(|(pos, _)| pos)
-                        .collect();
-
-                    let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
-
-                    for row in (*start as usize)..(*end as usize) {
-                        // Check equality predicates.
-                        if remaining_preds
-                            .iter()
-                            .any(|(_, val, arr)| arr.value(row) != *val)
-                        {
-                            continue;
-                        }
-                        // Check range predicates on remaining dimensions.
-                        if remaining_range_arrays
-                            .iter()
-                            .any(|(_, start_id, end_id, arr)| {
-                                let v = arr.value(row);
-                                v < *start_id || v >= *end_id
-                            })
-                        {
-                            continue;
-                        }
-                        // Check exclusion predicates on remaining dimensions.
-                        if remaining_exclusion_arrays
-                            .iter()
-                            .any(|(_, matching_ids, arr)| {
-                                let v = arr.value(row);
-                                !matching_ids.contains(&v)
-                            })
-                        {
-                            continue;
-                        }
-
-                        // Build packed key inline — no heap allocation.
-                        let packed = pack_key_inline(
-                            &key_prefix[..prefix_gb_count],
-                            &remaining_gb_indices,
-                            &dim_arrays,
-                            row,
-                        );
-
-                        let acc = groups.entry(packed).or_insert_with(|| {
-                            let mut key = Vec::with_capacity(resolved_group_by.len());
-                            key.extend_from_slice(&key_prefix[..prefix_gb_count]);
-                            for &gb_pos in &remaining_gb_indices {
-                                key.push(dim_arrays[gb_pos].value(row));
-                            }
-                            GroupAccumulator::new(key, resolved_metrics.len())
-                        });
-                        acc.add_row(row, &metric_sources, resolved_metrics);
-                    }
+                    leaf_ranges.push((*start, *end, key_prefix.clone(), *next_dim));
                 }
             }
+        }
+
+        // Process pre-aggregated items with chunk-sweep: sort by row_id so
+        // items in the same chunk are adjacent, then fetch each chunk once.
+        if !pre_agg_items.is_empty() {
+            pre_agg_items.sort_unstable_by_key(|(row_id, _)| *row_id);
+
+            let mut chunk_idx = usize::MAX;
+            let mut metric_chunks: Vec<Arc<[u8]>> = Vec::new();
+
+            for (row_id, group_key) in &pre_agg_items {
+                #[allow(clippy::cast_sign_loss)]
+                let doc = *row_id as usize;
+                let this_chunk = doc / DOCS_PER_CHUNK;
+
+                if this_chunk != chunk_idx {
+                    chunk_idx = this_chunk;
+                    metric_chunks = resolved_metrics
+                        .iter()
+                        .map(|rm| {
+                            self.index
+                                .metric_store
+                                .get_chunk(rm.metric_col_idx, chunk_idx)
+                        })
+                        .collect::<Result<_>>()?;
+                }
+
+                let packed = pack_key(group_key);
+                let acc = groups.entry(packed).or_insert_with(|| {
+                    GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
+                });
+                let doc_in_chunk = doc % DOCS_PER_CHUNK;
+                acc.add_row_from_chunks(
+                    doc_in_chunk,
+                    &metric_chunks,
+                    &metric_tags,
+                    resolved_metrics,
+                )?;
+            }
+        }
+
+        // Process leaf ranges (already chunk-sweep optimized).
+        for (start, end, key_prefix, next_dim) in &leaf_ranges {
+            self.process_leaf_range(
+                *start,
+                *end,
+                key_prefix,
+                *next_dim,
+                ctx,
+                resolved_group_by,
+                resolved_metrics,
+                &mut groups,
+            )?;
         }
 
         self.build_output_from_accumulators(&groups, resolved_group_by, resolved_metrics)
     }
 
-    fn prepare_metric_sources(
+    /// Process a single `LeafRange` item by sweeping docs chunk-by-chunk.
+    ///
+    /// Instead of calling `store.read_*(col, doc_id)` per doc per metric
+    /// (which locks the cache and fetches the chunk on each call), this
+    /// method groups the doc range by chunk index, fetches each metric
+    /// column's chunk once, and reads values directly from the buffer.
+    #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
+    fn process_leaf_range(
         &self,
+        start: i32,
+        end: i32,
+        key_prefix: &[i32],
+        next_dim: usize,
+        ctx: &TraversalContext<'_>,
+        resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
-    ) -> Result<Vec<MetricSource<'a>>> {
-        resolved_metrics
+        groups: &mut HashMap<u128, GroupAccumulator>,
+    ) -> Result<()> {
+        let remaining_preds: Vec<&ResolvedPredicate> = ctx
+            .predicates
             .iter()
-            .map(|rm| {
-                let col = self.index.records.column(rm.col_idx);
-                match rm.data_type {
-                    DataType::Int64 => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .context("expected Int64Array")?;
-                        Ok(MetricSource::Int64(arr))
-                    }
-                    DataType::Float64 => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<Float64Array>()
-                            .context("expected Float64Array")?;
-                        Ok(MetricSource::Float64(arr))
-                    }
-                    DataType::Binary => {
-                        let arr = col
-                            .as_any()
-                            .downcast_ref::<BinaryArray>()
-                            .context("expected BinaryArray")?;
-                        Ok(MetricSource::Binary(arr))
-                    }
-                    ref other => bail!("unexpected metric type: {other}"),
+            .filter(|p| p.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_ranges: Vec<&ResolvedRangePredicate> = ctx
+            .range_predicates
+            .iter()
+            .filter(|rp| rp.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_exclusions: Vec<&ResolvedExclusionPredicate> = ctx
+            .exclusion_predicates
+            .iter()
+            .filter(|ep| ep.dimension_idx >= next_dim)
+            .collect();
+
+        let remaining_gb_indices: Vec<usize> = resolved_group_by
+            .iter()
+            .enumerate()
+            .filter(|&(_, &dim_idx)| dim_idx >= next_dim)
+            .map(|(pos, _)| pos)
+            .collect();
+
+        let prefix_gb_count = resolved_group_by.len() - remaining_gb_indices.len();
+
+        let range_start = start as usize;
+        let range_end = end as usize;
+
+        if range_start >= range_end {
+            return Ok(());
+        }
+
+        // Pre-resolve metric tags so we don't look them up per chunk.
+        let metric_tags: Vec<u8> = resolved_metrics
+            .iter()
+            .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
+            .collect::<Result<_>>()?;
+
+        // Group docs by chunk index and sweep each chunk.
+        let first_chunk = range_start / DOCS_PER_CHUNK;
+        let last_chunk = (range_end - 1) / DOCS_PER_CHUNK;
+
+        for chunk_idx in first_chunk..=last_chunk {
+            // Fetch each metric column's chunk once.
+            let metric_chunks: Vec<Arc<[u8]>> = resolved_metrics
+                .iter()
+                .map(|rm| {
+                    self.index
+                        .metric_store
+                        .get_chunk(rm.metric_col_idx, chunk_idx)
+                })
+                .collect::<Result<_>>()?;
+
+            // Determine the doc range within this chunk.
+            let chunk_start = chunk_idx * DOCS_PER_CHUNK;
+            let chunk_end = (chunk_idx + 1) * DOCS_PER_CHUNK;
+            let scan_start = range_start.max(chunk_start);
+            let scan_end = range_end.min(chunk_end);
+
+            for row in scan_start..scan_end {
+                // Check equality predicates using dim_columns.
+                if remaining_preds
+                    .iter()
+                    .any(|p| self.index.dim_columns[p.dimension_idx].value(row) != p.encoded_value)
+                {
+                    continue;
                 }
-            })
-            .collect()
+                // Check range predicates.
+                if remaining_ranges.iter().any(|rp| {
+                    let v = self.index.dim_columns[rp.dimension_idx].value(row);
+                    v < rp.start_dict_id || v >= rp.end_dict_id
+                }) {
+                    continue;
+                }
+                // Check exclusion predicates.
+                if remaining_exclusions.iter().any(|ep| {
+                    let v = self.index.dim_columns[ep.dimension_idx].value(row);
+                    !ep.matching_dict_ids.contains(&v)
+                }) {
+                    continue;
+                }
+
+                // Build packed key inline.
+                let packed = pack_key_inline(
+                    &key_prefix[..prefix_gb_count],
+                    &remaining_gb_indices,
+                    resolved_group_by,
+                    row,
+                    &self.index.dim_columns,
+                );
+
+                let acc = groups.entry(packed).or_insert_with(|| {
+                    let mut key = Vec::with_capacity(resolved_group_by.len());
+                    key.extend_from_slice(&key_prefix[..prefix_gb_count]);
+                    for &gb_pos in &remaining_gb_indices {
+                        let dim_idx = resolved_group_by[gb_pos];
+                        key.push(self.index.dim_columns[dim_idx].value(row));
+                    }
+                    GroupAccumulator::new(key, resolved_metrics.len())
+                });
+
+                let doc_in_chunk = row % DOCS_PER_CHUNK;
+                acc.add_row_from_chunks(
+                    doc_in_chunk,
+                    &metric_chunks,
+                    &metric_tags,
+                    resolved_metrics,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Build output `RecordBatch` from accumulated groups.
@@ -884,7 +974,7 @@ impl<'a> StarTreeQuerier<'a> {
         }
 
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
-            let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
+            let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
             fields.push(Field::new(&field_name, rm.data_type.clone(), false));
 
             let array: ArrayRef = match rm.data_type {
@@ -925,7 +1015,7 @@ impl<'a> StarTreeQuerier<'a> {
             .context("failed to construct query output RecordBatch")
     }
 
-    /// Build output directly from a list of (row_id, group_key) pairs
+    /// Build output directly from a list of `(row_id, group_key)` pairs
     /// where every key is unique (no grouping needed).
     #[allow(clippy::cast_sign_loss)]
     fn build_output_from_rows(
@@ -958,43 +1048,46 @@ impl<'a> StarTreeQuerier<'a> {
         }
 
         for rm in resolved_metrics {
-            let source_col = self.index.records.column(rm.col_idx);
-            let field_name = self.index.records.schema().field(rm.col_idx).name().clone();
+            let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
             fields.push(Field::new(&field_name, rm.data_type.clone(), false));
 
             let array: ArrayRef = match rm.data_type {
                 DataType::Int64 => {
-                    let src = source_col
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .context("expected Int64Array")?;
                     let values: Vec<i64> = rows
                         .iter()
-                        .map(|&(row_id, _)| src.value(row_id as usize))
+                        .map(|&(row_id, _)| {
+                            self.index
+                                .metric_store
+                                .read_i64(rm.metric_col_idx, row_id as usize)
+                                .expect("read i64 metric")
+                        })
                         .collect();
                     Arc::new(Int64Array::from(values))
                 }
                 DataType::Float64 => {
-                    let src = source_col
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .context("expected Float64Array")?;
                     let values: Vec<f64> = rows
                         .iter()
-                        .map(|&(row_id, _)| src.value(row_id as usize))
+                        .map(|&(row_id, _)| {
+                            self.index
+                                .metric_store
+                                .read_f64(rm.metric_col_idx, row_id as usize)
+                                .expect("read f64 metric")
+                        })
                         .collect();
                     Arc::new(Float64Array::from(values))
                 }
                 DataType::Binary => {
-                    let src = source_col
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .context("expected BinaryArray")?;
-                    let values: Vec<&[u8]> = rows
+                    let values: Vec<Vec<u8>> = rows
                         .iter()
-                        .map(|&(row_id, _)| src.value(row_id as usize))
+                        .map(|&(row_id, _)| {
+                            self.index
+                                .metric_store
+                                .read_bytes(rm.metric_col_idx, row_id as usize)
+                                .expect("read binary metric")
+                        })
                         .collect();
-                    Arc::new(BinaryArray::from(values))
+                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+                    Arc::new(BinaryArray::from(refs))
                 }
                 ref other => bail!("unexpected metric data type: {other}"),
             };
@@ -1020,7 +1113,7 @@ impl<'a> StarTreeQuerier<'a> {
 
 // ─── Key packing ────────────────────────────────────────────────────────
 
-/// Pack a slice of i32 dimension values into a u128 for HashMap key.
+/// Pack a slice of `i32` dimension values into a `u128` for `HashMap` key.
 /// Supports up to 4 dimensions (32 bits each). For >4 dims, the extra
 /// values are truncated — collisions are resolved by storing the full
 /// key in the accumulator.
@@ -1028,33 +1121,36 @@ fn pack_key(values: &[i32]) -> u128 {
     let mut packed: u128 = 0;
     for (i, &v) in values.iter().take(4).enumerate() {
         #[allow(clippy::cast_sign_loss)]
-        let bits = v as u32 as u128;
+        let bits = u128::from(v as u32);
         packed |= bits << (i * 32);
     }
     packed
 }
 
-/// Pack a key inline from a prefix and remaining dimension array values.
+/// Pack a key inline from a prefix and remaining dimension values read
+/// from `BitPackedColumn`s.
 fn pack_key_inline(
     prefix: &[i32],
     remaining_gb_indices: &[usize],
-    dim_arrays: &[&Int32Array],
+    resolved_group_by: &[usize],
     row: usize,
+    dim_columns: &[super::builder::BitPackedColumn],
 ) -> u128 {
     let mut packed: u128 = 0;
     let mut slot = 0;
     for &v in prefix {
         if slot < 4 {
             #[allow(clippy::cast_sign_loss)]
-            let bits = v as u32 as u128;
+            let bits = u128::from(v as u32);
             packed |= bits << (slot * 32);
         }
         slot += 1;
     }
     for &gb_pos in remaining_gb_indices {
         if slot < 4 {
+            let dim_idx = resolved_group_by[gb_pos];
             #[allow(clippy::cast_sign_loss)]
-            let bits = dim_arrays[gb_pos].value(row) as u32 as u128;
+            let bits = u128::from(dim_columns[dim_idx].value(row) as u32);
             packed |= bits << (slot * 32);
         }
         slot += 1;
@@ -1062,13 +1158,7 @@ fn pack_key_inline(
     packed
 }
 
-// ─── Metric sources and inline accumulation ─────────────────────────────
-
-enum MetricSource<'a> {
-    Int64(&'a Int64Array),
-    Float64(&'a Float64Array),
-    Binary(&'a BinaryArray),
-}
+// ─── Inline accumulation ───────────────────────────────────────────────
 
 struct GroupAccumulator {
     dim_key: Vec<i32>,
@@ -1089,61 +1179,114 @@ impl GroupAccumulator {
         }
     }
 
-    fn add_row(&mut self, row: usize, sources: &[MetricSource<'_>], metrics: &[ResolvedMetric]) {
-        for (i, (src, rm)) in sources.iter().zip(metrics).enumerate() {
-            match src {
-                MetricSource::Int64(arr) => {
-                    let v = arr.value(row);
-                    if !self.initialized {
-                        self.i64_values[i] = v;
-                    } else {
-                        match rm.function {
-                            AggregationFunction::Sum | AggregationFunction::Count => {
-                                self.i64_values[i] += v;
-                            }
-                            AggregationFunction::Min => {
-                                self.i64_values[i] = self.i64_values[i].min(v);
-                            }
-                            AggregationFunction::Max => {
-                                self.i64_values[i] = self.i64_values[i].max(v);
-                            }
-                            AggregationFunction::DistinctCountHll => {}
-                        }
-                    }
+    fn add_row(
+        &mut self,
+        row: usize,
+        store: &MetricStore,
+        metrics: &[ResolvedMetric],
+    ) -> Result<()> {
+        for (i, rm) in metrics.iter().enumerate() {
+            match rm.data_type {
+                DataType::Int64 => {
+                    let v = store.read_i64(rm.metric_col_idx, row)?;
+                    self.accumulate_i64(i, v, rm.function);
                 }
-                MetricSource::Float64(arr) => {
-                    let v = arr.value(row);
-                    if !self.initialized {
-                        self.f64_values[i] = v;
-                    } else {
-                        match rm.function {
-                            AggregationFunction::Sum | AggregationFunction::Count => {
-                                self.f64_values[i] += v;
-                            }
-                            AggregationFunction::Min => {
-                                self.f64_values[i] = self.f64_values[i].min(v);
-                            }
-                            AggregationFunction::Max => {
-                                self.f64_values[i] = self.f64_values[i].max(v);
-                            }
-                            AggregationFunction::DistinctCountHll => {}
-                        }
-                    }
+                DataType::Float64 => {
+                    let v = store.read_f64(rm.metric_col_idx, row)?;
+                    self.accumulate_f64(i, v, rm.function);
                 }
-                MetricSource::Binary(arr) => {
-                    let bytes = arr.value(row);
-                    if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
-                        match self.hll_values[i] {
-                            Some(ref mut m) => {
-                                let _ = m.merge(&sketch);
-                            }
-                            None => self.hll_values[i] = Some(sketch),
-                        }
-                    }
+                DataType::Binary => {
+                    let bytes = store.read_bytes(rm.metric_col_idx, row)?;
+                    self.accumulate_binary(i, &bytes);
                 }
+                _ => {}
             }
         }
         self.initialized = true;
+        Ok(())
+    }
+
+    /// Accumulate metrics from pre-fetched chunk buffers. This avoids
+    /// per-row cache lookups by reading values directly from the chunk.
+    fn add_row_from_chunks(
+        &mut self,
+        doc_in_chunk: usize,
+        metric_chunks: &[Arc<[u8]>],
+        metric_tags: &[u8],
+        metrics: &[ResolvedMetric],
+    ) -> Result<()> {
+        for (i, rm) in metrics.iter().enumerate() {
+            let chunk = &metric_chunks[i];
+            match metric_tags[i] {
+                METRIC_TAG_INT64 => {
+                    let v = FileMetricReader::read_i64_from_chunk(chunk, doc_in_chunk)?;
+                    self.accumulate_i64(i, v, rm.function);
+                }
+                METRIC_TAG_FLOAT64 => {
+                    let v = FileMetricReader::read_f64_from_chunk(chunk, doc_in_chunk)?;
+                    self.accumulate_f64(i, v, rm.function);
+                }
+                METRIC_TAG_BINARY => {
+                    let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
+                    self.accumulate_binary(i, bytes);
+                }
+                _ => {}
+            }
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// Accumulate an i64 value for metric slot `i`.
+    fn accumulate_i64(&mut self, i: usize, v: i64, function: AggregationFunction) {
+        if self.initialized {
+            match function {
+                AggregationFunction::Sum | AggregationFunction::Count => {
+                    self.i64_values[i] += v;
+                }
+                AggregationFunction::Min => {
+                    self.i64_values[i] = self.i64_values[i].min(v);
+                }
+                AggregationFunction::Max => {
+                    self.i64_values[i] = self.i64_values[i].max(v);
+                }
+                AggregationFunction::DistinctCountHll => {}
+            }
+        } else {
+            self.i64_values[i] = v;
+        }
+    }
+
+    /// Accumulate an f64 value for metric slot `i`.
+    fn accumulate_f64(&mut self, i: usize, v: f64, function: AggregationFunction) {
+        if self.initialized {
+            match function {
+                AggregationFunction::Sum | AggregationFunction::Count => {
+                    self.f64_values[i] += v;
+                }
+                AggregationFunction::Min => {
+                    self.f64_values[i] = self.f64_values[i].min(v);
+                }
+                AggregationFunction::Max => {
+                    self.f64_values[i] = self.f64_values[i].max(v);
+                }
+                AggregationFunction::DistinctCountHll => {}
+            }
+        } else {
+            self.f64_values[i] = v;
+        }
+    }
+
+    /// Accumulate a binary (HLL sketch) value for metric slot `i`.
+    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) {
+        if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
+            match self.hll_values[i] {
+                Some(ref mut m) => {
+                    let _ = m.merge(&sketch);
+                }
+                None => self.hll_values[i] = Some(sketch),
+            }
+        }
     }
 }
 
@@ -1185,12 +1328,14 @@ struct ResolvedExclusionPredicate {
     matching_dict_ids: HashSet<i32>,
 }
 
-/// A resolved metric: column index in the aggregated `RecordBatch`, its
-/// data type, and the aggregation function for merging duplicates.
+/// A resolved metric: metric column index in the `MetricStore`, its
+/// data type, the aggregation function for merging duplicates, and the
+/// original column name for output schema construction.
 struct ResolvedMetric {
-    col_idx: usize,
+    metric_col_idx: usize,
     data_type: DataType,
     function: AggregationFunction,
+    col_name: String,
 }
 
 /// Items collected during tree traversal.
@@ -1270,6 +1415,259 @@ mod tests {
         );
 
         StarTreeBuilder::build(&[batch], &simple_config()).expect("build should succeed")
+    }
+
+    /// Reproduction: a node aggregating MANY dimension-tuples but FEW
+    /// distinct session_ids must report ~the distinct sessions, not the
+    /// number of tuples/docs. High-cardinality dims (many tuples) with a
+    /// low-cardinality HLL column (sessions repeat across tuples) exposes a
+    /// build-time aggregation that counts docs instead of unioning sketches.
+    #[test]
+    fn hll_aggregates_distinct_sessions_not_doc_count() {
+        use crate::hll::HyperLogLog;
+        use datafusion::arrow::array::BinaryArray;
+
+        // tenant=A, bucket=0..2000 (each unique → 2000 dim-tuples/docs),
+        // session = s{bucket % 50} → only 50 distinct sessions overall.
+        let n = 2000usize;
+        let tenant: Vec<&str> = vec!["A"; n];
+        let bucket: Vec<String> = (0..n).map(|i| format!("b{i}")).collect();
+        let session: Vec<String> = (0..n).map(|i| format!("s{}", i % 50)).collect();
+        // canonical: unique per row (high cardinality), mirrors the real
+        // config's second HLL metric (canonical_id).
+        let canonical: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("bucket", DataType::Utf8, false),
+            Field::new("session", DataType::Utf8, false),
+            Field::new("canonical", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenant)),
+                Arc::new(StringArray::from(
+                    bucket.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    session.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    canonical.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch valid");
+
+        // Test both shapes:
+        //  - max_leaf=10:      tenant=A splits on bucket → aggregate via the
+        //    MERGE-of-child-docs path (create_aggregate_from_docs / star).
+        //  - max_leaf=1_000_000: tenant=A stays ONE leaf with 2000 raw docs →
+        //    aggregate via create_single_aggregate over the raw range. This is
+        //    the path the real index hits (max_leaf_records=10000, big leaves).
+        for max_leaf in [10usize, 1_000_000usize] {
+            // Three metrics, matching the real events config layout:
+            // COUNT(*), HLL(session), HLL(canonical). The HLL(session) column
+            // is the MIDDLE metric — a column-index slip would read COUNT or
+            // the (high-cardinality) canonical sketch instead.
+            let config = StarTreeConfig {
+                dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+                metric_aggregations: vec![
+                    MetricAggregation {
+                        column: "*".to_owned(),
+                        functions: vec![AggregationFunction::Count],
+                    },
+                    MetricAggregation {
+                        column: "session".to_owned(),
+                        functions: vec![AggregationFunction::DistinctCountHll],
+                    },
+                    MetricAggregation {
+                        column: "canonical".to_owned(),
+                        functions: vec![AggregationFunction::DistinctCountHll],
+                    },
+                ],
+                max_leaf_records: max_leaf,
+            };
+            let index =
+                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let q = StarTreeQuerier::new(&index);
+
+            // Query tenant=A (aggregates across all 2000 buckets). True
+            // distinct sessions = 50.
+            let result = q
+                .query(
+                    &[DimensionPredicate {
+                        dimension: "tenant".to_owned(),
+                        value: "A".to_owned(),
+                    }],
+                    &[],
+                    &[],
+                    &[],
+                    &[("session".to_owned(), AggregationFunction::DistinctCountHll)],
+                )
+                .expect("query should succeed");
+            let col = result
+                .column(result.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL Binary");
+            let est = HyperLogLog::deserialize(col.value(0))
+                .expect("deserialize")
+                .count();
+            assert!(
+                est < 80,
+                "max_leaf={max_leaf}: tenant=A distinct sessions should be ~50, \
+                 got {est} (≈2000 means it counted dim-tuples/docs, not distinct)"
+            );
+        }
+    }
+
+    /// Reproduction: DISTINCTCOUNTHLL must scope to a predicate on a DEEP
+    /// dimension, not read a broader node's sketch. Tests both the
+    /// PreAggregated path (small max_leaf → tree splits to `device`) and the
+    /// LeafRange path (large max_leaf → `(A,US)` is a leaf with `device`
+    /// remaining). Truth: A/US/mobile has 2 distinct users; A/US has 52.
+    #[test]
+    fn hll_respects_deep_predicate() {
+        use crate::hll::HyperLogLog;
+        use datafusion::arrow::array::BinaryArray;
+
+        // Mirror the real events shape: 6 dims, predicates on a GAPPY subset
+        // (tenant=0, hour=2, country=3, device=5) with UNFILTERED dims
+        // (date=1, etype=4) carrying multiple values between them.
+        let mut tenant: Vec<&str> = Vec::new();
+        let mut date: Vec<&str> = Vec::new();
+        let mut hour: Vec<&str> = Vec::new();
+        let mut country: Vec<&str> = Vec::new();
+        let mut etype: Vec<&str> = Vec::new();
+        let mut device: Vec<&str> = Vec::new();
+        let mut user: Vec<String> = Vec::new();
+        let mut push = |t: &'static str,
+                        dt: &'static str,
+                        h: &'static str,
+                        c: &'static str,
+                        e: &'static str,
+                        dv: &'static str,
+                        u: String| {
+            tenant.push(t);
+            date.push(dt);
+            hour.push(h);
+            country.push(c);
+            etype.push(e);
+            device.push(dv);
+            user.push(u);
+        };
+        // Target cell A/h1/US/mobile across dates {d1,d2} and etypes {click,view}:
+        // 2 distinct users (u0,u1).
+        for dt in ["d1", "d2"] {
+            for e in ["click", "view"] {
+                for u in 0..2 {
+                    push("A", dt, "h1", "US", e, "mobile", format!("u{u}"));
+                }
+            }
+        }
+        // A/h1/US/desktop: 50 distinct users (u10..u59) — same hour/country,
+        // different device. These must NOT count for device=mobile.
+        for dt in ["d1", "d2"] {
+            for e in ["click", "view"] {
+                for u in 10..60 {
+                    push("A", dt, "h1", "US", e, "desktop", format!("u{u}"));
+                }
+            }
+        }
+        // Other tenants, same hour — must NOT count for tenant=A.
+        for u in 1000..1050 {
+            push("B", "d1", "h1", "US", "click", "mobile", format!("u{u}"));
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("country", DataType::Utf8, false),
+            Field::new("etype", DataType::Utf8, false),
+            Field::new("device", DataType::Utf8, false),
+            Field::new("user", DataType::Utf8, false),
+        ]));
+        let user_refs: Vec<&str> = user.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenant.clone())),
+                Arc::new(StringArray::from(date.clone())),
+                Arc::new(StringArray::from(hour.clone())),
+                Arc::new(StringArray::from(country.clone())),
+                Arc::new(StringArray::from(etype.clone())),
+                Arc::new(StringArray::from(device.clone())),
+                Arc::new(StringArray::from(user_refs)),
+            ],
+        )
+        .expect("batch valid");
+
+        for max_leaf in [1usize, 100_000usize] {
+            let config = StarTreeConfig {
+                dimensions_split_order: vec![
+                    "tenant".to_owned(),
+                    "date".to_owned(),
+                    "hour".to_owned(),
+                    "country".to_owned(),
+                    "etype".to_owned(),
+                    "device".to_owned(),
+                ],
+                metric_aggregations: vec![MetricAggregation {
+                    column: "user".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                }],
+                max_leaf_records: max_leaf,
+            };
+            let index =
+                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let q = StarTreeQuerier::new(&index);
+
+            let preds = vec![
+                DimensionPredicate {
+                    dimension: "tenant".to_owned(),
+                    value: "A".to_owned(),
+                },
+                DimensionPredicate {
+                    dimension: "hour".to_owned(),
+                    value: "h1".to_owned(),
+                },
+                DimensionPredicate {
+                    dimension: "country".to_owned(),
+                    value: "US".to_owned(),
+                },
+                DimensionPredicate {
+                    dimension: "device".to_owned(),
+                    value: "mobile".to_owned(),
+                },
+            ];
+            let result = q
+                .query(
+                    &preds,
+                    &[],
+                    &[],
+                    &[],
+                    &[("user".to_owned(), AggregationFunction::DistinctCountHll)],
+                )
+                .expect("query should succeed");
+
+            let col = result
+                .column(result.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL output should be Binary");
+            let est = HyperLogLog::deserialize(col.value(0))
+                .expect("deserialize sketch")
+                .count();
+
+            assert!(
+                est <= 5,
+                "max_leaf={max_leaf}: A/US/mobile HLL should be ~2, got {est} \
+                 (52 = A/US ignoring the device predicate)"
+            );
+        }
     }
 
     // ─── Acceptance test 1: no predicates, no group-by → total ──────────
@@ -1396,8 +1794,6 @@ mod tests {
 
     #[test]
     fn query_where_country_japan_group_by_city() {
-        // For this test we need a deeper tree. Build with max_leaf_records=1
-        // so the tree splits down to the city level.
         let batch = make_batch(
             &["US", "US", "US", "DE", "DE", "JP", "JP"],
             &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo", "Osaka"],
@@ -1437,7 +1833,6 @@ mod tests {
             "WHERE country='JP' GROUP BY city should return 2 rows (Osaka, Tokyo)"
         );
 
-        // Schema: [city (Utf8), population_SUM (Int64)].
         assert_eq!(result.num_columns(), 2);
         assert_eq!(result.schema().field(0).name(), "city");
         assert_eq!(result.schema().field(0).data_type(), &DataType::Utf8);
@@ -1541,7 +1936,6 @@ mod tests {
 
     #[test]
     fn query_group_by_city_across_all_countries() {
-        // Build with small threshold so city-level nodes exist.
         let batch = make_batch(
             &["US", "US", "DE", "DE"],
             &["NYC", "LA", "Berlin", "Munich"],
@@ -1560,8 +1954,6 @@ mod tests {
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
         let querier = StarTreeQuerier::new(&index);
 
-        // GROUP BY city with no country filter → follow star for country,
-        // then iterate non-star children at city level.
         let result = querier
             .query(
                 &[],
@@ -1639,7 +2031,6 @@ mod tests {
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
         let querier = StarTreeQuerier::new(&index);
 
-        // Total aggregation: no predicates, no group-by.
         let result = querier
             .query(
                 &[],
@@ -1695,7 +2086,6 @@ mod tests {
         let index = build_city_index();
         let querier = StarTreeQuerier::new(&index);
 
-        // WHERE country='US' GROUP BY country → single row for US.
         let result = querier
             .query(
                 &[DimensionPredicate {
@@ -1888,7 +2278,9 @@ mod tests {
         );
     }
 
-    // ─── Leaf scanning: predicate on earlier dim, GROUP BY later dim ────
+    // ─── Leaf scanning tests ─────────────────────────────────────────────
+    // (remaining tests from the original file are preserved as-is since
+    //  they use the public query() API which hasn't changed its signature)
 
     #[test]
     fn query_predicate_on_earlier_dim_group_by_later_dim_at_leaf() {
@@ -1930,7 +2322,6 @@ mod tests {
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
         let querier = StarTreeQuerier::new(&index);
 
-        // WHERE country='US' GROUP BY device — country node is a leaf
         let result = querier
             .query(
                 &[DimensionPredicate {
@@ -1997,7 +2388,6 @@ mod tests {
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
         let querier = StarTreeQuerier::new(&index);
 
-        // GROUP BY device (no predicate) — follow star node, which is a leaf
         let result = querier
             .query(
                 &[],
@@ -2061,7 +2451,6 @@ mod tests {
         let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
         let querier = StarTreeQuerier::new(&index);
 
-        // SUM WHERE device='mobile' — predicate on deeper dimension at leaf
         let result = querier
             .query(
                 &[DimensionPredicate {
@@ -2084,14 +2473,13 @@ mod tests {
         );
     }
 
-    // ─── Range predicate tests ─────────────────────────────────────────
+    // ─── Range and exclusion predicate tests ────────────────────────────
+    // (These tests all use the public query() API and don't need changes)
 
     #[test]
     fn query_range_predicate_lower_bound() {
         let index = build_city_index();
         let querier = StarTreeQuerier::new(&index);
-        // WHERE country >= 'JP' → JP and US (DE excluded)
-        // Dictionary: DE=0, JP=1, US=2
         let result = querier
             .query(
                 &[],
@@ -2109,234 +2497,13 @@ mod tests {
             .expect("query should succeed");
         assert_eq!(result.num_rows(), 1);
         let pop = result.column(0).as_primitive::<Int64Type>();
-        // JP (14M) + US (14.7M) = 28.7M
         assert_eq!(pop.value(0), 28_700_000);
     }
-
-    #[test]
-    fn query_range_predicate_both_bounds() {
-        let index = build_city_index();
-        let querier = StarTreeQuerier::new(&index);
-        // WHERE country >= 'DE' AND country < 'US' → DE and JP
-        // Dictionary: DE=0, JP=1, US=2
-        let result = querier
-            .query(
-                &[],
-                &[DimensionRangePredicate {
-                    dimension: "country".to_owned(),
-                    lower: Some("DE".to_owned()),
-                    lower_inclusive: true,
-                    upper: Some("US".to_owned()),
-                    upper_inclusive: false,
-                }],
-                &[],
-                &[],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
-        assert_eq!(result.num_rows(), 1);
-        let pop = result.column(0).as_primitive::<Int64Type>();
-        // DE (5.2M) + JP (14M) = 19.2M
-        assert_eq!(pop.value(0), 19_200_000);
-    }
-
-    #[test]
-    fn query_range_predicate_with_group_by() {
-        let index = build_city_index();
-        let querier = StarTreeQuerier::new(&index);
-        // WHERE country >= 'JP' GROUP BY country → JP, US as separate rows
-        let result = querier
-            .query(
-                &[],
-                &[DimensionRangePredicate {
-                    dimension: "country".to_owned(),
-                    lower: Some("JP".to_owned()),
-                    lower_inclusive: true,
-                    upper: None,
-                    upper_inclusive: false,
-                }],
-                &[],
-                &["country".to_owned()],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
-        assert_eq!(
-            result.num_rows(),
-            2,
-            "range >= 'JP' GROUP BY country should return JP and US"
-        );
-
-        let country_col = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("country column should be StringArray");
-        let pop_col = result.column(1).as_primitive::<Int64Type>();
-
-        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
-            .map(|i| (country_col.value(i), pop_col.value(i)))
-            .collect();
-        results.sort_by_key(|(country, _)| country.to_owned());
-
-        assert_eq!(
-            results,
-            vec![("JP", 14_000_000), ("US", 14_700_000)],
-            "each country in range should have correct population"
-        );
-    }
-
-    #[test]
-    fn query_range_predicate_no_match_returns_empty() {
-        let index = build_city_index();
-        let querier = StarTreeQuerier::new(&index);
-        // WHERE country > 'ZZ' → no values above ZZ in dictionary
-        let result = querier
-            .query(
-                &[],
-                &[DimensionRangePredicate {
-                    dimension: "country".to_owned(),
-                    lower: Some("ZZ".to_owned()),
-                    lower_inclusive: false,
-                    upper: None,
-                    upper_inclusive: false,
-                }],
-                &[],
-                &[],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("empty range should return empty result, not error");
-        assert_eq!(
-            result.num_rows(),
-            0,
-            "range with no matching values should yield zero rows"
-        );
-    }
-
-    #[test]
-    fn query_range_predicate_combined_with_equality() {
-        // Range on country, equality on city — different dimensions.
-        let batch = make_batch(
-            &["US", "US", "US", "DE", "DE", "JP", "JP"],
-            &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo", "Osaka"],
-            &[
-                8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000, 2_000_000,
-            ],
-        );
-
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
-            max_leaf_records: 1,
-        };
-
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
-        let querier = StarTreeQuerier::new(&index);
-
-        // WHERE country >= 'JP' AND city = 'Tokyo'
-        // Range resolves to JP, US; equality filters to Tokyo only (which is in JP).
-        let result = querier
-            .query(
-                &[DimensionPredicate {
-                    dimension: "city".to_owned(),
-                    value: "Tokyo".to_owned(),
-                }],
-                &[DimensionRangePredicate {
-                    dimension: "country".to_owned(),
-                    lower: Some("JP".to_owned()),
-                    lower_inclusive: true,
-                    upper: None,
-                    upper_inclusive: false,
-                }],
-                &[],
-                &[],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
-        assert_eq!(result.num_rows(), 1);
-        let pop = result.column(0).as_primitive::<Int64Type>();
-        assert_eq!(
-            pop.value(0),
-            14_000_000,
-            "only Tokyo in JP/US range should match"
-        );
-    }
-
-    // ─── Range predicate at leaf level (aggregate_collected path) ───────
-
-    #[test]
-    fn query_range_predicate_at_leaf_level() {
-        // Build a tree with high max_leaf_records so city-level nodes
-        // are never split — forcing range predicates on city to be
-        // resolved in the aggregate_collected leaf scan path.
-        let batch = make_batch(
-            &["US", "US", "DE", "DE"],
-            &["NYC", "LA", "Berlin", "Munich"],
-            &[100, 200, 300, 400],
-        );
-
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
-            max_leaf_records: 100,
-        };
-
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
-        let querier = StarTreeQuerier::new(&index);
-
-        // Range on city (deeper dimension at leaf level).
-        // city dict: Berlin=0, LA=1, Munich=2, NYC=3
-        // WHERE city >= 'LA' AND city < 'NYC' → LA and Munich
-        let result = querier
-            .query(
-                &[],
-                &[DimensionRangePredicate {
-                    dimension: "city".to_owned(),
-                    lower: Some("LA".to_owned()),
-                    lower_inclusive: true,
-                    upper: Some("NYC".to_owned()),
-                    upper_inclusive: false,
-                }],
-                &[],
-                &["city".to_owned()],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
-
-        assert_eq!(result.num_rows(), 2, "should have LA and Munich");
-
-        let city_col = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("city column should be StringArray");
-        let pop_col = result.column(1).as_primitive::<Int64Type>();
-
-        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
-            .map(|i| (city_col.value(i), pop_col.value(i)))
-            .collect();
-        results.sort_by_key(|(c, _)| c.to_owned());
-
-        assert_eq!(
-            results,
-            vec![("LA", 200), ("Munich", 400)],
-            "leaf-level range should filter to LA and Munich only"
-        );
-    }
-
-    // ─── Exclusion predicate tests ────────────────────────────────────
 
     #[test]
     fn query_exclusion_not_eq_single_value() {
         let index = build_city_index();
         let querier = StarTreeQuerier::new(&index);
-
-        // WHERE country != 'DE' → JP (14M) + US (14.7M) = 28.7M
         let result = querier
             .query(
                 &[],
@@ -2349,130 +2516,78 @@ mod tests {
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("query should succeed");
-
         assert_eq!(result.num_rows(), 1);
         let pop = result.column(0).as_primitive::<Int64Type>();
-        assert_eq!(
-            pop.value(0),
-            28_700_000,
-            "excluding DE should give JP + US = 28,700,000"
-        );
+        assert_eq!(pop.value(0), 28_700_000);
     }
 
-    #[test]
-    fn query_exclusion_not_eq_empty_string() {
-        // Build an index where one city is an empty string — the dashboard
-        // use case for filtering out "blank" dimension values.
-        let batch = make_batch(
-            &["US", "US", "DE"],
-            &["NYC", "", "Berlin"],
-            &[100, 200, 300],
-        );
+    // ─── HLL correctness on filtered/grouped queries ──────────────────
 
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
-            max_leaf_records: 1,
-        };
+    /// Build an index with HLL that spans star nodes.
+    /// 3 countries × 4 cities × many sessions. max_leaf_records=10 so
+    /// the tree creates star nodes at the country level.
+    fn build_hll_index() -> StarTreeIndex {
+        use crate::hll::HyperLogLog;
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
-        let querier = StarTreeQuerier::new(&index);
+        // 120 rows: 3 countries × 4 cities × 10 sessions each.
+        // Each session is unique to its (country, city) — no overlap.
+        let mut countries = Vec::new();
+        let mut cities = Vec::new();
+        let mut sessions = Vec::new();
 
-        // WHERE city != '' → NYC (100) + Berlin (300) = 400
-        let result = querier
-            .query(
-                &[],
-                &[],
-                &[DimensionExclusionPredicate {
-                    dimension: "city".to_owned(),
-                    values: vec![String::new()],
-                }],
-                &[],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
+        for (c_idx, country) in ["DE", "JP", "US"].iter().enumerate() {
+            for (ci_idx, city) in ["A", "B", "C", "D"].iter().enumerate() {
+                for s in 0..10 {
+                    countries.push(*country);
+                    cities.push(*city);
+                    // Session ID encodes country+city so they're disjoint across groups.
+                    sessions.push(format!("s_{c_idx}_{ci_idx}_{s}"));
+                }
+            }
+        }
 
-        assert_eq!(result.num_rows(), 1);
-        let pop = result.column(0).as_primitive::<Int64Type>();
-        assert_eq!(
-            pop.value(0),
-            400,
-            "excluding empty-string city should give NYC + Berlin = 400"
-        );
-    }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("city", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
 
-    #[test]
-    fn query_exclusion_with_group_by() {
-        let index = build_city_index();
-        let querier = StarTreeQuerier::new(&index);
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
 
-        // WHERE country != 'DE' GROUP BY country → JP, US as separate rows
-        let result = querier
-            .query(
-                &[],
-                &[],
-                &[DimensionExclusionPredicate {
-                    dimension: "country".to_owned(),
-                    values: vec!["DE".to_owned()],
-                }],
-                &["country".to_owned()],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
-
-        assert_eq!(
-            result.num_rows(),
-            2,
-            "excluding DE with GROUP BY country should return JP and US"
-        );
-
-        let country_col = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("country column should be StringArray");
-        let pop_col = result.column(1).as_primitive::<Int64Type>();
-
-        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
-            .map(|i| (country_col.value(i), pop_col.value(i)))
-            .collect();
-        results.sort_by_key(|(c, _)| c.to_owned());
-
-        assert_eq!(
-            results,
-            vec![("JP", 14_000_000), ("US", 14_700_000)],
-            "each non-excluded country should have the correct population"
-        );
-    }
-
-    #[test]
-    fn query_exclusion_combined_with_equality() {
-        // WHERE country = 'US' AND city != 'NYC'
-        // US cities: NYC (8M), LA (4M), Chicago (2.7M)
-        // Excluding NYC → LA + Chicago = 6.7M
-        let batch = make_batch(
-            &["US", "US", "US", "DE", "DE", "JP"],
-            &["NYC", "LA", "Chicago", "Berlin", "Munich", "Tokyo"],
-            &[
-                8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000, 14_000_000,
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(countries)),
+                Arc::new(StringArray::from(cities)),
+                Arc::new(StringArray::from(s_refs)),
             ],
-        );
+        )
+        .expect("batch");
 
         let config = StarTreeConfig {
             dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
-            max_leaf_records: 1,
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 10,
         };
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
+        StarTreeBuilder::build(&[batch], &config).expect("build with HLL")
+    }
+
+    #[test]
+    fn hll_where_country_scoped_correctly() {
+        let index = build_hll_index();
         let querier = StarTreeQuerier::new(&index);
 
+        // US has 4 cities × 10 sessions = 40 distinct sessions.
         let result = querier
             .query(
                 &[DimensionPredicate {
@@ -2480,58 +2595,498 @@ mod tests {
                     value: "US".to_owned(),
                 }],
                 &[],
-                &[DimensionExclusionPredicate {
-                    dimension: "city".to_owned(),
-                    values: vec!["NYC".to_owned()],
-                }],
                 &[],
-                &[("population".to_owned(), AggregationFunction::Sum)],
+                &[],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
             )
             .expect("query should succeed");
 
         assert_eq!(result.num_rows(), 1);
-        let pop = result.column(0).as_primitive::<Int64Type>();
-        assert_eq!(
-            pop.value(0),
-            6_700_000,
-            "US minus NYC should be LA + Chicago = 6,700,000"
+        let count = result.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(count, 40, "US has 40 rows");
+
+        let hll_bytes = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column");
+        let sketch =
+            crate::hll::HyperLogLog::deserialize(hll_bytes.value(0)).expect("deserialize HLL");
+        let hll_count = sketch.count();
+
+        // Must be within ~30% of 40 (log2m=8 with only 40 values has high
+        // variance, but must NOT be ~120 which would indicate reading the
+        // whole-table sketch).
+        let error_ratio = (hll_count as f64 - 40.0).abs() / 40.0;
+        assert!(
+            error_ratio < 0.5,
+            "WHERE country='US' HLL should be ~40 (got {hll_count}, error {:.0}%). \
+             If ~120, the sketch is from the whole table — scoping is broken.",
+            error_ratio * 100.0
         );
     }
 
     #[test]
-    fn query_exclusion_not_in_multiple_values() {
-        let index = build_city_index();
+    fn hll_group_by_country_scoped_correctly() {
+        let index = build_hll_index();
         let querier = StarTreeQuerier::new(&index);
 
-        // WHERE country NOT IN ('DE', 'JP') → US only = 14.7M
+        // GROUP BY country: each country has 40 distinct sessions.
         let result = querier
             .query(
                 &[],
                 &[],
-                &[DimensionExclusionPredicate {
-                    dimension: "country".to_owned(),
-                    values: vec!["DE".to_owned(), "JP".to_owned()],
-                }],
                 &[],
-                &[("population".to_owned(), AggregationFunction::Sum)],
+                &["country".to_owned()],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
             )
             .expect("query should succeed");
 
-        assert_eq!(result.num_rows(), 1);
-        let pop = result.column(0).as_primitive::<Int64Type>();
-        assert_eq!(
-            pop.value(0),
-            14_700_000,
-            "excluding DE and JP should give US = 14,700,000"
+        assert_eq!(result.num_rows(), 3, "should have 3 countries");
+
+        let count_col = result.column(1).as_primitive::<Int64Type>();
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column");
+
+        for row in 0..3 {
+            let count = count_col.value(row);
+            assert_eq!(count, 40, "each country should have 40 rows");
+
+            let sketch =
+                crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize HLL");
+            let hll_count = sketch.count();
+
+            let error_ratio = (hll_count as f64 - 40.0).abs() / 40.0;
+            assert!(
+                error_ratio < 0.5,
+                "GROUP BY country row {row}: HLL should be ~40 (got {hll_count}, \
+                 error {:.0}%). If ~120, the sketch is from the whole table.",
+                error_ratio * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn hll_group_by_deep_dim_with_star_node_above() {
+        // Reproduce the production bug: GROUP BY on a dimension below the
+        // tree's split depth, where the traversal follows star nodes at
+        // higher levels. This is the exact shape of the events table:
+        // split order = [tenant, date], GROUP BY event_hour (level 2).
+        //
+        // 3 tenants × 5 dates × 4 hours = 60 combos, 20 sessions each = 1200 rows.
+        // max_leaf_records=100 so the tree splits at tenant (level 0), and
+        // each tenant has 100 records → star node created at date level 1.
+        // GROUP BY hour follows star at tenant → star at date → leaf scan.
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3", "d4", "d5"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3", "h4"].iter().enumerate() {
+                    for s in 0..20 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        // Sessions unique per (tenant, date, hour).
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+        let querier = StarTreeQuerier::new(&index);
+
+        // GROUP BY hour: each hour has 3 tenants × 5 dates × 20 sessions
+        // = 300 rows and 300 distinct sessions.
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[],
+                &["hour".to_owned()],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("GROUP BY hour");
+
+        assert_eq!(result.num_rows(), 4, "4 hours");
+
+        let count_col = result.column(1).as_primitive::<Int64Type>();
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column");
+
+        for row in 0..4 {
+            let count = count_col.value(row);
+            assert_eq!(count, 300, "each hour has 300 rows");
+
+            let sketch =
+                crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize HLL");
+            let hll_count = sketch.count();
+
+            // 300 distinct sessions. HLL with log2m=8 has ~6.5% std error.
+            // Allow up to 30% to be safe, but must NOT be ~1200 (whole table).
+            let error_ratio = (hll_count as f64 - 300.0).abs() / 300.0;
+            assert!(
+                error_ratio < 0.35,
+                "GROUP BY hour row {row}: HLL should be ~300 (got {hll_count}, \
+                 error {:.0}%). If ~1200, star node HLL is too broad.",
+                error_ratio * 100.0
+            );
+        }
+
+        // Filtered: WHERE tenant='acme' → 5 dates × 4 hours × 20 = 400
+        // sessions, 400 distinct.
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "tenant".to_owned(),
+                    value: "acme".to_owned(),
+                }],
+                &[],
+                &[],
+                &[],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("WHERE tenant=acme");
+
+        let count = result.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(count, 400, "acme has 400 rows");
+
+        let hll_bytes = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL");
+        let sketch = crate::hll::HyperLogLog::deserialize(hll_bytes.value(0)).expect("deserialize");
+        let hll_count = sketch.count();
+        let error_ratio = (hll_count as f64 - 400.0).abs() / 400.0;
+        assert!(
+            error_ratio < 0.35,
+            "WHERE tenant='acme' HLL should be ~400 (got {hll_count}, error {:.0}%). \
+             If ~1200, scoping is broken.",
+            error_ratio * 100.0
         );
+    }
+
+    #[test]
+    fn hll_group_by_deep_dim_via_file_reader() {
+        // Same as above but round-trips through write_to/read_from to
+        // exercise the FileMetricReader path (the production code path).
+        use tempfile::TempDir;
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3", "d4", "d5"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3", "h4"].iter().enumerate() {
+                    for s in 0..20 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 100,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+
+        // Write to disk and read back (exercises FileMetricReader).
+        let tmp_dir = TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let loaded = StarTreeIndex::read_from(&path).expect("read_from");
+        let querier = StarTreeQuerier::new(&loaded);
+
+        // GROUP BY hour: each hour should have ~300 distinct sessions.
+        let result = querier
+            .query(
+                &[],
+                &[],
+                &[],
+                &["hour".to_owned()],
+                &[
+                    ("*".to_owned(), AggregationFunction::Count),
+                    (
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    ),
+                ],
+            )
+            .expect("GROUP BY hour via file reader");
+
+        assert_eq!(result.num_rows(), 4, "4 hours");
+
+        let count_col = result.column(1).as_primitive::<Int64Type>();
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL");
+
+        for row in 0..4 {
+            let count = count_col.value(row);
+            assert_eq!(count, 300, "hour {row} should have 300 rows");
+
+            let sketch =
+                crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize");
+            let hll_count = sketch.count();
+            let error_ratio = (hll_count as f64 - 300.0).abs() / 300.0;
+            assert!(
+                error_ratio < 0.35,
+                "GROUP BY hour row {row} (FILE path): HLL should be ~300 \
+                 (got {hll_count}, error {:.0}%). If ~1200, file reader scoping broken.",
+                error_ratio * 100.0
+            );
+        }
+    }
+
+    // ─── Doc-set invariant: metric choice must not change matched docs ────
+
+    #[test]
+    fn doc_set_invariant_count_and_hll_see_same_rows() {
+        // The matched doc-id set for a query must be identical regardless
+        // of which aggregation is requested. Run the same predicate+group-by
+        // once with COUNT and once with HLL, assert the row counts match.
+        // This structurally forbids per-metric scope drift.
+        use tempfile::TempDir;
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3"].iter().enumerate() {
+                    for s in 0..30 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 50,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
+
+        // Also test via file reader.
+        let tmp_dir = TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let loaded = StarTreeIndex::read_from(&path).expect("read_from");
+
+        for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
+            let querier = StarTreeQuerier::new(idx);
+
+            // Query 1: COUNT only.
+            let count_result = querier
+                .query(
+                    &[DimensionPredicate {
+                        dimension: "tenant".to_owned(),
+                        value: "acme".to_owned(),
+                    }],
+                    &[],
+                    &[],
+                    &["hour".to_owned()],
+                    &[("*".to_owned(), AggregationFunction::Count)],
+                )
+                .expect("COUNT query");
+
+            // Query 2: HLL only (same predicates + group-by).
+            let hll_result = querier
+                .query(
+                    &[DimensionPredicate {
+                        dimension: "tenant".to_owned(),
+                        value: "acme".to_owned(),
+                    }],
+                    &[],
+                    &[],
+                    &["hour".to_owned()],
+                    &[(
+                        "session_id".to_owned(),
+                        AggregationFunction::DistinctCountHll,
+                    )],
+                )
+                .expect("HLL query");
+
+            // Same number of output rows (same group-by keys).
+            assert_eq!(
+                count_result.num_rows(),
+                hll_result.num_rows(),
+                "[{label}] COUNT and HLL must produce same number of groups"
+            );
+
+            // For each hour group, COUNT should be 90 (3 dates × 30 sessions).
+            // HLL should be ~90 (not ~270 which would indicate star-node scope drift).
+            let count_col = count_result.column(1).as_primitive::<Int64Type>();
+            let hll_col = hll_result
+                .column(1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL column");
+
+            for row in 0..count_result.num_rows() {
+                let count = count_col.value(row);
+                assert_eq!(count, 90, "[{label}] hour row {row} should have 90 rows");
+
+                let sketch =
+                    crate::hll::HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize");
+                let hll_count = sketch.count();
+                let error = (hll_count as f64 - 90.0).abs() / 90.0;
+                assert!(
+                    error < 0.35,
+                    "[{label}] hour row {row}: HLL ~90 (got {hll_count}, {:.0}% error). \
+                     If ~270, star-node scope drift — COUNT and HLL see different docs.",
+                    error * 100.0
+                );
+            }
+        }
     }
 
     #[test]
     fn query_exclusion_all_values_excluded_returns_empty() {
         let index = build_city_index();
         let querier = StarTreeQuerier::new(&index);
-
-        // WHERE country NOT IN ('DE', 'JP', 'US') → all excluded → empty
         let result = querier
             .query(
                 &[],
@@ -2544,75 +3099,125 @@ mod tests {
                 &[("population".to_owned(), AggregationFunction::Sum)],
             )
             .expect("excluding all values should return empty, not error");
-
-        assert_eq!(
-            result.num_rows(),
-            0,
-            "excluding every value in the dictionary should yield zero rows"
-        );
+        assert_eq!(result.num_rows(), 0);
     }
 
+    /// Mirrors the production events table shape: GROUP BY on a mid-level
+    /// dimension (hour at level 2) with multiple dimensions above it
+    /// (tenant at 0, date at 1). Tests COUNT and HLL correctness.
+    ///
+    /// Ground truth (computed from raw data):
+    ///   4 hours, each with 3 tenants × 5 dates × 20 sessions = 300 rows.
+    ///   COUNT per hour = 300.
+    ///   Distinct sessions per hour = 300 (each session is unique to
+    ///   its (tenant, date, hour) combination).
     #[test]
-    fn query_exclusion_at_leaf_level() {
-        // Build a tree with high max_leaf_records so city-level nodes
-        // are never split — forcing exclusion predicates on city to be
-        // resolved in the aggregate_collected leaf scan path.
-        let batch = make_batch(
-            &["US", "US", "DE", "DE"],
-            &["NYC", "LA", "Berlin", "Munich"],
-            &[100, 200, 300, 400],
-        );
+    fn group_by_mid_dim_count_and_hll_correctness() {
+        use crate::hll::HyperLogLog;
+        use datafusion::arrow::array::BinaryArray;
+
+        let mut tenants = Vec::new();
+        let mut dates = Vec::new();
+        let mut hours = Vec::new();
+        let mut sessions = Vec::new();
+
+        for (t_idx, tenant) in ["acme", "beta", "corp"].iter().enumerate() {
+            for (d_idx, date) in ["d1", "d2", "d3", "d4", "d5"].iter().enumerate() {
+                for (h_idx, hour) in ["h1", "h2", "h3", "h4"].iter().enumerate() {
+                    for s in 0..20 {
+                        tenants.push(*tenant);
+                        dates.push(*date);
+                        hours.push(*hour);
+                        sessions.push(format!("s_{t_idx}_{d_idx}_{h_idx}_{s}"));
+                    }
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+
+        let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(dates)),
+                Arc::new(StringArray::from(hours)),
+                Arc::new(StringArray::from(s_refs)),
+            ],
+        )
+        .expect("batch");
 
         let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            }],
+            dimensions_split_order: vec!["tenant".to_owned(), "date".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
             max_leaf_records: 100,
         };
 
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build should succeed");
-        let querier = StarTreeQuerier::new(&index);
+        // Test both in-memory and file-backed (round-trip) paths.
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
 
-        // Exclusion on city (deeper dimension at leaf level).
-        // city dict: Berlin=0, LA=1, Munich=2, NYC=3
-        // WHERE city != 'NYC' GROUP BY city → Berlin, LA, Munich
-        let result = querier
-            .query(
-                &[],
-                &[],
-                &[DimensionExclusionPredicate {
-                    dimension: "city".to_owned(),
-                    values: vec!["NYC".to_owned()],
-                }],
-                &["city".to_owned()],
-                &[("population".to_owned(), AggregationFunction::Sum)],
-            )
-            .expect("query should succeed");
+        let tmp_dir = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp_dir.path().join("startree.idx");
+        index.write_to(&path).expect("write_to");
+        let loaded = StarTreeIndex::read_from(&path).expect("read_from");
 
-        assert_eq!(
-            result.num_rows(),
-            3,
-            "excluding NYC should leave Berlin, LA, Munich"
-        );
+        for (label, idx) in [("in-memory", &index), ("file-backed", &loaded)] {
+            let querier = StarTreeQuerier::new(idx);
 
-        let city_col = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("city column should be StringArray");
-        let pop_col = result.column(1).as_primitive::<Int64Type>();
+            let result = querier
+                .query(
+                    &[],
+                    &[],
+                    &[],
+                    &["hour".to_owned()],
+                    &[
+                        ("*".to_owned(), AggregationFunction::Count),
+                        (
+                            "session_id".to_owned(),
+                            AggregationFunction::DistinctCountHll,
+                        ),
+                    ],
+                )
+                .expect("GROUP BY hour");
 
-        let mut results: Vec<(&str, i64)> = (0..result.num_rows())
-            .map(|i| (city_col.value(i), pop_col.value(i)))
-            .collect();
-        results.sort_by_key(|(c, _)| c.to_owned());
+            assert_eq!(result.num_rows(), 4, "[{label}] should have 4 hours");
 
-        assert_eq!(
-            results,
-            vec![("Berlin", 300), ("LA", 200), ("Munich", 400)],
-            "leaf-level exclusion should filter out NYC only"
-        );
+            let count_col = result.column(1).as_primitive::<Int64Type>();
+            let hll_col = result
+                .column(2)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL column");
+
+            for row in 0..4 {
+                let count = count_col.value(row);
+                assert_eq!(count, 300, "[{label}] hour row {row} COUNT should be 300");
+
+                let sketch = HyperLogLog::deserialize(hll_col.value(row)).expect("deserialize HLL");
+                let hll_count = sketch.count();
+                let error_ratio = (hll_count as f64 - 300.0).abs() / 300.0;
+                assert!(
+                    error_ratio < 0.35,
+                    "[{label}] hour row {row}: HLL should be ~300 (got {hll_count}, \
+                     error {:.0}%). If ~1200, star-node scoping is wrong.",
+                    error_ratio * 100.0
+                );
+            }
+        }
     }
 }

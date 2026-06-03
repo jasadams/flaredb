@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, StringArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::prelude::*;
@@ -119,6 +119,19 @@ pub trait Segment: Send + Sync {
     /// segment has a cube index that covers the request. Returns `None`
     /// if no cube index exists or it can't serve this query.
     fn cube_index_info(&self, _request: &AggregationRequest) -> Option<CubeIndexInfo> {
+        None
+    }
+
+    /// Returns true if bloom filters prove the predicate values are absent.
+    fn bloom_prune(&self, _predicates: &[(String, String)]) -> bool {
+        false
+    }
+
+    /// Returns matching row bitmap from inverted index, if available.
+    fn inverted_match(
+        &self,
+        _predicates: &[(String, String)],
+    ) -> Option<roaring::RoaringBitmap> {
         None
     }
 }
@@ -507,7 +520,11 @@ fn extract_string_from_scan_column(col: &dyn Array, row: usize) -> Result<String
         DataType::Utf8 => Ok(col.as_string::<i32>().value(row).to_owned()),
         DataType::Utf8View => Ok(col.as_string_view().value(row).to_owned()),
         DataType::LargeUtf8 => Ok(col.as_string::<i64>().value(row).to_owned()),
-        other => bail!("expected string column for group-by, got {other}"),
+        // Group-by columns may be emitted as Int32 dict IDs (the dict-ID fast
+        // path). The value here is only used as a consistent grouping key, and
+        // both sides (raw scan + aggregated keys) use this same encoding.
+        DataType::Int32 => Ok(col.as_primitive::<Int32Type>().value(row).to_string()),
+        other => bail!("expected string or dict-ID column for group-by, got {other}"),
     }
 }
 

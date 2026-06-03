@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod bloom_filter;
 pub mod catalog;
 pub mod compaction;
 pub mod cube_index;
@@ -19,6 +20,7 @@ pub mod query_path;
 pub mod retention;
 pub mod schema_provider;
 pub mod segment;
+pub mod segment_indexes;
 pub mod segment_query;
 pub mod star_tree;
 pub mod table_config;

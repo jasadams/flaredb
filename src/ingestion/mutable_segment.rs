@@ -9,6 +9,7 @@
 //! reads for queries. See the streaming ingestion design doc for the full
 //! concurrency model.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -16,14 +17,16 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
-    Int64Builder, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
+    Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float64Array, Float64Builder,
+    Int32Array, Int64Array, Int64Builder, RecordBatch, StringArray, StringBuilder,
+    StringDictionaryBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
+use crate::ingestion::forward_index::DictColumn;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
@@ -162,20 +165,49 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
     Ok(())
 }
 
-/// Per-column Arrow builders that accumulate rows incrementally.
-struct ColumnBuilders {
-    schema: SchemaRef,
-    builders: Vec<Box<dyn ArrayBuilder>>,
+/// Where an output column's data is sourced from during reconstruction.
+enum ColSource {
+    /// Non-string column: index into `ns_builders` and each frozen sub-batch.
+    Primitive(usize),
+    /// String column: index into `dicts`.
+    Dict(usize),
 }
 
-/// Combined buffer: frozen `RecordBatch`es produced by `finish()` plus
-/// active column builders for in-flight rows. Queries read both; the
-/// frozen part is cheap (Arc clones), the in-flight part is a small
-/// `finish_cloned()` of at most `BUILDER_FLUSH_THRESHOLD` rows.
-#[derive(Debug)]
+/// Describes how to emit each output column in the aggregation path.
+enum AggColEmit {
+    /// Non-string column at this index in `ns_frozen` / `ns_builders`.
+    Primitive(usize),
+    /// Dict column emitted as Int32 keys (group-by / equality-predicate columns).
+    DictAsInt32(usize),
+    /// Dict column emitted as Utf8 (HLL metric, range/exclusion predicate cols).
+    DictAsUtf8(usize),
+}
+
+/// Combined buffer using the forward-index model (Pinot's consuming-segment
+/// design). Non-string columns use Arrow builders + frozen sub-batches
+/// (memory-packed, cheap Arc-clone reads). String columns use a segment-level
+/// [`DictColumn`] so dict IDs are stable across the whole segment — enabling
+/// group-by on integer IDs without materializing strings. Reads assemble full
+/// rows by weaving the two sources back together in `sources` order.
 struct SegmentBuffer {
-    frozen: Vec<RecordBatch>,
-    builders: ColumnBuilders,
+    /// Internal output schema: strings as Dictionary<Int32,Utf8>, others native.
+    output_schema: SchemaRef,
+    /// Sub-schema of the non-string columns (order matches `Primitive` indices).
+    ns_schema: SchemaRef,
+    /// Per output column, where its data lives.
+    sources: Vec<ColSource>,
+    /// Active (in-flight) non-string column builders.
+    ns_builders: Vec<Box<dyn ArrayBuilder>>,
+    /// Frozen non-string sub-batches (parallel to `frozen_lens`).
+    ns_frozen: Vec<RecordBatch>,
+    /// Row count of each frozen chunk (authoritative even for all-string tables).
+    frozen_lens: Vec<usize>,
+    /// Segment-level string columns; hold ALL rows, never reset mid-segment.
+    dicts: Vec<DictColumn>,
+    /// Rows already frozen (doc-id offset of the active tail).
+    frozen_rows: usize,
+    /// Active (in-flight) rows not yet frozen.
+    active_rows: usize,
 }
 
 const BUILDER_FLUSH_THRESHOLD: usize = 10_000;
@@ -203,86 +235,373 @@ fn cast_to_table_schema(batch: &RecordBatch, table_schema: &SchemaRef) -> Result
         .context("failed to cast batch to table schema")
 }
 
-impl std::fmt::Debug for ColumnBuilders {
+/// Dict ID of `value` within a dictionary's values array, or `-1` if absent.
+/// A `-1` key matches no row, so an unknown equality value filters the segment
+/// to empty (its rows can't contain a value this segment never interned).
+fn dict_id_of(values: &ArrayRef, value: &str) -> Result<i32> {
+    let arr = values
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("expected Utf8 dictionary values")?;
+    for i in 0..arr.len() {
+        if !arr.is_null(i) && arr.value(i) == value {
+            return i32::try_from(i).context("dict ID exceeds i32");
+        }
+    }
+    Ok(-1)
+}
+
+impl std::fmt::Debug for SegmentBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ColumnBuilders")
-            .field("schema", &self.schema)
-            .field("rows", &self.builders.first().map_or(0, |b| b.len()))
-            .finish()
+        f.debug_struct("SegmentBuffer")
+            .field("output_schema", &self.output_schema)
+            .field("frozen_rows", &self.frozen_rows)
+            .field("active_rows", &self.active_rows)
+            .field("frozen_chunks", &self.ns_frozen.len())
+            .finish_non_exhaustive()
     }
 }
 
-impl ColumnBuilders {
-    fn new(schema: &SchemaRef) -> Result<Self> {
-        let builders = schema
+impl SegmentBuffer {
+    /// Build an empty buffer from the table schema. String (`Utf8`) columns are
+    /// routed to segment-level dictionaries; all others to Arrow builders.
+    fn new(table_schema: &SchemaRef) -> Result<Self> {
+        let mut sources = Vec::with_capacity(table_schema.fields().len());
+        let mut output_fields = Vec::with_capacity(table_schema.fields().len());
+        let mut ns_fields: Vec<Field> = Vec::new();
+        let mut ns_builders: Vec<Box<dyn ArrayBuilder>> = Vec::new();
+        let mut dict_count = 0usize;
+
+        for field in table_schema.fields() {
+            if field.data_type() == &DataType::Utf8 {
+                output_fields.push(Field::new(
+                    field.name(),
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                    field.is_nullable(),
+                ));
+                sources.push(ColSource::Dict(dict_count));
+                dict_count += 1;
+            } else {
+                let ns_idx = ns_builders.len();
+                ns_builders.push(make_builder(field.data_type())?);
+                ns_fields.push(field.as_ref().clone());
+                output_fields.push(field.as_ref().clone());
+                sources.push(ColSource::Primitive(ns_idx));
+            }
+        }
+
+        let dicts = (0..dict_count).map(|_| DictColumn::default()).collect();
+
+        Ok(Self {
+            output_schema: Arc::new(Schema::new(output_fields)),
+            ns_schema: Arc::new(Schema::new(ns_fields)),
+            sources,
+            ns_builders,
+            ns_frozen: Vec::with_capacity(16),
+            frozen_lens: Vec::with_capacity(16),
+            dicts,
+            frozen_rows: 0,
+            active_rows: 0,
+        })
+    }
+
+    const fn total_rows(&self) -> usize {
+        self.frozen_rows + self.active_rows
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.total_rows() == 0
+    }
+
+    /// Append a full input batch, routing each column to its builder or dict.
+    fn append_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        for (col_idx, source) in self.sources.iter().enumerate() {
+            let array = batch.column(col_idx).as_ref();
+            match *source {
+                ColSource::Primitive(ns_idx) => {
+                    append_array_to_builder(self.ns_builders[ns_idx].as_mut(), array)?;
+                }
+                ColSource::Dict(d) => {
+                    let strings = array
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .context("expected Utf8 column for dictionary-encoded field")?;
+                    self.dicts[d].append_string_array(strings)?;
+                }
+            }
+        }
+        self.active_rows += batch.num_rows();
+        Ok(())
+    }
+
+    /// Freeze the active non-string rows into a frozen sub-batch once the
+    /// threshold is reached. The segment-level string dicts are untouched.
+    fn maybe_freeze_active(&mut self) -> Result<()> {
+        if self.active_rows < BUILDER_FLUSH_THRESHOLD {
+            return Ok(());
+        }
+        if !self.ns_builders.is_empty() {
+            let arrays: Vec<ArrayRef> = self.ns_builders.iter_mut().map(|b| b.finish()).collect();
+            let batch = RecordBatch::try_new(Arc::clone(&self.ns_schema), arrays)
+                .context("failed to freeze non-string columns")?;
+            self.ns_frozen.push(batch);
+        }
+        self.frozen_lens.push(self.active_rows);
+        self.frozen_rows += self.active_rows;
+        self.active_rows = 0;
+        Ok(())
+    }
+
+    /// Assemble one internal-schema batch for rows `[start, start+len)`, weaving
+    /// non-string columns (`ns_cols`) with dict slices in output-column order.
+    ///
+    /// `dict_values` contains the pre-built values array for each dict column
+    /// (indexed by the dict-column ordinal in `self.dicts`). Pre-building these
+    /// once avoids rebuilding the `O(cardinality)` `StringArray` per batch.
+    fn assemble(
+        &self,
+        ns_cols: &[ArrayRef],
+        start: usize,
+        len: usize,
+        dict_values: &[ArrayRef],
+    ) -> Result<RecordBatch> {
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(self.sources.len());
+        for source in &self.sources {
+            match *source {
+                ColSource::Primitive(ns_idx) => cols.push(Arc::clone(&ns_cols[ns_idx])),
+                ColSource::Dict(d) => cols.push(Arc::new(
+                    self.dicts[d].dictionary_slice_with_values(start, len, &dict_values[d])?,
+                )),
+            }
+        }
+        RecordBatch::try_new(Arc::clone(&self.output_schema), cols)
+            .context("failed to assemble mutable segment batch")
+    }
+
+    /// Reconstruct internal-schema (Dictionary for strings) batches in doc-id
+    /// order. Replaces the old `frozen.clone() + builders.snapshot()`.
+    ///
+    /// Dictionary values are built once and shared across all batches,
+    /// reducing the cost from `O(B × C)` to `O(B + C)` where B is batch
+    /// count and C is cardinality.
+    fn raw_batches(&self) -> Result<Vec<RecordBatch>> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Build dictionary values once, shared across all batches.
+        let dict_values: Vec<ArrayRef> = self.dicts.iter().map(DictColumn::values_array).collect();
+
+        let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
+        let mut offset = 0usize;
+        for (i, &len) in self.frozen_lens.iter().enumerate() {
+            let empty: Vec<ArrayRef> = Vec::new();
+            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
+                &empty
+            } else {
+                self.ns_frozen[i].columns()
+            };
+            out.push(self.assemble(ns_cols, offset, len, &dict_values)?);
+            offset += len;
+        }
+        if self.active_rows > 0 {
+            let ns_cols: Vec<ArrayRef> = self.ns_builders.iter().map(|b| b.finish_cloned()).collect();
+            out.push(self.assemble(&ns_cols, offset, self.active_rows, &dict_values)?);
+        }
+        Ok(out)
+    }
+
+    /// Build aggregation-specific batches directly from storage, bypassing
+    /// `raw_batches()`.
+    ///
+    /// `emit_plan` describes how each output column should be emitted:
+    /// - `DictAsInt32`: reads `keys_slice` directly — O(rows), no values array.
+    /// - `DictAsUtf8`: builds values once, creates `DictionaryArray`, casts to Utf8.
+    /// - `Primitive`: same as `raw_batches()` (from `ns_frozen` / active builders).
+    ///
+    /// Returns the batches plus a `values_map` for each `DictAsInt32` column
+    /// (keyed by column name from `out_schema`) — built once via
+    /// `DictColumn::values_array()` for the final ID→string mapping on the
+    /// (small) result.
+    fn aggregation_batches(
+        &self,
+        emit_plan: &[AggColEmit],
+        out_schema: &SchemaRef,
+    ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
+        if self.is_empty() {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+
+        // Build values arrays only for DictAsUtf8 columns (shared across batches).
+        // For DictAsInt32 columns, build values once for the final ID→string map.
+        let mut utf8_values: HashMap<usize, ArrayRef> = HashMap::new();
+        let mut values_map: HashMap<String, ArrayRef> = HashMap::new();
+        for (col_pos, emit) in emit_plan.iter().enumerate() {
+            match *emit {
+                AggColEmit::DictAsUtf8(d) => {
+                    utf8_values
+                        .entry(d)
+                        .or_insert_with(|| self.dicts[d].values_array());
+                }
+                AggColEmit::DictAsInt32(d) => {
+                    let col_name = out_schema.field(col_pos).name().clone();
+                    values_map
+                        .entry(col_name)
+                        .or_insert_with(|| self.dicts[d].values_array());
+                }
+                AggColEmit::Primitive(_) => {}
+            }
+        }
+
+        // Snapshot active builders once (if any primitive columns are needed).
+        let has_primitive = emit_plan
+            .iter()
+            .any(|e| matches!(e, AggColEmit::Primitive(_)));
+        let active_ns_cols: Vec<ArrayRef> = if has_primitive && self.active_rows > 0 {
+            self.ns_builders.iter().map(|b| b.finish_cloned()).collect()
+        } else {
+            Vec::new()
+        };
+
+        let chunk_count = self.frozen_lens.len() + usize::from(self.active_rows > 0);
+        let mut out = Vec::with_capacity(chunk_count);
+        let mut offset = 0usize;
+
+        // Helper closure: build one output batch for a given row range.
+        let build_batch = |emit_plan: &[AggColEmit],
+                           ns_cols: &[ArrayRef],
+                           start: usize,
+                           len: usize,
+                           utf8_values: &HashMap<usize, ArrayRef>,
+                           out_schema: &SchemaRef|
+         -> Result<RecordBatch> {
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(emit_plan.len());
+            for emit in emit_plan {
+                match *emit {
+                    AggColEmit::Primitive(ns_idx) => {
+                        cols.push(Arc::clone(&ns_cols[ns_idx]));
+                    }
+                    AggColEmit::DictAsInt32(d) => {
+                        cols.push(Arc::new(self.dicts[d].keys_slice(start, len)));
+                    }
+                    AggColEmit::DictAsUtf8(d) => {
+                        let values = utf8_values
+                            .get(&d)
+                            .context("missing pre-built values for DictAsUtf8 column")?;
+                        let dict_arr =
+                            self.dicts[d].dictionary_slice_with_values(start, len, values)?;
+                        cols.push(
+                            datafusion::arrow::compute::cast(&dict_arr, &DataType::Utf8)
+                                .context("failed to cast DictionaryArray to Utf8")?,
+                        );
+                    }
+                }
+            }
+            RecordBatch::try_new(Arc::clone(out_schema), cols)
+                .context("failed to build aggregation batch")
+        };
+
+        // Frozen chunks.
+        for (i, &len) in self.frozen_lens.iter().enumerate() {
+            let empty: Vec<ArrayRef> = Vec::new();
+            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
+                &empty
+            } else {
+                self.ns_frozen[i].columns()
+            };
+            out.push(build_batch(
+                emit_plan,
+                ns_cols,
+                offset,
+                len,
+                &utf8_values,
+                out_schema,
+            )?);
+            offset += len;
+        }
+
+        // Active (in-flight) tail.
+        if self.active_rows > 0 {
+            out.push(build_batch(
+                emit_plan,
+                &active_ns_cols,
+                offset,
+                self.active_rows,
+                &utf8_values,
+                out_schema,
+            )?);
+        }
+
+        Ok((out, values_map))
+    }
+
+    /// Assemble just the single internal-schema row at `doc_id` (point lookup).
+    /// Avoids materializing the whole snapshot: frozen primitive columns are
+    /// sliced (Arc-cheap) and only the one dict slice is built.
+    fn row_at(&self, doc_id: usize) -> Result<Option<RecordBatch>> {
+        if doc_id >= self.total_rows() {
+            return Ok(None);
+        }
+        let dict_values: Vec<ArrayRef> = self.dicts.iter().map(DictColumn::values_array).collect();
+        let mut offset = 0usize;
+        for (i, &len) in self.frozen_lens.iter().enumerate() {
+            if doc_id < offset + len {
+                let local = doc_id - offset;
+                let ns_cols: Vec<ArrayRef> = if self.ns_builders.is_empty() {
+                    Vec::new()
+                } else {
+                    self.ns_frozen[i]
+                        .columns()
+                        .iter()
+                        .map(|c| c.slice(local, 1))
+                        .collect()
+                };
+                return self.assemble(&ns_cols, doc_id, 1, &dict_values).map(Some);
+            }
+            offset += len;
+        }
+        // Active (in-flight) tail.
+        let local = doc_id - offset;
+        let ns_cols: Vec<ArrayRef> = self
+            .ns_builders
+            .iter()
+            .map(|b| b.finish_cloned().slice(local, 1))
+            .collect();
+        self.assemble(&ns_cols, doc_id, 1, &dict_values).map(Some)
+    }
+
+    /// Reset to empty after a freeze/flush.
+    fn reset(&mut self) -> Result<()> {
+        self.ns_frozen.clear();
+        self.frozen_lens.clear();
+        self.frozen_rows = 0;
+        self.active_rows = 0;
+        for d in &mut self.dicts {
+            d.clear();
+        }
+        self.ns_builders = self
+            .ns_schema
             .fields()
             .iter()
             .map(|f| make_builder(f.data_type()))
             .collect::<Result<Vec<_>>>()?;
-
-        let output_fields: Vec<Field> = schema
-            .fields()
-            .iter()
-            .map(|f| {
-                if f.data_type() == &DataType::Utf8 {
-                    Field::new(
-                        f.name(),
-                        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-                        f.is_nullable(),
-                    )
-                } else {
-                    f.as_ref().clone()
-                }
-            })
-            .collect();
-
-        Ok(Self {
-            schema: Arc::new(Schema::new(output_fields)),
-            builders,
-        })
-    }
-
-    fn append_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        for (i, builder) in self.builders.iter_mut().enumerate() {
-            append_array_to_builder(builder.as_mut(), batch.column(i).as_ref())?;
-        }
         Ok(())
     }
 
-    fn len(&self) -> usize {
-        self.builders.first().map_or(0, |b| b.len())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Estimate the actual in-memory size of builder contents by calling
-    /// `finish_cloned()` on each builder and summing `get_array_memory_size()`.
-    ///
-    /// This is more accurate than summing raw batch sizes (which can be ~40x
-    /// too large for dictionary-encoded columns) but more expensive since it
-    /// clones builder state. Call sparingly (e.g., only when the fast estimate
-    /// suggests we might be near a byte threshold).
+    /// Approximate in-memory size of buffered data (non-string frozen + active
+    /// builders + segment dictionaries).
     fn estimate_memory_bytes(&self) -> u64 {
-        self.builders
+        let frozen: u64 = self
+            .ns_frozen
+            .iter()
+            .map(|b| b.get_array_memory_size() as u64)
+            .sum();
+        let active: u64 = self
+            .ns_builders
             .iter()
             .map(|b| b.finish_cloned().get_array_memory_size() as u64)
-            .sum()
-    }
-
-    /// Non-destructive snapshot — builders keep their data.
-    fn snapshot(&self) -> Result<RecordBatch> {
-        let arrays: Vec<ArrayRef> = self.builders.iter().map(|b| b.finish_cloned()).collect();
-        RecordBatch::try_new(Arc::clone(&self.schema), arrays)
-            .context("failed to build RecordBatch from column builders")
-    }
-
-    /// Destructive finish — resets builders to empty.
-    fn finish(&mut self) -> Result<RecordBatch> {
-        let arrays: Vec<ArrayRef> = self.builders.iter_mut().map(|b| b.finish()).collect();
-        RecordBatch::try_new(Arc::clone(&self.schema), arrays)
-            .context("failed to finish column builders into RecordBatch")
+            .sum();
+        let dicts: u64 = self.dicts.iter().map(|d| d.memory_bytes() as u64).sum();
+        frozen + active + dicts
     }
 }
 
@@ -321,16 +640,13 @@ impl std::fmt::Debug for MutableSegment {
 impl MutableSegment {
     /// Create a new, empty mutable segment for the given partition (append-only).
     pub fn new(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
-        let builders = ColumnBuilders::new(&schema).expect("failed to create column builders");
+        let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");
         Self {
             schema,
             partition,
             start_offset,
             created_at: std::sync::Mutex::new(Instant::now()),
-            buffer: RwLock::new(SegmentBuffer {
-                frozen: Vec::with_capacity(16),
-                builders,
-            }),
+            buffer: RwLock::new(buffer),
             num_rows: AtomicUsize::new(0),
             estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
@@ -341,16 +657,13 @@ impl MutableSegment {
 
     /// Create a new, empty mutable segment with upsert support (validity bitmap enabled).
     pub fn new_with_upsert(schema: SchemaRef, partition: i32, start_offset: i64) -> Self {
-        let builders = ColumnBuilders::new(&schema).expect("failed to create column builders");
+        let buffer = SegmentBuffer::new(&schema).expect("failed to create segment buffer");
         Self {
             schema,
             partition,
             start_offset,
             created_at: std::sync::Mutex::new(Instant::now()),
-            buffer: RwLock::new(SegmentBuffer {
-                frozen: Vec::with_capacity(16),
-                builders,
-            }),
+            buffer: RwLock::new(buffer),
             num_rows: AtomicUsize::new(0),
             estimated_bytes: AtomicU64::new(0),
             latest_offset: AtomicI64::new(start_offset),
@@ -389,7 +702,7 @@ impl MutableSegment {
             let start = u32::try_from(self.num_rows.load(Ordering::Relaxed))
                 .context("row index overflow")?;
 
-            guard.builders.append_batch(&batch)?;
+            guard.append_batch(&batch)?;
             self.num_rows.fetch_add(row_count, Ordering::Relaxed);
             self.estimated_bytes
                 .fetch_add(batch_bytes, Ordering::Relaxed);
@@ -403,10 +716,7 @@ impl MutableSegment {
                 }
             }
 
-            if guard.builders.len() >= BUILDER_FLUSH_THRESHOLD {
-                let batch = guard.builders.finish()?;
-                guard.frozen.push(batch);
-            }
+            guard.maybe_freeze_active()?;
 
             start
         };
@@ -460,33 +770,18 @@ impl MutableSegment {
             }
         }
 
-        // Snapshot the raw batches (frozen + builder).
-        let raw_batches = {
+        // Assemble just the target row (point lookup), then cast dict→Utf8.
+        let row = {
             let guard = self
                 .buffer
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on read_row: {e}"))?;
-
-            let mut result = guard.frozen.clone();
-            if !guard.builders.is_empty() {
-                result.push(guard.builders.snapshot()?);
-            }
-            result
+            let doc = usize::try_from(doc_id).context("doc_id overflow")?;
+            guard.row_at(doc)?
         };
 
-        // Walk batches to find the row at the given doc_id offset.
-        let mut cumulative: u32 = 0;
-        for batch in &raw_batches {
-            let batch_rows =
-                u32::try_from(batch.num_rows()).context("batch row count exceeds u32")?;
-            if doc_id >= cumulative && doc_id < cumulative + batch_rows {
-                let offset = usize::try_from(doc_id - cumulative).context("row offset overflow")?;
-                let sliced = batch.slice(offset, 1);
-                // Cast dict-encoded columns back to the table schema.
-                let casted = cast_to_table_schema(&sliced, &self.schema)?;
-                return Ok(Some(casted));
-            }
-            cumulative += batch_rows;
+        if let Some(batch) = row {
+            return Ok(Some(cast_to_table_schema(&batch, &self.schema)?));
         }
 
         Ok(None)
@@ -511,11 +806,7 @@ impl MutableSegment {
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
 
-            let mut result = guard.frozen.clone();
-            if !guard.builders.is_empty() {
-                result.push(guard.builders.snapshot()?);
-            }
-            result
+            guard.raw_batches()?
         };
 
         if raw_batches.is_empty() {
@@ -591,12 +882,8 @@ impl MutableSegment {
                 None
             };
 
-            if !guard.builders.is_empty() {
-                let batch = guard.builders.finish()?;
-                guard.frozen.push(batch);
-            }
-
-            let batches = std::mem::take(&mut guard.frozen);
+            let batches = guard.raw_batches()?;
+            guard.reset()?;
             let offset = self.latest_offset.load(Ordering::Relaxed);
 
             (batches, offset, bitmap)
@@ -661,18 +948,11 @@ impl MutableSegment {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let frozen_bytes: u64 = guard
-            .frozen
-            .iter()
-            .flat_map(|b| b.columns().iter())
-            .map(|c| c.get_array_memory_size() as u64)
-            .sum();
-
-        let builder_bytes = guard.builders.estimate_memory_bytes();
+        let bytes = guard.estimate_memory_bytes();
 
         drop(guard);
 
-        frozen_bytes + builder_bytes
+        bytes
     }
 
     /// Latest Kafka offset stored in this segment (relaxed read).
@@ -730,21 +1010,157 @@ impl Segment for MutableSegment {
 }
 
 impl MutableSegment {
+    /// Aggregation-tailored snapshot: dictionary-encoded **group-by** columns
+    /// that are NOT referenced by any predicate are emitted as their raw `Int32`
+    /// dict keys, so DataFusion groups on integers instead of materialized
+    /// strings (no dict→Utf8 cast, no string hashing). Every other column is
+    /// emitted in the table schema (dict columns cast to Utf8). Returns the
+    /// batches plus, per Int32-emitted group-by column, the segment dictionary
+    /// values used to map IDs back to strings on output.
+    ///
+    /// IDs are consistent across batches because the segment uses one
+    /// dictionary per column (the forward-index model).
+    fn aggregation_snapshot(
+        &self,
+        request: &AggregationRequest,
+    ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
+        // Range and exclusion predicate columns must stay Utf8: dict IDs are not
+        // value-ordered (so range bounds are meaningless on them), and exclusion
+        // predicates are not applied in this path.
+        let mut keep_utf8: HashSet<&str> = HashSet::new();
+        for p in &request.range_predicates {
+            keep_utf8.insert(p.column.as_str());
+        }
+        for p in &request.exclusion_predicates {
+            keep_utf8.insert(p.column.as_str());
+        }
+        // Columns we can group on, or equality-filter, in Int32 dict-ID space.
+        let mut int32_candidates: HashSet<&str> =
+            request.group_by.iter().map(String::as_str).collect();
+        for p in &request.predicates {
+            int32_candidates.insert(p.column.as_str());
+        }
+
+        let needed = crate::parquet_segment::needed_columns(request);
+
+        // Build the emit plan and output schema by consulting `sources` in the
+        // buffer. We only need a read lock briefly to inspect the schema/sources.
+        let (batches, values_map) = {
+            let guard = self
+                .buffer
+                .read()
+                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
+
+            let buf_schema = &guard.output_schema;
+            let mut emit_plan: Vec<AggColEmit> = Vec::with_capacity(needed.len());
+            let mut out_fields: Vec<Field> = Vec::with_capacity(needed.len());
+
+            for name in &needed {
+                let Ok(buf_idx) = buf_schema.index_of(name) else {
+                    continue;
+                };
+                let field = buf_schema.field(buf_idx);
+                match guard.sources[buf_idx] {
+                    ColSource::Dict(d) => {
+                        let as_int32 = int32_candidates.contains(name.as_str())
+                            && !keep_utf8.contains(name.as_str());
+                        if as_int32 {
+                            out_fields
+                                .push(Field::new(name, DataType::Int32, field.is_nullable()));
+                            emit_plan.push(AggColEmit::DictAsInt32(d));
+                        } else {
+                            out_fields
+                                .push(Field::new(name, DataType::Utf8, field.is_nullable()));
+                            emit_plan.push(AggColEmit::DictAsUtf8(d));
+                        }
+                    }
+                    ColSource::Primitive(ns_idx) => {
+                        out_fields.push(Field::new(
+                            name,
+                            field.data_type().clone(),
+                            field.is_nullable(),
+                        ));
+                        emit_plan.push(AggColEmit::Primitive(ns_idx));
+                    }
+                }
+            }
+            let out_schema = Arc::new(Schema::new(out_fields));
+
+            guard.aggregation_batches(&emit_plan, &out_schema)?
+        };
+
+        // Apply bitmap filtering on the returned batches (same as before).
+        let filtered = if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let bitmap = bitmap_lock
+                .read()
+                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
+            filter_batches_by_bitmap(&batches, &bitmap)?
+        } else {
+            batches
+        };
+        if filtered.is_empty() {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+
+        Ok((filtered, values_map))
+    }
+
+    /// Map `Int32` dict-ID group columns in an aggregation result back to their
+    /// string values, restoring the table-schema (Utf8) group-by columns.
+    fn map_group_ids_to_strings(
+        &self,
+        base: RecordBatch,
+        request: &AggregationRequest,
+        values_map: &HashMap<String, ArrayRef>,
+    ) -> Result<RecordBatch> {
+        if values_map.is_empty() {
+            return Ok(base);
+        }
+        let mut fields: Vec<Arc<Field>> = base.schema().fields().to_vec();
+        let mut cols: Vec<ArrayRef> = base.columns().to_vec();
+        for (i, gb) in request.group_by.iter().enumerate() {
+            let Some(values) = values_map.get(gb) else {
+                continue;
+            };
+            // Already Utf8 (e.g. an empty result built from the table schema) —
+            // nothing to map.
+            let Some(ids) = cols[i].as_any().downcast_ref::<Int32Array>() else {
+                continue;
+            };
+            let vals = values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("expected Utf8 dictionary values")?;
+            let mut builder = StringBuilder::with_capacity(ids.len(), ids.len() * 8);
+            for row in 0..ids.len() {
+                if ids.is_null(row) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(vals.value(usize::try_from(ids.value(row))?));
+                }
+            }
+            let src = self.schema.field_with_name(gb)?;
+            fields[i] = Arc::new(src.clone());
+            cols[i] = Arc::new(builder.finish());
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
+            .context("failed to map dict IDs back to strings")
+    }
+
     /// Async implementation of the in-memory aggregation query.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = Instant::now();
 
-        let t0 = Instant::now();
-        let needed = crate::parquet_segment::needed_columns(request);
-        let indices: Vec<usize> = needed
+        let has_hll = request
+            .aggregates
             .iter()
-            .filter_map(|name| self.schema.index_of(name).ok())
-            .collect();
-        let batches = if indices.is_empty() {
-            self.snapshot()?
-        } else {
-            self.snapshot_projected(Some(&indices))?
-        };
+            .any(|a| a.function == AggFunction::DistinctCountHll);
+
+        let t0 = Instant::now();
+        // Group-by dictionary columns are emitted as Int32 dict keys (grouped on
+        // integers, not strings); HLL metric columns stay Utf8. The HLL sketch
+        // computation groups in the same Int32 dict-ID space.
+        let (batches, values_map) = self.aggregation_snapshot(request)?;
         let snapshot_us = t0.elapsed().as_micros();
 
         if batches.is_empty() {
@@ -754,11 +1170,6 @@ impl MutableSegment {
 
         let batch_count = batches.len();
         let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
-
-        let has_hll = request
-            .aggregates
-            .iter()
-            .any(|a| a.function == AggFunction::DistinctCountHll);
 
         let t0 = Instant::now();
         let raw_for_hll = if has_hll {
@@ -788,14 +1199,21 @@ impl MutableSegment {
 
         let t0 = Instant::now();
         for predicate in &request.predicates {
-            df = df
-                .filter(col(&predicate.column).eq(lit(&predicate.value)))
-                .with_context(|| {
-                    format!(
-                        "failed to apply filter: {} = '{}'",
-                        predicate.column, predicate.value
-                    )
-                })?;
+            // If the column was emitted as Int32 dict IDs, translate the literal
+            // to its dict ID and filter on the integer; a value absent from this
+            // segment's dictionary maps to -1, which matches no row.
+            let filter_expr = if let Some(values) = values_map.get(&predicate.column) {
+                let id = dict_id_of(values, &predicate.value)?;
+                col(&predicate.column).eq(lit(id))
+            } else {
+                col(&predicate.column).eq(lit(&predicate.value))
+            };
+            df = df.filter(filter_expr).with_context(|| {
+                format!(
+                    "failed to apply filter: {} = '{}'",
+                    predicate.column, predicate.value
+                )
+            })?;
         }
 
         // Apply range predicates as filters.
@@ -895,34 +1313,23 @@ impl MutableSegment {
         };
         let exec_us = t0.elapsed().as_micros();
 
-        let hll_us = if has_hll {
-            let t0 = Instant::now();
-            let result = compute_hll_sketches_for_scan(
+        // HLL sketches are computed in dict-ID space (group columns are Int32),
+        // matching `raw_for_hll`; the result keeps the Int32 group columns.
+        let t0 = Instant::now();
+        let result = if has_hll {
+            compute_hll_sketches_for_scan(
                 &raw_for_hll.expect("raw_for_hll set when has_hll is true"),
                 &base_batch,
                 request,
-            );
-            let elapsed = t0.elapsed().as_micros();
-
-            tracing::info!(
-                rows = row_count,
-                batches = batch_count,
-                snapshot_us,
-                hll_clone_us,
-                memtable_us,
-                ctx_us,
-                table_us,
-                filter_us,
-                exec_us,
-                hll_us = elapsed,
-                total_us = t_total.elapsed().as_micros(),
-                "mutable_segment query timing"
-            );
-
-            return result;
+            )?
         } else {
-            0u128
+            base_batch
         };
+        let hll_us = t0.elapsed().as_micros();
+
+        // Restore Utf8 group-by columns from their Int32 dict IDs on the final
+        // result (no-op when no group-by column was emitted as Int32).
+        let result = self.map_group_ids_to_strings(result, request, &values_map)?;
 
         tracing::info!(
             rows = row_count,
@@ -939,7 +1346,7 @@ impl MutableSegment {
             "mutable_segment query timing"
         );
 
-        Ok(base_batch)
+        Ok(result)
     }
 }
 
@@ -1273,6 +1680,41 @@ mod tests {
         );
     }
 
+    /// An equality predicate whose value is absent from this segment's
+    /// dictionary translates to dict-ID -1, which matches no row — so the
+    /// segment correctly returns an empty result (regression: the empty result
+    /// comes back Utf8-typed and must not trip the Int32→string mapping).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_with_predicate_value_absent_from_dictionary_is_empty() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_city_batch(&schema, &["NYC", "Berlin"], &["US", "DE"], &[8, 3]),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec!["city".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![crate::segment_query::EqualityPredicate {
+                column: "country".to_owned(),
+                value: "ZZ".to_owned(), // never ingested
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        let result = seg.query(&request).expect("query should succeed");
+        assert_eq!(
+            result.num_rows(),
+            0,
+            "predicate value absent from the dictionary must match no rows"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_count_star_returns_correct_counts() {
         let schema = segment_test_schema();
@@ -1325,6 +1767,87 @@ mod tests {
             ],
             "COUNT(*) per country should match"
         );
+    }
+
+    /// HLL group-by must run through the Int32 dict-ID path: the group column is
+    /// emitted as dict keys, sketches are built in dict-ID space, and the group
+    /// column is mapped back to Utf8 on output. Distinct counts must be correct.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_hll_group_by_through_dict_id_path() {
+        use datafusion::arrow::array::BinaryArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("session", DataType::Utf8, false),
+        ]));
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        // US: 10 distinct sessions; DE: 3 distinct; JP: 1 distinct.
+        let mut countries: Vec<&str> = Vec::new();
+        let mut sessions: Vec<String> = Vec::new();
+        for i in 0..50 {
+            countries.push("US");
+            sessions.push(format!("s{}", i % 10));
+        }
+        for i in 0..20 {
+            countries.push("DE");
+            sessions.push(format!("s{}", i % 3));
+        }
+        for _ in 0..5 {
+            countries.push("JP");
+            sessions.push("s0".to_owned());
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(countries)),
+                Arc::new(StringArray::from(
+                    sessions.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        seg.append(batch, 1).expect("append");
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "session".to_owned(),
+                function: AggFunction::DistinctCountHll,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        let result = seg.query(&request).expect("hll query");
+
+        // Group column must be restored to Utf8 (mapped back from Int32 IDs).
+        assert_eq!(
+            result.schema().field(0).data_type(),
+            &DataType::Utf8,
+            "group column must be Utf8 on output, not Int32 dict IDs"
+        );
+        let country_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("Utf8 group column");
+        let sketches = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("Binary HLL sketch column");
+
+        let mut got: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        for i in 0..result.num_rows() {
+            let hll =
+                crate::hll::HyperLogLog::deserialize(sketches.value(i)).expect("deserialize sketch");
+            got.insert(country_col.value(i).to_owned(), hll.count());
+        }
+
+        assert!((9..=11).contains(&got["US"]), "US ~10 distinct, got {}", got["US"]);
+        assert!((2..=4).contains(&got["DE"]), "DE ~3 distinct, got {}", got["DE"]);
+        assert!((1..=2).contains(&got["JP"]), "JP ~1 distinct, got {}", got["JP"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1767,6 +2290,136 @@ mod tests {
              amplified: {amplified_elapsed:?}. \
              Expected < 0.95x — filter-before-cast should make the amplified case \
              faster since it casts 10x fewer rows."
+        );
+    }
+
+    /// Regression test: aggregation/snapshot time must scale with `total_rows`,
+    /// NOT with `batches × cardinality`. Before the dict-ID snapshot fix, a
+    /// high-cardinality column spread across many frozen batches caused the
+    /// snapshot to rebuild the dictionary per-batch, leading to O(batches ×
+    /// cardinality) cost instead of O(rows).
+    ///
+    /// The test creates two segments with identical total rows and cardinality:
+    /// - **Wide**: 15 batches × 10K rows (≈150K distinct sessions)
+    /// - **Narrow**: 1 batch × 150K rows (same 150K distinct sessions)
+    ///
+    /// If the optimization holds, both take roughly the same time. The
+    /// regression would show the wide segment being ≫3x slower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aggregation_snapshot_scales_with_rows_not_batches_times_cardinality() {
+        use std::time::Instant;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("session", DataType::Utf8, false),
+            Field::new("country", DataType::Utf8, false),
+        ]));
+
+        let batch_size = 10_000;
+        let num_batches = 15;
+        let total_rows = batch_size * num_batches;
+
+        // ── Wide segment: many batches, high cardinality ────────────────
+        // Each batch has unique session values → ~150K distinct total.
+        let wide_seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        for b in 0..num_batches {
+            let sessions: Vec<String> = (0..batch_size)
+                .map(|i| format!("sess_{}_{}", b, i))
+                .collect();
+            let countries: Vec<&str> = (0..batch_size)
+                .map(|i| if i % 2 == 0 { "US" } else { "DE" })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(
+                        sessions.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(countries)),
+                ],
+            )
+            .unwrap();
+            wide_seg
+                .append(batch, i64::try_from(b * batch_size).unwrap())
+                .unwrap();
+        }
+
+        // ── Narrow segment: 1 batch, same total rows, same cardinality ──
+        let narrow_seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        {
+            let sessions: Vec<String> = (0..total_rows)
+                .map(|i| format!("sess_{}_{}", i / batch_size, i % batch_size))
+                .collect();
+            let countries: Vec<&str> = (0..total_rows)
+                .map(|i| if i % 2 == 0 { "US" } else { "DE" })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(
+                        sessions.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(countries)),
+                ],
+            )
+            .unwrap();
+            narrow_seg
+                .append(batch, i64::try_from(total_rows - 1).unwrap())
+                .unwrap();
+        }
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "session".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // Warm up
+        for _ in 0..3 {
+            std::hint::black_box(wide_seg.query(&request).unwrap());
+            std::hint::black_box(narrow_seg.query(&request).unwrap());
+        }
+
+        let iterations = 10;
+
+        let wide_start = Instant::now();
+        for _ in 0..iterations {
+            let r = wide_seg.query(&request).unwrap();
+            std::hint::black_box(&r);
+        }
+        let wide_elapsed = wide_start.elapsed();
+
+        let narrow_start = Instant::now();
+        for _ in 0..iterations {
+            let r = narrow_seg.query(&request).unwrap();
+            std::hint::black_box(&r);
+        }
+        let narrow_elapsed = narrow_start.elapsed();
+
+        // Correctness: both should return same counts
+        let wide_result = wide_seg.query(&request).unwrap();
+        let narrow_result = narrow_seg.query(&request).unwrap();
+        assert_eq!(wide_result.num_rows(), 2, "should have 2 groups (US, DE)");
+        assert_eq!(
+            narrow_result.num_rows(),
+            2,
+            "should have 2 groups (US, DE)"
+        );
+
+        // Performance: wide segment should NOT be dramatically slower than narrow.
+        // Before the fix, wide was ~15x slower (batches × cardinality).
+        // After the fix, it should be within 3x (just slightly more overhead
+        // from multiple frozen chunks vs one large batch).
+        let ratio = wide_elapsed.as_nanos() as f64 / narrow_elapsed.as_nanos() as f64;
+        assert!(
+            ratio < 3.0,
+            "Wide segment (15 batches × 10K cardinality) took {ratio:.2}x vs narrow \
+             (1 batch, same cardinality). wide: {wide_elapsed:?}, narrow: {narrow_elapsed:?}. \
+             Expected < 3.0x — snapshot should scale with rows, not batches × cardinality."
         );
     }
 
