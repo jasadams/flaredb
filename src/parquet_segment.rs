@@ -135,7 +135,7 @@ impl ParquetSegment {
             None
         };
 
-        let indexes = SegmentIndexes::new(segment_dir.clone(), st_cache, None, None);
+        let indexes = SegmentIndexes::new(segment_dir.clone(), st_cache, None, None, None);
 
         Self {
             segment_dir,
@@ -178,6 +178,7 @@ impl ParquetSegment {
             Some(index_cache),
             None, // inverted cache — will be added in a future task
             None, // bloom cache — will be added in a future task
+            None, // column stats — will be added in a future task
         );
 
         Self {
