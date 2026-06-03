@@ -902,3 +902,59 @@ async fn segment_query_populates_query_stats_for_http_include_stats() {
         "stats should contain meaningful data: {qs:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hll_multi_segment_distinct_not_rowcount() {
+    // Two segments, tenant=A, high-cardinality `bucket` (many tuples), but
+    // `session` repeats → only 10 distinct sessions total. The true
+    // DISTINCTCOUNTHLL(session) WHERE tenant='A' is ~10, NOT ~200 (rows) and
+    // NOT ~20 (per-segment summed). Reproduces the real multi-segment bug
+    // that single-segment tests miss.
+    use datafusion::arrow::array::Int64Array;
+
+    let mut csv1 = String::from("tenant,bucket,session\n");
+    for i in 0..100 {
+        csv1.push_str(&format!("A,b{i},s{}\n", i % 10));
+    }
+    let mut csv2 = String::from("tenant,bucket,session\n");
+    for i in 100..200 {
+        csv2.push_str(&format!("A,b{i},s{}\n", i % 10));
+    }
+
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "session".to_owned(),
+            functions: vec![AggregationFunction::DistinctCountHll],
+        }],
+        max_leaf_records: 10,
+    };
+
+    let h = OptimizationTestHarness::builder()
+        .table("t", &csv1)
+        .extra_segment(&csv2)
+        .star_tree_config(config)
+        .build()
+        .await;
+
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    let df = h
+        .ctx
+        .sql("SELECT DISTINCTCOUNTHLL(session) AS d FROM t WHERE tenant = 'A'")
+        .await
+        .expect("sql");
+    let batches = df.collect().await.expect("collect");
+    let est = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64 result")
+        .value(0);
+    assert!(
+        est < 20,
+        "DISTINCTCOUNTHLL(session) for tenant=A should be ~10, got {est} \
+         (~200 = row count, ~20 = per-segment summed)"
+    );
+}

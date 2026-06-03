@@ -1357,6 +1357,259 @@ mod tests {
         StarTreeBuilder::build(&[batch], &simple_config()).expect("build should succeed")
     }
 
+    /// Reproduction: a node aggregating MANY dimension-tuples but FEW
+    /// distinct session_ids must report ~the distinct sessions, not the
+    /// number of tuples/docs. High-cardinality dims (many tuples) with a
+    /// low-cardinality HLL column (sessions repeat across tuples) exposes a
+    /// build-time aggregation that counts docs instead of unioning sketches.
+    #[test]
+    fn hll_aggregates_distinct_sessions_not_doc_count() {
+        use crate::hll::HyperLogLog;
+        use datafusion::arrow::array::BinaryArray;
+
+        // tenant=A, bucket=0..2000 (each unique → 2000 dim-tuples/docs),
+        // session = s{bucket % 50} → only 50 distinct sessions overall.
+        let n = 2000usize;
+        let tenant: Vec<&str> = vec!["A"; n];
+        let bucket: Vec<String> = (0..n).map(|i| format!("b{i}")).collect();
+        let session: Vec<String> = (0..n).map(|i| format!("s{}", i % 50)).collect();
+        // canonical: unique per row (high cardinality), mirrors the real
+        // config's second HLL metric (canonical_id).
+        let canonical: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("bucket", DataType::Utf8, false),
+            Field::new("session", DataType::Utf8, false),
+            Field::new("canonical", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenant)),
+                Arc::new(StringArray::from(
+                    bucket.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    session.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    canonical.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch valid");
+
+        // Test both shapes:
+        //  - max_leaf=10:      tenant=A splits on bucket → aggregate via the
+        //    MERGE-of-child-docs path (create_aggregate_from_docs / star).
+        //  - max_leaf=1_000_000: tenant=A stays ONE leaf with 2000 raw docs →
+        //    aggregate via create_single_aggregate over the raw range. This is
+        //    the path the real index hits (max_leaf_records=10000, big leaves).
+        for max_leaf in [10usize, 1_000_000usize] {
+            // Three metrics, matching the real events config layout:
+            // COUNT(*), HLL(session), HLL(canonical). The HLL(session) column
+            // is the MIDDLE metric — a column-index slip would read COUNT or
+            // the (high-cardinality) canonical sketch instead.
+            let config = StarTreeConfig {
+                dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+                metric_aggregations: vec![
+                    MetricAggregation {
+                        column: "*".to_owned(),
+                        functions: vec![AggregationFunction::Count],
+                    },
+                    MetricAggregation {
+                        column: "session".to_owned(),
+                        functions: vec![AggregationFunction::DistinctCountHll],
+                    },
+                    MetricAggregation {
+                        column: "canonical".to_owned(),
+                        functions: vec![AggregationFunction::DistinctCountHll],
+                    },
+                ],
+                max_leaf_records: max_leaf,
+            };
+            let index =
+                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let q = StarTreeQuerier::new(&index);
+
+            // Query tenant=A (aggregates across all 2000 buckets). True
+            // distinct sessions = 50.
+            let result = q
+                .query(
+                    &[DimensionPredicate {
+                        dimension: "tenant".to_owned(),
+                        value: "A".to_owned(),
+                    }],
+                    &[],
+                    &[],
+                    &[],
+                    &[("session".to_owned(), AggregationFunction::DistinctCountHll)],
+                )
+                .expect("query should succeed");
+            let col = result
+                .column(result.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL Binary");
+            let est = HyperLogLog::deserialize(col.value(0))
+                .expect("deserialize")
+                .count();
+            assert!(
+                est < 80,
+                "max_leaf={max_leaf}: tenant=A distinct sessions should be ~50, \
+                 got {est} (≈2000 means it counted dim-tuples/docs, not distinct)"
+            );
+        }
+    }
+
+    /// Reproduction: DISTINCTCOUNTHLL must scope to a predicate on a DEEP
+    /// dimension, not read a broader node's sketch. Tests both the
+    /// PreAggregated path (small max_leaf → tree splits to `device`) and the
+    /// LeafRange path (large max_leaf → `(A,US)` is a leaf with `device`
+    /// remaining). Truth: A/US/mobile has 2 distinct users; A/US has 52.
+    #[test]
+    fn hll_respects_deep_predicate() {
+        use crate::hll::HyperLogLog;
+        use datafusion::arrow::array::BinaryArray;
+
+        // Mirror the real events shape: 6 dims, predicates on a GAPPY subset
+        // (tenant=0, hour=2, country=3, device=5) with UNFILTERED dims
+        // (date=1, etype=4) carrying multiple values between them.
+        let mut tenant: Vec<&str> = Vec::new();
+        let mut date: Vec<&str> = Vec::new();
+        let mut hour: Vec<&str> = Vec::new();
+        let mut country: Vec<&str> = Vec::new();
+        let mut etype: Vec<&str> = Vec::new();
+        let mut device: Vec<&str> = Vec::new();
+        let mut user: Vec<String> = Vec::new();
+        let mut push = |t: &'static str,
+                        dt: &'static str,
+                        h: &'static str,
+                        c: &'static str,
+                        e: &'static str,
+                        dv: &'static str,
+                        u: String| {
+            tenant.push(t);
+            date.push(dt);
+            hour.push(h);
+            country.push(c);
+            etype.push(e);
+            device.push(dv);
+            user.push(u);
+        };
+        // Target cell A/h1/US/mobile across dates {d1,d2} and etypes {click,view}:
+        // 2 distinct users (u0,u1).
+        for dt in ["d1", "d2"] {
+            for e in ["click", "view"] {
+                for u in 0..2 {
+                    push("A", dt, "h1", "US", e, "mobile", format!("u{u}"));
+                }
+            }
+        }
+        // A/h1/US/desktop: 50 distinct users (u10..u59) — same hour/country,
+        // different device. These must NOT count for device=mobile.
+        for dt in ["d1", "d2"] {
+            for e in ["click", "view"] {
+                for u in 10..60 {
+                    push("A", dt, "h1", "US", e, "desktop", format!("u{u}"));
+                }
+            }
+        }
+        // Other tenants, same hour — must NOT count for tenant=A.
+        for u in 1000..1050 {
+            push("B", "d1", "h1", "US", "click", "mobile", format!("u{u}"));
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("date", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("country", DataType::Utf8, false),
+            Field::new("etype", DataType::Utf8, false),
+            Field::new("device", DataType::Utf8, false),
+            Field::new("user", DataType::Utf8, false),
+        ]));
+        let user_refs: Vec<&str> = user.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenant.clone())),
+                Arc::new(StringArray::from(date.clone())),
+                Arc::new(StringArray::from(hour.clone())),
+                Arc::new(StringArray::from(country.clone())),
+                Arc::new(StringArray::from(etype.clone())),
+                Arc::new(StringArray::from(device.clone())),
+                Arc::new(StringArray::from(user_refs)),
+            ],
+        )
+        .expect("batch valid");
+
+        for max_leaf in [1usize, 100_000usize] {
+            let config = StarTreeConfig {
+                dimensions_split_order: vec![
+                    "tenant".to_owned(),
+                    "date".to_owned(),
+                    "hour".to_owned(),
+                    "country".to_owned(),
+                    "etype".to_owned(),
+                    "device".to_owned(),
+                ],
+                metric_aggregations: vec![MetricAggregation {
+                    column: "user".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                }],
+                max_leaf_records: max_leaf,
+            };
+            let index =
+                StarTreeBuilder::build(&[batch.clone()], &config).expect("build should succeed");
+            let q = StarTreeQuerier::new(&index);
+
+            let preds = vec![
+                DimensionPredicate {
+                    dimension: "tenant".to_owned(),
+                    value: "A".to_owned(),
+                },
+                DimensionPredicate {
+                    dimension: "hour".to_owned(),
+                    value: "h1".to_owned(),
+                },
+                DimensionPredicate {
+                    dimension: "country".to_owned(),
+                    value: "US".to_owned(),
+                },
+                DimensionPredicate {
+                    dimension: "device".to_owned(),
+                    value: "mobile".to_owned(),
+                },
+            ];
+            let result = q
+                .query(
+                    &preds,
+                    &[],
+                    &[],
+                    &[],
+                    &[("user".to_owned(), AggregationFunction::DistinctCountHll)],
+                )
+                .expect("query should succeed");
+
+            let col = result
+                .column(result.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .expect("HLL output should be Binary");
+            let est = HyperLogLog::deserialize(col.value(0))
+                .expect("deserialize sketch")
+                .count();
+
+            assert!(
+                est <= 5,
+                "max_leaf={max_leaf}: A/US/mobile HLL should be ~2, got {est} \
+                 (52 = A/US ignoring the device predicate)"
+            );
+        }
+    }
+
     // ─── Acceptance test 1: no predicates, no group-by → total ──────────
 
     #[test]
