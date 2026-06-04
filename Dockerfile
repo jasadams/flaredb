@@ -6,8 +6,11 @@ WORKDIR /usr/src/flaredb
 # Install build dependencies for rdkafka (cmake + libssl)
 RUN apt-get update && apt-get install -y cmake libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 
+ARG IMAGE_TAG=unknown
+ENV FLAREDB_IMAGE_TAG=${IMAGE_TAG}
+
 COPY . .
-RUN cargo build --release --bin rust-olap
+RUN FLAREDB_IMAGE_TAG=${IMAGE_TAG} cargo build --release --bin rust-olap
 
 # Runtime stage — must match builder's glibc (rust:latest → Debian trixie)
 FROM debian:trixie-slim

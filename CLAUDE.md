@@ -56,13 +56,14 @@ Rules for every agent (implementation, triage, verification):
 - **Lint**: `cargo clippy` (pedantic + nursery enabled — zero warnings required)
 - **Format**: `cargo fmt`
 - **Pre-commit check**: `cargo fmt --check && cargo clippy && cargo test`
+- **Container build**: `podman build -t ghcr.io/jasadams/arcstream/flaredb:<version> -f Dockerfile .` — takes **15–20 minutes** (full release compilation inside the container)
 
 ## Engineering standards
 
 **This is a database engine, not application code.** Every query path, index structure, and memory allocation must be designed for production scale — millions of rows, hundreds of segments, concurrent queries. The arcstream dashboard is a test harness, not the target. Never dismiss a performance problem because "it's fast enough for the demo." Never hand-wave a full table scan because the table is small today. If a query path is O(n) when it could be O(log n) or O(1), that's a bug regardless of current data size.
 
 ## Coding standards
-Read `CODING_STANDARDS.md` before writing any code. Key rules:
+Read `docs/CODING_STANDARDS.md` before writing any code. Key rules:
 - `anyhow::Result` for error handling, never `Box<dyn Error>` or `.unwrap()` in production paths
 - `unsafe` code is forbidden at the compiler level
 - All clippy pedantic + nursery warnings must be resolved (not suppressed) before merge
@@ -72,7 +73,8 @@ Read `CODING_STANDARDS.md` before writing any code. Key rules:
 ## Project structure
 - `src/main.rs` — SQL REPL with CSV/Parquet loading via DataFusion
 - `data/` — sample data files for testing
-- `CODING_STANDARDS.md` — full coding standards and patterns
+- `docs/CODING_STANDARDS.md` — full coding standards and patterns
+- `docs/review-logs/` — daily code review findings (fed back into coding standards via ADD skill Step 0)
 
 ## Key dependencies
 - `datafusion` — SQL query engine (parsing, planning, execution)

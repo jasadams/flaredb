@@ -297,7 +297,9 @@ impl SegmentQueryExec {
         let handle = tokio::runtime::Handle::current();
         tokio::task::block_in_place(|| {
             handle.block_on(async {
-                let ctx = datafusion::prelude::SessionContext::new();
+                let ctx = datafusion::prelude::SessionContext::new_with_config(
+                    crate::default_session_config(),
+                );
                 for (i, path) in scan_paths.iter().enumerate() {
                     ctx.register_parquet(
                         &format!("_seg{i}"),
@@ -340,7 +342,9 @@ impl SegmentQueryExec {
         let handle = tokio::runtime::Handle::current();
         tokio::task::block_in_place(|| {
             handle.block_on(async {
-                let ctx = datafusion::prelude::SessionContext::new();
+                let ctx = datafusion::prelude::SessionContext::new_with_config(
+                    crate::default_session_config(),
+                );
                 for (i, path) in cube_paths.iter().enumerate() {
                     ctx.register_parquet(
                         &format!("_cube{i}"),

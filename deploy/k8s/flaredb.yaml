@@ -37,7 +37,7 @@ spec:
     spec:
       containers:
       - name: flaredb
-        image: ghcr.io/jasadams/arcstream/flaredb:1.0.46
+        image: ghcr.io/jasadams/arcstream/flaredb:1.0.48
         imagePullPolicy: Always
         args:
         - --data-dir
