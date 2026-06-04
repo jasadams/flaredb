@@ -41,6 +41,7 @@ impl OptimizationTestHarness {
             transform_configs: None,
             extra_csv: None,
             index_second_segment: true,
+            inverted_index_columns: None,
         }
     }
 
@@ -117,6 +118,15 @@ impl OptimizationTestHarness {
         );
     }
 
+    async fn assert_inverted_count(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::InvertedCount,
+            "expected InvertedCount path for: {sql}\ngot: {info:?}"
+        );
+    }
+
     async fn execute_sql(&self, sql: &str) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
         let df = self
             .ctx
@@ -136,6 +146,7 @@ struct HarnessBuilder {
     transform_configs: Option<Vec<TransformConfig>>,
     extra_csv: Option<String>,
     index_second_segment: bool,
+    inverted_index_columns: Option<Vec<String>>,
 }
 
 impl HarnessBuilder {
@@ -165,6 +176,11 @@ impl HarnessBuilder {
         self
     }
 
+    fn inverted_index_columns(mut self, columns: Vec<String>) -> Self {
+        self.inverted_index_columns = Some(columns);
+        self
+    }
+
     async fn build(self) -> OptimizationTestHarness {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -175,6 +191,8 @@ impl HarnessBuilder {
 
         let transforms_ref = self.transform_configs.as_deref();
 
+        let inv_cols_ref = self.inverted_index_columns.as_deref();
+
         let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
         let seg1_id = load_csv_segment_with_transforms(
             &catalog,
@@ -182,6 +200,7 @@ impl HarnessBuilder {
             &csv_path,
             &self.table_name,
             transforms_ref,
+            inv_cols_ref,
         )
         .await;
 
@@ -195,6 +214,7 @@ impl HarnessBuilder {
                 &csv2_path,
                 &self.table_name,
                 transforms_ref,
+                inv_cols_ref,
             )
             .await;
             seg_ids.push(seg2_id);
@@ -219,6 +239,13 @@ impl HarnessBuilder {
             }
         }
 
+        if let Some(ref inv_cols) = self.inverted_index_columns {
+            let mut cat = catalog.write().unwrap();
+            cat.set_inverted_index_columns(&self.table_name, inv_cols.clone())
+                .unwrap();
+            cat.save().unwrap();
+        }
+
         let ctx = create_session(&catalog, &data_dir);
 
         OptimizationTestHarness { ctx, _tmp: tmp }
@@ -241,11 +268,18 @@ async fn load_csv_segment_with_transforms(
     csv_path: &Path,
     table_name: &str,
     transforms: Option<&[TransformConfig]>,
+    inverted_index_columns: Option<&[String]>,
 ) -> String {
-    let (full_schema, metadata) =
-        write_segment(csv_path, table_name, data_dir, transforms, None, None)
-            .await
-            .expect("write_segment should succeed");
+    let (full_schema, metadata) = write_segment(
+        csv_path,
+        table_name,
+        data_dir,
+        transforms,
+        inverted_index_columns,
+        None,
+    )
+    .await
+    .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
     let mut cat = catalog.write().expect("catalog lock");
     if cat.get_table(table_name).is_none() {
@@ -286,7 +320,11 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache);
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+    );
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
@@ -295,8 +333,8 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
         Arc::clone(catalog),
         data_dir.to_path_buf(),
         index_cache,
-        None,
-        None,
+        Some(inverted_cache),
+        Some(bloom_cache),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1515,4 +1553,158 @@ async fn stats_pruning_equality_keeps_matching_segment() {
         sum, 1500,
         "SUM(value) should be 100+200+300+400+500=1500 (only US segment), got {sum}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: inverted index COUNT(*) short-circuit (FLA-76)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_count_star_uses_inverted_count_path() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200\nglobex,Charlie,300\nacme,David,150\nglobex,Eve,250",
+        )
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await;
+    h.assert_inverted_count("SELECT COUNT(*) FROM profiles WHERE tenant_id = 'acme'")
+        .await;
+}
+
+#[tokio::test]
+async fn filtered_count_star_falls_through_without_inverted_index() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200\nglobex,Charlie,300",
+        )
+        // No inverted_index_columns set — no inverted index
+        .build()
+        .await;
+    h.assert_bypasses_optimizer("SELECT COUNT(*) FROM profiles WHERE tenant_id = 'acme'")
+        .await;
+}
+
+#[tokio::test]
+async fn unfiltered_count_star_on_inverted_table_bypasses() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200\nglobex,Charlie,300",
+        )
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await;
+    // Unfiltered COUNT(*) — should NOT take InvertedCount path (no predicates)
+    h.assert_bypasses_optimizer("SELECT COUNT(*) FROM profiles")
+        .await;
+}
+
+#[tokio::test]
+async fn count_star_with_group_by_bypasses_inverted() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200\nglobex,Charlie,300",
+        )
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await;
+    h.assert_bypasses_optimizer(
+        "SELECT tenant_id, COUNT(*) FROM profiles WHERE tenant_id = 'acme' GROUP BY tenant_id",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_returns_correct_result() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200\nglobex,Charlie,300\nacme,David,150\nglobex,Eve,250",
+        )
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await;
+
+    let batches = h
+        .execute_sql("SELECT COUNT(*) FROM profiles WHERE tenant_id = 'acme'")
+        .await;
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    let count_col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .unwrap();
+    assert_eq!(
+        count_col.value(0),
+        3,
+        "expected 3 rows matching tenant_id = 'acme'"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_multiple_predicates() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200\nglobex,Charlie,300\nacme,Alice,150",
+        )
+        .inverted_index_columns(vec!["tenant_id".to_owned(), "name".to_owned()])
+        .build()
+        .await;
+
+    let batches = h
+        .execute_sql("SELECT COUNT(*) FROM profiles WHERE tenant_id = 'acme' AND name = 'Alice'")
+        .await;
+    assert_eq!(batches.len(), 1);
+    let count_col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .unwrap();
+    assert_eq!(
+        count_col.value(0),
+        2,
+        "expected 2 rows matching tenant_id='acme' AND name='Alice'"
+    );
+
+    // Verify this took the inverted count path
+    h.assert_inverted_count(
+        "SELECT COUNT(*) FROM profiles WHERE tenant_id = 'acme' AND name = 'Alice'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_no_matching_rows() {
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "profiles",
+            "tenant_id,name,revenue\nacme,Alice,100\nacme,Bob,200",
+        )
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await;
+
+    let batches = h
+        .execute_sql("SELECT COUNT(*) FROM profiles WHERE tenant_id = 'nonexistent'")
+        .await;
+    assert_eq!(batches.len(), 1);
+    let count_col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .unwrap();
+    assert_eq!(
+        count_col.value(0),
+        0,
+        "expected 0 rows for nonexistent tenant_id"
+    );
+
+    h.assert_inverted_count("SELECT COUNT(*) FROM profiles WHERE tenant_id = 'nonexistent'")
+        .await;
 }
