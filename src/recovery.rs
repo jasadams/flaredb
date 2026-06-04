@@ -35,9 +35,10 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
         let seg_dir = table_dir.join(&seg.id);
         let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
         if tmp_path.exists()
-            && let Err(e) = std::fs::remove_file(&tmp_path) {
-                eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
-            }
+            && let Err(e) = std::fs::remove_file(&tmp_path)
+        {
+            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
+        }
         let needs_build = match &seg.index_config_hash {
             None => true,
             Some(existing_hash) if existing_hash != &config_hash => true,
@@ -57,10 +58,7 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
     jobs
 }
 
-pub fn collect_inverted_index_jobs(
-    table: &TableIndexInfo,
-    table_dir: &Path,
-) -> Vec<IndexJob> {
+pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
     let Some(ref columns) = table.inverted_columns else {
         return Vec::new();
     };
@@ -73,9 +71,10 @@ pub fn collect_inverted_index_jobs(
             rust_olap::inverted_index::INVERTED_INDEX_FILENAME
         ));
         if tmp_path.exists()
-            && let Err(e) = std::fs::remove_file(&tmp_path) {
-                eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
-            }
+            && let Err(e) = std::fs::remove_file(&tmp_path)
+        {
+            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
+        }
         let needs_build = match &seg.inverted_index_hash {
             None => true,
             Some(existing_hash) if existing_hash != &config_hash => true,
@@ -97,10 +96,7 @@ pub fn collect_inverted_index_jobs(
     jobs
 }
 
-pub fn collect_bloom_filter_jobs(
-    table: &TableIndexInfo,
-    table_dir: &Path,
-) -> Vec<IndexJob> {
+pub fn collect_bloom_filter_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<IndexJob> {
     let Some(ref configs) = table.bloom_configs else {
         return Vec::new();
     };
@@ -110,15 +106,14 @@ pub fn collect_bloom_filter_jobs(
         let seg_dir = table_dir.join(&seg.id);
         let rebuilding_path = seg_dir.join("data.parquet.rebuilding");
         if rebuilding_path.exists()
-            && let Err(e) = std::fs::remove_file(&rebuilding_path) {
-                eprintln!(
-                    "Warning: failed to clean up {}: {e}",
-                    rebuilding_path.display()
-                );
-            }
-        let needs_build = seg
-            .bloom_filter_hash
-            .as_ref() != Some(&config_hash);
+            && let Err(e) = std::fs::remove_file(&rebuilding_path)
+        {
+            eprintln!(
+                "Warning: failed to clean up {}: {e}",
+                rebuilding_path.display()
+            );
+        }
+        let needs_build = seg.bloom_filter_hash.as_ref() != Some(&config_hash);
         if needs_build {
             jobs.push(IndexJob {
                 table_name: table.name.clone(),
@@ -363,6 +358,31 @@ pub fn start_ingestion_pipeline(
     )
     .context("failed to register MutableTableProvider with DataFusion")?;
 
+    // Load existing validity bitmaps into the registry for upsert tables.
+    if upsert_config.is_some() {
+        for (seg_id, seg_dir) in &segment_dirs {
+            match rust_olap::parquet_segment::ParquetSegment::load_bitmap(seg_dir) {
+                Ok(Some(bitmap)) => {
+                    rust_olap::bitmap_registry::register_bitmap(
+                        &repl_state.bitmap_registry,
+                        table_name,
+                        seg_id,
+                        bitmap,
+                    )?;
+                }
+                Ok(None) => {} // No bitmap file — append-only segment or not flushed yet
+                Err(e) => {
+                    tracing::warn!(
+                        table = %table_name,
+                        segment_id = %seg_id,
+                        error = %e,
+                        "failed to load validity bitmap into registry"
+                    );
+                }
+            }
+        }
+    }
+
     let topic = config.topic.clone();
 
     let task = IngestionTask::start(
@@ -381,6 +401,7 @@ pub fn start_ingestion_pipeline(
         Arc::clone(&repl_state.memory_pressure_flag),
         Arc::clone(&repl_state.mutable_segments_registry),
         Some(Arc::clone(&repl_state.pk_index_registry)),
+        Arc::clone(&repl_state.bitmap_registry),
     )
     .context("failed to start ingestion task")?;
 

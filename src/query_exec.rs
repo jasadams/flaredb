@@ -2,7 +2,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -898,6 +898,9 @@ pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     mutable_segments: Option<MutableSegmentsRegistry>,
+    /// In-memory bitmap registry for upsert invalidation bitmaps.
+    /// When present, bitmap lookups avoid disk I/O entirely.
+    bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
     /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
     /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
     /// every query. Entries are evicted when a segment disappears from the
@@ -926,6 +929,7 @@ impl SegmentQueryPlanner {
             catalog,
             data_dir,
             mutable_segments: None,
+            bitmap_registry: None,
             segment_cache: RwLock::new(HashMap::new()),
             index_cache,
             inverted_cache,
@@ -943,12 +947,70 @@ impl SegmentQueryPlanner {
         self
     }
 
+    /// Attach an in-memory bitmap registry so bitmap lookups avoid disk I/O.
+    ///
+    /// When set, `build_uncached_segments` and `build_cached_segments` read
+    /// validity bitmaps from the registry instead of loading from
+    /// `valid_docs.bitmap` files on every query.
+    #[must_use]
+    pub fn with_bitmap_registry(
+        mut self,
+        bitmap_registry: crate::bitmap_registry::BitmapRegistry,
+    ) -> Self {
+        self.bitmap_registry = Some(bitmap_registry);
+        self
+    }
+
+    /// Resolve a validity bitmap from the in-memory registry (zero disk I/O)
+    /// or fall back to loading from disk when no registry is available.
+    ///
+    /// The registry path is the authoritative source during normal server
+    /// operation. The disk path exists for tests and standalone queries
+    /// that run without a registry.
+    fn bitmap_from_registry_or_disk(
+        &self,
+        table_name: &str,
+        segment_id: &str,
+        segment_dir: &Path,
+    ) -> Option<roaring::RoaringBitmap> {
+        if let Some(ref registry) = self.bitmap_registry
+            && let Some(lock) = crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
+        {
+            match lock.read() {
+                Ok(bm) => return Some(bm.clone()),
+                Err(e) => {
+                    tracing::error!(
+                        segment_id = %segment_id,
+                        table = %table_name,
+                        error = %e,
+                        "bitmap registry RwLock poisoned"
+                    );
+                }
+            }
+        }
+
+        // No registry or bitmap not registered — load from disk.
+        // This path is used by tests and during startup before registration.
+        match ParquetSegment::load_bitmap(segment_dir) {
+            Ok(bm) => bm,
+            Err(e) => {
+                tracing::warn!(
+                    segment_id = %segment_id,
+                    error = %e,
+                    "failed to load validity bitmap"
+                );
+                None
+            }
+        }
+    }
+
     /// Build segments for an upsert-enabled table without caching.
     ///
     /// Upsert invalidation updates the on-disk bitmap but NOT cached
     /// `ParquetSegment` instances, so serving from the cache would return
     /// stale (deleted) rows. Fresh segments are created each query with
-    /// the current bitmap loaded from disk.
+    /// the current bitmap (from the in-memory registry when available,
+    /// otherwise loaded from disk).
     fn build_uncached_segments(
         &self,
         table_name: &str,
@@ -960,17 +1022,7 @@ impl SegmentQueryPlanner {
             .iter()
             .map(|seg| {
                 let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-                let bitmap = match ParquetSegment::load_bitmap(&seg_dir) {
-                    Ok(bm) => bm,
-                    Err(e) => {
-                        tracing::warn!(
-                            segment_id = %seg.id,
-                            error = %e,
-                            "failed to load validity bitmap"
-                        );
-                        None
-                    }
-                };
+                let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
                 Arc::new(ParquetSegment::with_index_cache(
                     seg_dir,
                     Arc::clone(table_schema),
@@ -1056,17 +1108,7 @@ impl SegmentQueryPlanner {
                         "segment cache miss — creating lazy-loaded segment"
                     );
                     let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-                    let bitmap = match ParquetSegment::load_bitmap(&seg_dir) {
-                        Ok(bm) => bm,
-                        Err(e) => {
-                            tracing::warn!(
-                                segment_id = %seg.id,
-                                error = %e,
-                                "failed to load validity bitmap"
-                            );
-                            None
-                        }
-                    };
+                    let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
                     Arc::new(ParquetSegment::with_index_cache(
                         seg_dir,
                         Arc::clone(table_schema),

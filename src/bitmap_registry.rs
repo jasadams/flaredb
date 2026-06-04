@@ -1,0 +1,234 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! In-memory bitmap registry for upsert invalidation.
+//!
+//! Stores validity bitmaps for immutable segments in memory so that upsert
+//! invalidations can flip bits without per-row disk I/O. Bitmaps are flushed
+//! to disk atomically during segment flush for crash consistency.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use roaring::RoaringBitmap;
+
+use crate::catalog::Catalog;
+
+/// Shared registry mapping `table_name → segment_id → live bitmap`.
+///
+/// Used by the ingestion path to perform in-memory bit flips during upsert
+/// invalidation instead of per-row disk I/O. Bitmaps are periodically
+/// flushed to disk alongside offset checkpoints.
+pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, Arc<RwLock<RoaringBitmap>>>>>>;
+
+/// Create a new empty bitmap registry.
+pub fn new_bitmap_registry() -> BitmapRegistry {
+    Arc::new(RwLock::new(HashMap::new()))
+}
+
+/// Insert a bitmap for a `(table_name, segment_id)` pair.
+///
+/// Used when a new segment is flushed (to register the initial all-valid
+/// bitmap) and when loading existing bitmaps from disk at startup.
+pub fn register_bitmap(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    segment_id: &str,
+    bitmap: RoaringBitmap,
+) -> Result<()> {
+    let mut reg = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+
+    reg.entry(table_name.to_owned())
+        .or_default()
+        .insert(segment_id.to_owned(), Arc::new(RwLock::new(bitmap)));
+    drop(reg);
+
+    Ok(())
+}
+
+/// Look up a bitmap by `(table_name, segment_id)`.
+///
+/// Returns `None` if no bitmap is registered for the given pair.
+pub(crate) fn get_bitmap(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    segment_id: &str,
+) -> Option<Arc<RwLock<RoaringBitmap>>> {
+    let reg = registry.read().ok()?;
+    reg.get(table_name)
+        .and_then(|table_bitmaps| table_bitmaps.get(segment_id))
+        .map(Arc::clone)
+}
+
+/// Flush all bitmaps for a table to disk and update the catalog's
+/// `invalid_row_count` for each segment.
+///
+/// For each registered bitmap in the table:
+/// 1. Read-lock the bitmap and serialize to `valid_docs.bitmap` via atomic
+///    write (`.tmp` then rename)
+/// 2. Compute the invalid row count and update the catalog
+///
+/// This runs during segment flush — not per-row — so flushing all bitmaps
+/// for the table is acceptable.
+#[allow(clippy::significant_drop_tightening)]
+pub(crate) fn flush_dirty_bitmaps(
+    registry: &BitmapRegistry,
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    table_name: &str,
+) -> Result<()> {
+    let bitmaps_snapshot: Vec<(String, RoaringBitmap)> = {
+        let reg = registry
+            .read()
+            .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+
+        let Some(table_bitmaps) = reg.get(table_name) else {
+            return Ok(());
+        };
+
+        table_bitmaps
+            .iter()
+            .filter_map(|(seg_id, bitmap_lock)| {
+                let bitmap = bitmap_lock.read().ok()?;
+                Some((seg_id.clone(), bitmap.clone()))
+            })
+            .collect()
+    };
+
+    if bitmaps_snapshot.is_empty() {
+        return Ok(());
+    }
+
+    // Write each bitmap to disk and update the catalog.
+    let mut cat = catalog
+        .write()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    for (segment_id, bitmap) in &bitmaps_snapshot {
+        let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
+
+        // Atomic write: serialize to .tmp, then rename.
+        let bitmap_path = segment_dir.join("valid_docs.bitmap");
+        let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
+        {
+            let file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp bitmap file: {}", tmp_path.display())
+            })?;
+            let mut writer = std::io::BufWriter::new(file);
+            bitmap
+                .serialize_into(&mut writer)
+                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                bitmap_path.display()
+            )
+        })?;
+
+        // Update the catalog's invalid_row_count for this segment.
+        let total_rows = cat
+            .get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == *segment_id))
+            .map(|s| s.row_count);
+
+        if let Some(total_rows) = total_rows {
+            let valid_rows =
+                usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
+            let invalid_count = total_rows.saturating_sub(valid_rows);
+            cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
+        }
+    }
+
+    cat.save()
+        .context("failed to save catalog after bitmap flush")?;
+    drop(cat);
+
+    Ok(())
+}
+
+/// Remove all bitmaps for a table from the registry.
+pub fn remove_table_bitmaps(registry: &BitmapRegistry, table_name: &str) -> Result<()> {
+    let mut reg = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+
+    reg.remove(table_name);
+    drop(reg);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_and_get_bitmap() {
+        let registry = new_bitmap_registry();
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(0..100);
+
+        register_bitmap(&registry, "orders", "seg_001", bm).unwrap();
+
+        let retrieved = get_bitmap(&registry, "orders", "seg_001");
+        assert!(retrieved.is_some(), "bitmap should be found after register");
+
+        let bitmap_lock = retrieved.unwrap();
+        let bitmap = bitmap_lock.read().unwrap();
+        assert_eq!(bitmap.len(), 100, "bitmap should contain 100 entries");
+    }
+
+    #[test]
+    fn get_missing_bitmap_returns_none() {
+        let registry = new_bitmap_registry();
+        assert!(
+            get_bitmap(&registry, "orders", "seg_001").is_none(),
+            "missing bitmap should return None"
+        );
+    }
+
+    #[test]
+    fn remove_table_bitmaps_clears_all() {
+        let registry = new_bitmap_registry();
+
+        let bm = RoaringBitmap::new();
+        register_bitmap(&registry, "orders", "seg_001", bm.clone()).unwrap();
+        register_bitmap(&registry, "orders", "seg_002", bm).unwrap();
+
+        remove_table_bitmaps(&registry, "orders").unwrap();
+
+        assert!(
+            get_bitmap(&registry, "orders", "seg_001").is_none(),
+            "bitmap should be gone after removal"
+        );
+        assert!(
+            get_bitmap(&registry, "orders", "seg_002").is_none(),
+            "bitmap should be gone after removal"
+        );
+    }
+
+    #[test]
+    fn invalidate_via_registry() {
+        let registry = new_bitmap_registry();
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(0..10);
+        register_bitmap(&registry, "events", "seg_a", bm).unwrap();
+
+        // Simulate invalidation: remove doc_id 5.
+        let bitmap_lock = get_bitmap(&registry, "events", "seg_a").unwrap();
+        bitmap_lock.write().unwrap().remove(5);
+
+        // Verify.
+        let bitmap = bitmap_lock.read().unwrap();
+        assert!(!bitmap.contains(5), "doc_id 5 should be invalidated");
+        assert!(bitmap.contains(4), "doc_id 4 should remain valid");
+        assert_eq!(bitmap.len(), 9, "9 valid docs should remain");
+    }
+}
