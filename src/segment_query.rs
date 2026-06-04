@@ -87,6 +87,18 @@ pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
         && request.aggregates[0].column == "*"
 }
 
+/// Detect a filtered, ungrouped `COUNT(*)` that can be answered from
+/// inverted index bitmaps — equality predicates only, no range/exclusion.
+pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
+    request.group_by.is_empty()
+        && !request.predicates.is_empty()
+        && request.range_predicates.is_empty()
+        && request.exclusion_predicates.is_empty()
+        && request.aggregates.len() == 1
+        && request.aggregates[0].function == AggFunction::Count
+        && request.aggregates[0].column == "*"
+}
+
 // ─── Segment trait ───────────────────────────────────────────────────────
 
 /// A queryable segment — the segment decides how to answer a query.
@@ -130,6 +142,13 @@ pub trait Segment: Send + Sync {
     /// Returns matching row bitmap from inverted index, if available.
     fn inverted_match(&self, _predicates: &[(String, String)]) -> Option<roaring::RoaringBitmap> {
         None
+    }
+
+    /// Whether this segment can answer a filtered `COUNT(*)` for the given
+    /// equality predicates — a lightweight capability check that avoids
+    /// loading indexes or computing bitmaps.
+    fn can_filtered_count(&self, _predicates: &[EqualityPredicate]) -> bool {
+        false
     }
 
     /// Return the count of rows matching all equality predicates, using the

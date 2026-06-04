@@ -816,6 +816,16 @@ impl Segment for ParquetSegment {
         idx.matching_rows(&pred_refs)
     }
 
+    fn can_filtered_count(&self, predicates: &[EqualityPredicate]) -> bool {
+        let Ok(Some(idx)) = self.indexes.inverted() else {
+            return false;
+        };
+        let indexed = idx.indexed_columns();
+        predicates
+            .iter()
+            .all(|p| indexed.contains(&p.column.as_str()))
+    }
+
     fn filtered_count(&self, predicates: &[EqualityPredicate]) -> Option<usize> {
         let idx = self.indexes.inverted().ok()??;
         let pred_refs: Vec<(&str, &str)> = predicates

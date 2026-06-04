@@ -1017,6 +1017,19 @@ impl Segment for MutableSegment {
         }
     }
 
+    fn can_filtered_count(&self, predicates: &[EqualityPredicate]) -> bool {
+        let Ok(guard) = self.buffer.read() else {
+            return false;
+        };
+        predicates.iter().all(|p| {
+            guard
+                .output_schema
+                .index_of(&p.column)
+                .ok()
+                .is_some_and(|i| matches!(guard.sources[i], ColSource::Dict(_)))
+        })
+    }
+
     fn filtered_count(&self, predicates: &[EqualityPredicate]) -> Option<usize> {
         let guard = self.buffer.read().ok()?;
         let total_rows = guard.frozen_rows + guard.active_rows;

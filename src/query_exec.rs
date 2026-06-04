@@ -34,7 +34,8 @@ use crate::segment_query::{AggregationRequest, Segment};
 pub struct QueryStats {
     /// Wall-clock time for segment execution in milliseconds.
     pub elapsed_ms: u64,
-    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, or `"PARTIAL"`.
+    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, `"PARTIAL"`,
+    /// `"METADATA"`, or `"INVERTED_COUNT"`.
     pub path: String,
     /// Total number of segments queried.
     pub segments_total: usize,
@@ -421,6 +422,19 @@ impl SegmentQueryExec {
             && self.segments.iter().all(|s| s.row_count().is_some())
     }
 
+    /// Whether this exec will take the inverted-index filtered `COUNT(*)`
+    /// short-circuit.
+    ///
+    /// Used by [`crate::query_path::extract_query_path`] for plan
+    /// introspection.
+    pub(crate) fn is_inverted_count(&self) -> bool {
+        crate::segment_query::is_filtered_count_star(&self.request)
+            && self
+                .segments
+                .iter()
+                .all(|s| s.can_filtered_count(&self.request.predicates))
+    }
+
     /// Count how many segments will use an index vs scan for this request.
     ///
     /// Used by [`crate::query_path::extract_query_path`] for plan
@@ -518,6 +532,45 @@ impl ExecutionPlan for SegmentQueryExec {
                 return Ok(Box::pin(stream));
             }
             // If any segment returned None, fall through to normal path
+        }
+
+        // Inverted-index filtered COUNT(*): count matching rows from bitmap
+        // cardinality without scanning any Parquet data.
+        if crate::segment_query::is_filtered_count_star(&self.request) {
+            let total: Option<i64> = self.segments.iter().try_fold(0i64, |acc, seg| {
+                seg.filtered_count(&self.request.predicates)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .and_then(|n| acc.checked_add(n))
+            });
+            if let Some(count) = total {
+                let count_col: datafusion::arrow::array::ArrayRef =
+                    Arc::new(datafusion::arrow::array::Int64Array::from(vec![count]));
+                let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![count_col])
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!("inverted count batch: {e}"))
+                    })?;
+
+                let elapsed = query_start.elapsed();
+                tracing::info!(
+                    "INV_COUNT | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
+                    table = self.table_name,
+                    seg_count = self.segments.len(),
+                );
+
+                let _ = QUERY_STATS.try_with(|slot| {
+                    *slot.borrow_mut() = Some(QueryStats {
+                        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                        path: "INVERTED_COUNT".to_owned(),
+                        segments_total: self.segments.len(),
+                        segments_indexed: 0,
+                        rows_scanned: 0,
+                    });
+                });
+
+                let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
+                return Ok(Box::pin(stream));
+            }
+            // If any segment returned None (no inverted index), fall through to normal path
         }
 
         // Split segments into three groups:
