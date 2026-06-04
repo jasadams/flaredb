@@ -452,8 +452,9 @@ impl IngestionTask {
 
         // Update health so /health endpoint reflects the connecting state.
         if let Ok(mut registry) = health_registry.write() {
+            let key = format!("{}:p{partition}", config.table_name);
             let entry = registry
-                .entry(config.table_name.clone())
+                .entry(key)
                 .or_insert_with(|| crate::health::TableHealth {
                     status: "connecting".to_owned(),
                     last_flush_at: None,
@@ -472,8 +473,9 @@ impl IngestionTask {
     /// Update the health registry entry for this table.
     fn update_health(ctx: &LoopContext, f: impl FnOnce(&mut crate::health::TableHealth)) {
         if let Ok(mut registry) = ctx.health_registry.write() {
+            let key = format!("{}:p{}", ctx.config.table_name, ctx.partition);
             let entry = registry
-                .entry(ctx.config.table_name.clone())
+                .entry(key)
                 .or_insert_with(|| crate::health::TableHealth {
                     status: "consuming".to_owned(),
                     last_flush_at: None,
