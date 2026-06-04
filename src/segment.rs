@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::config::TableParquetOptions;
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::file::metadata::SortingColumn;
 use datafusion::parquet::file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties};
 use datafusion::prelude::*;
 
@@ -38,6 +39,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// upstream parquet crate (tracked as a TODO in `CompressedPage::to_thrift_header`).
 pub(crate) fn build_writer_properties(
     bloom_configs: Option<&[BloomFilterColumnConfig]>,
+    sorting_columns: Option<Vec<SortingColumn>>,
 ) -> WriterProperties {
     let mut builder =
         WriterProperties::builder().set_max_row_group_row_count(Some(parquet_row_group_size()));
@@ -55,7 +57,30 @@ pub(crate) fn build_writer_properties(
         }
     }
 
+    if let Some(sorting) = sorting_columns {
+        builder = builder.set_sorting_columns(Some(sorting));
+    }
+
     builder.build()
+}
+
+/// Resolve `SortingColumn` metadata from the Arrow schema and the table's
+/// `sorted_column` config.
+///
+/// Returns `None` when no sorted column is configured or the column name is
+/// not present in the schema (e.g., a schema mismatch that should surface
+/// elsewhere).
+pub(crate) fn resolve_sorting_columns(
+    schema: &SchemaRef,
+    sorted_column: Option<&str>,
+) -> Option<Vec<SortingColumn>> {
+    let col_name = sorted_column?;
+    let col_idx = schema.index_of(col_name).ok()?;
+    Some(vec![SortingColumn {
+        column_idx: i32::try_from(col_idx).ok()?,
+        descending: false,
+        nulls_first: true,
+    }])
 }
 
 /// Write a slice of `RecordBatch`es to a Parquet file with the configured
@@ -65,10 +90,12 @@ fn write_batches_to_parquet(
     schema: &SchemaRef,
     batches: &[datafusion::arrow::array::RecordBatch],
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    sorted_column: Option<&str>,
 ) -> Result<()> {
     let file = std::fs::File::create(parquet_path)
         .with_context(|| format!("failed to create Parquet file: {}", parquet_path.display()))?;
-    let props = build_writer_properties(bloom_filter_columns);
+    let sorting = resolve_sorting_columns(schema, sorted_column);
+    let props = build_writer_properties(bloom_filter_columns, sorting);
     let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
         .context("failed to create ArrowWriter")?;
 
@@ -131,6 +158,7 @@ pub async fn write_segment(
     transforms: Option<&[TransformConfig]>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    sorted_column: Option<&str>,
 ) -> Result<(SchemaRef, SegmentMetadata)> {
     let df = read_source_file(source_path).await?;
 
@@ -186,6 +214,7 @@ pub async fn write_segment(
                 &full_schema,
                 &transformed_batches,
                 bloom_filter_columns,
+                sorted_column,
             )?;
 
             (full_schema, total_rows, Some(transformed_batches))
@@ -201,7 +230,13 @@ pub async fn write_segment(
                 .map(datafusion::arrow::array::RecordBatch::num_rows)
                 .sum();
 
-            write_batches_to_parquet(&parquet_path, &base_schema, &batches, bloom_filter_columns)?;
+            write_batches_to_parquet(
+                &parquet_path,
+                &base_schema,
+                &batches,
+                bloom_filter_columns,
+                sorted_column,
+            )?;
 
             (base_schema, total_rows, Some(batches))
         } else {
@@ -406,7 +441,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -478,9 +513,10 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (_schema, metadata) =
+            write_segment(&csv_path, "cities", data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -530,9 +566,10 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (_schema, metadata) =
+            write_segment(&csv_path, "cities", data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -630,6 +667,7 @@ mod tests {
             None,
             None,
             Some(&bloom_configs),
+            None,
         )
         .await
         .expect("write_segment with bloom filters should succeed");
@@ -727,6 +765,7 @@ mod tests {
             None,
             None,
             Some(&bloom_configs),
+            None,
         )
         .await
         .expect("write_segment with bloom filters should succeed");
@@ -822,9 +861,10 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) = write_segment(&csv_path, "cities", data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (_schema, metadata) =
+            write_segment(&csv_path, "cities", data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let parquet_path = data_dir
             .join("tables")
@@ -1152,6 +1192,113 @@ mod tests {
         assert_eq!(
             read_values, values,
             "values read back should match values written"
+        );
+    }
+
+    #[test]
+    fn write_batches_with_sorted_column_sets_sorting_metadata() {
+        use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::file::reader::SerializedFileReader;
+        use std::fs::File;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, false),
+        ]));
+
+        let batch = datafusion::arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+            ],
+        )
+        .expect("failed to create test RecordBatch");
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let parquet_path = tmp.path().join("data.parquet");
+
+        write_batches_to_parquet(&parquet_path, &schema, &[batch], None, Some("id"))
+            .expect("write_batches_to_parquet should succeed");
+
+        // Read back the Parquet file metadata and verify sorting columns.
+        let file = File::open(&parquet_path).expect("open parquet file");
+        let reader = SerializedFileReader::new(file).expect("create parquet reader");
+        let metadata = reader.metadata();
+
+        assert!(
+            metadata.num_row_groups() > 0,
+            "should have at least one row group"
+        );
+
+        let row_group = metadata.row_group(0);
+        let sorting_columns = row_group
+            .sorting_columns()
+            .expect("sorting_columns should be present in row group metadata");
+
+        assert_eq!(
+            sorting_columns.len(),
+            1,
+            "should have exactly one sorting column"
+        );
+
+        let sort_col = &sorting_columns[0];
+        // "id" is at index 0 in the schema.
+        assert_eq!(
+            sort_col.column_idx, 0,
+            "sorting column index should match 'id' column position"
+        );
+        assert!(
+            !sort_col.descending,
+            "sort order should be ascending (descending=false)"
+        );
+        assert!(
+            sort_col.nulls_first,
+            "nulls should come first (nulls_first=true)"
+        );
+    }
+
+    #[test]
+    fn write_batches_without_sorted_column_omits_sorting_metadata() {
+        use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::file::reader::SerializedFileReader;
+        use std::fs::File;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, false),
+        ]));
+
+        let batch = datafusion::arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+            ],
+        )
+        .expect("failed to create test RecordBatch");
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let parquet_path = tmp.path().join("data.parquet");
+
+        write_batches_to_parquet(&parquet_path, &schema, &[batch], None, None)
+            .expect("write_batches_to_parquet should succeed");
+
+        // Read back the Parquet file metadata and verify no sorting columns.
+        let file = File::open(&parquet_path).expect("open parquet file");
+        let reader = SerializedFileReader::new(file).expect("create parquet reader");
+        let metadata = reader.metadata();
+
+        let row_group = metadata.row_group(0);
+        assert!(
+            row_group.sorting_columns().is_none(),
+            "sorting_columns should be None when no sorted column is configured"
         );
     }
 }

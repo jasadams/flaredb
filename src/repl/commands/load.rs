@@ -19,7 +19,7 @@ pub async fn handle_load(
         bail!("File not found: {path}");
     }
 
-    let (transforms, inverted_index_columns, bloom_filter_columns) = {
+    let (transforms, inverted_index_columns, bloom_filter_columns, sorted_column) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -27,8 +27,9 @@ pub async fn handle_load(
         let t = table.and_then(|t| t.transform_configs().map(<[_]>::to_vec));
         let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
         let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
+        let sorted = table.and_then(|t| t.sorted_column().map(String::from));
         drop(cat);
-        (t, inv, bloom)
+        (t, inv, bloom, sorted)
     };
 
     let (schema, metadata) = write_segment(
@@ -38,6 +39,7 @@ pub async fn handle_load(
         transforms.as_deref(),
         inverted_index_columns.as_deref(),
         bloom_filter_columns.as_deref(),
+        sorted_column.as_deref(),
     )
     .await?;
     let row_count = metadata.row_count;

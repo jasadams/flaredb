@@ -1114,9 +1114,10 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, seg_meta) =
+            write_segment(&csv_path, "cities", &data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
 
@@ -2200,9 +2201,10 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, seg_meta) =
+            write_segment(&csv_path, "cities", &data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
         let config = test_star_tree_config();
@@ -2706,9 +2708,10 @@ mod tests {
 
         let csv_path = write_test_csv_alt(&csv_dir);
 
-        let (schema, seg_meta) = write_segment(&csv_path, "countries", &data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, seg_meta) =
+            write_segment(&csv_path, "countries", &data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
 

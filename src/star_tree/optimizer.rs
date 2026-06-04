@@ -1732,9 +1732,10 @@ mod tests {
         );
 
         // Write the segment using the segment writer.
-        let (schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, seg_meta) =
+            write_segment(&csv_path, "cities", &data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         // Build star-tree index for this segment's data.
         let seg_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);

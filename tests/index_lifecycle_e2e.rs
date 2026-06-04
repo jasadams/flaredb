@@ -104,7 +104,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
@@ -939,12 +939,28 @@ async fn inverted_index_prunes_segments_during_query() {
     let inv_cols = vec!["country".to_owned()];
 
     // Write both segments with inverted index on `country`.
-    let (schema1, meta1) = write_segment(&csv1, "cities", &data_dir, None, Some(&inv_cols), None)
-        .await
-        .expect("write_segment seg1 should succeed");
-    let (_schema2, meta2) = write_segment(&csv2, "cities", &data_dir, None, Some(&inv_cols), None)
-        .await
-        .expect("write_segment seg2 should succeed");
+    let (schema1, meta1) = write_segment(
+        &csv1,
+        "cities",
+        &data_dir,
+        None,
+        Some(&inv_cols),
+        None,
+        None,
+    )
+    .await
+    .expect("write_segment seg1 should succeed");
+    let (_schema2, meta2) = write_segment(
+        &csv2,
+        "cities",
+        &data_dir,
+        None,
+        Some(&inv_cols),
+        None,
+        None,
+    )
+    .await
+    .expect("write_segment seg2 should succeed");
 
     // Verify that inverted.idx files were created for both segments.
     let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
@@ -1032,9 +1048,10 @@ async fn inverted_index_handles_compound_equality_predicates() {
 
     let inv_cols = vec!["city".to_owned(), "country".to_owned()];
 
-    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, Some(&inv_cols), None)
-        .await
-        .expect("write_segment should succeed");
+    let (schema, meta) =
+        write_segment(&csv, "cities", &data_dir, None, Some(&inv_cols), None, None)
+            .await
+            .expect("write_segment should succeed");
 
     let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
     assert!(
@@ -1093,7 +1110,7 @@ async fn query_works_without_inverted_index() {
         "cities.csv",
         "city,country,population\nTokyo,JP,14000000\nBerlin,DE,3600000\n",
     );
-    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None)
+    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None)
         .await
         .expect("write_segment should succeed");
 
