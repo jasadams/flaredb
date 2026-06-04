@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+
+use crate::index_filter::IndexFilter;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -87,6 +89,21 @@ pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
         && request.aggregates[0].column == "*"
 }
 
+/// Detect a filtered, ungrouped `COUNT(*)` request backed by equality predicates.
+///
+/// Returns `true` when the request is `SELECT COUNT(*) WHERE col = val [AND ...]`
+/// with no GROUP BY, no range predicates, and no exclusion predicates. This
+/// shape can be answered from an inverted index without scanning Parquet data.
+pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
+    request.group_by.is_empty()
+        && !request.predicates.is_empty()
+        && request.range_predicates.is_empty()
+        && request.exclusion_predicates.is_empty()
+        && request.aggregates.len() == 1
+        && request.aggregates[0].function == AggFunction::Count
+        && request.aggregates[0].column == "*"
+}
+
 // ─── Segment trait ───────────────────────────────────────────────────────
 
 /// A queryable segment — the segment decides how to answer a query.
@@ -135,6 +152,19 @@ pub trait Segment: Send + Sync {
     /// Returns true if column statistics prove no rows can match the request's predicates.
     fn stats_prune(&self, _request: &AggregationRequest) -> bool {
         false
+    }
+
+    /// Build a composable [`IndexFilter`] for the given request, if possible.
+    ///
+    /// Returns `Some(filter)` when the segment's indexes can produce a bitmap
+    /// of matching row IDs for the request's predicates. The caller can then
+    /// use `filter.count()` for `COUNT(*)` or `filter.bitmap()` for row
+    /// filtering — without scanning Parquet data.
+    ///
+    /// The default returns `None`, meaning the segment has no index-based
+    /// filter and the caller should fall through to the normal query path.
+    fn build_filter(&self, _request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+        None
     }
 }
 

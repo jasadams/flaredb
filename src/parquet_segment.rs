@@ -12,6 +12,7 @@ use roaring::RoaringBitmap;
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
 use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use crate::index_filter::{AndFilter, IndexFilter, InvertedIndexFilter, ValidDocIdsFilter};
 use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
@@ -868,6 +869,48 @@ impl Segment for ParquetSegment {
         }
 
         false
+    }
+
+    fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+        // Only handle pure equality predicates — no ranges, no exclusions.
+        if request.predicates.is_empty() {
+            return None;
+        }
+        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
+            return None;
+        }
+
+        // Try to load the inverted index; return None if unavailable.
+        let idx = self.indexes.inverted().ok()??;
+
+        let pred_refs: Vec<(&str, &str)> = request
+            .predicates
+            .iter()
+            .map(|p| (p.column.as_str(), p.value.as_str()))
+            .collect();
+        let matching_bitmap = idx.matching_rows(&pred_refs)?;
+
+        let inverted_filter: Box<dyn IndexFilter> =
+            Box::new(InvertedIndexFilter::new(matching_bitmap));
+
+        // If this segment has a validity bitmap (upsert table), compose with
+        // an AndFilter to intersect the posting list with valid doc IDs.
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let valid_bitmap = match bitmap_lock.read() {
+                Ok(guard) => guard.clone(),
+                Err(e) => {
+                    tracing::error!("valid_doc_ids lock poisoned in build_filter: {e}");
+                    return None;
+                }
+            };
+            let valid_filter: Box<dyn IndexFilter> = Box::new(ValidDocIdsFilter::new(valid_bitmap));
+            Some(Box::new(AndFilter::new(vec![
+                inverted_filter,
+                valid_filter,
+            ])))
+        } else {
+            Some(inverted_filter)
+        }
     }
 }
 

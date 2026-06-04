@@ -41,6 +41,7 @@ impl OptimizationTestHarness {
             transform_configs: None,
             extra_csv: None,
             index_second_segment: true,
+            inverted_index_columns: None,
         }
     }
 
@@ -99,6 +100,32 @@ impl OptimizationTestHarness {
         );
     }
 
+    async fn assert_inverted_count(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::InvertedCount,
+            "expected InvertedCount path for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.total_segments > 0,
+            "expected at least one segment for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.scan_segments, 0,
+            "expected no scan segments for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    async fn assert_not_inverted_count(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_ne!(
+            info.path,
+            QueryPath::InvertedCount,
+            "expected non-InvertedCount path for: {sql}\ngot: {info:?}"
+        );
+    }
+
     async fn assert_metadata_only(&self, sql: &str) {
         let info = self.query_path(sql).await;
         assert_eq!(
@@ -136,6 +163,7 @@ struct HarnessBuilder {
     transform_configs: Option<Vec<TransformConfig>>,
     extra_csv: Option<String>,
     index_second_segment: bool,
+    inverted_index_columns: Option<Vec<String>>,
 }
 
 impl HarnessBuilder {
@@ -165,6 +193,11 @@ impl HarnessBuilder {
         self
     }
 
+    fn inverted_index_columns(mut self, columns: Vec<String>) -> Self {
+        self.inverted_index_columns = Some(columns);
+        self
+    }
+
     async fn build(self) -> OptimizationTestHarness {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -174,6 +207,7 @@ impl HarnessBuilder {
         let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
 
         let transforms_ref = self.transform_configs.as_deref();
+        let inverted_ref = self.inverted_index_columns.as_deref();
 
         let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
         let seg1_id = load_csv_segment_with_transforms(
@@ -182,6 +216,7 @@ impl HarnessBuilder {
             &csv_path,
             &self.table_name,
             transforms_ref,
+            inverted_ref,
         )
         .await;
 
@@ -195,9 +230,19 @@ impl HarnessBuilder {
                 &csv2_path,
                 &self.table_name,
                 transforms_ref,
+                inverted_ref,
             )
             .await;
             seg_ids.push(seg2_id);
+        }
+
+        // Configure inverted index columns on the catalog so the optimizer
+        // can detect coverage and route to the INVERTED_COUNT path.
+        if let Some(columns) = &self.inverted_index_columns {
+            let mut cat = catalog.write().unwrap();
+            cat.set_inverted_index_columns(&self.table_name, columns.clone())
+                .expect("set inverted index columns");
+            cat.save().expect("save catalog");
         }
 
         if let Some(config) = &self.star_tree_config {
@@ -241,11 +286,18 @@ async fn load_csv_segment_with_transforms(
     csv_path: &Path,
     table_name: &str,
     transforms: Option<&[TransformConfig]>,
+    inverted_index_columns: Option<&[String]>,
 ) -> String {
-    let (full_schema, metadata) =
-        write_segment(csv_path, table_name, data_dir, transforms, None, None)
-            .await
-            .expect("write_segment should succeed");
+    let (full_schema, metadata) = write_segment(
+        csv_path,
+        table_name,
+        data_dir,
+        transforms,
+        inverted_index_columns,
+        None,
+    )
+    .await
+    .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
     let mut cat = catalog.write().expect("catalog lock");
     if cat.get_table(table_name).is_none() {
@@ -286,7 +338,11 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache);
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+    );
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
@@ -295,8 +351,8 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
         Arc::clone(catalog),
         data_dir.to_path_buf(),
         index_cache,
-        None,
-        None,
+        Some(inverted_cache),
+        Some(bloom_cache),
     );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1514,5 +1570,142 @@ async fn stats_pruning_equality_keeps_matching_segment() {
     assert_eq!(
         sum, 1500,
         "SUM(value) should be 100+200+300+400+500=1500 (only US segment), got {sum}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: INVERTED_COUNT path for filtered COUNT(*) via inverted indexes (FLA-79)
+// ---------------------------------------------------------------------------
+
+/// CSV test data for inverted index tests. No star-tree config — the inverted
+/// index on `tenant_id` is the only index available.
+const INVERTED_CSV: &str = "\
+tenant_id,event_type,value
+acme,click,100
+acme,view,200
+acme,click,300
+globex,view,400
+globex,purchase,500
+initech,click,600
+";
+
+/// Build a harness with inverted index on `tenant_id` but NO star-tree config.
+async fn build_inverted_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("inv", INVERTED_CSV)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_uses_index_path() {
+    let h = build_inverted_index_harness().await;
+
+    // Filtered COUNT(*) WHERE tenant_id = 'acme' should use the INVERTED_COUNT
+    // path because: no star-tree config, inverted index covers the predicate
+    // column, and the query shape is SELECT COUNT(*) WHERE col = val.
+    let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'acme'";
+    h.assert_inverted_count(sql).await;
+
+    // Also verify the result is correct.
+    let batches = h.execute_sql(sql).await;
+    assert_eq!(batches.len(), 1, "should produce one batch");
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 3,
+        "COUNT(*) WHERE tenant_id='acme' should be 3 (3 acme rows), got {count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_different_value() {
+    let h = build_inverted_index_harness().await;
+
+    // Different predicate value — still uses INVERTED_COUNT.
+    let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'globex'";
+    h.assert_inverted_count(sql).await;
+
+    let batches = h.execute_sql(sql).await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 2,
+        "COUNT(*) WHERE tenant_id='globex' should be 2, got {count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_uncovered_column_not_inverted_path() {
+    let h = build_inverted_index_harness().await;
+
+    // Predicate on `event_type` which is NOT in inverted_index_columns —
+    // should NOT use the INVERTED_COUNT path.
+    let sql = "SELECT COUNT(*) FROM inv WHERE event_type = 'click'";
+    h.assert_not_inverted_count(sql).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_absent_value_returns_zero() {
+    let h = build_inverted_index_harness().await;
+
+    // 'beta' is alphabetically between 'acme' and 'initech', so column
+    // statistics will NOT prune the segment. The inverted index lookup
+    // will produce an empty bitmap (no rows match), giving COUNT(*) = 0.
+    let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'beta'";
+    h.assert_inverted_count(sql).await;
+
+    let batches = h.execute_sql(sql).await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 0,
+        "COUNT(*) WHERE tenant_id='beta' should be 0 (no matching rows), got {count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inverted_count_star_multi_segment() {
+    // Two segments, both with inverted indexes on tenant_id.
+    const INVERTED_CSV2: &str = "\
+tenant_id,event_type,value
+acme,purchase,700
+globex,click,800
+";
+
+    let h = OptimizationTestHarness::builder()
+        .table("inv", INVERTED_CSV)
+        .extra_segment(INVERTED_CSV2)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await;
+
+    let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'acme'";
+    h.assert_inverted_count(sql).await;
+
+    let batches = h.execute_sql(sql).await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    // 3 from INVERTED_CSV + 1 from INVERTED_CSV2 = 4
+    assert_eq!(
+        count, 4,
+        "COUNT(*) WHERE tenant_id='acme' across 2 segments should be 4, got {count}"
     );
 }

@@ -1017,6 +1017,89 @@ impl Segment for MutableSegment {
         }
     }
 
+    fn build_filter(
+        &self,
+        request: &AggregationRequest,
+    ) -> Option<Box<dyn crate::index_filter::IndexFilter>> {
+        use crate::index_filter::{AndFilter, InvertedIndexFilter, ValidDocIdsFilter};
+
+        // Only handle pure equality predicates — no ranges, no exclusions.
+        if request.predicates.is_empty() {
+            return None;
+        }
+        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
+            return None;
+        }
+
+        let buffer = match self.buffer.read() {
+            Ok(guard) => guard,
+            Err(e) => {
+                tracing::error!("buffer lock poisoned in MutableSegment::build_filter: {e}");
+                return None;
+            }
+        };
+
+        // Build a bitmap of rows matching ALL equality predicates by scanning
+        // dict-encoded forward indexes. Each predicate's matching rows are
+        // intersected to produce the final bitmap.
+        let mut result_bitmap: Option<RoaringBitmap> = None;
+
+        for pred in &request.predicates {
+            // Find the column index in the internal schema.
+            let col_idx = buffer.output_schema.index_of(&pred.column).ok()?;
+
+            // Only dict-encoded (string) columns can be filtered via dict IDs.
+            let dict_idx = match buffer.sources[col_idx] {
+                ColSource::Dict(d) => d,
+                ColSource::Primitive(_) => return None,
+            };
+
+            // Look up the predicate value's dict ID.
+            let values_array = buffer.dicts[dict_idx].values_array();
+            let dict_id = dict_id_of(&values_array, &pred.value).ok()?;
+
+            let pred_bitmap = if dict_id < 0 {
+                // Value not in dictionary — zero rows match this predicate.
+                RoaringBitmap::new()
+            } else {
+                // Scan the forward index for rows with this dict ID.
+                buffer.dicts[dict_idx].matching_row_ids(dict_id)
+            };
+
+            // Intersect with running result.
+            result_bitmap = Some(match result_bitmap {
+                None => pred_bitmap,
+                Some(existing) => existing & pred_bitmap,
+            });
+        }
+
+        let match_bitmap = result_bitmap?;
+        let inverted_filter: Box<dyn crate::index_filter::IndexFilter> =
+            Box::new(InvertedIndexFilter::new(match_bitmap));
+
+        // If upsert, intersect with validity bitmap.
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            match bitmap_lock.read() {
+                Ok(valid) => {
+                    let valid_filter: Box<dyn crate::index_filter::IndexFilter> =
+                        Box::new(ValidDocIdsFilter::new(valid.clone()));
+                    Some(Box::new(AndFilter::new(vec![
+                        inverted_filter,
+                        valid_filter,
+                    ])))
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "valid_doc_ids lock poisoned in MutableSegment::build_filter: {e}"
+                    );
+                    None
+                }
+            }
+        } else {
+            Some(inverted_filter)
+        }
+    }
+
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         tracing::debug!(rows = self.num_rows(), "memory scan");
         let handle = tokio::runtime::Handle::try_current()
@@ -2645,6 +2728,181 @@ mod tests {
             seg.row_count(),
             Some(3),
             "only 3 live rows after invalidating rows 1 and 3"
+        );
+    }
+
+    // ─── build_filter() tests ───────────────────────────────────────────
+
+    #[test]
+    fn build_filter_single_predicate() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "NYC", "SF"],
+                &["US", "US", "US", "US"],
+                &[8_000_000, 4_000_000, 8_000_000, 900_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "city".to_owned(),
+                value: "NYC".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let filter = seg
+            .build_filter(&request)
+            .expect("build_filter should return Some for a matching predicate");
+
+        assert!(
+            filter.can_optimize_count(),
+            "InvertedIndexFilter should be able to optimize count"
+        );
+        assert_eq!(
+            filter.count(),
+            Some(2),
+            "city = 'NYC' should match exactly 2 rows"
+        );
+    }
+
+    #[test]
+    fn build_filter_absent_value() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "NYC", "SF"],
+                &["US", "US", "US", "US"],
+                &[8_000_000, 4_000_000, 8_000_000, 900_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "city".to_owned(),
+                value: "TOKYO".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let filter = seg
+            .build_filter(&request)
+            .expect("build_filter should return Some even for absent values");
+
+        assert!(
+            filter.can_optimize_count(),
+            "InvertedIndexFilter should be able to optimize count"
+        );
+        assert_eq!(
+            filter.count(),
+            Some(0),
+            "city = 'TOKYO' should match 0 rows (value not in dictionary)"
+        );
+    }
+
+    #[test]
+    fn build_filter_empty_predicates_returns_none() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA"],
+                &["US", "US"],
+                &[8_000_000, 4_000_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            seg.build_filter(&request).is_none(),
+            "build_filter should return None when predicates are empty"
+        );
+    }
+
+    #[test]
+    fn build_filter_with_validity_bitmap() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        // Rows: 0=NYC, 1=LA, 2=NYC, 3=SF, 4=NYC
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "NYC", "SF", "NYC"],
+                &["US", "US", "US", "US", "US"],
+                &[8_000_000, 4_000_000, 8_000_000, 900_000, 8_000_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        // Invalidate row 2 (one of the NYC rows).
+        seg.invalidate_row(2).expect("invalidate should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "city".to_owned(),
+                value: "NYC".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let filter = seg
+            .build_filter(&request)
+            .expect("build_filter should return Some for upsert segment with predicates");
+
+        assert!(
+            filter.can_optimize_count(),
+            "AndFilter (inverted + validity) should be able to optimize count"
+        );
+        // 3 NYC rows (0, 2, 4) minus 1 invalidated (row 2) = 2 live matches.
+        assert_eq!(
+            filter.count(),
+            Some(2),
+            "city = 'NYC' with row 2 invalidated should match 2 live rows"
         );
     }
 }
