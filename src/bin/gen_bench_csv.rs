@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_wrap)]
 use std::io::{BufWriter, Write};
 
 use rand::Rng;

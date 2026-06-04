@@ -57,14 +57,12 @@ pub(crate) fn segment_is_largest(
     if my_bytes == 0 {
         return false;
     }
-    let reg = match registry.read() {
-        Ok(r) => r,
-        Err(_) => return true,
+    let Ok(reg) = registry.read() else {
+        return true;
     };
     for segments_lock in reg.values() {
-        let segments = match segments_lock.read() {
-            Ok(s) => s,
-            Err(_) => continue,
+        let Ok(segments) = segments_lock.read() else {
+            continue;
         };
         for seg in segments.iter() {
             if !Arc::ptr_eq(seg, segment) && seg.estimated_bytes() > my_bytes {
@@ -199,7 +197,7 @@ impl IngestionTask {
     ///
     /// If `pk_registry` is provided and upsert is enabled, the manager is
     /// registered so the PK index optimizer can perform direct row lookups.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     pub fn start(
         config: IngestionConfig,
         schema: SchemaRef,
@@ -1094,7 +1092,9 @@ impl IngestionTask {
                 .join(&ctx.config.table_name)
                 .join(&new_segment_id);
             let mut bitmap = roaring::RoaringBitmap::new();
-            bitmap.insert_range(0..flushed_row_count as u32);
+            let flushed_u32 = u32::try_from(flushed_row_count)
+                .context("segment row count exceeds u32::MAX for validity bitmap")?;
+            bitmap.insert_range(0..flushed_u32);
             let bitmap_path = segment_dir.join("valid_docs.bitmap");
             let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
             let mut writer = std::io::BufWriter::new(
@@ -1138,28 +1138,38 @@ impl IngestionTask {
         // Rebuild the immutable SegmentTable from the updated catalog so
         // queries see the newly flushed segment.
         {
-            let cat = ctx
-                .catalog
-                .read()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            if let Some(table_meta) = cat.get_table(&ctx.config.table_name) {
-                use crate::parquet_segment::ParquetSegment;
+            use crate::parquet_segment::ParquetSegment;
 
-                let data_dir = cat.data_dir().to_path_buf();
-                let segments: Vec<Arc<ParquetSegment>> = table_meta
-                    .segments()
+            let segment_info = {
+                let cat = ctx
+                    .catalog
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+                cat.get_table(&ctx.config.table_name).map(|table_meta| {
+                    let data_dir = cat.data_dir().to_path_buf();
+                    let seg_data: Vec<_> = table_meta
+                        .segments()
+                        .iter()
+                        .map(|seg| (seg.id.clone(), seg.row_count))
+                        .collect();
+                    (data_dir, seg_data)
+                })
+            };
+
+            if let Some((data_dir, seg_data)) = segment_info {
+                let segments: Vec<Arc<ParquetSegment>> = seg_data
                     .iter()
-                    .map(|seg| {
+                    .map(|(id, row_count)| {
                         let seg_dir = data_dir
                             .join("tables")
                             .join(&ctx.config.table_name)
-                            .join(&seg.id);
+                            .join(id);
                         Arc::new(ParquetSegment::new(
                             seg_dir,
                             Arc::clone(&ctx.schema),
                             None,
                             None,
-                            seg.row_count,
+                            *row_count,
                         ))
                     })
                     .collect();
@@ -1181,6 +1191,7 @@ impl IngestionTask {
     /// frozen data is retained (it is passed by reference), so each retry
     /// operates on the same batches. Returns the last error wrapped with
     /// context if all attempts fail.
+    #[allow(clippy::too_many_arguments)]
     async fn flush_batches_with_retry(
         frozen: &[RecordBatch],
         table_name: &str,

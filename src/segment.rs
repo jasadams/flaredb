@@ -123,6 +123,7 @@ async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
 /// If `transforms` is provided, derived columns are computed and appended to
 /// each batch before writing to Parquet. The returned schema includes the
 /// derived columns.
+#[allow(clippy::too_many_lines)]
 pub async fn write_segment(
     source_path: &Path,
     table_name: &str,

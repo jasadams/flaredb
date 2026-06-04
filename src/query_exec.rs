@@ -163,14 +163,14 @@ pub(crate) struct SegmentQueryExec {
     request: AggregationRequest,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
-    /// Cached SessionContext with scan-path parquet files pre-registered.
+    /// Cached `SessionContext` with scan-path parquet files pre-registered.
     /// Built once in `new()`, reused on every `execute()` call.
     scan_ctx: Option<Arc<ScanContext>>,
-    /// Cached SessionContext with cube index parquet files pre-registered.
+    /// Cached `SessionContext` with cube index parquet files pre-registered.
     cube_ctx: Option<Arc<ScanContext>>,
 }
 
-/// Pre-built DataFusion context for batched parquet scanning.
+/// Pre-built `DataFusion` context for batched parquet scanning.
 struct ScanContext {
     ctx: datafusion::prelude::SessionContext,
     view_name: String,
@@ -235,20 +235,19 @@ impl SegmentQueryExec {
                 // Check if it's cube-only (no star-tree). If can_use_index
                 // is true due to cube, and we can get cube_index_info,
                 // batch it. Otherwise it's star-tree → rayon.
-                if let Some(info) = seg.cube_index_info(&request) {
-                    if let Some(s) = info.path.to_str() {
-                        cube_paths.push(s.to_owned());
-                        if cube_dimensions.is_none() {
-                            cube_dimensions = Some(info.dimensions);
-                        }
-                        continue;
+                if let Some(info) = seg.cube_index_info(&request)
+                    && let Some(s) = info.path.to_str()
+                {
+                    cube_paths.push(s.to_owned());
+                    if cube_dimensions.is_none() {
+                        cube_dimensions = Some(info.dimensions);
                     }
                 }
                 // Star-tree indexed — handled via rayon in execute(), no setup needed.
-            } else if let Some(path) = seg.parquet_path() {
-                if let Some(s) = path.to_str() {
-                    scan_paths.push(s.to_owned());
-                }
+            } else if let Some(path) = seg.parquet_path()
+                && let Some(s) = path.to_str()
+            {
+                scan_paths.push(s.to_owned());
             }
         }
 
@@ -470,6 +469,7 @@ impl ExecutionPlan for SegmentQueryExec {
         Ok(self)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute(
         &self,
         _partition: usize,
@@ -584,7 +584,7 @@ impl ExecutionPlan for SegmentQueryExec {
 
         let mut per_segment_batches = Vec::with_capacity(self.segments.len());
         for result in direct_results {
-            per_segment_batches.push(result.map_err(|e| DataFusionError::Execution(e))?);
+            per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
         }
 
         // Use the cached scan context for batched parquet scanning.
@@ -612,11 +612,11 @@ impl ExecutionPlan for SegmentQueryExec {
                     .collect();
                 let mut batches = Vec::new();
                 for r in results {
-                    batches.push(r.map_err(|e| DataFusionError::Execution(e))?);
+                    batches.push(r.map_err(DataFusionError::Execution)?);
                 }
-                let merged = crate::segment_query::reaggregate(&batches, request)
-                    .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?;
-                merged
+
+                crate::segment_query::reaggregate(&batches, request)
+                    .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?
             };
             per_segment_batches.push(scan_batch);
         }
@@ -624,35 +624,33 @@ impl ExecutionPlan for SegmentQueryExec {
         // Use the cached cube context for batched cube index querying.
         // The cube view already includes _agg_mask filtering and
         // re-aggregation — just select from it directly.
-        if cube_count > 0 {
-            if let Some(ref cc) = self.cube_ctx {
-                let cube_batch = tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        let batches = cc
-                            .ctx
-                            .sql(&format!("SELECT * FROM {}", cc.view_name))
-                            .await
-                            .map_err(|e| anyhow::anyhow!("cube query failed: {e}"))?
-                            .collect()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("cube collect failed: {e}"))?;
-                        if batches.is_empty() {
-                            let schema = crate::segment_query::build_reaggregate_schema(request);
-                            Ok(RecordBatch::new_empty(schema))
-                        } else if batches.len() == 1 {
-                            Ok(batches.into_iter().next().unwrap())
-                        } else {
-                            let schema = batches[0].schema();
-                            datafusion::arrow::compute::concat_batches(&schema, &batches)
-                                .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
-                        }
-                    })
+        if cube_count > 0
+            && let Some(ref cc) = self.cube_ctx
+        {
+            let cube_batch = tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    let batches = cc
+                        .ctx
+                        .sql(&format!("SELECT * FROM {}", cc.view_name))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("cube query failed: {e}"))?
+                        .collect()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("cube collect failed: {e}"))?;
+                    if batches.is_empty() {
+                        let schema = crate::segment_query::build_reaggregate_schema(request);
+                        Ok(RecordBatch::new_empty(schema))
+                    } else if batches.len() == 1 {
+                        Ok(batches.into_iter().next().unwrap())
+                    } else {
+                        let schema = batches[0].schema();
+                        datafusion::arrow::compute::concat_batches(&schema, &batches)
+                            .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
+                    }
                 })
-                .map_err(|e| {
-                    DataFusionError::Execution(format!("batched cube query failed: {e}"))
-                })?;
-                per_segment_batches.push(cube_batch);
-            }
+            })
+            .map_err(|e| DataFusionError::Execution(format!("batched cube query failed: {e}")))?;
+            per_segment_batches.push(cube_batch);
         }
 
         let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();

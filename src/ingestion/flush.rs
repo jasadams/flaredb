@@ -33,6 +33,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// Returns `None` when the input contains zero rows (nothing to flush).
 /// Otherwise writes `{data_dir}/tables/{table_name}/{segment_id}/data.parquet`
 /// and returns the corresponding `SegmentMetadata` for catalog registration.
+#[allow(clippy::too_many_arguments)]
 pub async fn flush_batches(
     batches: Vec<RecordBatch>,
     table_name: &str,

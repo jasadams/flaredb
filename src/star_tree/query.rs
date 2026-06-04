@@ -1179,33 +1179,6 @@ impl GroupAccumulator {
         }
     }
 
-    fn add_row(
-        &mut self,
-        row: usize,
-        store: &MetricStore,
-        metrics: &[ResolvedMetric],
-    ) -> Result<()> {
-        for (i, rm) in metrics.iter().enumerate() {
-            match rm.data_type {
-                DataType::Int64 => {
-                    let v = store.read_i64(rm.metric_col_idx, row)?;
-                    self.accumulate_i64(i, v, rm.function);
-                }
-                DataType::Float64 => {
-                    let v = store.read_f64(rm.metric_col_idx, row)?;
-                    self.accumulate_f64(i, v, rm.function);
-                }
-                DataType::Binary => {
-                    let bytes = store.read_bytes(rm.metric_col_idx, row)?;
-                    self.accumulate_binary(i, &bytes);
-                }
-                _ => {}
-            }
-        }
-        self.initialized = true;
-        Ok(())
-    }
-
     /// Accumulate metrics from pre-fetched chunk buffers. This avoids
     /// per-row cache lookups by reading values directly from the chunk.
     fn add_row_from_chunks(

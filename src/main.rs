@@ -420,13 +420,12 @@ async fn main() -> Result<()> {
     );
 
     // Parse bloom filter cache size and create the shared LRU cache.
-    let bloom_cache_bytes =
-        parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
-            format!(
-                "invalid --bloom-filter-cache-size value: '{}'",
-                cli.bloom_filter_cache_size
-            )
-        })?;
+    let bloom_cache_bytes = parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
+        format!(
+            "invalid --bloom-filter-cache-size value: '{}'",
+            cli.bloom_filter_cache_size
+        )
+    })?;
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         bloom_cache_bytes,
     ));
@@ -967,10 +966,10 @@ fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<Index
     for seg in &table.segments {
         let seg_dir = table_dir.join(&seg.id);
         let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
-        if tmp_path.exists() {
-            if let Err(e) = std::fs::remove_file(&tmp_path) {
-                eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
-            }
+        if tmp_path.exists()
+            && let Err(e) = std::fs::remove_file(&tmp_path)
+        {
+            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
         }
         let needs_build = match &seg.index_config_hash {
             None => true,
@@ -1003,10 +1002,10 @@ fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<
             "{}.tmp",
             rust_olap::inverted_index::INVERTED_INDEX_FILENAME
         ));
-        if tmp_path.exists() {
-            if let Err(e) = std::fs::remove_file(&tmp_path) {
-                eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
-            }
+        if tmp_path.exists()
+            && let Err(e) = std::fs::remove_file(&tmp_path)
+        {
+            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
         }
         let needs_build = match &seg.inverted_index_hash {
             None => true,
@@ -1038,18 +1037,15 @@ fn collect_bloom_filter_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<In
     for seg in &table.segments {
         let seg_dir = table_dir.join(&seg.id);
         let rebuilding_path = seg_dir.join("data.parquet.rebuilding");
-        if rebuilding_path.exists() {
-            if let Err(e) = std::fs::remove_file(&rebuilding_path) {
-                eprintln!(
-                    "Warning: failed to clean up {}: {e}",
-                    rebuilding_path.display()
-                );
-            }
+        if rebuilding_path.exists()
+            && let Err(e) = std::fs::remove_file(&rebuilding_path)
+        {
+            eprintln!(
+                "Warning: failed to clean up {}: {e}",
+                rebuilding_path.display()
+            );
         }
-        let needs_build = seg
-            .bloom_filter_hash
-            .as_ref()
-            .map_or(true, |existing_hash| existing_hash != &config_hash);
+        let needs_build = seg.bloom_filter_hash.as_ref() != Some(&config_hash);
         if needs_build {
             jobs.push(IndexJob {
                 table_name: table.name.clone(),
@@ -1222,7 +1218,7 @@ fn resume_ingestion(
 ///
 /// Called by both `handle_ingest` (new ingestion from REPL) and
 /// `resume_ingestion` (auto-recovery on startup).
-#[allow(clippy::significant_drop_tightening)]
+#[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
 fn start_ingestion_pipeline(
     ctx: &SessionContext,
     data_dir: &Path,
@@ -1497,12 +1493,12 @@ fn apply_parsed_table_config(
         }
 
         // 6b. Set sorted column
-        if let Some(ref ic) = config.index_config {
-            if let Some(ref col) = ic.sorted_column {
-                cat.set_sorted_column(table_name, col.clone())
-                    .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
-                println!("  Sorted column: {col}");
-            }
+        if let Some(ref ic) = config.index_config
+            && let Some(ref col) = ic.sorted_column
+        {
+            cat.set_sorted_column(table_name, col.clone())
+                .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
+            println!("  Sorted column: {col}");
         }
 
         // 7. Set retention
@@ -1608,10 +1604,10 @@ fn load_table_configs(
         let mut config: TableConfig = serde_json::from_str(&contents)
             .with_context(|| format!("failed to parse config: {}", config_path.display()))?;
 
-        if let Some(brokers) = broker_override {
-            if let Some(ref mut ingestion) = config.ingestion_config {
-                ingestion.brokers = brokers.to_owned();
-            }
+        if let Some(brokers) = broker_override
+            && let Some(ref mut ingestion) = config.ingestion_config
+        {
+            brokers.clone_into(&mut ingestion.brokers);
         }
 
         let table_name = &config.table_name;
@@ -1730,6 +1726,7 @@ fn sync_index_config_from_file(
             .context("failed to save catalog after index config sync")?;
     }
 
+    drop(cat);
     Ok(changed)
 }
 
@@ -2919,12 +2916,7 @@ async fn handle_stop(
         let dirs: Vec<PathBuf> = table_meta
             .segments()
             .iter()
-            .map(|seg| {
-                cat.data_dir()
-                    .join("tables")
-                    .join(table_name)
-                    .join(&seg.id)
-            })
+            .map(|seg| cat.data_dir().join("tables").join(table_name).join(&seg.id))
             .collect();
         let s = Arc::clone(table_meta.schema());
         drop(cat);

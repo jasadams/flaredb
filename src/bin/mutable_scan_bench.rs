@@ -1,3 +1,4 @@
+#![allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
 // Benchmark: MutableSegment query_async with projected vs full snapshot.
 //
 // Builds a 17-column schema with 14K rows, then runs COUNT(*) GROUP BY
@@ -114,9 +115,21 @@ async fn main() {
         times.push(t.elapsed());
     }
 
-    let avg_us = times.iter().map(|d| d.as_micros()).sum::<u128>() / iterations as u128;
-    let min_us = times.iter().map(|d| d.as_micros()).min().unwrap();
-    let max_us = times.iter().map(|d| d.as_micros()).max().unwrap();
+    let avg_us = times
+        .iter()
+        .map(std::time::Duration::as_micros)
+        .sum::<u128>()
+        / iterations as u128;
+    let min_us = times
+        .iter()
+        .map(std::time::Duration::as_micros)
+        .min()
+        .unwrap();
+    let max_us = times
+        .iter()
+        .map(std::time::Duration::as_micros)
+        .max()
+        .unwrap();
 
     println!("Query: COUNT(*) GROUP BY country (projected snapshot)");
     println!("  avg: {avg_us}us  min: {min_us}us  max: {max_us}us");

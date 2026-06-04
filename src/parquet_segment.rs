@@ -82,6 +82,7 @@ impl std::fmt::Debug for ParquetSegment {
             .field("has_star_tree_file", &self.has_star_tree_file)
             .field("cube_index_config", &self.cube_index_config)
             .field("has_cube_index", &self.has_cube_index_file)
+            .field("has_parquet_file", &self.has_parquet_file)
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .field("catalog_row_count", &self.catalog_row_count)
             .finish()
@@ -168,6 +169,7 @@ impl ParquetSegment {
     /// This is the production path used by [`crate::query_exec::SegmentQueryPlanner`]
     /// to avoid loading all indexes into memory at startup.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn with_index_cache(
         segment_dir: PathBuf,
         schema: SchemaRef,
@@ -400,6 +402,7 @@ impl ParquetSegment {
     ///
     /// When a validity bitmap is present, the raw Parquet data is first
     /// filtered to exclude invalidated rows before aggregation.
+    #[allow(clippy::too_many_lines)]
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = std::time::Instant::now();
         let parquet_path = self.segment_dir.join("data.parquet");
@@ -446,7 +449,10 @@ impl ParquetSegment {
                 .collect()
                 .await
                 .context("failed to collect projected Parquet batches")?;
-            let rows: usize = raw_batches.iter().map(|b| b.num_rows()).sum();
+            let rows: usize = raw_batches
+                .iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum();
 
             let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
                 let bitmap = bitmap_lock

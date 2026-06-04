@@ -1,3 +1,9 @@
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,6 +14,11 @@ use rayon::prelude::*;
 
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
+
+#[allow(clippy::cast_precision_loss)]
+fn micros_to_ms(us: u128) -> f64 {
+    us as f64 / 1000.0
+}
 
 fn build_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -106,8 +117,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "A) FlareDB sequential           med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 
@@ -129,8 +140,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "B) FlareDB rayon parallel        med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 
@@ -161,8 +172,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "C) DataFusion single ctx UNION   med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 
@@ -184,8 +195,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "D) 20x SessionContext sequential  med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 
@@ -221,8 +232,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "E) 20x SessionContext rayon      med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 
@@ -245,8 +256,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "F) 1 ctx reused, 20 sequential   med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 
@@ -290,8 +301,8 @@ async fn main() {
         times.sort_unstable();
         println!(
             "G) FlareDB cached batched scan   med {:.1}ms  min {:.1}ms",
-            times[times.len() / 2] as f64 / 1000.0,
-            times[0] as f64 / 1000.0,
+            micros_to_ms(times[times.len() / 2]),
+            micros_to_ms(times[0]),
         );
     }
 }

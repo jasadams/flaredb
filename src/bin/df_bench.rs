@@ -1,3 +1,8 @@
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
 // Benchmark: compare DataFusion raw, MutableSegment batch-loaded, and
 // MutableSegment streaming query performance on the same data.
 //
@@ -20,7 +25,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use rand::Rng;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use rayon::prelude::*;
 
@@ -120,15 +125,20 @@ fn median(times: &mut [u128]) -> u128 {
     times[times.len() / 2]
 }
 
-fn print_stats(label: &str, times: &mut Vec<u128>) {
+#[allow(clippy::cast_precision_loss)]
+fn micros_to_ms(us: u128) -> f64 {
+    us as f64 / 1000.0
+}
+
+fn print_stats(label: &str, times: &mut [u128]) {
     let med = median(times);
     let min_us = *times.iter().min().unwrap();
     let max_us = *times.iter().max().unwrap();
     println!(
         "{label:<45} med {med:>6.1}ms  min {min:>6.1}ms  max {max:>6.1}ms",
-        med = med as f64 / 1000.0,
-        min = min_us as f64 / 1000.0,
-        max = max_us as f64 / 1000.0,
+        med = micros_to_ms(med),
+        min = micros_to_ms(min_us),
+        max = micros_to_ms(max_us),
     );
 }
 
@@ -140,7 +150,10 @@ async fn bench_query(ctx: &SessionContext, label: &str, sql: &str, samples: usiz
         let start = Instant::now();
         let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
         times.push(start.elapsed().as_micros());
-        let _rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let _rows: usize = batches
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
     }
 
     print_stats(label, &mut times);
@@ -349,7 +362,9 @@ async fn main() {
         println!(
             "Snapshot: {} batch(es), {} rows\n",
             snap.len(),
-            snap.iter().map(|b| b.num_rows()).sum::<usize>()
+            snap.iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum::<usize>()
         );
 
         let segment_queries = build_segment_queries();
@@ -377,7 +392,9 @@ async fn main() {
         println!(
             "Snapshot: {} batch(es), {} rows\n",
             snap.len(),
-            snap.iter().map(|b| b.num_rows()).sum::<usize>()
+            snap.iter()
+                .map(datafusion::arrow::array::RecordBatch::num_rows)
+                .sum::<usize>()
         );
 
         bench_segment(&streaming_seg, &segment_queries, samples);
@@ -737,16 +754,6 @@ struct SqlRequest {
     sql: String,
 }
 
-#[derive(Serialize)]
-struct BenchQueryResponse {
-    #[serde(rename = "timeUsedMs")]
-    time_used_ms: u128,
-    #[serde(rename = "totalDocs")]
-    total_docs: usize,
-    columns: Vec<String>,
-    rows: Vec<Vec<serde_json::Value>>,
-}
-
 async fn handle_query(
     State(state): State<BenchState>,
     Json(req): Json<SqlRequest>,
@@ -907,7 +914,7 @@ fn query_all_segments(
         total_us = t0.elapsed().as_micros(),
         rows = per_segment_batches
             .iter()
-            .map(|b| b.num_rows())
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
             .sum::<usize>(),
         "query_all_segments"
     );

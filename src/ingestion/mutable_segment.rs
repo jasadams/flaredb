@@ -59,6 +59,7 @@ fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()> {
     match array.data_type() {
         DataType::Int64 => {
@@ -342,7 +343,11 @@ impl SegmentBuffer {
             return Ok(());
         }
         if !self.ns_builders.is_empty() {
-            let arrays: Vec<ArrayRef> = self.ns_builders.iter_mut().map(|b| b.finish()).collect();
+            let arrays: Vec<ArrayRef> = self
+                .ns_builders
+                .iter_mut()
+                .map(datafusion::arrow::array::ArrayBuilder::finish)
+                .collect();
             let batch = RecordBatch::try_new(Arc::clone(&self.ns_schema), arrays)
                 .context("failed to freeze non-string columns")?;
             self.ns_frozen.push(batch);
@@ -408,8 +413,11 @@ impl SegmentBuffer {
             offset += len;
         }
         if self.active_rows > 0 {
-            let ns_cols: Vec<ArrayRef> =
-                self.ns_builders.iter().map(|b| b.finish_cloned()).collect();
+            let ns_cols: Vec<ArrayRef> = self
+                .ns_builders
+                .iter()
+                .map(datafusion::arrow::array::ArrayBuilder::finish_cloned)
+                .collect();
             out.push(self.assemble(&ns_cols, offset, self.active_rows, &dict_values)?);
         }
         Ok(out)
@@ -462,7 +470,10 @@ impl SegmentBuffer {
             .iter()
             .any(|e| matches!(e, AggColEmit::Primitive(_)));
         let active_ns_cols: Vec<ArrayRef> = if has_primitive && self.active_rows > 0 {
-            self.ns_builders.iter().map(|b| b.finish_cloned()).collect()
+            self.ns_builders
+                .iter()
+                .map(datafusion::arrow::array::ArrayBuilder::finish_cloned)
+                .collect()
         } else {
             Vec::new()
         };
@@ -687,7 +698,7 @@ impl MutableSegment {
     /// Pushes values onto column builders. When builders reach
     /// `BUILDER_FLUSH_THRESHOLD` rows, `finish()` them into a frozen
     /// `RecordBatch` and start fresh builders.
-    #[allow(clippy::significant_drop_tightening)]
+    #[allow(clippy::significant_drop_tightening, clippy::needless_pass_by_value)]
     pub fn append(&self, batch: RecordBatch, offset: i64) -> Result<u32> {
         let row_count = batch.num_rows();
 
@@ -794,7 +805,7 @@ impl MutableSegment {
 
     /// Return a snapshot: frozen batches plus in-flight builder rows.
     /// Dictionary-encoded columns are cast back to the table schema types
-    /// so downstream consumers (DataFusion SQL, table providers) get Utf8.
+    /// so downstream consumers (`DataFusion` SQL, table providers) get Utf8.
     pub fn snapshot(&self) -> Result<Vec<RecordBatch>> {
         self.snapshot_projected(None)
     }
@@ -1017,7 +1028,7 @@ impl Segment for MutableSegment {
 impl MutableSegment {
     /// Aggregation-tailored snapshot: dictionary-encoded **group-by** columns
     /// that are NOT referenced by any predicate are emitted as their raw `Int32`
-    /// dict keys, so DataFusion groups on integers instead of materialized
+    /// dict keys, so `DataFusion` groups on integers instead of materialized
     /// strings (no dict→Utf8 cast, no string hashing). Every other column is
     /// emitted in the table schema (dict columns cast to Utf8). Returns the
     /// batches plus, per Int32-emitted group-by column, the segment dictionary
@@ -1151,6 +1162,7 @@ impl MutableSegment {
     }
 
     /// Async implementation of the in-memory aggregation query.
+    #[allow(clippy::too_many_lines)]
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = Instant::now();
 
@@ -1172,7 +1184,10 @@ impl MutableSegment {
         }
 
         let batch_count = batches.len();
-        let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let row_count: usize = batches
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
 
         let t0 = Instant::now();
         let raw_for_hll = if has_hll {

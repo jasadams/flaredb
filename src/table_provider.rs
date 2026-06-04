@@ -6,14 +6,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::Statistics;
 use datafusion::common::ToDFSchema;
+use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::common::stats::Precision;
-use datafusion::common::Statistics;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
@@ -58,6 +58,7 @@ impl SegmentTable {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 #[async_trait]
 impl TableProvider for SegmentTable {
     fn as_any(&self) -> &dyn Any {
@@ -137,9 +138,10 @@ impl TableProvider for SegmentTable {
                 };
                 // If inverted index says zero matches, prune this segment.
                 if let Some(ref bm) = bitmap
-                    && bm.is_empty() {
-                        return None;
-                    }
+                    && bm.is_empty()
+                {
+                    return None;
+                }
                 Some((path, bitmap))
             })
             .collect();
@@ -158,12 +160,9 @@ impl TableProvider for SegmentTable {
         // Compute row-count statistics from segment metadata so DataFusion
         // can optimise COUNT(*) without scanning.  When no filters are
         // applied, all segments survive pruning so we can sum directly.
-        let total_rows: Option<usize> = self
-            .segments
-            .iter()
-            .try_fold(0usize, |acc, seg| {
-                seg.row_count().and_then(|n| acc.checked_add(n))
-            });
+        let total_rows: Option<usize> = self.segments.iter().try_fold(0usize, |acc, seg| {
+            seg.row_count().and_then(|n| acc.checked_add(n))
+        });
 
         let t_plan = std::time::Instant::now();
 
@@ -490,18 +489,24 @@ mod tests {
         );
 
         // Collect segment directories.
-        let seg1_dir = data_dir
-            .join("tables")
-            .join("test_table")
-            .join(&meta1.id);
-        let seg2_dir = data_dir
-            .join("tables")
-            .join("test_table")
-            .join(&meta2.id);
+        let seg1_dir = data_dir.join("tables").join("test_table").join(&meta1.id);
+        let seg2_dir = data_dir.join("tables").join("test_table").join(&meta2.id);
 
         // Create ParquetSegments and wrap in a SegmentTable.
-        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema1), None, None, meta1.row_count));
-        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema1), None, None, meta2.row_count));
+        let seg1 = Arc::new(ParquetSegment::new(
+            seg1_dir,
+            Arc::clone(&schema1),
+            None,
+            None,
+            meta1.row_count,
+        ));
+        let seg2 = Arc::new(ParquetSegment::new(
+            seg2_dir,
+            Arc::clone(&schema1),
+            None,
+            None,
+            meta2.row_count,
+        ));
         let segment_table = SegmentTable::new(schema1, vec![seg1, seg2]);
         let ctx = SessionContext::new();
         ctx.register_table("test_table", Arc::new(segment_table))
@@ -545,12 +550,15 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_dir = data_dir
-            .join("tables")
-            .join("proj_test")
-            .join(&meta.id);
+        let seg_dir = data_dir.join("tables").join("proj_test").join(&meta.id);
 
-        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, meta.row_count));
+        let seg = Arc::new(ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            meta.row_count,
+        ));
         let segment_table = SegmentTable::new(schema, vec![seg]);
         let ctx = SessionContext::new();
         ctx.register_table("proj_test", Arc::new(segment_table))
@@ -597,12 +605,15 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_dir = data_dir
-            .join("tables")
-            .join("filter_test")
-            .join(&meta.id);
+        let seg_dir = data_dir.join("tables").join("filter_test").join(&meta.id);
 
-        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, meta.row_count));
+        let seg = Arc::new(ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            meta.row_count,
+        ));
         let segment_table = SegmentTable::new(schema, vec![seg]);
         let ctx = SessionContext::new();
         ctx.register_table("filter_test", Arc::new(segment_table))
@@ -679,17 +690,23 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg1_dir = data_dir
-            .join("tables")
-            .join("multi_test")
-            .join(&meta1.id);
-        let seg2_dir = data_dir
-            .join("tables")
-            .join("multi_test")
-            .join(&meta2.id);
+        let seg1_dir = data_dir.join("tables").join("multi_test").join(&meta1.id);
+        let seg2_dir = data_dir.join("tables").join("multi_test").join(&meta2.id);
 
-        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema), None, None, meta1.row_count));
-        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema), None, None, meta2.row_count));
+        let seg1 = Arc::new(ParquetSegment::new(
+            seg1_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            meta1.row_count,
+        ));
+        let seg2 = Arc::new(ParquetSegment::new(
+            seg2_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            meta2.row_count,
+        ));
         let segment_table = SegmentTable::new(schema, vec![seg1, seg2]);
         let ctx = SessionContext::new();
         ctx.register_table("multi_test", Arc::new(segment_table))
