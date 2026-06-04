@@ -89,6 +89,21 @@ pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
         && request.aggregates[0].column == "*"
 }
 
+/// Detect a filtered, ungrouped `COUNT(*)` request backed by equality predicates.
+///
+/// Returns `true` when the request is `SELECT COUNT(*) WHERE col = val [AND ...]`
+/// with no GROUP BY, no range predicates, and no exclusion predicates. This
+/// shape can be answered from an inverted index without scanning Parquet data.
+pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
+    request.group_by.is_empty()
+        && !request.predicates.is_empty()
+        && request.range_predicates.is_empty()
+        && request.exclusion_predicates.is_empty()
+        && request.aggregates.len() == 1
+        && request.aggregates[0].function == AggFunction::Count
+        && request.aggregates[0].column == "*"
+}
+
 // ─── Segment trait ───────────────────────────────────────────────────────
 
 /// A queryable segment — the segment decides how to answer a query.

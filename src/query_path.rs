@@ -23,6 +23,11 @@ pub enum QueryPath {
     /// Unfiltered `COUNT(*)` answered from segment metadata alone — no
     /// star-tree traversal, no Parquet scan. Sub-millisecond.
     MetadataOnly,
+
+    /// Filtered `COUNT(*)` answered entirely from inverted indexes — no
+    /// star-tree traversal, no Parquet scan. Uses `build_filter()` →
+    /// `IndexFilter::count()` to compute the result.
+    InvertedCount,
 }
 
 /// Detailed information about the execution path chosen for a query.
@@ -60,6 +65,7 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
     let mut found = false;
     let mut pk_lookup_found = false;
     let mut metadata_only_found = false;
+    let mut inverted_count_found = false;
 
     walk_plan(
         plan.as_ref(),
@@ -68,12 +74,20 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
         &mut total,
         &mut pk_lookup_found,
         &mut metadata_only_found,
+        &mut inverted_count_found,
     );
 
     if metadata_only_found {
         QueryPathInfo {
             path: QueryPath::MetadataOnly,
             indexed_segments: 0,
+            scan_segments: 0,
+            total_segments: total,
+        }
+    } else if inverted_count_found {
+        QueryPathInfo {
+            path: QueryPath::InvertedCount,
+            indexed_segments: total,
             scan_segments: 0,
             total_segments: total,
         }
@@ -108,11 +122,14 @@ fn walk_plan(
     total: &mut usize,
     pk_lookup_found: &mut bool,
     metadata_only_found: &mut bool,
+    inverted_count_found: &mut bool,
 ) {
     if let Some(exec) = plan.as_any().downcast_ref::<SegmentQueryExec>() {
         *found = true;
         if exec.is_metadata_only() {
             *metadata_only_found = true;
+        } else if exec.is_inverted_count() {
+            *inverted_count_found = true;
         }
         let (idx, tot) = exec.segment_index_counts();
         *indexed += idx;
@@ -131,6 +148,7 @@ fn walk_plan(
             total,
             pk_lookup_found,
             metadata_only_found,
+            inverted_count_found,
         );
     }
 }
