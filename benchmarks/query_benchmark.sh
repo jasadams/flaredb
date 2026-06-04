@@ -17,7 +17,7 @@ RESULTS_DIR="$(dirname "$0")/results"
 mkdir -p "$RESULTS_DIR"
 
 TIMESTAMP=$(date -u +"%Y%m%d-%H%M%S")
-FLARE_VERSION=$(curl -s http://localhost:28099/health 2>/dev/null | jq -r '.version // "unknown"' 2>/dev/null || echo "unknown")
+FLARE_VERSION=$(curl -s http://localhost:28099/health 2>/dev/null | jq -r '"\(.version // "unknown") (\(.image_tag // "unknown"))"' 2>/dev/null || echo "unknown")
 OUTFILE="$RESULTS_DIR/${TIMESTAMP}.md"
 
 # Fetch dynamic values from Pinot
@@ -73,8 +73,28 @@ run_query() {
     ratio=$(echo "scale=1; $f / $p" | bc 2>/dev/null || echo "N/A")
   fi
 
-  echo "| $num | $cat | $p | $f | ${ratio}x |"
-  echo "| $num | $cat | $p | $f | ${ratio}x |" >> "$OUTFILE"
+  # Run EXPLAIN once to extract query path and segment count.
+  local plan
+  plan=$(curl -s -X POST http://localhost:28099/query/sql -H 'Content-Type: application/json' \
+    -d "{\"sql\":\"EXPLAIN $sql\"}" 2>/dev/null | jq -r '.result_table.rows[1][1] // ""' 2>/dev/null)
+
+  local path="?"
+  local segs="-"
+  if echo "$plan" | grep -q "SegmentQueryExec"; then
+    path="seg-query"
+    segs=$(echo "$plan" | grep -o 'segments=[0-9]*' | head -1 | cut -d= -f2)
+  elif echo "$plan" | grep -q "PlaceholderRowExec"; then
+    path="metadata"
+    segs="0"
+  elif echo "$plan" | grep -q "DataSourceExec"; then
+    path="df-scan"
+    # Count parquet files in file_groups
+    segs=$(echo "$plan" | grep -o 'data\.parquet' | wc -l)
+    [ "$segs" -eq 0 ] && segs=$(echo "$plan" | grep -o 'partition_sizes=\[[0-9, ]*\]' | head -1 | grep -o '[0-9]*' | paste -sd+ | bc 2>/dev/null || echo "-")
+  fi
+
+  echo "| $num | $cat | $p | $f | ${ratio}x | $path | $segs |"
+  echo "| $num | $cat | $p | $f | ${ratio}x | $path | $segs |" >> "$OUTFILE"
 }
 
 # Write header
@@ -86,8 +106,8 @@ cat > "$OUTFILE" <<HEADER
 - canonical_id: $CANONICAL
 - event_id: $EVENT_ID
 
-| # | Category | Pinot (ms) | Flare (ms) | Ratio |
-|---|----------|-----------|-----------|-------|
+| # | Category | Pinot (ms) | Flare (ms) | Ratio | Path | Segs |
+|---|----------|-----------|-----------|-------|------|------|
 HEADER
 
 # Warm up

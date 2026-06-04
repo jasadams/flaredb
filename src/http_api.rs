@@ -409,6 +409,8 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
+    version: &'static str,
+    image_tag: &'static str,
     status: String,
     uptime_seconds: u64,
     tables: usize,
@@ -466,6 +468,8 @@ async fn health_check(
     };
 
     Ok(Json(HealthResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        image_tag: option_env!("FLAREDB_IMAGE_TAG").unwrap_or("dev"),
         status,
         uptime_seconds: state.start_time.elapsed().as_secs(),
         tables,
