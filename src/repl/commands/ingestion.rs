@@ -89,10 +89,7 @@ pub async fn handle_stop(
         registry.remove(table_name);
     }
 
-    rust_olap::bitmap_registry::remove_table_bitmaps(
-        &repl_state.bitmap_registry,
-        table_name,
-    )?;
+    rust_olap::bitmap_registry::remove_table_bitmaps(&repl_state.bitmap_registry, table_name)?;
 
     {
         let mut cat = catalog

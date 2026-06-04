@@ -974,8 +974,7 @@ impl SegmentQueryPlanner {
         segment_dir: &Path,
     ) -> Option<roaring::RoaringBitmap> {
         if let Some(ref registry) = self.bitmap_registry
-            && let Some(lock) =
-                crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
+            && let Some(lock) = crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
         {
             match lock.read() {
                 Ok(bm) => return Some(bm.clone()),
@@ -1109,8 +1108,7 @@ impl SegmentQueryPlanner {
                         "segment cache miss — creating lazy-loaded segment"
                     );
                     let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-                    let bitmap =
-                        self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
+                    let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
                     Arc::new(ParquetSegment::with_index_cache(
                         seg_dir,
                         Arc::clone(table_schema),
