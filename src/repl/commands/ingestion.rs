@@ -57,9 +57,13 @@ pub fn handle_ingest(
             .context("failed to save catalog after setting ingestion config")?;
     }
 
-    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, config)?;
+    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &config)?;
 
-    println!("Ingestion started: {topic} (partition 0) -> {table_name}");
+    let partition_count = repl_state
+        .active_ingestions
+        .get(table_name)
+        .map_or(1, |a| a.partition_count);
+    println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
 
     Ok(())
 }
@@ -75,11 +79,11 @@ pub async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
-    active
-        .task
-        .shutdown()
-        .await
-        .context("failed to shut down ingestion task")?;
+    for (i, task) in active.tasks.iter_mut().enumerate() {
+        task.shutdown()
+            .await
+            .with_context(|| format!("failed to shut down ingestion task for partition {i}"))?;
+    }
 
     {
         let mut registry = repl_state
@@ -247,10 +251,15 @@ pub fn handle_status(repl_state: &ReplState) {
     }
 
     for (table_name, active) in &repl_state.active_ingestions {
-        let stats = active.task.stats();
-        let rows = stats.rows_ingested();
-        let errors = stats.errors();
-        let flushes = stats.flushes();
+        let mut total_rows: u64 = 0;
+        let mut total_errors: u64 = 0;
+        let mut total_flushes: u64 = 0;
+        for task in &active.tasks {
+            let stats = task.stats();
+            total_rows += stats.rows_ingested();
+            total_errors += stats.errors();
+            total_flushes += stats.flushes();
+        }
 
         let (seg_rows, seg_age_secs) = {
             let guard = active.mutable_segments.read();
@@ -270,11 +279,11 @@ pub fn handle_status(repl_state: &ReplState) {
         };
 
         println!(
-            "  {table_name}: ingesting from {} (partition {})",
-            active.topic, active.partition
+            "  {table_name}: ingesting from {} ({} partitions)",
+            active.topic, active.partition_count
         );
-        println!("    rows: {rows}  errors: {errors}  flushes: {flushes}");
-        println!("    mutable segment: {seg_rows} rows ({seg_age_secs:.1}s old)");
+        println!("    rows: {total_rows}  errors: {total_errors}  flushes: {total_flushes}");
+        println!("    mutable segments: {seg_rows} rows ({seg_age_secs:.1}s old)");
     }
 }
 

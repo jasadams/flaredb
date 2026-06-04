@@ -383,8 +383,12 @@ async fn main() -> Result<()> {
     }
 
     for (table_name, mut ingestion) in repl_state.active_ingestions.drain() {
-        if let Err(e) = ingestion.task.shutdown().await {
-            eprintln!("Warning: failed to flush ingestion for {table_name}: {e:#}");
+        for (i, task) in ingestion.tasks.iter_mut().enumerate() {
+            if let Err(e) = task.shutdown().await {
+                eprintln!(
+                    "Warning: failed to flush ingestion for {table_name} partition {i}: {e:#}"
+                );
+            }
         }
     }
     match repl_state.mutable_segments_registry.write() {

@@ -27,12 +27,16 @@ use commands::retention::handle_retention;
 use commands::table::{handle_create, handle_drop, handle_schema, handle_tables};
 use commands::transform::handle_transform;
 
-/// Tracks the state of a single active streaming ingestion pipeline.
+/// Tracks the state of an active streaming ingestion pipeline.
+///
+/// With multi-partition support, a single table may have one task per Kafka
+/// partition. All partition tasks share the same `mutable_segments` vec (one
+/// entry per partition) so query-time reads see all in-flight data.
 pub struct ActiveIngestion {
-    pub task: IngestionTask,
+    pub tasks: Vec<IngestionTask>,
     pub mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     pub topic: String,
-    pub partition: i32,
+    pub partition_count: i32,
 }
 
 /// Mutable REPL state shared across command handlers.
