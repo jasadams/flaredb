@@ -152,6 +152,62 @@ through DataFusion's Parquet reader. The bottleneck is now the scan itself,
 not index loading. Possible next steps: sorted column pushdown, or a
 secondary index on canonical_id within segments.
 
+## Round 4 — v1.0.46 (chunked forward index for mutable segment)
+
+**Problem:**
+The mutable segment's `DictColumn` stored all dict keys in a flat `Vec<i32>`.
+Every query call to `keys_slice(start, len)` allocated a new `Int32Array` by
+iterating and copying. At 500K rows (50 frozen chunks × 10K rows), that's 50
+allocations per dict column per query — measured at 1.8ms of the 11ms mutable
+segment total.
+
+**What Pinot does:**
+`FixedByteSVMutableForwardIndex` uses fixed-size chunks in a
+`CopyOnWriteArrayList`. Readers index directly into chunks without copying.
+Chunks are immutable once full, so readers can reference them safely.
+
+**The fix:**
+Restructured `DictColumn` from a flat `Vec<i32>` to:
+- `frozen_keys: Vec<Arc<Int32Array>>` — immutable chunks, one per freeze
+- `frozen_row_count: usize` — total rows across frozen chunks
+- `active_keys: Vec<i32>` — mutable tail (at most 10K rows)
+
+`freeze_active()` is called in lockstep with non-string column freezing in
+`maybe_freeze_active()`, maintaining the invariant that
+`frozen_keys.len() == frozen_lens.len()`.
+
+`keys_slice()` return type changed from `Int32Array` to `Arc<Int32Array>` with
+four paths:
+- Exact frozen chunk match: `Arc::clone` (zero-copy, verified via `Arc::ptr_eq`)
+- Sub-range within one chunk: Arrow `slice` (zero-copy, shared buffers)
+- Active tail: build new array (~10K rows max)
+- Cross-boundary: fallback copy (never happens in the `frozen_lens` iteration path)
+
+**Key files changed:**
+- `src/ingestion/forward_index.rs` — DictColumn restructure (+6 new tests)
+- `src/ingestion/mutable_segment.rs` — wire `freeze_active()` into freeze path
+
+**Microbenchmark (500K rows, 50 frozen chunks):**
+
+| Metric | Before | After |
+|--------|--------|-------|
+| keys_slice × 50 chunks | ~1,800μs | **3μs** (median) |
+| Speedup | — | **600x** |
+| Zero-copy verified | — | `Arc::ptr_eq` = true |
+
+**End-to-end A/B benchmark (v1.0.44 vs v1.0.46, back-to-back, ~16.6M events):**
+
+No measurable difference at current mutable segment size (~150K rows). The
+1.8ms → 3μs savings is below the noise floor of curl-over-kubectl
+measurements. The optimization becomes visible around 500K mutable rows —
+which will happen naturally as segment freeze intervals grow, or under
+sustained ingestion bursts.
+
+**Verdict:** Correct infrastructure fix. Eliminates a known O(n) copy per
+query per dict column on the mutable segment read path. No regressions.
+The cost was never the dominant bottleneck at 150K rows, but prevents it
+from becoming one as mutable segments scale.
+
 ## Key files
 
 | File | What it does |
