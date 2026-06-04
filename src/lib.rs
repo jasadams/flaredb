@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod bitmap_registry;
 pub mod bloom_filter;
 pub mod catalog;
 pub mod compaction;

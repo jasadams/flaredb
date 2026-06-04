@@ -159,6 +159,10 @@ struct LoopContext {
     /// Shared registry of all mutable segments across tables. Used during
     /// memory pressure to determine if this task holds the largest segment.
     segments_registry: crate::query_exec::MutableSegmentsRegistry,
+    /// In-memory bitmap registry for upsert invalidation. Bitmaps are flipped
+    /// in memory during upsert processing and flushed to disk alongside
+    /// offset checkpoints.
+    bitmap_registry: crate::bitmap_registry::BitmapRegistry,
 }
 
 /// A streaming ingestion task for a single Kafka partition.
@@ -214,6 +218,7 @@ impl IngestionTask {
         memory_pressure: Arc<AtomicBool>,
         segments_registry: crate::query_exec::MutableSegmentsRegistry,
         pk_registry: Option<crate::upsert::PkIndexRegistry>,
+        bitmap_registry: crate::bitmap_registry::BitmapRegistry,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -285,6 +290,7 @@ impl IngestionTask {
             health_registry,
             memory_pressure,
             segments_registry,
+            bitmap_registry,
         };
 
         let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -593,8 +599,7 @@ impl IngestionTask {
                                 &batch,
                                 start_row,
                                 &ctx.mutable_segment,
-                                &ctx.catalog,
-                                &ctx.data_dir,
+                                &ctx.bitmap_registry,
                                 &ctx.config.table_name,
                             )
                         {
@@ -834,9 +839,9 @@ impl IngestionTask {
     /// invalidated via the segment's validity bitmap.
     ///
     /// For mutable segments, the in-memory bitmap is updated directly. For
-    /// immutable (Parquet) segments, the on-disk bitmap is loaded, modified,
-    /// and persisted, and the catalog's `invalid_row_count` is updated so
-    /// the background compaction task can identify segments needing rewriting.
+    /// immutable (Parquet) segments, the in-memory bitmap in the registry is
+    /// flipped — no disk I/O. Bitmaps are flushed to disk during segment
+    /// flush via `flush_dirty_bitmaps`.
     ///
     /// Collects invalidation targets while holding the manager lock, then
     /// releases the lock before performing invalidations.
@@ -845,8 +850,7 @@ impl IngestionTask {
         batch: &datafusion::arrow::array::RecordBatch,
         start_row: u32,
         mutable_segment: &Arc<MutableSegment>,
-        catalog: &Arc<std::sync::RwLock<Catalog>>,
-        data_dir: &std::path::Path,
+        bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
         table_name: &str,
     ) -> Result<()> {
         // Hold the manager lock for the duration of PK hashing and index
@@ -889,7 +893,10 @@ impl IngestionTask {
                 }
                 SegmentRef::Immutable { segment_id } => {
                     Self::invalidate_immutable_row(
-                        catalog, data_dir, table_name, segment_id, *doc_id,
+                        bitmap_registry,
+                        table_name,
+                        segment_id,
+                        *doc_id,
                     )?;
                 }
             }
@@ -898,75 +905,31 @@ impl IngestionTask {
         Ok(())
     }
 
-    /// Invalidate a single row in an immutable (Parquet) segment's on-disk
-    /// bitmap and update the catalog's `invalid_row_count`.
+    /// Invalidate a single row in an immutable (Parquet) segment by flipping
+    /// a bit in the in-memory bitmap registry.
     ///
-    /// Steps:
-    /// 1. Load the validity bitmap from `valid_docs.bitmap`
-    /// 2. Clear the bit for the given `doc_id`
-    /// 3. Persist the updated bitmap back to disk (atomic write)
-    /// 4. Compute the new invalid count and update the catalog
+    /// This is a single in-memory operation — no disk I/O. The bitmap is
+    /// flushed to disk during segment flush via `flush_dirty_bitmaps`.
     fn invalidate_immutable_row(
-        catalog: &Arc<std::sync::RwLock<Catalog>>,
-        data_dir: &std::path::Path,
+        bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
         table_name: &str,
         segment_id: &str,
         doc_id: u32,
     ) -> Result<()> {
-        use crate::parquet_segment::ParquetSegment;
+        let bitmap_lock =
+            crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id)
+                .with_context(|| {
+                    format!(
+                        "no bitmap in registry for segment '{segment_id}' \
+                         in table '{table_name}' — bitmap should have been \
+                         registered when the segment was flushed or loaded"
+                    )
+                })?;
 
-        let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
-
-        // Load the on-disk bitmap, modify it, and persist atomically.
-        let mut bitmap = ParquetSegment::load_bitmap(&segment_dir)
-            .with_context(|| format!("failed to load bitmap for immutable segment '{segment_id}'"))?
-            .with_context(|| format!("immutable segment '{segment_id}' has no validity bitmap"))?;
-
-        bitmap.remove(doc_id);
-
-        // Atomic write: write to .tmp then rename.
-        let bitmap_path = segment_dir.join("valid_docs.bitmap");
-        let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
-        {
-            let file = std::fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temp bitmap file: {}", tmp_path.display())
-            })?;
-            let mut writer = std::io::BufWriter::new(file);
-            bitmap
-                .serialize_into(&mut writer)
-                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
-        }
-        std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                bitmap_path.display()
-            )
-        })?;
-
-        // Update the catalog's invalid_row_count. Read the segment's total
-        // row count to compute the number of invalid rows.
-        let mut cat = catalog
+        bitmap_lock
             .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        let total_rows = cat
-            .get_table(table_name)
-            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
-            .map(|s| s.row_count)
-            .with_context(|| {
-                format!(
-                    "segment '{segment_id}' not found in table '{table_name}' during invalidation"
-                )
-            })?;
-
-        let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
-        let invalid_count = total_rows.saturating_sub(valid_rows);
-
-        cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
-        cat.save()
-            .context("failed to save catalog after invalidation")?;
-        drop(cat);
+            .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?
+            .remove(doc_id);
 
         Ok(())
     }
@@ -1063,6 +1026,7 @@ impl IngestionTask {
 
     /// Update catalog, upsert index, offset checkpoint, and table provider
     /// after a successful flush.
+    #[allow(clippy::too_many_lines)]
     fn post_flush_updates(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
@@ -1108,6 +1072,15 @@ impl IngestionTask {
             std::fs::rename(&tmp_path, &bitmap_path)
                 .context("failed to rename initial validity bitmap")?;
 
+            // Register the all-valid bitmap in the in-memory registry so
+            // subsequent upsert invalidations use in-memory bit flips.
+            crate::bitmap_registry::register_bitmap(
+                &ctx.bitmap_registry,
+                &ctx.config.table_name,
+                &new_segment_id,
+                bitmap,
+            )?;
+
             let mut mgr = upsert_mutex
                 .lock()
                 .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
@@ -1134,6 +1107,15 @@ impl IngestionTask {
         checkpoint
             .save(&checkpoint_path)
             .context("failed to save offset checkpoint")?;
+
+        if ctx.upsert_manager.is_some() {
+            crate::bitmap_registry::flush_dirty_bitmaps(
+                &ctx.bitmap_registry,
+                &ctx.catalog,
+                &ctx.data_dir,
+                &ctx.config.table_name,
+            )?;
+        }
 
         // Rebuild the immutable SegmentTable from the updated catalog so
         // queries see the newly flushed segment.
