@@ -66,7 +66,7 @@ pub struct ParquetSegment {
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
-    valid_doc_ids: Option<RwLock<RoaringBitmap>>,
+    valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
     /// Row count from the catalog metadata. Used by the metadata-only
     /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
     catalog_row_count: usize,
@@ -157,7 +157,7 @@ impl ParquetSegment {
             has_star_tree_file,
             has_cube_index_file,
             has_parquet_file,
-            valid_doc_ids: valid_doc_ids.map(RwLock::new),
+            valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
             catalog_row_count,
         }
     }
@@ -175,7 +175,7 @@ impl ParquetSegment {
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
         cube_index_config: Option<StarTreeConfig>,
-        valid_doc_ids: Option<RoaringBitmap>,
+        valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
         catalog_row_count: usize,
         star_tree_cache: Arc<StarTreeIndexCache>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
@@ -206,7 +206,7 @@ impl ParquetSegment {
             has_star_tree_file,
             has_cube_index_file,
             has_parquet_file,
-            valid_doc_ids: valid_doc_ids.map(RwLock::new),
+            valid_doc_ids,
             catalog_row_count,
         }
     }
