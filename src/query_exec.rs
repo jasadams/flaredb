@@ -949,9 +949,9 @@ impl SegmentQueryPlanner {
 
     /// Attach an in-memory bitmap registry so bitmap lookups avoid disk I/O.
     ///
-    /// When set, `build_uncached_segments` and `build_cached_segments` read
-    /// validity bitmaps from the registry instead of loading from
-    /// `valid_docs.bitmap` files on every query.
+    /// When set, `build_cached_segments` reads validity bitmaps from the
+    /// registry (as shared `Arc<RwLock<RoaringBitmap>>` references) instead
+    /// of loading from `valid_docs.bitmap` files on every query.
     #[must_use]
     pub fn with_bitmap_registry(
         mut self,
@@ -962,7 +962,12 @@ impl SegmentQueryPlanner {
     }
 
     /// Resolve a validity bitmap from the in-memory registry (zero disk I/O)
-    /// or fall back to loading from disk when no registry is available.
+    /// or load from disk when no registry is available.
+    ///
+    /// Returns the shared `Arc<RwLock<RoaringBitmap>>` so that cached
+    /// `ParquetSegment` instances always see live bitmap state — upsert
+    /// invalidations modify the bitmap through the same `Arc`, eliminating
+    /// the stale-cache problem that previously required `build_uncached_segments`.
     ///
     /// The registry path is the authoritative source during normal server
     /// operation. The disk path exists for tests and standalone queries
@@ -972,27 +977,18 @@ impl SegmentQueryPlanner {
         table_name: &str,
         segment_id: &str,
         segment_dir: &Path,
-    ) -> Option<roaring::RoaringBitmap> {
+    ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
         if let Some(ref registry) = self.bitmap_registry
             && let Some(lock) = crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
         {
-            match lock.read() {
-                Ok(bm) => return Some(bm.clone()),
-                Err(e) => {
-                    tracing::error!(
-                        segment_id = %segment_id,
-                        table = %table_name,
-                        error = %e,
-                        "bitmap registry RwLock poisoned"
-                    );
-                }
-            }
+            return Some(lock);
         }
 
         // No registry or bitmap not registered — load from disk.
         // This path is used by tests and during startup before registration.
         match ParquetSegment::load_bitmap(segment_dir) {
-            Ok(bm) => bm,
+            Ok(Some(bm)) => Some(Arc::new(RwLock::new(bm))),
+            Ok(None) => None,
             Err(e) => {
                 tracing::warn!(
                     segment_id = %segment_id,
@@ -1004,41 +1000,13 @@ impl SegmentQueryPlanner {
         }
     }
 
-    /// Build segments for an upsert-enabled table without caching.
+    /// Build segments using the segment cache.
     ///
-    /// Upsert invalidation updates the on-disk bitmap but NOT cached
-    /// `ParquetSegment` instances, so serving from the cache would return
-    /// stale (deleted) rows. Fresh segments are created each query with
-    /// the current bitmap (from the in-memory registry when available,
-    /// otherwise loaded from disk).
-    fn build_uncached_segments(
-        &self,
-        table_name: &str,
-        segment_metas: &[crate::catalog::SegmentMetadata],
-        table_schema: &SchemaRef,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-    ) -> Vec<Arc<dyn Segment>> {
-        segment_metas
-            .iter()
-            .map(|seg| {
-                let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-                let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
-                Arc::new(ParquetSegment::with_index_cache(
-                    seg_dir,
-                    Arc::clone(table_schema),
-                    star_tree_config.cloned(),
-                    None,
-                    bitmap,
-                    seg.row_count,
-                    Arc::clone(&self.index_cache),
-                    self.inverted_cache.as_ref().map(Arc::clone),
-                    self.bloom_cache.as_ref().map(Arc::clone),
-                )) as Arc<dyn Segment>
-            })
-            .collect()
-    }
-
-    /// Build segments for a non-upsert table using the segment cache.
+    /// Used for ALL tables (both upsert and non-upsert). For upsert tables,
+    /// the cached `ParquetSegment` holds a shared `Arc<RwLock<RoaringBitmap>>`
+    /// from the registry. Upsert invalidations modify the bitmap through the
+    /// same `Arc`, so cached segments always see the live bitmap state — no
+    /// separate uncached path is needed.
     ///
     /// Uses two-phase locking: first checks with a read lock whether all
     /// segments are cached (fast path for concurrent readers), only
@@ -1147,7 +1115,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(None); // Not our node — delegate to another planner.
         };
 
-        let (table_schema, star_tree_config, segment_metas, is_upsert) = {
+        let (table_schema, star_tree_config, segment_metas) = {
             let cat = self.catalog.read().map_err(|e| {
                 DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
             })?;
@@ -1158,25 +1126,15 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                 Arc::clone(table.schema()),
                 table.star_tree_config().cloned(),
                 table.segments().to_vec(),
-                table.upsert_config().is_some(),
             )
         };
 
-        let mut segments: Vec<Arc<dyn Segment>> = if is_upsert {
-            self.build_uncached_segments(
-                query_node.table_name(),
-                &segment_metas,
-                &table_schema,
-                star_tree_config.as_ref(),
-            )
-        } else {
-            self.build_cached_segments(
-                query_node.table_name(),
-                &segment_metas,
-                &table_schema,
-                star_tree_config.as_ref(),
-            )?
-        };
+        let mut segments: Vec<Arc<dyn Segment>> = self.build_cached_segments(
+            query_node.table_name(),
+            &segment_metas,
+            &table_schema,
+            star_tree_config.as_ref(),
+        )?;
 
         // Also add mutable segments if available for this table.
         if let Some(ms_registry) = &self.mutable_segments

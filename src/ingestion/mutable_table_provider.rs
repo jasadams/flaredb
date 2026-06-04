@@ -126,7 +126,9 @@ impl TableProvider for MutableTableProvider {
         // Pass projection to snapshot_projected so we only cast needed columns.
         // Skip projection for empty index lists (e.g. COUNT(*)) since a
         // zero-column RecordBatch can't represent a nonzero row count.
-        let proj_slice = projection.filter(|v| !v.is_empty()).map(std::vec::Vec::as_slice);
+        let proj_slice = projection
+            .filter(|v| !v.is_empty())
+            .map(std::vec::Vec::as_slice);
         let snapshots = {
             let guard = self.mutable_segments.read().map_err(|e| {
                 datafusion::common::DataFusionError::Execution(format!(
@@ -262,10 +264,7 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_dir = data_dir
-            .join("tables")
-            .join("hybrid_test")
-            .join(&meta.id);
+        let seg_dir = data_dir.join("tables").join("hybrid_test").join(&meta.id);
 
         let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
             seg_dir,
@@ -274,10 +273,8 @@ mod tests {
             None,
             meta.row_count,
         ));
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![seg],
-        ));
+        let immutable_table: Arc<dyn TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![seg]));
 
         // Create a mutable segment with different data.
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -338,10 +335,7 @@ mod tests {
             .await
             .expect("write_segment should succeed");
 
-        let seg_dir = data_dir
-            .join("tables")
-            .join("filter_hybrid")
-            .join(&meta.id);
+        let seg_dir = data_dir.join("tables").join("filter_hybrid").join(&meta.id);
 
         let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
             seg_dir,
@@ -350,10 +344,8 @@ mod tests {
             None,
             meta.row_count,
         ));
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![seg],
-        ));
+        let immutable_table: Arc<dyn TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![seg]));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -386,10 +378,8 @@ mod tests {
         let schema = test_schema();
 
         // Empty immutable table (no Parquet segments).
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![],
-        ));
+        let immutable_table: Arc<dyn TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![]));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -419,10 +409,8 @@ mod tests {
     async fn scan_both_empty_returns_empty() {
         let schema = test_schema();
 
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![],
-        ));
+        let immutable_table: Arc<dyn TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![]));
         let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
         let provider = MutableTableProvider::new(schema, immutable_table, mutable_segments);
@@ -453,10 +441,8 @@ mod tests {
     async fn scan_multiple_mutable_segments() {
         let schema = test_schema();
 
-        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
-            Arc::clone(&schema),
-            vec![],
-        ));
+        let immutable_table: Arc<dyn TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![]));
 
         // Create two mutable segments (simulating two Kafka partitions).
         let seg1 = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));

@@ -9,8 +9,8 @@ use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::table_config::TableConfig;
 
 use crate::recovery::start_ingestion_pipeline;
-use crate::repl::commands::retention::parse_duration;
 use crate::repl::ReplState;
+use crate::repl::commands::retention::parse_duration;
 
 pub fn apply_table_config(
     ctx: &SessionContext,
@@ -85,11 +85,12 @@ pub fn apply_parsed_table_config(
         }
 
         if let Some(ref ic) = config.index_config
-            && let Some(ref col) = ic.sorted_column {
-                cat.set_sorted_column(table_name, col.clone())
-                    .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
-                println!("  Sorted column: {col}");
-            }
+            && let Some(ref col) = ic.sorted_column
+        {
+            cat.set_sorted_column(table_name, col.clone())
+                .with_context(|| format!("failed to set sorted column on '{table_name}'"))?;
+            println!("  Sorted column: {col}");
+        }
 
         if let Some(ref rc) = config.retention_config {
             let duration = parse_duration(&rc.period)?;
@@ -183,9 +184,10 @@ pub fn load_table_configs(
             .with_context(|| format!("failed to parse config: {}", config_path.display()))?;
 
         if let Some(brokers) = broker_override
-            && let Some(ref mut ingestion) = config.ingestion_config {
-                brokers.clone_into(&mut ingestion.brokers);
-            }
+            && let Some(ref mut ingestion) = config.ingestion_config
+        {
+            brokers.clone_into(&mut ingestion.brokers);
+        }
 
         let table_name = &config.table_name;
 

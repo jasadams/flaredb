@@ -57,7 +57,6 @@ impl OlapSchema {
             bloom_cache,
         }
     }
-
 }
 
 #[async_trait]
@@ -242,7 +241,11 @@ mod tests {
     fn table_names_empty_catalog() {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load empty catalog");
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+        );
 
         assert!(
             schema.table_names().is_empty(),
@@ -261,7 +264,11 @@ mod tests {
             .create_table("beta", test_schema())
             .expect("should create table");
 
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+        );
         let mut names = schema.table_names();
         names.sort();
         assert_eq!(names, vec!["alpha", "beta"]);
@@ -275,7 +282,11 @@ mod tests {
             .create_table("events", test_schema())
             .expect("should create table");
 
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+        );
         assert!(schema.table_exist("events"), "existing table should exist");
         assert!(
             !schema.table_exist("nonexistent"),
@@ -287,7 +298,11 @@ mod tests {
     async fn table_returns_none_for_missing_table() {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load");
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+        );
 
         let result = schema
             .table("nonexistent")
@@ -307,7 +322,11 @@ mod tests {
             .add_segment("orders", test_segment("seg001"))
             .expect("should add segment");
 
-        let schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+        );
 
         let result = schema
             .table("orders")
@@ -366,7 +385,11 @@ mod tests {
             .expect("should add segment 2");
 
         // Create OlapSchema and register it with DataFusion as the "public" schema.
-        let olap_schema = OlapSchema::new(Arc::new(RwLock::new(catalog)), test_inverted_cache(), test_bloom_cache());
+        let olap_schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+        );
         let ctx = SessionContext::new();
 
         let catalog_provider = ctx

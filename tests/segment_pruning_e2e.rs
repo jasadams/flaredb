@@ -28,8 +28,8 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::BloomFilterColumnConfig;
-use rust_olap::segment::write_segment;
 use rust_olap::parquet_segment::ParquetSegment;
+use rust_olap::segment::write_segment;
 use rust_olap::table_provider::SegmentTable;
 
 // ---------------------------------------------------------------------------
@@ -62,10 +62,7 @@ async fn write_test_segment(
     .await
     .expect("write_segment should succeed");
 
-    let seg_dir = data_dir
-        .join("tables")
-        .join(table_name)
-        .join(&meta.id);
+    let seg_dir = data_dir.join("tables").join(table_name).join(&meta.id);
 
     (schema, seg_dir, meta.row_count)
 }
@@ -220,8 +217,20 @@ async fn bloom_filter_prunes_absent_segment() {
 
     // Create SegmentTable WITH bloom filter pruning enabled via ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg1_path, Arc::clone(&schema1), None, None, rc1)),
-        Arc::new(ParquetSegment::new(seg2_path, Arc::clone(&schema1), None, None, rc2)),
+        Arc::new(ParquetSegment::new(
+            seg1_path,
+            Arc::clone(&schema1),
+            None,
+            None,
+            rc1,
+        )),
+        Arc::new(ParquetSegment::new(
+            seg2_path,
+            Arc::clone(&schema1),
+            None,
+            None,
+            rc2,
+        )),
     ];
     let segment_table = SegmentTable::new(schema1, segments);
     let ctx = SessionContext::new();
@@ -292,18 +301,16 @@ async fn bloom_filter_safe_fallback_without_bloom_data() {
 
     // Write a segment WITHOUT bloom filters — no bloom_configs passed.
     let csv1 = write_csv(&csv_dir, "seg1.csv", SEGMENT1_CSV);
-    let (schema, seg_path, rc) = write_test_segment(
-        &csv1,
-        "fallback_test",
-        &data_dir,
-        None,
-        None,
-    )
-    .await;
+    let (schema, seg_path, rc) =
+        write_test_segment(&csv1, "fallback_test", &data_dir, None, None).await;
 
-    let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg_path, Arc::clone(&schema), None, None, rc)),
-    ];
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
+        seg_path,
+        Arc::clone(&schema),
+        None,
+        None,
+        rc,
+    ))];
     let segment_table = SegmentTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
@@ -368,8 +375,20 @@ async fn inverted_index_prunes_segments() {
 
     // Create SegmentTable — inverted indexes loaded lazily by ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg1_path, Arc::clone(&schema1), None, None, rc1)),
-        Arc::new(ParquetSegment::new(seg2_path, Arc::clone(&schema1), None, None, rc2)),
+        Arc::new(ParquetSegment::new(
+            seg1_path,
+            Arc::clone(&schema1),
+            None,
+            None,
+            rc1,
+        )),
+        Arc::new(ParquetSegment::new(
+            seg2_path,
+            Arc::clone(&schema1),
+            None,
+            None,
+            rc2,
+        )),
     ];
     let segment_table = SegmentTable::new(schema1, segments);
     let ctx = SessionContext::new();
@@ -498,9 +517,13 @@ async fn inverted_index_row_group_pruning() {
         .expect("build inverted index");
 
     // Create SegmentTable and query for TARGET.
-    let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg_dir.clone(), Arc::clone(&schema), None, None, num_rows)),
-    ];
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
+        seg_dir.clone(),
+        Arc::clone(&schema),
+        None,
+        None,
+        num_rows,
+    ))];
     let segment_table = SegmentTable::new(schema, segments);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
@@ -615,8 +638,20 @@ async fn correctness_regression_results_identical() {
 
     // Session A: pruning ENABLED (indexes loaded lazily via ParquetSegments).
     let pruning_segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg1_path, Arc::clone(&schema1), None, None, rc1)),
-        Arc::new(ParquetSegment::new(seg2_path, Arc::clone(&schema1), None, None, rc2)),
+        Arc::new(ParquetSegment::new(
+            seg1_path,
+            Arc::clone(&schema1),
+            None,
+            None,
+            rc1,
+        )),
+        Arc::new(ParquetSegment::new(
+            seg2_path,
+            Arc::clone(&schema1),
+            None,
+            None,
+            rc2,
+        )),
     ];
     let pruning_table = SegmentTable::new(Arc::clone(&schema1), pruning_segments);
     let ctx_pruning = SessionContext::new();
@@ -634,8 +669,20 @@ async fn correctness_regression_results_identical() {
         write_test_segment(&csv2b, "regression_noidx", &data_dir, None, None).await;
 
     let no_pruning_segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg1b_path, Arc::clone(&schema1b), None, None, rc1b)),
-        Arc::new(ParquetSegment::new(seg2b_path, Arc::clone(&schema1b), None, None, rc2b)),
+        Arc::new(ParquetSegment::new(
+            seg1b_path,
+            Arc::clone(&schema1b),
+            None,
+            None,
+            rc1b,
+        )),
+        Arc::new(ParquetSegment::new(
+            seg2b_path,
+            Arc::clone(&schema1b),
+            None,
+            None,
+            rc2b,
+        )),
     ];
     let no_pruning_table = SegmentTable::new(schema1b, no_pruning_segments);
     let ctx_no_pruning = SessionContext::new();

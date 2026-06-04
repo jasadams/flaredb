@@ -166,8 +166,13 @@ fn setup_upsert_env() -> (SessionContext, PkIndexRegistry, TempDir) {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache, None, None);
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog_arc),
+        data_dir.clone(),
+        index_cache,
+        None,
+        None,
+    );
     let pk_lookup_planner = PkLookupPlanner::new(Arc::clone(&pk_registry), data_dir);
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],
@@ -365,8 +370,13 @@ async fn non_upsert_table_uses_scan_path() {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(&catalog_arc), data_dir.clone(), index_cache, None, None);
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog_arc),
+        data_dir.clone(),
+        index_cache,
+        None,
+        None,
+    );
     let pk_lookup_planner = PkLookupPlanner::new(Arc::clone(&pk_registry), data_dir);
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],

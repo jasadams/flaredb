@@ -311,4 +311,3 @@ pub fn handle_index_list(catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
 
     Ok(())
 }
-
