@@ -286,7 +286,7 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: IngestionConfig,
 ) -> Result<()> {
-    let (schema, transform_configs, upsert_config, segment_dirs) = {
+    let (schema, transform_configs, upsert_config, segment_dirs, row_counts) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -296,18 +296,22 @@ pub fn start_ingestion_pipeline(
         let schema = Arc::clone(table_meta.schema());
         let transforms = table_meta.transform_configs().map(<[_]>::to_vec);
         let upsert = table_meta.upsert_config().cloned();
-        let dirs: Vec<(String, PathBuf, usize)> = table_meta
+        let dirs: Vec<(String, PathBuf)> = table_meta
             .segments()
             .iter()
             .map(|seg| {
                 (
                     seg.id.clone(),
                     cat.data_dir().join("tables").join(table_name).join(&seg.id),
-                    seg.row_count,
                 )
             })
             .collect();
-        (schema, transforms, upsert, dirs)
+        let row_counts: Vec<usize> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| seg.row_count)
+            .collect();
+        (schema, transforms, upsert, dirs, row_counts)
     };
 
     let checkpoint_path = data_dir
@@ -330,7 +334,8 @@ pub fn start_ingestion_pipeline(
 
     let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = segment_dirs
         .iter()
-        .map(|(_, dir, row_count)| {
+        .zip(&row_counts)
+        .map(|((_, dir), row_count)| {
             Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
                 dir.clone(),
                 Arc::clone(&schema),
