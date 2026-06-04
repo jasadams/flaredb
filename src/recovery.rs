@@ -14,6 +14,7 @@ use rust_olap::ingestion::task::IngestionTask;
 use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use rust_olap::table_provider::SegmentTable;
+use rust_olap::upsert::manager::PartitionUpsertManager;
 
 use crate::repl::{ActiveIngestion, ReplState};
 
@@ -220,7 +221,7 @@ pub fn recover_ingestions(
 
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
-        if let Err(e) = resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, config) {
+        if let Err(e) = resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
             eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
             failures += 1;
         }
@@ -239,7 +240,7 @@ fn resume_ingestion(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
     table_name: &str,
-    config: IngestionConfig,
+    config: &IngestionConfig,
 ) -> Result<()> {
     let topic = config.topic.clone();
 
@@ -260,12 +261,15 @@ fn resume_ingestion(
             );
         }
         if checkpoint.partitions.is_empty() {
-            println!("  Resuming ingestion for '{table_name}' from {topic} (no prior offsets)");
+            println!(
+                "  Resuming ingestion for '{table_name}' from {topic} ({} partitions, no prior offsets)",
+                active.partition_count
+            );
         }
     } else {
         println!(
-            "  Resuming ingestion for '{table_name}' from {topic} partition {} (no prior offsets)",
-            active.partition
+            "  Resuming ingestion for '{table_name}' from {topic} ({} partitions, no prior offsets)",
+            active.partition_count
         );
     }
 
@@ -279,7 +283,7 @@ pub fn start_ingestion_pipeline(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
     table_name: &str,
-    config: IngestionConfig,
+    config: &IngestionConfig,
 ) -> Result<()> {
     let (schema, transform_configs, upsert_config, segment_dirs, row_counts) = {
         let cat = catalog
@@ -316,16 +320,29 @@ pub fn start_ingestion_pipeline(
     let checkpoint = OffsetCheckpoint::load(&checkpoint_path, &config.topic)
         .context("failed to load offset checkpoint")?;
 
-    let partition: i32 = 0;
-    let start_offset = checkpoint.get(partition).map_or(0, |o| o + 1);
+    let partition_count =
+        rust_olap::ingestion::task::fetch_partition_count(config).with_context(|| {
+            format!(
+                "failed to fetch partition count for topic '{}'",
+                config.topic
+            )
+        })?;
 
-    let mutable_segment = Arc::new(if upsert_config.is_some() {
-        MutableSegment::new_with_upsert(Arc::clone(&schema), partition, start_offset)
-    } else {
-        MutableSegment::new(Arc::clone(&schema), partition, start_offset)
-    });
-    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> =
-        Arc::new(RwLock::new(vec![Arc::clone(&mutable_segment)]));
+    let mut partition_segments: Vec<Arc<MutableSegment>> = Vec::with_capacity(
+        usize::try_from(partition_count).context("partition count exceeds usize")?,
+    );
+    for p in 0..partition_count {
+        let start_offset = checkpoint.get(p).map_or(0, |o| o + 1);
+        let seg = Arc::new(if upsert_config.is_some() {
+            MutableSegment::new_with_upsert(Arc::clone(&schema), p, start_offset)
+        } else {
+            MutableSegment::new(Arc::clone(&schema), p, start_offset)
+        });
+        partition_segments.push(seg);
+    }
+    let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(
+        partition_segments.iter().map(Arc::clone).collect(),
+    ));
 
     let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = segment_dirs
         .iter()
@@ -385,25 +402,55 @@ pub fn start_ingestion_pipeline(
 
     let topic = config.topic.clone();
 
-    let task = IngestionTask::start(
-        config,
-        Arc::clone(&schema),
-        Arc::clone(&mutable_segment),
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        &checkpoint,
-        partition,
-        mutable_provider,
-        transform_configs,
-        upsert_config,
-        &segment_dirs,
-        Arc::clone(&repl_state.health_registry),
-        Arc::clone(&repl_state.memory_pressure_flag),
-        Arc::clone(&repl_state.mutable_segments_registry),
-        Some(Arc::clone(&repl_state.pk_index_registry)),
-        Arc::clone(&repl_state.bitmap_registry),
-    )
-    .context("failed to start ingestion task")?;
+    // For upsert tables, create ONE shared PartitionUpsertManager outside the
+    // per-partition loop and register it once in the PK registry. This avoids
+    // the clobber bug where N partitions each insert() into the registry and
+    // only the last partition's manager survives.
+    let shared_upsert_manager = if let Some(ref uc) = upsert_config {
+        let mut mgr = PartitionUpsertManager::new(uc.primary_key_columns.clone());
+        if !segment_dirs.is_empty() {
+            mgr.rebuild_from_segments(&segment_dirs)
+                .context("failed to rebuild PK index from existing segments")?;
+            println!(
+                "Rebuilt PK index for '{table_name}': {} entries from {} segments",
+                mgr.len(),
+                segment_dirs.len(),
+            );
+        }
+        let arc = Arc::new(std::sync::Mutex::new(mgr));
+        repl_state
+            .pk_index_registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?
+            .insert(table_name.to_owned(), Arc::clone(&arc));
+        Some(arc)
+    } else {
+        None
+    };
+
+    let mut tasks = Vec::with_capacity(partition_segments.len());
+    for (idx, mutable_segment) in partition_segments.into_iter().enumerate() {
+        let partition =
+            i32::try_from(idx).context("partition index exceeds i32 in task spawn loop")?;
+        let task = IngestionTask::start(
+            config.clone(),
+            Arc::clone(&schema),
+            Arc::clone(&mutable_segment),
+            Arc::clone(catalog),
+            data_dir.to_path_buf(),
+            &checkpoint,
+            partition,
+            Arc::clone(&mutable_provider),
+            transform_configs.clone(),
+            shared_upsert_manager.as_ref().map(Arc::clone),
+            Arc::clone(&repl_state.health_registry),
+            Arc::clone(&repl_state.memory_pressure_flag),
+            Arc::clone(&repl_state.mutable_segments_registry),
+            Arc::clone(&repl_state.bitmap_registry),
+        )
+        .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
+        tasks.push(task);
+    }
 
     {
         let mut registry = repl_state
@@ -416,10 +463,10 @@ pub fn start_ingestion_pipeline(
     repl_state.active_ingestions.insert(
         table_name.to_owned(),
         ActiveIngestion {
-            task,
+            tasks,
             mutable_segments,
             topic,
-            partition,
+            partition_count,
         },
     );
 
