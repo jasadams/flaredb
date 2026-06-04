@@ -71,8 +71,13 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let segment_query_planner =
-        SegmentQueryPlanner::new(Arc::clone(catalog), data_dir.to_path_buf(), index_cache, None, None);
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        index_cache,
+        None,
+        None,
+    );
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };

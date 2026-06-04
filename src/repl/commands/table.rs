@@ -1,5 +1,5 @@
-use std::sync::{Arc, RwLock};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 
