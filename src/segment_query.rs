@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -429,8 +429,10 @@ pub(crate) fn compute_hll_sketches_for_scan(
         .filter(|(_, a)| a.function == AggFunction::DistinctCountHll)
         .collect();
 
-    let mut hll_maps: Vec<std::collections::HashMap<Vec<String>, HyperLogLog>> =
-        vec![std::collections::HashMap::new(); hll_aggs.len()];
+    // Phase 1: Collect unique values per (group_key, hll_column) to avoid
+    // redundant HLL hash operations on duplicate values.
+    let mut unique_maps: Vec<HashMap<Vec<String>, HashSet<String>>> =
+        vec![HashMap::new(); hll_aggs.len()];
 
     for batch in raw_batches {
         for row in 0..batch.num_rows() {
@@ -453,13 +455,27 @@ pub(crate) fn compute_hll_sketches_for_scan(
                 let col = batch.column_by_name(&agg.column).with_context(|| {
                     format!("HLL column '{}' not found in raw data", agg.column)
                 })?;
-                let sketch = hll_maps[h_idx]
-                    .entry(key.clone())
-                    .or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
                 if !col.is_null(row) {
                     let val = crate::hll::value_at_as_string(col.as_ref(), row);
-                    sketch.insert_value(&val);
+                    unique_maps[h_idx]
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(val);
                 }
+            }
+        }
+    }
+
+    // Phase 2: Build HLL sketches from only the unique values.
+    let mut hll_maps: Vec<HashMap<Vec<String>, HyperLogLog>> = vec![HashMap::new(); hll_aggs.len()];
+
+    for (h_idx, uniques_per_group) in unique_maps.into_iter().enumerate() {
+        for (key, unique_vals) in uniques_per_group {
+            let sketch = hll_maps[h_idx]
+                .entry(key)
+                .or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
+            for val in &unique_vals {
+                sketch.insert_value(val);
             }
         }
     }
@@ -1560,6 +1576,199 @@ mod tests {
         assert!(
             !is_metadata_count_star(&req),
             "COUNT(*) with exclusion predicate should NOT match"
+        );
+    }
+
+    // ─── compute_hll_sketches_for_scan tests ─────────────────────────
+
+    #[test]
+    fn hll_scan_dedup_no_group_by() {
+        // 6 rows with 3 unique values — dedup should produce HLL count of 3.
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "session_id",
+            DataType::Utf8,
+            false,
+        )]));
+        let raw_batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![
+                "a", "b", "a", "c", "b", "a",
+            ]))],
+        )
+        .unwrap();
+
+        // base_batch: 1 row for the no-GROUP-BY result (dummy Int64 column
+        // that would normally hold DataFusion's COUNT — not used for HLL).
+        let base_schema = Arc::new(Schema::new(vec![Field::new(
+            "count(Int64(1))",
+            DataType::Int64,
+            true,
+        )]));
+        let base_batch =
+            RecordBatch::try_new(base_schema, vec![Arc::new(Int64Array::from(vec![6]))]).unwrap();
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "session_id".to_owned(),
+                function: AggFunction::DistinctCountHll,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let result = compute_hll_sketches_for_scan(&[raw_batch], &base_batch, &request).unwrap();
+
+        assert_eq!(result.num_rows(), 1, "no-GROUP-BY should produce one row");
+        assert_eq!(
+            *result.schema().field(0).data_type(),
+            DataType::Binary,
+            "HLL column should be Binary type"
+        );
+
+        let hll_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column should downcast to BinaryArray");
+        let sketch =
+            crate::hll::HyperLogLog::deserialize(hll_col.value(0)).expect("deserialize sketch");
+        assert_eq!(
+            sketch.count(),
+            3,
+            "HLL sketch should report 3 unique values (a, b, c)"
+        );
+    }
+
+    #[test]
+    fn hll_scan_dedup_with_group_by() {
+        // Raw data: tenant x has sessions [a, a, c], tenant y has sessions [b, b, b].
+        let raw_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("session_id", DataType::Utf8, false),
+        ]));
+        let raw_batch = RecordBatch::try_new(
+            raw_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["x", "x", "y", "x", "y", "y"])),
+                Arc::new(StringArray::from(vec!["a", "a", "b", "c", "b", "b"])),
+            ],
+        )
+        .unwrap();
+
+        // base_batch: 2 rows with GROUP BY column "tenant" and a dummy COUNT column.
+        // The function reads group-by columns from base_batch to determine output
+        // row ordering, and non-HLL aggregates from their positional index.
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, true),
+            Field::new("count(Int64(1))", DataType::Int64, true),
+        ]));
+        let base_batch = RecordBatch::try_new(
+            base_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["x", "y"])),
+                Arc::new(Int64Array::from(vec![3, 3])),
+            ],
+        )
+        .unwrap();
+
+        let request = AggregationRequest {
+            group_by: vec!["tenant".to_owned()],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "*".to_owned(),
+                    function: AggFunction::Count,
+                },
+                AggregateExpr {
+                    column: "session_id".to_owned(),
+                    function: AggFunction::DistinctCountHll,
+                },
+            ],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let result = compute_hll_sketches_for_scan(&[raw_batch], &base_batch, &request).unwrap();
+
+        assert_eq!(result.num_rows(), 2, "should have 2 grouped rows");
+
+        // Column layout: [tenant, count(*), distinctcounthll(session_id)]
+        // The COUNT column is taken from base_batch; the HLL column is computed.
+        let hll_col = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column should downcast to BinaryArray");
+
+        // Tenant "x": unique sessions are {a, c} => 2
+        let sketch_x =
+            crate::hll::HyperLogLog::deserialize(hll_col.value(0)).expect("deserialize x");
+        assert_eq!(
+            sketch_x.count(),
+            2,
+            "tenant 'x' should have 2 unique sessions (a, c)"
+        );
+
+        // Tenant "y": unique sessions are {b} => 1
+        let sketch_y =
+            crate::hll::HyperLogLog::deserialize(hll_col.value(1)).expect("deserialize y");
+        assert_eq!(
+            sketch_y.count(),
+            1,
+            "tenant 'y' should have 1 unique session (b)"
+        );
+    }
+
+    #[test]
+    fn hll_scan_dedup_all_nulls() {
+        // All values are null — HLL sketch should be empty (count = 0).
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "session_id",
+            DataType::Utf8,
+            true,
+        )]));
+        let raw_batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![None::<&str>, None, None]))],
+        )
+        .unwrap();
+
+        let base_schema = Arc::new(Schema::new(vec![Field::new(
+            "count(Int64(1))",
+            DataType::Int64,
+            true,
+        )]));
+        let base_batch =
+            RecordBatch::try_new(base_schema, vec![Arc::new(Int64Array::from(vec![3]))]).unwrap();
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "session_id".to_owned(),
+                function: AggFunction::DistinctCountHll,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let result = compute_hll_sketches_for_scan(&[raw_batch], &base_batch, &request).unwrap();
+
+        assert_eq!(result.num_rows(), 1, "no-GROUP-BY should produce one row");
+
+        let hll_col = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("HLL column should downcast to BinaryArray");
+        let sketch =
+            crate::hll::HyperLogLog::deserialize(hll_col.value(0)).expect("deserialize sketch");
+        assert_eq!(
+            sketch.count(),
+            0,
+            "all-null input should produce an empty HLL sketch with count 0"
         );
     }
 }
