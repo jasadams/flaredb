@@ -62,6 +62,10 @@ pub struct ReplState {
     /// Shared PK index registry for upsert tables. Ingestion tasks register
     /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
     pub pk_index_registry: rust_olap::upsert::PkIndexRegistry,
+    /// Shared in-memory bitmap registry for upsert tables. Stores validity
+    /// bitmaps so upsert invalidations use in-memory bit flips instead of
+    /// per-row disk I/O.
+    pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
 }
 
 impl ReplState {
@@ -82,6 +86,7 @@ impl ReplState {
             memory_pressure_monitor: None,
             memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pk_index_registry: rust_olap::upsert::new_pk_index_registry(),
+            bitmap_registry: rust_olap::bitmap_registry::new_bitmap_registry(),
         }
     }
 }

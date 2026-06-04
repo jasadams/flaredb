@@ -242,7 +242,7 @@ impl ParquetSegment {
     /// Load a validity bitmap from `valid_docs.bitmap` in the given segment
     /// directory. Returns `None` if the file does not exist (append-only
     /// segment).
-    pub(crate) fn load_bitmap(segment_dir: &Path) -> Result<Option<RoaringBitmap>> {
+    pub fn load_bitmap(segment_dir: &Path) -> Result<Option<RoaringBitmap>> {
         let bitmap_path = segment_dir.join(VALID_DOCS_FILENAME);
         if !bitmap_path.exists() {
             return Ok(None);

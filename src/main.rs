@@ -88,13 +88,12 @@ async fn main() -> Result<()> {
         "Inverted index LRU cache configured"
     );
 
-    let bloom_cache_bytes =
-        parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
-            format!(
-                "invalid --bloom-filter-cache-size value: '{}'",
-                cli.bloom_filter_cache_size
-            )
-        })?;
+    let bloom_cache_bytes = parse_memory_size(&cli.bloom_filter_cache_size).with_context(|| {
+        format!(
+            "invalid --bloom-filter-cache-size value: '{}'",
+            cli.bloom_filter_cache_size
+        )
+    })?;
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         bloom_cache_bytes,
     ));
@@ -139,7 +138,8 @@ async fn main() -> Result<()> {
         Some(Arc::clone(&inverted_cache)),
         Some(Arc::clone(&bloom_cache)),
     )
-    .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry));
+    .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
+    .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
     let pk_lookup_planner = rust_olap::pk_optimizer::PkLookupPlanner::new(
         Arc::clone(&repl_state.pk_index_registry),
         data_dir.clone(),
@@ -152,9 +152,8 @@ async fn main() -> Result<()> {
     let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
 
     let state = if memory_limit_bytes > 0 {
-        const TOP_CONSUMERS: std::num::NonZeroUsize = const {
-            std::num::NonZeroUsize::new(5).unwrap()
-        };
+        const TOP_CONSUMERS: std::num::NonZeroUsize =
+            const { std::num::NonZeroUsize::new(5).unwrap() };
         let pool = Arc::new(TrackConsumersPool::new(
             FairSpillPool::new(memory_limit_bytes),
             TOP_CONSUMERS,
@@ -806,8 +805,12 @@ mod tests {
         let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
 
         let json_config = r#"{"dimensions_split_order":["x"],"metric_aggregations":[{"column":"y","functions":["SUM"]}]}"#;
-        let result =
-            handle_index_set(&catalog_arc, "nonexistent", json_config, &repl_state.indexer);
+        let result = handle_index_set(
+            &catalog_arc,
+            "nonexistent",
+            json_config,
+            &repl_state.indexer,
+        );
         assert!(result.is_err(), "should fail for nonexistent table");
 
         repl_state.indexer.shutdown().await;

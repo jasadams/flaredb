@@ -23,10 +23,10 @@ use crate::catalog::Catalog;
 /// Used by the ingestion path to perform in-memory bit flips during upsert
 /// invalidation instead of per-row disk I/O. Bitmaps are periodically
 /// flushed to disk alongside offset checkpoints.
-pub(crate) type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, Arc<RwLock<RoaringBitmap>>>>>>;
+pub type BitmapRegistry = Arc<RwLock<HashMap<String, HashMap<String, Arc<RwLock<RoaringBitmap>>>>>>;
 
 /// Create a new empty bitmap registry.
-pub(crate) fn new_bitmap_registry() -> BitmapRegistry {
+pub fn new_bitmap_registry() -> BitmapRegistry {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn new_bitmap_registry() -> BitmapRegistry {
 ///
 /// Used when a new segment is flushed (to register the initial all-valid
 /// bitmap) and when loading existing bitmaps from disk at startup.
-pub(crate) fn register_bitmap(
+pub fn register_bitmap(
     registry: &BitmapRegistry,
     table_name: &str,
     segment_id: &str,
@@ -155,7 +155,7 @@ pub(crate) fn flush_dirty_bitmaps(
 }
 
 /// Remove all bitmaps for a table from the registry.
-pub(crate) fn remove_table_bitmaps(registry: &BitmapRegistry, table_name: &str) -> Result<()> {
+pub fn remove_table_bitmaps(registry: &BitmapRegistry, table_name: &str) -> Result<()> {
     let mut reg = registry
         .write()
         .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;

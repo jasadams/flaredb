@@ -11,8 +11,8 @@ use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::table_provider::SegmentTable;
 
-use crate::repl::ReplState;
 use crate::recovery::start_ingestion_pipeline;
+use crate::repl::ReplState;
 
 pub fn handle_ingest(
     ctx: &SessionContext,
@@ -89,6 +89,11 @@ pub async fn handle_stop(
         registry.remove(table_name);
     }
 
+    rust_olap::bitmap_registry::remove_table_bitmaps(
+        &repl_state.bitmap_registry,
+        table_name,
+    )?;
+
     {
         let mut cat = catalog
             .write()
@@ -111,10 +116,7 @@ pub async fn handle_stop(
             .iter()
             .map(|seg| {
                 (
-                    cat.data_dir()
-                        .join("tables")
-                        .join(table_name)
-                        .join(&seg.id),
+                    cat.data_dir().join("tables").join(table_name).join(&seg.id),
                     seg.row_count,
                 )
             })
