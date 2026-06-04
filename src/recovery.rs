@@ -37,7 +37,7 @@ pub fn collect_star_tree_jobs(table: &TableIndexInfo, table_dir: &Path) -> Vec<I
         if tmp_path.exists()
             && let Err(e) = std::fs::remove_file(&tmp_path)
         {
-            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
+            tracing::warn!("failed to clean up {}: {e}", tmp_path.display());
         }
         let needs_build = match &seg.index_config_hash {
             None => true,
@@ -73,7 +73,7 @@ pub fn collect_inverted_index_jobs(table: &TableIndexInfo, table_dir: &Path) -> 
         if tmp_path.exists()
             && let Err(e) = std::fs::remove_file(&tmp_path)
         {
-            eprintln!("Warning: failed to clean up {}: {e}", tmp_path.display());
+            tracing::warn!("failed to clean up {}: {e}", tmp_path.display());
         }
         let needs_build = match &seg.inverted_index_hash {
             None => true,
@@ -108,10 +108,7 @@ pub fn collect_bloom_filter_jobs(table: &TableIndexInfo, table_dir: &Path) -> Ve
         if rebuilding_path.exists()
             && let Err(e) = std::fs::remove_file(&rebuilding_path)
         {
-            eprintln!(
-                "Warning: failed to clean up {}: {e}",
-                rebuilding_path.display()
-            );
+            tracing::warn!("failed to clean up {}: {e}", rebuilding_path.display());
         }
         let needs_build = seg.bloom_filter_hash.as_ref() != Some(&config_hash);
         if needs_build {
@@ -221,13 +218,13 @@ pub fn recover_ingestions(
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
         if let Err(e) = resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, config) {
-            eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
+            tracing::error!(table = %table_name, "failed to recover ingestion: {e:#}");
             failures += 1;
         }
     }
 
     if failures > 0 {
-        eprintln!("{failures} of {total} ingestion(s) failed to recover — run .status for details");
+        tracing::error!("{failures} of {total} ingestion(s) failed to recover — run .status for details");
     }
 
     Ok(())
@@ -255,17 +252,27 @@ fn resume_ingestion(
         .join("offsets.json");
     if let Ok(checkpoint) = OffsetCheckpoint::load(&checkpoint_path, &topic) {
         for (&p, &offset) in &checkpoint.partitions {
-            println!(
-                "  Resuming ingestion for '{table_name}' from {topic} partition {p} offset {offset}"
+            tracing::info!(
+                table = %table_name,
+                topic = %topic,
+                partition = p,
+                offset,
+                "resuming ingestion from checkpoint",
             );
         }
         if checkpoint.partitions.is_empty() {
-            println!("  Resuming ingestion for '{table_name}' from {topic} (no prior offsets)");
+            tracing::info!(
+                table = %table_name,
+                topic = %topic,
+                "resuming ingestion (no prior offsets)",
+            );
         }
     } else {
-        println!(
-            "  Resuming ingestion for '{table_name}' from {topic} partition {} (no prior offsets)",
-            active.partition
+        tracing::info!(
+            table = %table_name,
+            topic = %topic,
+            partition = active.partition,
+            "resuming ingestion (no checkpoint file)",
         );
     }
 
@@ -350,7 +357,7 @@ pub fn start_ingestion_pipeline(
     ));
     let table_ref = format!("public.{table_name}");
     if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+        tracing::warn!(table = %table_name, "failed to deregister existing table: {e:#}");
     }
     ctx.register_table(
         table_ref,

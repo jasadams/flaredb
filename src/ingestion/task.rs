@@ -274,6 +274,10 @@ impl IngestionTask {
             },
         );
 
+        let health_for_watchdog = Arc::clone(&health_registry);
+        let table_name_for_watchdog = config.table_name.clone();
+        let partition_for_watchdog = partition;
+
         let ctx = LoopContext {
             shutdown: Arc::clone(&shutdown),
             stats: Arc::clone(&stats),
@@ -293,7 +297,29 @@ impl IngestionTask {
             bitmap_registry,
         };
 
-        let handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
+        let inner_handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
+
+        // Watchdog: monitors the ingestion task and logs if it panics or is
+        // cancelled. Without this, a panic inside tokio::spawn is silently
+        // swallowed and the consumer appears healthy in the health registry.
+        let handle = tokio::spawn(async move {
+            match inner_handle.await {
+                Ok(()) => {}
+                Err(join_error) => {
+                    tracing::error!(
+                        table = %table_name_for_watchdog,
+                        partition = partition_for_watchdog,
+                        "ingestion task died unexpectedly: {join_error}",
+                    );
+                    if let Ok(mut registry) = health_for_watchdog.write()
+                        && let Some(entry) = registry.get_mut(&table_name_for_watchdog)
+                    {
+                        "dead".clone_into(&mut entry.status);
+                        entry.error = Some(format!("task panicked: {join_error}"));
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             config,
@@ -407,14 +433,16 @@ impl IngestionTask {
 
             match consumer.assign(&tpl) {
                 Ok(()) => {
-                    if attempt > 1 {
-                        tracing::info!(
-                            attempt,
-                            table = %config.table_name,
-                            partition,
-                            "Kafka consumer created successfully after retries",
-                        );
-                    }
+                    tracing::info!(
+                        table = %config.table_name,
+                        partition,
+                        offset = ?start_offset,
+                        attempts = attempt,
+                        brokers = %config.kafka_brokers,
+                        topic = %config.topic,
+                        group_id = %config.group_id,
+                        "Kafka consumer created and assigned",
+                    );
                     return Ok(consumer);
                 }
                 Err(e) => {
@@ -516,6 +544,13 @@ impl IngestionTask {
             h.partition = Some(ctx.partition);
         });
 
+        tracing::info!(
+            table = %ctx.config.table_name,
+            partition = ctx.partition,
+            topic = %ctx.config.topic,
+            "ingestion loop started",
+        );
+
         loop {
             if ctx.shutdown.load(Ordering::Relaxed) {
                 break;
@@ -572,7 +607,11 @@ impl IngestionTask {
                             match apply_transforms(&batch, transforms) {
                                 Ok(transformed) => transformed,
                                 Err(e) => {
-                                    eprintln!("Transform error: {e:#}");
+                                    tracing::error!(
+                                        table = %ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "transform error: {e:#}",
+                                    );
                                     ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
                                     metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
                                         .increment(1);
@@ -587,7 +626,11 @@ impl IngestionTask {
                             match ctx.mutable_segment.append(batch.clone(), msg.offset()) {
                                 Ok(row) => row,
                                 Err(e) => {
-                                    eprintln!("Failed to append batch to mutable segment: {e:#}");
+                                    tracing::error!(
+                                        table = %ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "failed to append batch to mutable segment: {e:#}",
+                                    );
                                     continue;
                                 }
                             };
@@ -603,7 +646,11 @@ impl IngestionTask {
                                 &ctx.config.table_name,
                             )
                         {
-                            eprintln!("Upsert processing error: {e:#}");
+                            tracing::error!(
+                                table = %ctx.config.table_name,
+                                partition = ctx.partition,
+                                "upsert processing error: {e:#}",
+                            );
                             ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
                         }
                         ctx.stats
@@ -614,7 +661,11 @@ impl IngestionTask {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Deserialization error: {e:#}");
+                    tracing::error!(
+                        table = %ctx.config.table_name,
+                        partition = ctx.partition,
+                        "deserialization error: {e:#}",
+                    );
                     ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
                     metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
                         .increment(1);
@@ -801,6 +852,16 @@ impl IngestionTask {
                 }
             }
         }
+
+        tracing::info!(
+            table = %ctx.config.table_name,
+            partition = ctx.partition,
+            rows_ingested = ctx.stats.rows_ingested.load(Ordering::Relaxed),
+            errors = ctx.stats.errors.load(Ordering::Relaxed),
+            flushes = ctx.stats.flushes.load(Ordering::Relaxed),
+            buffered_rows = ctx.mutable_segment.num_rows(),
+            "ingestion loop exited",
+        );
 
         // Final flush on shutdown: persist any remaining buffered data.
         if ctx.mutable_segment.num_rows() > 0 {
