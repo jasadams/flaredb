@@ -27,9 +27,9 @@ use roaring::RoaringBitmap;
 
 use crate::ingestion::forward_index::DictColumn;
 use crate::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
-    build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
-    project_batches_for_hll,
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
+    build_datafusion_agg_expr, build_empty_result_schema, compute_hll_sketches_for_scan,
+    filter_batches_by_bitmap, project_batches_for_hll,
 };
 
 // ─── Column builders ────────────────────────────────────────────────
@@ -1014,6 +1014,55 @@ impl Segment for MutableSegment {
             usize::try_from(bitmap.len()).ok()
         } else {
             Some(self.num_rows())
+        }
+    }
+
+    fn filtered_count(&self, predicates: &[EqualityPredicate]) -> Option<usize> {
+        let guard = self.buffer.read().ok()?;
+        let total_rows = guard.frozen_rows + guard.active_rows;
+        if total_rows == 0 {
+            return Some(0);
+        }
+
+        let mut target_ids: Vec<i32> = Vec::with_capacity(predicates.len());
+        let mut keys_arrays: Vec<Arc<Int32Array>> = Vec::with_capacity(predicates.len());
+        for pred in predicates {
+            let buf_idx = guard.output_schema.index_of(&pred.column).ok()?;
+            let dict_idx = match guard.sources[buf_idx] {
+                ColSource::Dict(d) => d,
+                ColSource::Primitive(_) => return None,
+            };
+            let values = guard.dicts[dict_idx].values_array();
+            let id = dict_id_of(&values, &pred.value).ok()?;
+            if id == -1 {
+                return Some(0);
+            }
+            keys_arrays.push(guard.dicts[dict_idx].keys_slice(0, total_rows));
+            target_ids.push(id);
+        }
+        drop(guard);
+
+        let is_match = |row: usize| -> bool {
+            target_ids
+                .iter()
+                .zip(&keys_arrays)
+                .all(|(tid, ka)| !ka.is_null(row) && ka.value(row) == *tid)
+        };
+
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            u32::try_from(total_rows).ok()?;
+            let valid = bitmap_lock.read().ok()?.clone();
+            let mut matching = RoaringBitmap::new();
+            for row in 0..total_rows {
+                if is_match(row) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    matching.insert(row as u32);
+                }
+            }
+            matching &= &valid;
+            usize::try_from(matching.len()).ok()
+        } else {
+            Some((0..total_rows).filter(|&row| is_match(row)).count())
         }
     }
 

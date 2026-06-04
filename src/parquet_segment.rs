@@ -14,9 +14,9 @@ use crate::cube_index::query::CubeQuerier;
 use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
 use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
-    build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
-    hll_column_names, project_batches_for_hll,
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment,
+    build_datafusion_agg_expr, build_empty_result_schema, compute_hll_sketches_for_scan,
+    filter_batches_by_bitmap, hll_column_names, project_batches_for_hll,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -814,6 +814,20 @@ impl Segment for ParquetSegment {
             .map(|(c, v)| (c.as_str(), v.as_str()))
             .collect();
         idx.matching_rows(&pred_refs)
+    }
+
+    fn filtered_count(&self, predicates: &[EqualityPredicate]) -> Option<usize> {
+        let idx = self.indexes.inverted().ok()??;
+        let pred_refs: Vec<(&str, &str)> = predicates
+            .iter()
+            .map(|p| (p.column.as_str(), p.value.as_str()))
+            .collect();
+        let mut bitmap = idx.matching_rows(&pred_refs)?;
+        if let Some(ref valid_lock) = self.valid_doc_ids {
+            let valid = valid_lock.read().ok()?;
+            bitmap &= &*valid;
+        }
+        usize::try_from(bitmap.len()).ok()
     }
 
     fn stats_prune(&self, request: &AggregationRequest) -> bool {

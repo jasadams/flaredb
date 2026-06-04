@@ -132,6 +132,13 @@ pub trait Segment: Send + Sync {
         None
     }
 
+    /// Return the count of rows matching all equality predicates, using the
+    /// inverted index bitmap. Returns `None` if the segment doesn't have
+    /// inverted indexes covering all predicate columns.
+    fn filtered_count(&self, _predicates: &[EqualityPredicate]) -> Option<usize> {
+        None
+    }
+
     /// Returns true if column statistics prove no rows can match the request's predicates.
     fn stats_prune(&self, _request: &AggregationRequest) -> bool {
         false
