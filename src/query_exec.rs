@@ -205,11 +205,17 @@ impl SegmentQueryExec {
             Boundedness::Bounded,
         ));
 
-        // Prune segments whose column statistics prove no rows match.
+        // Prune segments whose indexes prove no rows can match.
+        // Stats, bloom, and inverted index checks all happen inside
+        // build_filter(). If it returns Some(filter) with a count of 0,
+        // the segment is pruned.
         let pre_prune = segments.len();
         let segments: Vec<Arc<dyn Segment>> = segments
             .into_iter()
-            .filter(|seg| !seg.stats_prune(&request))
+            .filter(|seg| {
+                seg.build_filter(&request)
+                    .is_none_or(|f| f.count().is_none_or(|c| c > 0))
+            })
             .collect();
         let pruned_count = pre_prune - segments.len();
         if pruned_count > 0 {
@@ -218,7 +224,7 @@ impl SegmentQueryExec {
                 table = %table_name,
                 pruned = pruned_count,
                 remaining = segments.len(),
-                "column stats segment pruning",
+                "index-based segment pruning",
             );
         }
 
@@ -576,6 +582,29 @@ impl ExecutionPlan for SegmentQueryExec {
                 return Ok(Box::pin(stream));
             }
             // If any segment returned None or can't optimize count, fall through
+        }
+
+        // All segments pruned — return an empty batch with the exec's output
+        // schema. This avoids a schema mismatch between reaggregate's default
+        // schema (Float64 for Sum) and the optimizer's expected schema (Int64).
+        if self.segments.is_empty() {
+            let elapsed = query_start.elapsed();
+            tracing::info!(
+                "PRUNED    | {table:<16} | {elapsed:>5.0?} | all segments pruned by index",
+                table = self.table_name,
+            );
+            let _ = QUERY_STATS.try_with(|slot| {
+                *slot.borrow_mut() = Some(QueryStats {
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    path: "PRUNED".to_owned(),
+                    segments_total: 0,
+                    segments_indexed: 0,
+                    rows_scanned: 0,
+                });
+            });
+            let empty = RecordBatch::new_empty(Arc::clone(&self.schema));
+            let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
+            return Ok(Box::pin(stream));
         }
 
         // Split segments into three groups:
