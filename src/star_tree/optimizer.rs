@@ -706,8 +706,11 @@ impl StarTreeOptimizer {
     /// if the query is fully covered by the star-tree config.
     fn try_rewrite_aggregate(&self, aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         // ── Step 1: Extract aggregate functions ─────────────────────
-        let agg_funcs: Vec<ExtractedAgg> =
-            aggregate.aggr_expr.iter().filter_map(extract_agg_info).collect();
+        let agg_funcs: Vec<ExtractedAgg> = aggregate
+            .aggr_expr
+            .iter()
+            .filter_map(extract_agg_info)
+            .collect();
         if agg_funcs.len() != aggregate.aggr_expr.len() {
             return Ok(None);
         }
@@ -744,14 +747,20 @@ impl StarTreeOptimizer {
                 return Ok(None);
             };
             if let Some(config) = table_meta.star_tree_config.clone() {
-                let t = table_meta.transform_configs().map(<[TransformConfig]>::to_vec);
+                let t = table_meta
+                    .transform_configs()
+                    .map(<[TransformConfig]>::to_vec);
                 (config, t)
             } else {
                 let upsert = table_meta.upsert_config().is_some();
                 drop(catalog);
                 if upsert
                     && let Some(plan) = Self::try_upsert_count_star(
-                        table_name, &agg_funcs, &group_by, &extracted, &aggregate.schema,
+                        table_name,
+                        &agg_funcs,
+                        &group_by,
+                        &extracted,
+                        &aggregate.schema,
                     )
                 {
                     return Ok(Some(plan));
