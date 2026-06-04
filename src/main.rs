@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],
     };
-    let config = SessionConfig::new().with_information_schema(true);
+    let config = rust_olap::default_session_config().with_information_schema(true);
 
     let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
 

@@ -28,5 +28,11 @@ pub mod table_provider;
 pub mod udaf;
 pub mod upsert;
 
+pub fn default_session_config() -> datafusion::prelude::SessionConfig {
+    datafusion::prelude::SessionConfig::new()
+        .set_bool("datafusion.execution.parquet.pushdown_filters", true)
+        .set_bool("datafusion.execution.parquet.reorder_filters", true)
+}
+
 #[cfg(test)]
 pub mod test_utils;

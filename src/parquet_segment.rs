@@ -417,7 +417,7 @@ impl ParquetSegment {
         let has_bitmap = self.valid_doc_ids.is_some();
 
         let t0 = std::time::Instant::now();
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         let ctx_us = t0.elapsed().as_micros();
 
         // Two paths:
