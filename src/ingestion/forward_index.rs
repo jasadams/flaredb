@@ -19,7 +19,7 @@
 //!
 //! **Concurrency note.** The buffer is still behind the existing `RwLock` —
 //! fixed chunks give us zero-copy reads, not lock-free reads. Unsafe memory
-//! access for lock-free iteration is forbidden by `CODING_STANDARDS.md`.
+//! access for lock-free iteration is forbidden by `docs/CODING_STANDARDS.md`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -148,12 +148,7 @@ impl DictColumn {
         if start >= self.frozen_row_count {
             let local = start - self.frozen_row_count;
             let slice = &self.active_keys[local..local + len];
-            return Arc::new(
-                slice
-                    .iter()
-                    .map(|&k| (k != NULL_ID).then_some(k))
-                    .collect(),
-            );
+            return Arc::new(slice.iter().map(|&k| (k != NULL_ID).then_some(k)).collect());
         }
 
         // Locate which frozen chunk `start` falls into.
@@ -405,14 +400,12 @@ mod tests {
         let mut col = DictColumn::default();
         // First batch: 10 rows, values cycling 0..5.
         let batch1: Vec<&str> = (0..10).map(|i| ["a", "b", "c", "d", "e"][i % 5]).collect();
-        col.append_string_array(&StringArray::from(batch1))
-            .unwrap();
+        col.append_string_array(&StringArray::from(batch1)).unwrap();
         col.freeze_active();
 
         // Second batch: 10 more rows.
         let batch2: Vec<&str> = (0..10).map(|i| ["e", "d", "c", "b", "a"][i % 5]).collect();
-        col.append_string_array(&StringArray::from(batch2))
-            .unwrap();
+        col.append_string_array(&StringArray::from(batch2)).unwrap();
         col.freeze_active();
 
         // Request range [8, 12) — spans the boundary between chunk 0 and chunk 1.
