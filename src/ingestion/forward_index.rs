@@ -215,6 +215,34 @@ impl DictColumn {
         Arc::new(Int32Array::from(builder))
     }
 
+    /// Return a [`RoaringBitmap`] of all row indices whose dict key equals
+    /// `target_id`. Iterates through frozen chunks and the active tail without
+    /// allocating an intermediate array — O(rows) time, O(1) extra memory
+    /// (beyond the bitmap itself).
+    pub(crate) fn matching_row_ids(&self, target_id: i32) -> roaring::RoaringBitmap {
+        let mut bitmap = roaring::RoaringBitmap::new();
+        let mut row_offset = 0u32;
+
+        // Scan frozen chunks.
+        for chunk in &self.frozen_keys {
+            for i in 0..chunk.len() {
+                if !chunk.is_null(i) && chunk.value(i) == target_id {
+                    bitmap.insert(row_offset + u32::try_from(i).expect("row index within u32"));
+                }
+            }
+            row_offset += u32::try_from(chunk.len()).expect("chunk length within u32");
+        }
+
+        // Scan active (un-frozen) tail.
+        for (i, &key) in self.active_keys.iter().enumerate() {
+            if key == target_id {
+                bitmap.insert(row_offset + u32::try_from(i).expect("row index within u32"));
+            }
+        }
+
+        bitmap
+    }
+
     /// Approximate in-memory size: frozen chunks + active keys + dictionary.
     pub(crate) fn memory_bytes(&self) -> usize {
         let frozen: usize = self
