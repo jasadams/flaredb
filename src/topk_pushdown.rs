@@ -199,7 +199,7 @@ mod tests {
         .expect("LexOrdering should be created from non-empty vec")
     }
 
-    /// Build the pattern: GlobalLimitExec → SortExec → CoalescePartitionsExec → source
+    /// Build the pattern: `GlobalLimitExec` → `SortExec` → `CoalescePartitionsExec` → source
     fn build_plan(
         source: Arc<dyn ExecutionPlan>,
         schema: &SchemaRef,
