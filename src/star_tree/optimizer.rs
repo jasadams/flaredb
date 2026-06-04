@@ -1676,7 +1676,7 @@ mod tests {
                     Arc::clone(&schema),
                     None,
                     None,
-                    0,
+                    seg.row_count,
                 ))
             })
             .collect();

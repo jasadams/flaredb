@@ -960,8 +960,8 @@ async fn inverted_index_prunes_segments_during_query() {
 
     // Build the SegmentTable from ParquetSegments.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema1), None, None, 0)),
-        Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema1), None, None, 0)),
+        Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema1), None, None, meta1.row_count)),
+        Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema1), None, None, meta2.row_count)),
     ];
     let segment_table = SegmentTable::new(schema1, segments);
     let ctx = SessionContext::new();
@@ -1031,7 +1031,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
     );
 
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, 0)),
+        Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, meta.row_count)),
     ];
     let segment_table = SegmentTable::new(schema, segments);
     let ctx = SessionContext::new();
@@ -1088,7 +1088,7 @@ async fn query_works_without_inverted_index() {
     );
 
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, 0)),
+        Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, meta.row_count)),
     ];
     let segment_table = SegmentTable::new(schema, segments);
     let ctx = SessionContext::new();
@@ -1181,8 +1181,8 @@ async fn flush_with_inverted_index_then_query() {
 
     // Register with DataFusion and query.
     let segments: Vec<Arc<ParquetSegment>> = vec![
-        Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema), None, None, 0)),
-        Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema), None, None, 0)),
+        Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema), None, None, meta1.row_count)),
+        Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema), None, None, meta2.row_count)),
     ];
     let segment_table = SegmentTable::new(schema, segments);
     let ctx = SessionContext::new();

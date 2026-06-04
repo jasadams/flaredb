@@ -12,6 +12,8 @@ use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::common::stats::Precision;
+use datafusion::common::Statistics;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
@@ -51,7 +53,7 @@ impl SegmentTable {
     /// Create a new `SegmentTable` from the table schema and a list of
     /// `ParquetSegment`s. Each segment owns its bloom filter and inverted
     /// index handles, so index-based pruning is delegated to the segments.
-    pub fn new(schema: SchemaRef, segments: Vec<Arc<ParquetSegment>>) -> Self {
+    pub const fn new(schema: SchemaRef, segments: Vec<Arc<ParquetSegment>>) -> Self {
         Self { schema, segments }
     }
 }
@@ -134,11 +136,10 @@ impl TableProvider for SegmentTable {
                     seg.inverted_match(&equality_predicates)
                 };
                 // If inverted index says zero matches, prune this segment.
-                if let Some(ref bm) = bitmap {
-                    if bm.is_empty() {
+                if let Some(ref bm) = bitmap
+                    && bm.is_empty() {
                         return None;
                     }
-                }
                 Some((path, bitmap))
             })
             .collect();
@@ -153,6 +154,16 @@ impl TableProvider for SegmentTable {
             };
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
+
+        // Compute row-count statistics from segment metadata so DataFusion
+        // can optimise COUNT(*) without scanning.  When no filters are
+        // applied, all segments survive pruning so we can sum directly.
+        let total_rows: Option<usize> = self
+            .segments
+            .iter()
+            .try_fold(0usize, |acc, seg| {
+                seg.row_count().and_then(|n| acc.checked_add(n))
+            });
 
         let t_plan = std::time::Instant::now();
 
@@ -226,6 +237,27 @@ impl TableProvider for SegmentTable {
 
         // Apply limit pushdown.
         builder = builder.with_limit(limit);
+
+        // Provide row-count statistics so DataFusion's AggregateStatistics
+        // physical optimiser can replace COUNT(*) with a constant.
+        // Exact when no filters are applied; inexact otherwise (pruning may
+        // have removed rows).
+        if let Some(n) = total_rows {
+            let num_rows = if filters.is_empty() {
+                Precision::Exact(n)
+            } else {
+                Precision::Inexact(n)
+            };
+            let col_stats = vec![
+                datafusion::common::ColumnStatistics::new_unknown();
+                self.schema.fields().len()
+            ];
+            builder = builder.with_statistics(Statistics {
+                num_rows,
+                total_byte_size: Precision::Absent,
+                column_statistics: col_stats,
+            });
+        }
 
         let config = builder.build();
         let plan_us = t_plan.elapsed().as_micros();
@@ -468,8 +500,8 @@ mod tests {
             .join(&meta2.id);
 
         // Create ParquetSegments and wrap in a SegmentTable.
-        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema1), None, None, 0));
-        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema1), None, None, 0));
+        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema1), None, None, meta1.row_count));
+        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema1), None, None, meta2.row_count));
         let segment_table = SegmentTable::new(schema1, vec![seg1, seg2]);
         let ctx = SessionContext::new();
         ctx.register_table("test_table", Arc::new(segment_table))
@@ -518,7 +550,7 @@ mod tests {
             .join("proj_test")
             .join(&meta.id);
 
-        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, 0));
+        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, meta.row_count));
         let segment_table = SegmentTable::new(schema, vec![seg]);
         let ctx = SessionContext::new();
         ctx.register_table("proj_test", Arc::new(segment_table))
@@ -570,7 +602,7 @@ mod tests {
             .join("filter_test")
             .join(&meta.id);
 
-        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, 0));
+        let seg = Arc::new(ParquetSegment::new(seg_dir, Arc::clone(&schema), None, None, meta.row_count));
         let segment_table = SegmentTable::new(schema, vec![seg]);
         let ctx = SessionContext::new();
         ctx.register_table("filter_test", Arc::new(segment_table))
@@ -656,8 +688,8 @@ mod tests {
             .join("multi_test")
             .join(&meta2.id);
 
-        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema), None, None, 0));
-        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema), None, None, 0));
+        let seg1 = Arc::new(ParquetSegment::new(seg1_dir, Arc::clone(&schema), None, None, meta1.row_count));
+        let seg2 = Arc::new(ParquetSegment::new(seg2_dir, Arc::clone(&schema), None, None, meta2.row_count));
         let segment_table = SegmentTable::new(schema, vec![seg1, seg2]);
         let ctx = SessionContext::new();
         ctx.register_table("multi_test", Arc::new(segment_table))

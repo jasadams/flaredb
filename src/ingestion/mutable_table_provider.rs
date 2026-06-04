@@ -105,7 +105,7 @@ impl TableProvider for MutableTableProvider {
             "MutableTableProvider::scan filters={} limit={:?} projection={:?}",
             filters.len(),
             limit,
-            projection.map(|p| p.len()),
+            projection.map(std::vec::Vec::len),
         );
         for (i, f) in filters.iter().enumerate() {
             eprintln!("  filter[{i}]: {f}");
@@ -126,7 +126,7 @@ impl TableProvider for MutableTableProvider {
         // Pass projection to snapshot_projected so we only cast needed columns.
         // Skip projection for empty index lists (e.g. COUNT(*)) since a
         // zero-column RecordBatch can't represent a nonzero row count.
-        let proj_slice = projection.filter(|v| !v.is_empty()).map(|v| v.as_slice());
+        let proj_slice = projection.filter(|v| !v.is_empty()).map(std::vec::Vec::as_slice);
         let snapshots = {
             let guard = self.mutable_segments.read().map_err(|e| {
                 datafusion::common::DataFusionError::Execution(format!(
@@ -272,7 +272,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
-            0,
+            meta.row_count,
         ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
@@ -348,7 +348,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
-            0,
+            meta.row_count,
         ));
         let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
             Arc::clone(&schema),
