@@ -182,6 +182,7 @@ fn setup_upsert_env() -> (SessionContext, PkIndexRegistry, TempDir) {
         .with_default_features()
         .with_optimizer_rule(Arc::new(pk_optimizer))
         .with_optimizer_rule(Arc::new(star_tree_optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
         .with_query_planner(Arc::new(query_planner))
         .build();
 
@@ -385,6 +386,7 @@ async fn non_upsert_table_uses_scan_path() {
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_optimizer_rule(Arc::new(pk_optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
         .with_query_planner(Arc::new(query_planner))
         .build();
 

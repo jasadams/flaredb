@@ -27,6 +27,7 @@ pub mod segment_query;
 pub mod star_tree;
 pub mod table_config;
 pub mod table_provider;
+pub mod topk_pushdown;
 pub mod udaf;
 pub mod upsert;
 

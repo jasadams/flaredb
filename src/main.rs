@@ -22,6 +22,7 @@ use rust_olap::health::{HealthRegistry, TaskHealthRegistry};
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::topk_pushdown::TopKPushdown;
 
 use cli::{Cli, parse_memory_size, resolve_memory_limit};
 use recovery::{recover_indexes, recover_ingestions};
@@ -174,6 +175,7 @@ async fn main() -> Result<()> {
             .with_default_features()
             .with_optimizer_rule(Arc::new(pk_optimizer))
             .with_optimizer_rule(Arc::new(optimizer))
+            .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build()
     } else {
@@ -182,6 +184,7 @@ async fn main() -> Result<()> {
             .with_default_features()
             .with_optimizer_rule(Arc::new(pk_optimizer))
             .with_optimizer_rule(Arc::new(optimizer))
+            .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build()
     };
@@ -565,6 +568,7 @@ mod tests {
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
+            .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build();
         let ctx = SessionContext::new_with_state(state);
@@ -910,6 +914,7 @@ mod tests {
         let state = datafusion::execution::SessionStateBuilder::new()
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
+            .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build();
         let ctx = SessionContext::new_with_state(state);
