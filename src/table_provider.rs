@@ -111,38 +111,50 @@ impl TableProvider for SegmentTable {
         }
 
         // Extract equality predicates (column = 'literal') from the filters
-        // for bloom filter and inverted index segment pruning.
+        // for index-based segment pruning via build_filter().
         let equality_predicates = extract_equality_predicates(filters);
 
-        // Prune via segment-owned indexes: bloom filters first, then inverted
-        // index. Each surviving segment carries an optional bitmap of matching
-        // row positions from the inverted index.
+        // Build a minimal AggregationRequest from the equality predicates so
+        // we can route all index checks through build_filter(). Stats, bloom,
+        // and inverted index pruning all happen inside build_filter().
+        let filter_request = crate::segment_query::AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![],
+            predicates: equality_predicates
+                .iter()
+                .map(|(c, v)| crate::segment_query::EqualityPredicate {
+                    column: c.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // Prune via build_filter(): stats, bloom, and inverted index checks
+        // are all handled inside each segment's build_filter() implementation.
+        // Each surviving segment carries an optional bitmap of matching row
+        // positions from the inverted index.
         let t_prune = std::time::Instant::now();
         let total_segments = self.segments.len();
         let surviving: Vec<(PathBuf, Option<RoaringBitmap>)> = self
             .segments
             .iter()
-            .filter(|seg| {
-                // Skip bloom pruning when there are no predicates.
-                if equality_predicates.is_empty() {
-                    return true;
-                }
-                !seg.bloom_prune(&equality_predicates)
-            })
             .filter_map(|seg| {
                 let path = seg.parquet_path()?;
-                let bitmap = if equality_predicates.is_empty() {
-                    None
-                } else {
-                    seg.inverted_match(&equality_predicates)
-                };
-                // If inverted index says zero matches, prune this segment.
-                if let Some(ref bm) = bitmap
-                    && bm.is_empty()
+                if !filter_request.predicates.is_empty()
+                    && let Some(filter) = seg.build_filter(&filter_request)
                 {
-                    return None;
+                    let bitmap = filter.bitmap();
+                    // If the filter produces an empty bitmap, prune this segment.
+                    if let Some(ref bm) = bitmap
+                        && bm.is_empty()
+                    {
+                        return None;
+                    }
+                    return Some((path, bitmap));
                 }
-                Some((path, bitmap))
+                Some((path, None))
             })
             .collect();
         let prune_us = t_prune.elapsed().as_micros();

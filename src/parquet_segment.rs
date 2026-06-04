@@ -800,24 +800,71 @@ impl Segment for ParquetSegment {
         Some(crate::segment_query::CubeIndexInfo { path, dimensions })
     }
 
-    fn bloom_prune(&self, predicates: &[(String, String)]) -> bool {
-        self.indexes
-            .bloom()
-            .ok()
-            .flatten()
-            .is_some_and(|bf| bf.should_prune(predicates))
-    }
+    fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+        // 1. Stats pruning first — handles ALL predicate types (equality,
+        //    range, exclusion). If stats prove no rows can match, return an
+        //    empty filter immediately.
+        if self.stats_prove_no_match(request) {
+            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+        }
 
-    fn inverted_match(&self, predicates: &[(String, String)]) -> Option<RoaringBitmap> {
-        let idx = self.indexes.inverted().ok()??;
-        let pred_refs: Vec<(&str, &str)> = predicates
-            .iter()
-            .map(|(c, v)| (c.as_str(), v.as_str()))
-            .collect();
-        idx.matching_rows(&pred_refs)
-    }
+        // 2. Bloom pruning — handles equality predicates only. If bloom
+        //    filters prove no equality predicate value exists, return an
+        //    empty filter immediately.
+        if !request.predicates.is_empty() {
+            let eq_pairs: Vec<(String, String)> = request
+                .predicates
+                .iter()
+                .map(|p| (p.column.clone(), p.value.clone()))
+                .collect();
+            if self.bloom_proves_absent(&eq_pairs) {
+                return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+            }
+        }
 
-    fn stats_prune(&self, request: &AggregationRequest) -> bool {
+        // 3. Inverted index — only for pure equality predicates (no range
+        //    or exclusion). If the inverted index is available, produce a
+        //    bitmap of matching row IDs.
+        if request.predicates.is_empty() {
+            return None;
+        }
+        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
+            return None;
+        }
+
+        let matching_bitmap = self.inverted_match_internal(&request.predicates)?;
+
+        let inverted_filter: Box<dyn IndexFilter> =
+            Box::new(InvertedIndexFilter::new(matching_bitmap));
+
+        // If this segment has a validity bitmap (upsert table), compose with
+        // an AndFilter to intersect the posting list with valid doc IDs.
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let valid_bitmap = match bitmap_lock.read() {
+                Ok(guard) => guard.clone(),
+                Err(e) => {
+                    tracing::error!("valid_doc_ids lock poisoned in build_filter: {e}");
+                    return None;
+                }
+            };
+            let valid_filter: Box<dyn IndexFilter> = Box::new(ValidDocIdsFilter::new(valid_bitmap));
+            Some(Box::new(AndFilter::new(vec![
+                inverted_filter,
+                valid_filter,
+            ])))
+        } else {
+            Some(inverted_filter)
+        }
+    }
+}
+
+impl ParquetSegment {
+    // ─── Private index helpers (called by `build_filter()`) ─────────────
+
+    /// Returns `true` if column statistics prove no rows can match the
+    /// request's predicates (equality and range). Called inside
+    /// `build_filter()` as the first pruning stage.
+    fn stats_prove_no_match(&self, request: &AggregationRequest) -> bool {
         let Some(stats) = self.indexes.column_stats() else {
             return false;
         };
@@ -871,50 +918,32 @@ impl Segment for ParquetSegment {
         false
     }
 
-    fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        // Only handle pure equality predicates — no ranges, no exclusions.
-        if request.predicates.is_empty() {
-            return None;
-        }
-        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
-            return None;
-        }
+    /// Returns `true` if bloom filters prove that at least one equality
+    /// predicate value is definitely absent from this segment. Called inside
+    /// `build_filter()` as the second pruning stage.
+    fn bloom_proves_absent(&self, predicates: &[(String, String)]) -> bool {
+        self.indexes
+            .bloom()
+            .ok()
+            .flatten()
+            .is_some_and(|bf| bf.should_prune(predicates))
+    }
 
-        // Try to load the inverted index; return None if unavailable.
+    /// Query the inverted index for matching row IDs given a set of
+    /// equality predicates. Returns `None` if the inverted index is
+    /// unavailable. Called inside `build_filter()` as the third stage.
+    fn inverted_match_internal(
+        &self,
+        predicates: &[crate::segment_query::EqualityPredicate],
+    ) -> Option<RoaringBitmap> {
         let idx = self.indexes.inverted().ok()??;
-
-        let pred_refs: Vec<(&str, &str)> = request
-            .predicates
+        let pred_refs: Vec<(&str, &str)> = predicates
             .iter()
             .map(|p| (p.column.as_str(), p.value.as_str()))
             .collect();
-        let matching_bitmap = idx.matching_rows(&pred_refs)?;
-
-        let inverted_filter: Box<dyn IndexFilter> =
-            Box::new(InvertedIndexFilter::new(matching_bitmap));
-
-        // If this segment has a validity bitmap (upsert table), compose with
-        // an AndFilter to intersect the posting list with valid doc IDs.
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let valid_bitmap = match bitmap_lock.read() {
-                Ok(guard) => guard.clone(),
-                Err(e) => {
-                    tracing::error!("valid_doc_ids lock poisoned in build_filter: {e}");
-                    return None;
-                }
-            };
-            let valid_filter: Box<dyn IndexFilter> = Box::new(ValidDocIdsFilter::new(valid_bitmap));
-            Some(Box::new(AndFilter::new(vec![
-                inverted_filter,
-                valid_filter,
-            ])))
-        } else {
-            Some(inverted_filter)
-        }
+        idx.matching_rows(&pred_refs)
     }
-}
 
-impl ParquetSegment {
     fn can_use_star_tree(&self, request: &AggregationRequest) -> bool {
         if self.has_invalidated_rows() {
             return false;
@@ -2869,7 +2898,7 @@ mod tests {
         };
 
         assert!(
-            segment.stats_prune(&request),
+            segment.stats_prove_no_match(&request),
             "equality predicate outside [min, max] range should prune"
         );
     }
@@ -2895,7 +2924,7 @@ mod tests {
         };
 
         assert!(
-            !segment.stats_prune(&request),
+            !segment.stats_prove_no_match(&request),
             "equality predicate inside [min, max] range should NOT prune"
         );
     }
@@ -2924,7 +2953,7 @@ mod tests {
         };
 
         assert!(
-            segment.stats_prune(&request),
+            segment.stats_prove_no_match(&request),
             "range predicate with no overlap should prune"
         );
     }
@@ -2953,7 +2982,7 @@ mod tests {
         };
 
         assert!(
-            !segment.stats_prune(&request),
+            !segment.stats_prove_no_match(&request),
             "range predicate with overlap should NOT prune"
         );
     }
@@ -2984,7 +3013,7 @@ mod tests {
         };
 
         assert!(
-            !segment.stats_prune(&request),
+            !segment.stats_prove_no_match(&request),
             "segment without stats should never prune"
         );
     }

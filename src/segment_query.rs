@@ -139,21 +139,6 @@ pub trait Segment: Send + Sync {
         None
     }
 
-    /// Returns true if bloom filters prove the predicate values are absent.
-    fn bloom_prune(&self, _predicates: &[(String, String)]) -> bool {
-        false
-    }
-
-    /// Returns matching row bitmap from inverted index, if available.
-    fn inverted_match(&self, _predicates: &[(String, String)]) -> Option<roaring::RoaringBitmap> {
-        None
-    }
-
-    /// Returns true if column statistics prove no rows can match the request's predicates.
-    fn stats_prune(&self, _request: &AggregationRequest) -> bool {
-        false
-    }
-
     /// Build a composable [`IndexFilter`] for the given request, if possible.
     ///
     /// Returns `Some(filter)` when the segment's indexes can produce a bitmap
