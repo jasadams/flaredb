@@ -514,6 +514,7 @@ fn write_compacted_files(
     filtered: &[RecordBatch],
     live_row_count: usize,
     bloom_configs: Option<&[crate::catalog::BloomFilterColumnConfig]>,
+    sorted_column: Option<&str>,
 ) -> Result<()> {
     std::fs::create_dir_all(staging_dir)
         .with_context(|| format!("failed to create staging dir: {}", staging_dir.display()))?;
@@ -529,7 +530,8 @@ fn write_compacted_files(
                 parquet_path.display()
             )
         })?;
-        let props = build_writer_properties(bloom_configs);
+        let sorting = crate::segment::resolve_sorting_columns(schema, sorted_column);
+        let props = build_writer_properties(bloom_configs, sorting);
         let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
             .context("failed to create ArrowWriter for compaction")?;
 
@@ -614,8 +616,8 @@ fn compact_segment(
         return delete_dead_segment(catalog, data_dir, table_name, segment_id);
     }
 
-    // Fetch bloom filter config from catalog (read lock).
-    let bloom_configs = {
+    // Fetch bloom filter and sorted column config from catalog (read lock).
+    let (bloom_configs, sorted_column) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -623,8 +625,9 @@ fn compact_segment(
             .get_table(table_name)
             .context("table disappeared during compaction")?;
         let configs = table.bloom_filter_columns().map(<[_]>::to_vec);
+        let sorted = table.sorted_column().map(String::from);
         drop(cat);
-        configs
+        (configs, sorted)
     };
 
     // Step 5: Write compacted files to the staging directory.
@@ -634,6 +637,7 @@ fn compact_segment(
         &filtered,
         live_row_count,
         bloom_configs.as_deref(),
+        sorted_column.as_deref(),
     )?;
 
     // Phase 1: Backup old segment data.

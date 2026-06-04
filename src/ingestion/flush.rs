@@ -123,7 +123,8 @@ pub async fn flush_batches_with_cube(
         let file_for_sync = file
             .try_clone()
             .context("failed to clone file handle for fsync")?;
-        let props = build_writer_properties(bloom_filter_columns);
+        let sorting = crate::segment::resolve_sorting_columns(&schema, sorted_column);
+        let props = build_writer_properties(bloom_filter_columns, sorting);
         let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
             file,
             Arc::clone(&schema),

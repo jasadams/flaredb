@@ -338,9 +338,10 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (_schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (_schema, seg_meta) =
+            write_segment(&csv_path, "cities", &data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
 
@@ -425,9 +426,10 @@ mod tests {
         let csv_path = csv_dir.join("cities.csv");
         std::fs::write(&csv_path, csv).expect("write csv");
 
-        let (_schema, seg_meta) = write_segment(&csv_path, "cities", &data_dir, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (_schema, seg_meta) =
+            write_segment(&csv_path, "cities", &data_dir, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
 
         let config = StarTreeConfig {
@@ -523,7 +525,7 @@ mod tests {
         let csv_path = write_test_csv_alt(&csv_dir);
 
         let (_schema, seg_meta) =
-            write_segment(&csv_path, "countries", &data_dir, None, None, None)
+            write_segment(&csv_path, "countries", &data_dir, None, None, None, None)
                 .await
                 .expect("write_segment should succeed");
 
@@ -661,6 +663,7 @@ mod tests {
             None,
             Some(&["city".to_owned(), "country".to_owned()]),
             None,
+            None,
         )
         .await
         .expect("write_segment with inverted index should succeed");
@@ -688,6 +691,7 @@ mod tests {
             &data_dir,
             None,
             Some(&["city".to_owned(), "country".to_owned()]),
+            None,
             None,
         )
         .await

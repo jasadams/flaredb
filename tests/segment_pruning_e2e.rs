@@ -58,6 +58,7 @@ async fn write_test_segment(
         None,
         inverted_columns,
         bloom_configs,
+        None,
     )
     .await
     .expect("write_segment should succeed");
