@@ -1,0 +1,324 @@
+pub mod commands;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use anyhow::Result;
+use datafusion::prelude::SessionContext;
+use rustyline::DefaultEditor;
+
+use rust_olap::catalog::Catalog;
+use rust_olap::compaction::BackgroundCompactionTask;
+use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry};
+use rust_olap::indexer::BackgroundIndexer;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::task::IngestionTask;
+use rust_olap::retention::BackgroundRetentionTask;
+
+use crate::table_config_loader::apply_table_config;
+use commands::bloom::handle_bloom;
+use commands::index::handle_index;
+use commands::ingestion::{handle_flush, handle_ingest, handle_status, handle_stop};
+use commands::inverted::handle_inverted;
+use commands::load::handle_load;
+use commands::retention::handle_retention;
+use commands::table::{handle_create, handle_drop, handle_schema, handle_tables};
+use commands::transform::handle_transform;
+
+/// Tracks the state of a single active streaming ingestion pipeline.
+pub struct ActiveIngestion {
+    pub task: IngestionTask,
+    pub mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+    pub topic: String,
+    pub partition: i32,
+}
+
+/// Mutable REPL state shared across command handlers.
+pub struct ReplState {
+    pub active_ingestions: HashMap<String, ActiveIngestion>,
+    pub indexer: BackgroundIndexer,
+    pub retention_task: BackgroundRetentionTask,
+    pub compaction_task: BackgroundCompactionTask,
+    pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
+    pub health_registry: HealthRegistry,
+    /// Keeps the `Arc` alive so task monitors and `AppState` share the same
+    /// registry. Not read directly from `ReplState`.
+    #[expect(
+        dead_code,
+        reason = "ownership anchor for Arc shared with AppState and task monitors"
+    )]
+    pub task_health: TaskHealthRegistry,
+    /// Optional memory pressure monitor (only active when `--memory-limit` is
+    /// set). Kept alive so the background polling task continues running and
+    /// `shutdown()` can be called on cleanup. Not read directly — the shared
+    /// `memory_pressure_flag` is what ingestion tasks poll.
+    pub memory_pressure_monitor:
+        Option<rust_olap::ingestion::memory_pressure::MemoryPressureMonitor>,
+    /// Shared flag set by the memory pressure monitor. Ingestion tasks poll
+    /// this to decide whether to trigger emergency flushes.
+    pub memory_pressure_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared PK index registry for upsert tables. Ingestion tasks register
+    /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
+    pub pk_index_registry: rust_olap::upsert::PkIndexRegistry,
+}
+
+impl ReplState {
+    pub(crate) fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        data_dir: PathBuf,
+        health_registry: HealthRegistry,
+        task_health: TaskHealthRegistry,
+    ) -> Self {
+        Self {
+            active_ingestions: HashMap::new(),
+            indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
+            retention_task: BackgroundRetentionTask::new(Arc::clone(&catalog), data_dir.clone()),
+            compaction_task: BackgroundCompactionTask::new(catalog, data_dir),
+            mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
+            health_registry,
+            task_health,
+            memory_pressure_monitor: None,
+            memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pk_index_registry: rust_olap::upsert::new_pk_index_registry(),
+        }
+    }
+}
+
+/// Spawn a monitoring task that awaits a background task's `JoinHandle` and
+/// updates the [`TaskHealthRegistry`] when the task completes (normally, via
+/// panic, or via cancellation).
+pub fn spawn_task_monitor(
+    name: &str,
+    handle: tokio::task::JoinHandle<()>,
+    registry: &TaskHealthRegistry,
+) {
+    let name = name.to_owned();
+    let registry = Arc::clone(registry);
+
+    {
+        let mut reg = registry
+            .write()
+            .expect("task health registry lock poisoned");
+        reg.insert(
+            name.clone(),
+            BackgroundTaskHealth {
+                name: name.clone(),
+                status: "running".to_owned(),
+                error: None,
+            },
+        );
+    }
+
+    tokio::spawn(async move {
+        match handle.await {
+            Ok(()) => {
+                let mut reg = registry
+                    .write()
+                    .expect("task health registry lock poisoned");
+                if let Some(entry) = reg.get_mut(&name) {
+                    "stopped".clone_into(&mut entry.status);
+                }
+            }
+            Err(e) => {
+                let (status, error_msg) = if e.is_panic() {
+                    ("panicked", format!("task panicked: {e}"))
+                } else {
+                    ("error", format!("task cancelled: {e}"))
+                };
+                tracing::error!(task = %name, "background task failed: {error_msg}");
+                let mut reg = registry
+                    .write()
+                    .expect("task health registry lock poisoned");
+                if let Some(entry) = reg.get_mut(&name) {
+                    status.clone_into(&mut entry.status);
+                    entry.error = Some(error_msg);
+                }
+            }
+        }
+    });
+}
+
+pub async fn repl_loop(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let mut rl = DefaultEditor::new()?;
+
+    loop {
+        let line = match rl.readline("sql> ") {
+            Ok(line) => line,
+            Err(
+                rustyline::error::ReadlineError::Interrupted | rustyline::error::ReadlineError::Eof,
+            ) => break,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                break;
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let _ = rl.add_history_entry(trimmed);
+
+        match handle_input(ctx, trimmed, data_dir, catalog, repl_state).await {
+            Ok(should_quit) => {
+                if should_quit {
+                    break;
+                }
+            }
+            Err(e) => eprintln!("Error: {e:#}"),
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_input(
+    ctx: &SessionContext,
+    input: &str,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<bool> {
+    if input.eq_ignore_ascii_case(".quit") || input.eq_ignore_ascii_case(".exit") {
+        return Ok(true);
+    }
+
+    if input.eq_ignore_ascii_case(".tables") {
+        handle_tables(catalog)?;
+        return Ok(false);
+    }
+
+    if input.eq_ignore_ascii_case(".status") {
+        handle_status(repl_state);
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".schema") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .schema <table_name>");
+            return Ok(false);
+        }
+        handle_schema(catalog, table_name)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".drop") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .drop <table_name>");
+            return Ok(false);
+        }
+        if repl_state.active_ingestions.contains_key(table_name) {
+            handle_stop(ctx, table_name, catalog, repl_state).await?;
+        }
+        handle_drop(catalog, data_dir, table_name)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".index") {
+        handle_index(catalog, data_dir, rest.trim(), &repl_state.indexer)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".transform") {
+        handle_transform(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".retention") {
+        handle_retention(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".inverted") {
+        handle_inverted(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".bloom") {
+        handle_bloom(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".table") {
+        let path = rest.trim();
+        if path.is_empty() {
+            println!("Usage: .table <path_to_config.json>");
+            return Ok(false);
+        }
+        apply_table_config(ctx, Path::new(path), data_dir, catalog, repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".create") {
+        handle_create(catalog, rest.trim())?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".load") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() != 2 {
+            println!("Usage: .load <path> <table_name>");
+            return Ok(false);
+        }
+        let path = parts[0];
+        let table_name = parts[1];
+        handle_load(catalog, data_dir, path, table_name, &repl_state.indexer).await?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".ingest") {
+        handle_ingest(ctx, rest.trim(), data_dir, catalog, repl_state)?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".stop") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .stop <table_name>");
+            return Ok(false);
+        }
+        handle_stop(ctx, table_name, catalog, repl_state).await?;
+        return Ok(false);
+    }
+
+    if let Some(rest) = input.strip_prefix(".flush") {
+        let table_name = rest.trim();
+        if table_name.is_empty() {
+            println!("Usage: .flush <table_name>");
+            return Ok(false);
+        }
+        handle_flush(table_name, data_dir, catalog, repl_state).await?;
+        return Ok(false);
+    }
+
+    if input.starts_with('.') {
+        println!("Unknown command: {input}");
+        return Ok(false);
+    }
+
+    let start = Instant::now();
+    let df = ctx.sql(input).await?;
+    let results = df.collect().await?;
+    let elapsed = start.elapsed();
+
+    let row_count: usize = results
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum();
+
+    datafusion::common::arrow::util::pretty::print_batches(&results)?;
+    println!("{row_count} row(s) in {elapsed:.2?}");
+
+    Ok(false)
+}
