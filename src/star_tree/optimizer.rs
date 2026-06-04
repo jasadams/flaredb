@@ -13,7 +13,8 @@ use crate::catalog::Catalog;
 use crate::ingestion::transform::{TransformConfig, translate_literal_to_dimension};
 use crate::query_exec::SegmentQueryNode;
 use crate::segment_query::{
-    AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate, RangePredicate,
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate,
+    RangePredicate,
 };
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 
@@ -705,13 +706,8 @@ impl StarTreeOptimizer {
     /// if the query is fully covered by the star-tree config.
     fn try_rewrite_aggregate(&self, aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         // ── Step 1: Extract aggregate functions ─────────────────────
-        let agg_funcs: Vec<ExtractedAgg> = aggregate
-            .aggr_expr
-            .iter()
-            .filter_map(extract_agg_info)
-            .collect();
-
-        // If we couldn't extract all aggregate functions, bail.
+        let agg_funcs: Vec<ExtractedAgg> =
+            aggregate.aggr_expr.iter().filter_map(extract_agg_info).collect();
         if agg_funcs.len() != aggregate.aggr_expr.len() {
             return Ok(None);
         }
@@ -744,20 +740,24 @@ impl StarTreeOptimizer {
             let catalog = self.catalog.read().map_err(|_| {
                 DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
             })?;
-
             let Some(table_meta) = catalog.get_table(table_name) else {
                 return Ok(None);
             };
-
-            let config = match &table_meta.star_tree_config {
-                Some(c) => c.clone(),
-                None => return Ok(None), // No star-tree config for this table.
-            };
-            let transforms = table_meta
-                .transform_configs()
-                .map(<[TransformConfig]>::to_vec);
-            drop(catalog);
-            (config, transforms)
+            if let Some(config) = table_meta.star_tree_config.clone() {
+                let t = table_meta.transform_configs().map(<[TransformConfig]>::to_vec);
+                (config, t)
+            } else {
+                let upsert = table_meta.upsert_config().is_some();
+                drop(catalog);
+                if upsert
+                    && let Some(plan) = Self::try_upsert_count_star(
+                        table_name, &agg_funcs, &group_by, &extracted, &aggregate.schema,
+                    )
+                {
+                    return Ok(Some(plan));
+                }
+                return Ok(None);
+            }
         };
 
         // ── Step 5: Check that the query is fully covered ───────────
@@ -830,6 +830,51 @@ impl StarTreeOptimizer {
         });
 
         Ok(Some(extension_plan))
+    }
+
+    /// Upsert tables without star-tree config can still use the
+    /// `SegmentQueryExec` METADATA path for unfiltered `COUNT(*)`.
+    /// The metadata path reads bitmap cardinality from each segment
+    /// in O(1) — no Parquet scan needed.
+    fn try_upsert_count_star(
+        table_name: &str,
+        agg_funcs: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+        schema: &datafusion::common::DFSchemaRef,
+    ) -> Option<LogicalPlan> {
+        let is_count_star = agg_funcs.len() == 1
+            && agg_funcs[0].column == "*"
+            && matches!(agg_funcs[0].function, AggregationFunction::Count)
+            && group_by.is_empty()
+            && extracted.equality.is_empty()
+            && extracted.range.is_empty()
+            && extracted.exclusion.is_empty();
+
+        if !is_count_star {
+            return None;
+        }
+
+        tracing::debug!(
+            table = table_name,
+            "upsert COUNT(*) rewritten to segment metadata path"
+        );
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        Some(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        }))
     }
 }
 
