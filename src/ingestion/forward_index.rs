@@ -3,19 +3,23 @@
 //!
 //! Each string column is stored as ONE segment-level dictionary
 //! ([`MutableDictionary`], a monotonic value→id interner whose IDs never
-//! change) plus a flat array of dict IDs (the "forward index"). Because the
-//! dictionary spans the whole segment, a given string always maps to the same
-//! ID for every row — which lets the query path group on integer IDs without
-//! ever materializing strings (the dict→Utf8 cast that dominates today's path).
+//! change) plus a forward index of dict IDs. Because the dictionary spans the
+//! whole segment, a given string always maps to the same ID for every row —
+//! which lets the query path group on integer IDs without ever materializing
+//! strings (the dict→Utf8 cast that dominates today's path).
 //!
-//! **Concurrency note.** Pinot keeps its forward index in fixed off-heap chunks
-//! so readers can walk it lock-free via a volatile doc count. That relies on
-//! unsafe memory access, which this project forbids (`CODING_STANDARDS.md`), so
-//! we keep the buffer behind the existing `RwLock` and use a plain growing
-//! `Vec<i32>`. The lock was never the bottleneck — the cost was the dict→Utf8
-//! cast plus string hashing — so the win here is the segment-wide dictionary,
-//! not lock-free reads. Fixed chunks would be cargo-culting without the
-//! lock-free read they exist to enable.
+//! **Chunked frozen-keys model.** Dict keys are accumulated in a mutable
+//! `active_keys: Vec<i32>` during ingestion. When the segment freezes a batch,
+//! `freeze_active()` converts `active_keys` into an `Arc<Int32Array>` (with
+//! `NULL_ID` mapped to null validity bits) and pushes it to a `frozen_keys`
+//! vec. Subsequent queries that align to frozen-chunk boundaries get a
+//! zero-copy `Arc::clone` instead of copying keys into a fresh array on every
+//! read. The mutable tail (`active_keys`) is at most one batch wide (~10K
+//! rows), so the rare copy there is negligible.
+//!
+//! **Concurrency note.** The buffer is still behind the existing `RwLock` —
+//! fixed chunks give us zero-copy reads, not lock-free reads. Unsafe memory
+//! access for lock-free iteration is forbidden by `CODING_STANDARDS.md`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,25 +70,34 @@ impl MutableDictionary {
     }
 }
 
-/// One string column: a segment dictionary plus a flat forward index of dict
-/// IDs (`NULL_ID` marks a null row).
+/// One string column: a segment dictionary plus a chunked forward index of
+/// dict IDs (`NULL_ID` marks a null row).
+///
+/// Frozen chunks are immutable `Arc<Int32Array>` — queries that align to chunk
+/// boundaries get zero-copy `Arc::clone` instead of copying keys. The mutable
+/// tail (`active_keys`) holds rows since the last freeze.
 #[derive(Debug, Default)]
 pub(crate) struct DictColumn {
     dict: MutableDictionary,
-    keys: Vec<i32>,
+    /// Frozen key chunks, each produced by [`Self::freeze_active`].
+    frozen_keys: Vec<Arc<Int32Array>>,
+    /// Total row count across all frozen chunks (sum of their lengths).
+    frozen_row_count: usize,
+    /// Mutable keys for the current (un-frozen) batch.
+    active_keys: Vec<i32>,
 }
 
 impl DictColumn {
     /// Append every row of an Arrow `StringArray` (nulls preserved), interning
     /// values into the segment dictionary.
     pub(crate) fn append_string_array(&mut self, arr: &StringArray) -> Result<()> {
-        self.keys.reserve(arr.len());
+        self.active_keys.reserve(arr.len());
         for i in 0..arr.len() {
             if arr.is_null(i) {
-                self.keys.push(NULL_ID);
+                self.active_keys.push(NULL_ID);
             } else {
                 let id = self.dict.intern(arr.value(i))?;
-                self.keys.push(id);
+                self.active_keys.push(id);
             }
         }
         Ok(())
@@ -93,19 +106,128 @@ impl DictColumn {
     /// Reset to empty (used when the segment is frozen/flushed).
     pub(crate) fn clear(&mut self) {
         self.dict = MutableDictionary::default();
-        self.keys.clear();
+        self.frozen_keys.clear();
+        self.frozen_row_count = 0;
+        self.active_keys.clear();
     }
 
-    /// Dict IDs for rows `[start, start+len)` as an `Int32Array` (nulls marked
-    /// via the validity buffer).
-    pub(crate) fn keys_slice(&self, start: usize, len: usize) -> Int32Array {
-        let slice = &self.keys[start..start + len];
-        slice.iter().map(|&k| (k != NULL_ID).then_some(k)).collect()
+    /// Freeze the current `active_keys` into an immutable `Arc<Int32Array>`
+    /// chunk. After this call, queries spanning the frozen range get zero-copy
+    /// `Arc::clone` reads. No-op if `active_keys` is empty.
+    pub(crate) fn freeze_active(&mut self) {
+        if self.active_keys.is_empty() {
+            return;
+        }
+        let array: Int32Array = self
+            .active_keys
+            .iter()
+            .map(|&k| (k != NULL_ID).then_some(k))
+            .collect();
+        self.frozen_row_count += array.len();
+        self.frozen_keys.push(Arc::new(array));
+        self.active_keys.clear();
     }
 
-    /// Approximate in-memory size: forward-index keys plus the dictionary.
+    /// Dict IDs for rows `[start, start+len)` as an `Arc<Int32Array>` (nulls
+    /// marked via the validity buffer).
+    ///
+    /// Fast paths (zero-copy):
+    /// - Exact match on a frozen chunk: `Arc::clone`.
+    /// - Sub-range within one frozen chunk: Arrow `slice` (shared buffers).
+    /// - Entirely within `active_keys`: build a new array (~10K rows max).
+    ///
+    /// Slow path (copy): range spans a chunk boundary — rare in practice
+    /// because `frozen_lens` iteration aligns to chunk boundaries.
+    pub(crate) fn keys_slice(&self, start: usize, len: usize) -> Arc<Int32Array> {
+        if len == 0 {
+            return Arc::new(Int32Array::from(Vec::<Option<i32>>::new()));
+        }
+        let end = start + len;
+
+        // Entirely within the active (un-frozen) tail.
+        if start >= self.frozen_row_count {
+            let local = start - self.frozen_row_count;
+            let slice = &self.active_keys[local..local + len];
+            return Arc::new(
+                slice
+                    .iter()
+                    .map(|&k| (k != NULL_ID).then_some(k))
+                    .collect(),
+            );
+        }
+
+        // Locate which frozen chunk `start` falls into.
+        let mut chunk_start = 0usize;
+        for chunk in &self.frozen_keys {
+            let chunk_end = chunk_start + chunk.len();
+            if start >= chunk_start && start < chunk_end {
+                let local = start - chunk_start;
+                let avail = chunk_end - start;
+
+                if local == 0 && len == chunk.len() {
+                    // Exact match: zero-copy Arc clone.
+                    return Arc::clone(chunk);
+                }
+
+                if len <= avail {
+                    // Sub-range within this single chunk: zero-copy slice.
+                    let sliced = chunk.slice(local, len);
+                    // Arrow's PrimitiveArray::slice returns the same concrete
+                    // type, so this downcast is infallible.
+                    return Arc::new(sliced);
+                }
+
+                // Range spans beyond this chunk — fall through to the
+                // cross-boundary copy path.
+                break;
+            }
+            chunk_start = chunk_end;
+        }
+
+        // Cross-boundary fallback: gather from frozen chunks + active tail.
+        let mut builder: Vec<Option<i32>> = Vec::with_capacity(len);
+        let mut pos = start;
+        let mut c_start = 0usize;
+        for chunk in &self.frozen_keys {
+            let c_end = c_start + chunk.len();
+            if pos >= c_end {
+                c_start = c_end;
+                continue;
+            }
+            if pos >= end {
+                break;
+            }
+            let local = pos - c_start;
+            let take = (c_end - pos).min(end - pos);
+            for i in local..local + take {
+                if chunk.is_null(i) {
+                    builder.push(None);
+                } else {
+                    builder.push(Some(chunk.value(i)));
+                }
+            }
+            pos += take;
+            c_start = c_end;
+        }
+        // Remaining rows from active tail.
+        if pos < end {
+            let local = pos - self.frozen_row_count;
+            let take = end - pos;
+            for &k in &self.active_keys[local..local + take] {
+                builder.push((k != NULL_ID).then_some(k));
+            }
+        }
+        Arc::new(Int32Array::from(builder))
+    }
+
+    /// Approximate in-memory size: frozen chunks + active keys + dictionary.
     pub(crate) fn memory_bytes(&self) -> usize {
-        self.keys.capacity() * std::mem::size_of::<i32>() + self.dict.memory_bytes()
+        let frozen: usize = self
+            .frozen_keys
+            .iter()
+            .map(|c| c.get_array_memory_size())
+            .sum();
+        frozen + self.active_keys.capacity() * std::mem::size_of::<i32>() + self.dict.memory_bytes()
     }
 
     /// Arrow `StringArray` of the full dictionary values, ordered by ID.
@@ -124,7 +246,9 @@ impl DictColumn {
         len: usize,
         values: &ArrayRef,
     ) -> Result<DictionaryArray<Int32Type>> {
-        let keys = self.keys_slice(start, len);
+        let keys_arc = self.keys_slice(start, len);
+        // Clone is O(1) — Arrow arrays share underlying `Arc<Buffer>`s.
+        let keys = (*keys_arc).clone();
         DictionaryArray::try_new(keys, Arc::clone(values))
             .context("failed to build DictionaryArray from forward index")
     }
@@ -225,5 +349,133 @@ mod tests {
         );
         col.clear();
         assert!(col.keys_slice(0, 0).is_empty());
+    }
+
+    // ---- Frozen-chunk tests ----
+
+    #[test]
+    fn frozen_chunk_exact_match_is_zero_copy() {
+        let mut col = DictColumn::default();
+        col.append_string_array(&StringArray::from(vec!["a", "b", "c"]))
+            .unwrap();
+        col.freeze_active();
+
+        // Request the exact range [0, 3) — should be the same Arc allocation.
+        let slice1 = col.keys_slice(0, 3);
+        let slice2 = col.keys_slice(0, 3);
+        assert!(
+            Arc::ptr_eq(&slice1, &col.frozen_keys[0]),
+            "exact-match slice must return the same Arc (zero-copy)"
+        );
+        assert!(
+            Arc::ptr_eq(&slice1, &slice2),
+            "repeated exact-match slices must be the same Arc"
+        );
+    }
+
+    #[test]
+    fn active_tail_readable_after_freeze() {
+        let mut col = DictColumn::default();
+        col.append_string_array(&StringArray::from(vec!["x", "y"]))
+            .unwrap();
+        col.freeze_active();
+
+        // Append more rows into the active tail.
+        col.append_string_array(&StringArray::from(vec!["z", "x"]))
+            .unwrap();
+
+        // Frozen chunk: [x=0, y=1]
+        assert_eq!(col.keys_slice(0, 2).values(), &[0, 1]);
+        // Active tail: [z=2, x=0]
+        assert_eq!(col.keys_slice(2, 2).values(), &[2, 0]);
+        // Full range round-trip.
+        assert_eq!(
+            materialize(&col, 0, 4),
+            vec![
+                Some("x".to_owned()),
+                Some("y".to_owned()),
+                Some("z".to_owned()),
+                Some("x".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cross_boundary_read_falls_back() {
+        let mut col = DictColumn::default();
+        // First batch: 10 rows, values cycling 0..5.
+        let batch1: Vec<&str> = (0..10).map(|i| ["a", "b", "c", "d", "e"][i % 5]).collect();
+        col.append_string_array(&StringArray::from(batch1))
+            .unwrap();
+        col.freeze_active();
+
+        // Second batch: 10 more rows.
+        let batch2: Vec<&str> = (0..10).map(|i| ["e", "d", "c", "b", "a"][i % 5]).collect();
+        col.append_string_array(&StringArray::from(batch2))
+            .unwrap();
+        col.freeze_active();
+
+        // Request range [8, 12) — spans the boundary between chunk 0 and chunk 1.
+        // Chunk 0 keys: [0,1,2,3,4,0,1,2,3,4] (a=0,b=1,c=2,d=3,e=4)
+        // Chunk 1 keys: [4,3,2,1,0,4,3,2,1,0] (e,d,c,b,a cycling)
+        // Row 8 = chunk0[8] = 3 (d), Row 9 = chunk0[9] = 4 (e)
+        // Row 10 = chunk1[0] = 4 (e), Row 11 = chunk1[1] = 3 (d)
+        let keys = col.keys_slice(8, 4);
+        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.values(), &[3, 4, 4, 3]);
+
+        // Full round-trip to verify values.
+        let mat = materialize(&col, 8, 4);
+        assert_eq!(
+            mat,
+            vec![
+                Some("d".to_owned()),
+                Some("e".to_owned()),
+                Some("e".to_owned()),
+                Some("d".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_resets_frozen_and_active() {
+        let mut col = DictColumn::default();
+        col.append_string_array(&StringArray::from(vec!["a", "b"]))
+            .unwrap();
+        col.freeze_active();
+        col.append_string_array(&StringArray::from(vec!["c"]))
+            .unwrap();
+
+        assert_eq!(col.frozen_keys.len(), 1);
+        assert_eq!(col.frozen_row_count, 2);
+        assert_eq!(col.active_keys.len(), 1);
+
+        col.clear();
+
+        assert!(col.frozen_keys.is_empty());
+        assert_eq!(col.frozen_row_count, 0);
+        assert!(col.active_keys.is_empty());
+        assert!(col.keys_slice(0, 0).is_empty());
+    }
+
+    #[test]
+    fn freeze_empty_is_noop() {
+        let mut col = DictColumn::default();
+        col.freeze_active();
+        assert!(col.frozen_keys.is_empty());
+        assert_eq!(col.frozen_row_count, 0);
+    }
+
+    #[test]
+    fn sub_range_within_frozen_chunk() {
+        let mut col = DictColumn::default();
+        col.append_string_array(&StringArray::from(vec!["a", "b", "c", "d", "e"]))
+            .unwrap();
+        col.freeze_active();
+
+        // Sub-range [1, 3) within the single frozen chunk.
+        let keys = col.keys_slice(1, 3);
+        assert_eq!(keys.values(), &[1, 2, 3]);
+        assert_eq!(keys.len(), 3);
     }
 }

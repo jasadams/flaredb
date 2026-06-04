@@ -333,8 +333,10 @@ impl SegmentBuffer {
         Ok(())
     }
 
-    /// Freeze the active non-string rows into a frozen sub-batch once the
-    /// threshold is reached. The segment-level string dicts are untouched.
+    /// Freeze active rows into immutable chunks once the threshold is reached.
+    /// Non-string columns are flushed from builders into a frozen `RecordBatch`;
+    /// dict columns freeze their `active_keys` into `Arc<Int32Array>` chunks so
+    /// subsequent reads are zero-copy `Arc::clone`s.
     fn maybe_freeze_active(&mut self) -> Result<()> {
         if self.active_rows < BUILDER_FLUSH_THRESHOLD {
             return Ok(());
@@ -344,6 +346,9 @@ impl SegmentBuffer {
             let batch = RecordBatch::try_new(Arc::clone(&self.ns_schema), arrays)
                 .context("failed to freeze non-string columns")?;
             self.ns_frozen.push(batch);
+        }
+        for d in &mut self.dicts {
+            d.freeze_active();
         }
         self.frozen_lens.push(self.active_rows);
         self.frozen_rows += self.active_rows;
@@ -481,7 +486,7 @@ impl SegmentBuffer {
                         cols.push(Arc::clone(&ns_cols[ns_idx]));
                     }
                     AggColEmit::DictAsInt32(d) => {
-                        cols.push(Arc::new(self.dicts[d].keys_slice(start, len)));
+                        cols.push(self.dicts[d].keys_slice(start, len));
                     }
                     AggColEmit::DictAsUtf8(d) => {
                         let values = utf8_values
