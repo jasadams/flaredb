@@ -705,26 +705,16 @@ impl StarTreeOptimizer {
     /// Attempt to rewrite an `Aggregate` plan node into a `SegmentQuery`
     /// if the query is fully covered by the star-tree config.
     fn try_rewrite_aggregate(&self, aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
-        // ── Step 1: Extract aggregate functions ─────────────────────
         let agg_funcs: Vec<ExtractedAgg> =
             aggregate.aggr_expr.iter().filter_map(extract_agg_info).collect();
         if agg_funcs.len() != aggregate.aggr_expr.len() {
             return Ok(None);
         }
 
-        // ── Step 2: Extract GROUP BY columns ────────────────────────
         let Some(group_by) = extract_group_by_columns(&aggregate.group_expr) else {
             return Ok(None);
         };
 
-        // ── Step 3: Pattern-match the input to find the TableScan ──────
-        //
-        // DataFusion's optimizer may rewrite the plan in several ways before
-        // our rule runs. We handle all common shapes:
-        //   Aggregate → TableScan
-        //   Aggregate → Filter → TableScan
-        //   Aggregate → Projection → TableScan (filter pushed into scan)
-        //   Aggregate → Projection → Filter → TableScan
         let Some((table_scan, extracted)) = extract_table_scan(aggregate.input.as_ref()) else {
             tracing::debug!(
                 input = %aggregate.input.display(),
@@ -748,15 +738,17 @@ impl StarTreeOptimizer {
                 (config, t)
             } else {
                 let upsert = table_meta.upsert_config().is_some();
+                let inverted_columns = table_meta.inverted_index_columns().map(<[String]>::to_vec);
                 drop(catalog);
-                if upsert
-                    && let Some(plan) = Self::try_upsert_count_star(
-                        table_name, &agg_funcs, &group_by, &extracted, &aggregate.schema,
-                    )
-                {
-                    return Ok(Some(plan));
-                }
-                return Ok(None);
+                return Ok(Self::try_rewrite_no_star_tree(
+                    table_name,
+                    upsert,
+                    inverted_columns.as_deref(),
+                    &agg_funcs,
+                    &group_by,
+                    &extracted,
+                    &aggregate.schema,
+                ));
             }
         };
 
@@ -819,17 +811,38 @@ impl StarTreeOptimizer {
             "query rewritten to use star-tree index"
         );
 
-        let scan_node = SegmentQueryNode::new(
-            table_name.to_owned(),
-            request,
-            Arc::clone(&aggregate.schema),
-        );
+        let node = SegmentQueryNode::new(table_name.to_owned(), request, Arc::clone(&aggregate.schema));
+        Ok(Some(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        })))
+    }
 
-        let extension_plan = LogicalPlan::Extension(Extension {
-            node: Arc::new(scan_node),
-        });
+    /// Tables without a star-tree config: try specialized COUNT(*)
+    /// rewrites (upsert metadata path, inverted index path).
+    fn try_rewrite_no_star_tree(
+        table_name: &str,
+        upsert: bool,
+        inverted_columns: Option<&[String]>,
+        agg_funcs: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+        schema: &datafusion::common::DFSchemaRef,
+    ) -> Option<LogicalPlan> {
+        if upsert
+            && let Some(plan) =
+                Self::try_upsert_count_star(table_name, agg_funcs, group_by, extracted, schema)
+        {
+            return Some(plan);
+        }
 
-        Ok(Some(extension_plan))
+        Self::try_inverted_count_star(
+            table_name,
+            agg_funcs,
+            group_by,
+            extracted,
+            inverted_columns,
+            schema,
+        )
     }
 
     /// Upsert tables without star-tree config can still use the
@@ -867,6 +880,79 @@ impl StarTreeOptimizer {
                 function: AggFunction::Count,
             }],
             predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        Some(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        }))
+    }
+
+    /// Tables without a star-tree config can still use the `SegmentQueryExec`
+    /// inverted-index path for filtered `COUNT(*)` queries, provided every
+    /// equality predicate column is covered by an inverted index.
+    ///
+    /// Requirements:
+    /// - Single `COUNT(*)` aggregate, no GROUP BY
+    /// - Only equality predicates (no range, no exclusion)
+    /// - Every predicate column present in the table's `inverted_index_columns`
+    fn try_inverted_count_star(
+        table_name: &str,
+        agg_funcs: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+        inverted_columns: Option<&[String]>,
+        schema: &datafusion::common::DFSchemaRef,
+    ) -> Option<LogicalPlan> {
+        // Must be COUNT(*) with no GROUP BY
+        if agg_funcs.len() != 1
+            || agg_funcs[0].column != "*"
+            || !matches!(agg_funcs[0].function, AggregationFunction::Count)
+            || !group_by.is_empty()
+        {
+            return None;
+        }
+
+        // Must have equality predicates, no range/exclusion
+        if extracted.equality.is_empty()
+            || !extracted.range.is_empty()
+            || !extracted.exclusion.is_empty()
+        {
+            return None;
+        }
+
+        // All equality predicate columns must be in inverted_index_columns
+        let inv_cols = inverted_columns?;
+        let all_covered = extracted
+            .equality
+            .iter()
+            .all(|p| inv_cols.contains(&p.column));
+        if !all_covered {
+            return None;
+        }
+
+        tracing::debug!(
+            table = table_name,
+            predicates = ?extracted.equality,
+            "filtered COUNT(*) rewritten to inverted index path"
+        );
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: extracted
+                .equality
+                .iter()
+                .map(|p| EqualityPredicate {
+                    column: p.column.clone(),
+                    value: p.value.clone(),
+                })
+                .collect(),
             range_predicates: vec![],
             exclusion_predicates: vec![],
         };
