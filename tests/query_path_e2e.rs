@@ -1718,3 +1718,70 @@ globex,click,800
         "COUNT(*) WHERE tenant_id='acme' across 2 segments should be 4, got {count}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FLA-87: ungrouped range predicate via transform uses star-tree
+// ---------------------------------------------------------------------------
+
+const FLA87_CSV: &str = "\
+event_time,event_type,value
+2026-06-01 10:05:00,click,100
+2026-06-01 10:30:00,view,100
+2026-06-01 11:10:00,click,100
+2026-06-01 11:45:00,view,100
+2026-06-01 12:15:00,click,100
+2026-06-01 12:50:00,view,100
+2026-06-01 13:05:00,click,100
+2026-06-01 13:40:00,view,100
+2026-06-01 14:20:00,click,100
+2026-06-01 14:55:00,view,100
+2026-06-01 15:10:00,click,100
+2026-06-01 15:45:00,view,100
+";
+
+async fn build_fla87_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA87_CSV)
+        .transform_configs(vec![
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
+        ])
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec![
+                "event_date".to_owned(),
+                "event_hour".to_owned(),
+                "event_type".to_owned(),
+            ],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "value".to_owned(),
+                    functions: vec![AggregationFunction::Sum],
+                },
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 1,
+        })
+        .build()
+        .await
+}
+
+/// FLA-87: ungrouped aggregation with a range predicate on a non-dimension
+/// source column (event_time) must still route through the star-tree index,
+/// not silently fall back to Parquet scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla87_ungrouped_range_on_transform_column_uses_star_tree() {
+    let h = build_fla87_harness().await;
+    h.assert_uses_index("SELECT SUM(value) FROM events WHERE event_time >= '2026-06-01 13:00:00'")
+        .await;
+}

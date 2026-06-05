@@ -3193,4 +3193,82 @@ mod tests {
             }
         }
     }
+
+    // ─── Querier: ungrouped range predicate on native dimension ──────
+
+    /// Range predicates on a native dimension must filter correctly even
+    /// without GROUP BY. The optimizer translation path (non-dimension
+    /// source column → derived dimension) is covered separately in
+    /// `optimizer.rs` unit tests and `query_path_e2e.rs`.
+    #[test]
+    fn querier_native_dimension_range_filter_ungrouped() {
+        let mut categories = Vec::new();
+        let mut hours = Vec::new();
+        let mut values = Vec::new();
+
+        // category=A with hours h01..h10, one row each
+        for i in 1..=10 {
+            categories.push("A");
+            hours.push(format!("h{i:02}"));
+            values.push(1_i64);
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("category", DataType::Utf8, false),
+            Field::new("hour", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let hour_refs: Vec<&str> = hours.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(categories)),
+                Arc::new(StringArray::from(hour_refs)),
+                Arc::new(Int64Array::from(values)),
+            ],
+        )
+        .expect("batch should be valid");
+
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["category".to_owned(), "hour".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 1,
+        };
+
+        let index = StarTreeBuilder::build(&[batch], &config).expect("build star-tree");
+        let querier = StarTreeQuerier::new(&index);
+
+        // Ungrouped query with range predicate: COUNT(*) WHERE category='A' AND hour >= 'h06'
+        let result = querier
+            .query(
+                &[DimensionPredicate {
+                    dimension: "category".to_owned(),
+                    value: "A".to_owned(),
+                }],
+                &[DimensionRangePredicate {
+                    dimension: "hour".to_owned(),
+                    lower: Some("h06".to_owned()),
+                    lower_inclusive: true,
+                    upper: None,
+                    upper_inclusive: false,
+                }],
+                &[],
+                &[], // no GROUP BY
+                &[("*".to_owned(), AggregationFunction::Count)],
+            )
+            .expect("query should succeed");
+
+        assert_eq!(result.num_rows(), 1, "ungrouped query should return 1 row");
+
+        let count = result.column(0).as_primitive::<Int64Type>().value(0);
+        assert_eq!(
+            count, 5,
+            "COUNT(*) WHERE hour >= 'h06' should be 5 (h06..h10), \
+             got {count}. If 10, range predicate was ignored in ungrouped path."
+        );
+    }
 }

@@ -488,6 +488,7 @@ fn classify_range_predicates(
                 &dims,
                 transform_configs.unwrap_or(&[]),
                 group_by,
+                &config.dimensions_split_order,
             ) {
                 tracing::debug!(
                     table = table_name,
@@ -526,6 +527,11 @@ fn classify_range_predicates(
 /// the function translates the literal bound values to the derived
 /// dimension's format. If multiple candidates match, the one whose
 /// `derived_column` appears in the query's GROUP BY is preferred.
+/// Without a GROUP BY match, the candidate whose `derived_column`
+/// appears deepest (highest index) in `dimensions_split_order` is
+/// chosen — this picks the finest-grained transform (e.g. `event_hour`
+/// over `event_date`), preventing coarse transforms from discarding
+/// sub-day filtering for ungrouped aggregations.
 ///
 /// Returns `None` if no valid translation is possible.
 fn try_translate_range_predicate(
@@ -533,6 +539,7 @@ fn try_translate_range_predicate(
     dims: &HashSet<&str>,
     transform_configs: &[TransformConfig],
     group_by: &[String],
+    dimensions_split_order: &[String],
 ) -> Option<RangePredicate> {
     // Find candidate transforms: source matches, derived is a dimension,
     // and function supports range translation.
@@ -550,10 +557,18 @@ fn try_translate_range_predicate(
     }
 
     // Prefer the candidate whose derived_column is in the GROUP BY.
+    // Otherwise pick the candidate whose derived_column appears deepest
+    // in dimensions_split_order (finest granularity).
     let chosen = candidates
         .iter()
         .find(|tc| group_by.iter().any(|gb| gb == &tc.derived_column))
-        .or_else(|| candidates.first())?;
+        .or_else(|| {
+            candidates.iter().max_by_key(|tc| {
+                dimensions_split_order
+                    .iter()
+                    .position(|d| d == &tc.derived_column)
+            })
+        })?;
 
     // Translate bound values.
     let translated_lower = match &rp.lower {
@@ -2564,6 +2579,7 @@ mod tests {
             ),
         ];
         let group_by = vec!["event_date".to_owned()];
+        let split_order = vec!["event_month".to_owned(), "event_date".to_owned()];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
@@ -2573,7 +2589,8 @@ mod tests {
             upper_inclusive: false,
         };
 
-        let result = try_translate_range_predicate(&rp, &dims, &transforms, &group_by);
+        let result =
+            try_translate_range_predicate(&rp, &dims, &transforms, &group_by, &split_order);
         let translated = result.expect("should translate");
         assert_eq!(
             translated.column, "event_date",
@@ -2582,29 +2599,47 @@ mod tests {
     }
 
     #[test]
-    fn translate_falls_back_to_first_candidate() {
+    fn translate_falls_back_to_deepest_dimension() {
         use crate::ingestion::transform::TransformFunction;
 
-        let dims: HashSet<&str> = ["event_date"].into_iter().collect();
-        let transforms = vec![TransformConfig::legacy(
-            "event_time",
-            "event_date",
-            TransformFunction::DateFromTimestamp,
-        )];
-        // GROUP BY does NOT include event_date.
+        let dims: HashSet<&str> = ["event_date", "event_hour"].into_iter().collect();
+        let transforms = vec![
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
+        ];
+        // GROUP BY does NOT include either derived column — forces the
+        // deepest-dimension fallback.
         let group_by: Vec<String> = vec!["country".to_owned()];
+        // event_hour is deeper (index 2) than event_date (index 1).
+        let split_order = vec![
+            "country".to_owned(),
+            "event_date".to_owned(),
+            "event_hour".to_owned(),
+        ];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
-            lower: Some("2026-05-25 00:00:00".to_owned()),
+            lower: Some("2026-05-25 14:00:00".to_owned()),
             lower_inclusive: true,
             upper: None,
             upper_inclusive: false,
         };
 
-        let result = try_translate_range_predicate(&rp, &dims, &transforms, &group_by);
-        let translated = result.expect("should fall back to first candidate");
-        assert_eq!(translated.column, "event_date");
+        let result =
+            try_translate_range_predicate(&rp, &dims, &transforms, &group_by, &split_order);
+        let translated = result.expect("should fall back to deepest dimension");
+        assert_eq!(
+            translated.column, "event_hour",
+            "should pick event_hour (deeper in split order) over event_date"
+        );
     }
 
     #[test]
@@ -2617,6 +2652,7 @@ mod tests {
             "event_date",
             TransformFunction::DateFromTimestamp,
         )];
+        let split_order = vec!["event_date".to_owned()];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
@@ -2626,13 +2662,14 @@ mod tests {
             upper_inclusive: false,
         };
 
-        let result = try_translate_range_predicate(&rp, &dims, &transforms, &[]);
+        let result = try_translate_range_predicate(&rp, &dims, &transforms, &[], &split_order);
         assert!(result.is_none(), "no matching source column");
     }
 
     #[test]
     fn translate_returns_none_with_empty_transforms() {
         let dims: HashSet<&str> = ["event_date"].into_iter().collect();
+        let split_order = vec!["event_date".to_owned()];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
@@ -2642,7 +2679,7 @@ mod tests {
             upper_inclusive: false,
         };
 
-        let result = try_translate_range_predicate(&rp, &dims, &[], &[]);
+        let result = try_translate_range_predicate(&rp, &dims, &[], &[], &split_order);
         assert!(result.is_none(), "empty transforms should return None");
     }
 
@@ -2656,6 +2693,7 @@ mod tests {
             "event_date",
             TransformFunction::DateFromTimestamp,
         )];
+        let split_order = vec!["event_date".to_owned()];
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
@@ -2665,7 +2703,7 @@ mod tests {
             upper_inclusive: false,
         };
 
-        let result = try_translate_range_predicate(&rp, &dims, &transforms, &[]);
+        let result = try_translate_range_predicate(&rp, &dims, &transforms, &[], &split_order);
         let translated = result.expect("should translate both bounds");
         assert_eq!(translated.column, "event_date");
         assert_eq!(translated.lower, Some("2026-05-25".to_owned()));
