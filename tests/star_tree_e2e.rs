@@ -1816,3 +1816,193 @@ async fn star_tree_results_match_parquet_scan_results() {
         "star-tree results must exactly match Parquet scan results"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FLA-87: ungrouped range predicate with transform picks finest granularity
+// ---------------------------------------------------------------------------
+
+/// Helper: load a CSV segment with transform configs, creating table if needed.
+async fn load_csv_segment_with_transforms(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    csv_path: &Path,
+    table_name: &str,
+    transforms: &[rust_olap::ingestion::transform::TransformConfig],
+) -> String {
+    let (full_schema, metadata) = write_segment(
+        csv_path,
+        table_name,
+        data_dir,
+        Some(transforms),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("write_segment should succeed");
+    let segment_id = metadata.id.clone();
+
+    let mut cat = catalog.write().expect("catalog lock");
+    if cat.get_table(table_name).is_none() {
+        // Derive the base schema by removing transform-derived columns.
+        let derived_names: std::collections::HashSet<&str> = transforms
+            .iter()
+            .map(|tc| tc.derived_column.as_str())
+            .collect();
+        let base_fields: Vec<Arc<datafusion::arrow::datatypes::Field>> = full_schema
+            .fields()
+            .iter()
+            .filter(|f| !derived_names.contains(f.name().as_str()))
+            .map(Arc::clone)
+            .collect();
+        let base_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(base_fields));
+        cat.create_table(table_name, base_schema)
+            .expect("create table");
+        cat.set_transform_configs(table_name, transforms.to_vec())
+            .expect("set transforms");
+    }
+    cat.add_segment(table_name, metadata).expect("add segment");
+    cat.save().expect("save catalog");
+    segment_id
+}
+
+/// FLA-87 regression: an ungrouped aggregation with a range predicate on a
+/// non-dimension timestamp column should use the finest-grained transform
+/// (event_hour, not event_date) to avoid discarding sub-day filtering.
+///
+/// Setup:
+///   - Table with event_time, event_type, value columns.
+///   - Transforms: event_time -> event_date (DateFromTimestamp),
+///                 event_time -> event_hour (HourFromTimestamp).
+///   - Star-tree dimensions: [event_date, event_hour, event_type].
+///   - Data spans hours "2026-06-01 10" through "2026-06-01 15".
+///
+/// Query: SELECT SUM(value) FROM events WHERE event_time >= '2026-06-01 13:00:00'
+///   (ungrouped — no GROUP BY)
+///
+/// Expected: SUM of rows from hours 13, 14, 15 only.
+/// Bug behavior: coarse transform picks event_date, translates to
+///   event_date >= '2026-06-01', which matches ALL data in a single-day
+///   segment — returns sum of ALL rows.
+#[tokio::test]
+async fn fla87_ungrouped_range_predicate_uses_finest_transform() {
+    use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+
+    // CSV data: 6 hours on a single day, each with 2 event types.
+    // Hours 10-15, value=100 per row.
+    let csv_content = "\
+event_time,event_type,value
+2026-06-01 10:05:00,click,100
+2026-06-01 10:30:00,view,100
+2026-06-01 11:10:00,click,100
+2026-06-01 11:45:00,view,100
+2026-06-01 12:15:00,click,100
+2026-06-01 12:50:00,view,100
+2026-06-01 13:05:00,click,100
+2026-06-01 13:40:00,view,100
+2026-06-01 14:20:00,click,100
+2026-06-01 14:55:00,view,100
+2026-06-01 15:10:00,click,100
+2026-06-01 15:45:00,view,100
+";
+    let csv_path = csv_dir.join("events.csv");
+    std::fs::write(&csv_path, csv_content).unwrap();
+
+    let transforms = vec![
+        TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        ),
+        TransformConfig::legacy(
+            "event_time",
+            "event_hour",
+            TransformFunction::HourFromTimestamp,
+        ),
+    ];
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+
+    let seg_id =
+        load_csv_segment_with_transforms(&catalog, &data_dir, &csv_path, "events", &transforms)
+            .await;
+
+    // Configure star-tree with both event_date and event_hour as dimensions.
+    let star_config = StarTreeConfig {
+        dimensions_split_order: vec![
+            "event_date".to_owned(),
+            "event_hour".to_owned(),
+            "event_type".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 1,
+    };
+
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("events", star_config.clone())
+            .unwrap();
+        cat.save().unwrap();
+    }
+
+    let seg_dir = data_dir.join("tables").join("events").join(&seg_id);
+    build_star_tree_for_segment(&seg_dir, &star_config, None)
+        .await
+        .unwrap();
+
+    // Query WITHOUT star-tree (baseline, Parquet scan).
+    // Create a session without the optimizer rule to force Parquet scan.
+    let scan_ctx = {
+        let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+            64 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(Arc::clone(&catalog), inverted_cache, bloom_cache);
+        let state = SessionStateBuilder::new().with_default_features().build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.catalog("datafusion")
+            .unwrap()
+            .register_schema("public", Arc::new(olap_schema))
+            .unwrap();
+        ctx
+    };
+
+    let query = "SELECT SUM(value) AS total FROM events WHERE event_time >= '2026-06-01 13:00:00'";
+
+    let scan_results = scan_ctx.sql(query).await.unwrap().collect().await.unwrap();
+    let scan_total = collect_scalar_i64(&scan_results);
+
+    // Verify scan result is correct: hours 13, 14, 15 = 6 rows x 100 = 600.
+    assert_eq!(
+        scan_total, 600,
+        "Parquet scan should return SUM=600 (hours 13-15, 6 rows)"
+    );
+
+    // Query WITH star-tree.
+    let index_ctx = create_session(&catalog, &data_dir);
+    let index_results = index_ctx.sql(query).await.unwrap().collect().await.unwrap();
+    let index_total = collect_scalar_i64(&index_results);
+
+    assert_eq!(
+        index_total, scan_total,
+        "star-tree result ({index_total}) must match Parquet scan result ({scan_total}). \
+         If star-tree returns 1200 (all rows), the optimizer picked event_date \
+         (coarse) instead of event_hour (fine) for the range predicate."
+    );
+}
