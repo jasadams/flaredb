@@ -129,7 +129,7 @@ pub fn apply_parsed_table_config(
             cat.save()?;
         }
 
-        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, ic)?;
+        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &ic)?;
         println!("  Ingestion: {} → {table_name}", ingestion.topic);
     }
 

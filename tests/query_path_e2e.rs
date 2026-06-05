@@ -361,6 +361,7 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
         .with_query_planner(Arc::new(query_planner))
         .build();
     let ctx = SessionContext::new_with_state(state);
@@ -1716,6 +1717,156 @@ globex,click,800
     assert_eq!(
         count, 4,
         "COUNT(*) WHERE tenant_id='acme' across 2 segments should be 4, got {count}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: TopK pushdown optimizer (FLA-61)
+// ---------------------------------------------------------------------------
+
+/// CSV data for segment 1: values 10, 30, 50, 70, 90
+const TOPK_CSV_SEG1: &str = "\
+name,value
+alice,10
+carol,30
+eve,50
+grace,70
+iris,90
+";
+
+/// CSV data for segment 2: values 20, 40, 60, 80, 100
+const TOPK_CSV_SEG2: &str = "\
+name,value
+bob,20
+dave,40
+frank,60
+henry,80
+jack,100
+";
+
+/// End-to-end correctness test for the `TopKPushdown` physical optimizer.
+///
+/// Creates a two-segment table (ensuring multi-partition execution), runs
+/// `ORDER BY value ASC LIMIT 3` and `ORDER BY value DESC LIMIT 3`, and
+/// verifies:
+/// 1. Result values match the expected order and count.
+/// 2. The EXPLAIN plan contains `SortPreservingMergeExec` (proving the
+///    optimizer fired and replaced `CoalescePartitionsExec`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topk_pushdown_results_match_expected_order() {
+    use datafusion::arrow::array::{Array, Int64Array, StringArray};
+
+    // Build a two-segment harness — no star-tree config needed; TopK pushdown
+    // is a physical optimizer that applies to any multi-partition sort+limit.
+    let h = OptimizationTestHarness::builder()
+        .table("topk", TOPK_CSV_SEG1)
+        .extra_segment(TOPK_CSV_SEG2)
+        .build()
+        .await;
+
+    // --- ASC LIMIT 3: expect the 3 lowest values (10, 20, 30) ---
+    let asc_sql = "SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
+    let asc_batches = h.execute_sql(asc_sql).await;
+
+    let asc_names: Vec<String> = asc_batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("name column should be Utf8");
+            (0..col.len()).map(move |i| col.value(i).to_owned())
+        })
+        .collect();
+    let asc_values: Vec<i64> = asc_batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("value column should be Int64");
+            (0..col.len()).map(move |i| col.value(i))
+        })
+        .collect();
+
+    assert_eq!(
+        asc_values,
+        vec![10, 20, 30],
+        "ORDER BY value ASC LIMIT 3 should return [10, 20, 30], got {asc_values:?}"
+    );
+    assert_eq!(
+        asc_names,
+        vec!["alice", "bob", "carol"],
+        "ORDER BY value ASC LIMIT 3 names should be [alice, bob, carol], got {asc_names:?}"
+    );
+
+    // --- DESC LIMIT 3: expect the 3 highest values (100, 90, 80) ---
+    let desc_sql = "SELECT name, value FROM topk ORDER BY value DESC LIMIT 3";
+    let desc_batches = h.execute_sql(desc_sql).await;
+
+    let desc_names: Vec<String> = desc_batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("name column should be Utf8");
+            (0..col.len()).map(move |i| col.value(i).to_owned())
+        })
+        .collect();
+    let desc_values: Vec<i64> = desc_batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("value column should be Int64");
+            (0..col.len()).map(move |i| col.value(i))
+        })
+        .collect();
+
+    assert_eq!(
+        desc_values,
+        vec![100, 90, 80],
+        "ORDER BY value DESC LIMIT 3 should return [100, 90, 80], got {desc_values:?}"
+    );
+    assert_eq!(
+        desc_names,
+        vec!["jack", "iris", "henry"],
+        "ORDER BY value DESC LIMIT 3 names should be [jack, iris, henry], got {desc_names:?}"
+    );
+
+    // --- Verify the optimizer fired: EXPLAIN should show SortPreservingMergeExec ---
+    let explain_sql = "EXPLAIN SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
+    let explain_batches = h.execute_sql(explain_sql).await;
+
+    let explain_text: String = explain_batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("EXPLAIN plan column should be Utf8");
+            (0..col.len()).map(move |i| col.value(i).to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        explain_text.contains("SortPreservingMergeExec"),
+        "EXPLAIN plan should contain SortPreservingMergeExec (TopK pushdown fired), \
+         but got:\n{explain_text}"
+    );
+    // SortPreservingMergeExec replaces CoalescePartitionsExec — verify it's gone.
+    assert!(
+        !explain_text.contains("CoalescePartitionsExec"),
+        "EXPLAIN plan should NOT contain CoalescePartitionsExec after TopK pushdown, \
+         but got:\n{explain_text}"
     );
 }
 
