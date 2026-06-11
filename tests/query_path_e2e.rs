@@ -15,8 +15,9 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
-use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::segment::{build_star_tree_for_segment, write_segment};
@@ -42,6 +43,7 @@ impl OptimizationTestHarness {
             extra_csv: None,
             index_second_segment: true,
             inverted_index_columns: None,
+            mutable_segment_csv: None,
         }
     }
 
@@ -164,6 +166,22 @@ impl OptimizationTestHarness {
         );
     }
 
+    /// Assert that every segment (immutable AND mutable) is pruned at plan
+    /// time, so the query is answered via the PRUNED/empty fast path with
+    /// zero segments queried.
+    async fn assert_pruned(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.total_segments, 0,
+            "expected ALL segments pruned (PRUNED fast path) for: {sql}\ngot: {info:?}"
+        );
+    }
+
     async fn execute_sql(&self, sql: &str) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
         let df = self
             .ctx
@@ -184,12 +202,24 @@ struct HarnessBuilder {
     extra_csv: Option<String>,
     index_second_segment: bool,
     inverted_index_columns: Option<Vec<String>>,
+    /// `Some` registers a live mutable segment for the table (mirrors a
+    /// table with active streaming ingestion). The CSV rows are appended
+    /// to the segment; an empty string registers an empty segment (the
+    /// post-flush state). Columns must match the table's FULL schema
+    /// (base + derived), as the ingestion task applies transforms before
+    /// appending.
+    mutable_segment_csv: Option<String>,
 }
 
 impl HarnessBuilder {
     fn table(mut self, name: &str, csv: &str) -> Self {
         self.table_name = name.to_owned();
         self.csv_content = csv.to_owned();
+        self
+    }
+
+    fn mutable_segment(mut self, csv: &str) -> Self {
+        self.mutable_segment_csv = Some(csv.to_owned());
         self
     }
 
@@ -284,7 +314,35 @@ impl HarnessBuilder {
             }
         }
 
-        let ctx = create_session(&catalog, &data_dir);
+        // Register a live mutable segment when requested, mirroring a table
+        // with active streaming ingestion (the ingestion task registers one
+        // mutable segment per table at startup and it stays registered even
+        // when empty after a flush).
+        let mutable_registry = self.mutable_segment_csv.as_ref().map(|csv| {
+            let full_schema = {
+                let cat = catalog.read().unwrap();
+                let schema = Arc::clone(
+                    cat.get_table(&self.table_name)
+                        .expect("table must exist in catalog")
+                        .schema(),
+                );
+                drop(cat);
+                schema
+            };
+            let segment = Arc::new(MutableSegment::new(Arc::clone(&full_schema), 0, 0));
+            if !csv.trim().is_empty() {
+                let batch = batch_from_csv(&full_schema, csv);
+                segment.append(batch, 0).expect("append to mutable segment");
+            }
+            let registry: MutableSegmentsRegistry =
+                Arc::new(RwLock::new(std::collections::HashMap::from([(
+                    self.table_name.clone(),
+                    Arc::new(RwLock::new(vec![segment])),
+                )])));
+            registry
+        });
+
+        let ctx = create_session(&catalog, &data_dir, mutable_registry);
 
         OptimizationTestHarness { ctx, _tmp: tmp }
     }
@@ -352,7 +410,42 @@ async fn load_csv_segment_with_transforms(
     segment_id
 }
 
-fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
+/// Build a typed `RecordBatch` from header-prefixed CSV text, casting each
+/// column from Utf8 to the schema's field type (e.g. Utf8 → Timestamp).
+fn batch_from_csv(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    csv: &str,
+) -> datafusion::arrow::record_batch::RecordBatch {
+    use datafusion::arrow::array::{ArrayRef, StringArray};
+
+    let mut lines = csv.trim().lines();
+    let header: Vec<&str> = lines.next().expect("csv header").split(',').collect();
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+
+    let columns: Vec<ArrayRef> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let col_idx = header
+                .iter()
+                .position(|h| h == field.name())
+                .unwrap_or_else(|| panic!("csv missing column '{}'", field.name()));
+            let values: Vec<&str> = rows.iter().map(|r| r[col_idx]).collect();
+            let utf8: ArrayRef = Arc::new(StringArray::from(values));
+            datafusion::arrow::compute::cast(&utf8, field.data_type())
+                .unwrap_or_else(|e| panic!("cast column '{}': {e}", field.name()))
+        })
+        .collect();
+
+    datafusion::arrow::record_batch::RecordBatch::try_new(Arc::clone(schema), columns)
+        .expect("build mutable segment batch")
+}
+
+fn create_session(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    mutable_registry: Option<MutableSegmentsRegistry>,
+) -> SessionContext {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
@@ -368,13 +461,16 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
     ));
-    let segment_query_planner = SegmentQueryPlanner::new(
+    let mut segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(catalog),
         data_dir.to_path_buf(),
         index_cache,
         Some(inverted_cache),
         Some(bloom_cache),
     );
+    if let Some(registry) = mutable_registry {
+        segment_query_planner = segment_query_planner.with_mutable_segments(registry);
+    }
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -2172,4 +2268,95 @@ fn extract_utf8_column(array: &dyn datafusion::arrow::array::Array) -> Vec<Strin
         }
         other => panic!("expected Utf8/Utf8View column, got {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-91 — segment stats pruning must reach the PRUNED fast path
+// ---------------------------------------------------------------------------
+//
+// A time-range query strictly outside every segment's [min, max] must be
+// answered via the pruned/empty path with ZERO segments queried — including
+// on live tables, where a mutable segment is always registered (and stays
+// registered, empty, after the final flush). On the benchmark env this was
+// the difference between "empty window = µs" and "empty window = full
+// segment query": the mutable segment survived pruning unconditionally.
+
+/// Mutable-segment rows in the FULL events schema (base + derived
+/// `event_date`), as the ingestion task appends post-transform batches.
+const MUTABLE_ROWS_JUNE: &str = "\
+event_time,event_type,user_id,duration_ms,event_date
+2026-06-15 10:00:00,click,7,900,2026-06-15
+2026-06-15 11:00:00,view,8,950,2026-06-15
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla91_range_outside_all_immutable_segments_takes_pruned_path() {
+    // No mutable segment: every Parquet segment's event_date stats are
+    // below the translated lower bound → all pruned, zero segments.
+    let h = build_events_harness().await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla91_pruned_path_with_empty_live_mutable_segment() {
+    // The post-flush state of a live table: the registered mutable segment
+    // is empty. It must not keep the query off the PRUNED path.
+    let h = OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .mutable_segment("")
+        .build()
+        .await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla91_pruned_path_with_out_of_range_live_mutable_segment() {
+    // The mutable segment holds buffered rows that are ALSO outside the
+    // query window — its in-memory min/max stats must prune it just like
+    // Parquet stats prune immutable segments.
+    let h = OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .mutable_segment(MUTABLE_ROWS_JUNE)
+        .build()
+        .await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla91_in_range_mutable_segment_is_not_pruned() {
+    // Over-pruning guard: the window covers ONLY the mutable segment's rows
+    // (immutable segments are all May, mutable rows are June 15). The
+    // mutable segment must survive pruning and be scanned.
+    let h = OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .mutable_segment(MUTABLE_ROWS_JUNE)
+        .build()
+        .await;
+    let info = h
+        .query_path("SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-01 00:00:00'")
+        .await;
+    assert_eq!(
+        info.path,
+        QueryPath::SegmentQuery,
+        "expected SegmentQuery path, got: {info:?}"
+    );
+    assert_eq!(
+        info.total_segments, 1,
+        "immutable segments pruned, mutable segment kept: {info:?}"
+    );
 }

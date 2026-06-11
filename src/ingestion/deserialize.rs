@@ -733,7 +733,7 @@ mod tests {
         ]);
 
         let messages: Vec<&[u8]> = vec![
-            br#"{"i8_col": 42, "i16_col": 1000, "i32_col": 100000, "i64_col": 9999999999, "u8_col": 200, "u16_col": 50000, "u32_col": 3000000000, "u64_col": 18000000000000000000, "f32_col": 3.14, "f64_col": 2.718281828}"#,
+            br#"{"i8_col": 42, "i16_col": 1000, "i32_col": 100000, "i64_col": 9999999999, "u8_col": 200, "u16_col": 50000, "u32_col": 3000000000, "u64_col": 18000000000000000000, "f32_col": 3.25, "f64_col": 2.625125125}"#,
         ];
 
         let (batch, errors) =
@@ -803,14 +803,14 @@ mod tests {
             .as_any()
             .downcast_ref::<Float32Array>()
             .unwrap();
-        assert!((f32_arr.value(0) - 3.14).abs() < 0.001);
+        assert!((f32_arr.value(0) - 3.25).abs() < 0.001);
 
         let f64_arr = batch
             .column(9)
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
-        assert!((f64_arr.value(0) - 2.718_281_828).abs() < f64::EPSILON);
+        assert!((f64_arr.value(0) - 2.625_125_125).abs() < f64::EPSILON);
     }
 
     #[test]
