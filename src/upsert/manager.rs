@@ -151,6 +151,77 @@ impl PartitionUpsertManager {
         self.pk_index.is_empty()
     }
 
+    /// Evict PK index entries for the oldest segments when the index exceeds
+    /// `max_entries`.
+    ///
+    /// Segments are sorted lexicographically by ID — this works for both the
+    /// deterministic `{table}__p{partition}__o{offset}` format (higher offsets
+    /// are newer) and legacy ULID-based IDs (ULIDs are time-ordered). Starting
+    /// from the oldest segment, all entries for that segment are removed until
+    /// the index is at or below the cap.
+    ///
+    /// Returns the total number of entries evicted. Mutable segment entries are
+    /// never evicted (they represent in-flight data not yet flushed).
+    pub fn evict_if_over_cap(&mut self, max_entries: usize, table_name: &str) -> usize {
+        if self.pk_index.len() <= max_entries {
+            return 0;
+        }
+
+        // Collect distinct immutable segment IDs.
+        // Uses owned Strings so the borrow on `pk_index` is released before
+        // we call `retain()`.
+        let mut segment_ids: Vec<String> = self
+            .pk_index
+            .values()
+            .filter_map(|loc| {
+                if let SegmentRef::Immutable { segment_id } = &loc.segment_ref {
+                    Some(segment_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        segment_ids.sort_unstable();
+        segment_ids.dedup();
+
+        let mut total_evicted: usize = 0;
+
+        for seg_id in &segment_ids {
+            if self.pk_index.len() <= max_entries {
+                break;
+            }
+
+            let before = self.pk_index.len();
+            self.pk_index.retain(|_, loc| {
+                !matches!(
+                    &loc.segment_ref,
+                    SegmentRef::Immutable { segment_id } if segment_id == seg_id
+                )
+            });
+            let removed = before - self.pk_index.len();
+
+            total_evicted += removed;
+
+            tracing::info!(
+                table = table_name,
+                segment_id = %seg_id,
+                entries_removed = removed,
+                remaining = self.pk_index.len(),
+                "evicted PK index entries for old segment",
+            );
+        }
+
+        if total_evicted > 0 {
+            metrics::counter!(
+                "flaredb_pk_index_evictions_total",
+                "table" => table_name.to_owned()
+            )
+            .increment(total_evicted as u64);
+        }
+
+        total_evicted
+    }
+
     /// Look up the record location for a given PK hash.
     ///
     /// Returns `None` if the key is not in the index. Used by the PK index
@@ -922,5 +993,219 @@ mod tests {
             ),
             "(t2, u2) should point to seg_new"
         );
+    }
+
+    // ─── evict_if_over_cap tests ─────────────────────────────────────
+
+    #[test]
+    fn evict_no_op_when_under_cap() {
+        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        for i in 0..10u64 {
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: "seg_a".into(),
+                },
+                i as u32,
+            );
+        }
+        assert_eq!(mgr.len(), 10);
+
+        let evicted = mgr.evict_if_over_cap(100, "test_table");
+        assert_eq!(evicted, 0, "should not evict when under cap");
+        assert_eq!(mgr.len(), 10, "all entries should remain");
+    }
+
+    #[test]
+    fn evict_no_op_when_exactly_at_cap() {
+        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+        for i in 0..50u64 {
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: "seg_a".into(),
+                },
+                i as u32,
+            );
+        }
+        assert_eq!(mgr.len(), 50);
+
+        let evicted = mgr.evict_if_over_cap(50, "test_table");
+        assert_eq!(evicted, 0, "should not evict when exactly at cap");
+        assert_eq!(mgr.len(), 50);
+    }
+
+    #[test]
+    fn evict_removes_oldest_segment_first() {
+        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+
+        // Segment A (oldest): 20 entries with hashes 0..20.
+        for i in 0..20u64 {
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: "table__p0__o0000000100".into(),
+                },
+                i as u32,
+            );
+        }
+        // Segment B (middle): 20 entries with hashes 20..40.
+        for i in 20..40u64 {
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: "table__p0__o0000000200".into(),
+                },
+                (i - 20) as u32,
+            );
+        }
+        // Segment C (newest): 20 entries with hashes 40..60.
+        for i in 40..60u64 {
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: "table__p0__o0000000300".into(),
+                },
+                (i - 40) as u32,
+            );
+        }
+
+        assert_eq!(mgr.len(), 60);
+
+        // Cap at 50 — should evict segment A (20 entries), leaving 40.
+        let evicted = mgr.evict_if_over_cap(50, "test_table");
+        assert_eq!(evicted, 20, "should evict 20 entries from oldest segment");
+        assert_eq!(mgr.len(), 40, "should have 40 remaining");
+
+        // Verify segment A entries are gone.
+        for i in 0..20u64 {
+            assert!(
+                mgr.lookup(i).is_none(),
+                "entry {i} from oldest segment should be evicted"
+            );
+        }
+        // Segments B and C should still exist.
+        for i in 20..60u64 {
+            assert!(
+                mgr.lookup(i).is_some(),
+                "entry {i} from newer segments should remain"
+            );
+        }
+    }
+
+    #[test]
+    fn evict_removes_multiple_segments_until_under_cap() {
+        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+
+        // 5 segments, 20 entries each = 100 total.
+        let segment_ids = [
+            "table__p0__o0000000100",
+            "table__p0__o0000000200",
+            "table__p0__o0000000300",
+            "table__p0__o0000000400",
+            "table__p0__o0000000500",
+        ];
+        for (seg_idx, seg_id) in segment_ids.iter().enumerate() {
+            let base = (seg_idx * 20) as u64;
+            for i in 0..20u64 {
+                mgr.add_record(
+                    base + i,
+                    SegmentRef::Immutable {
+                        segment_id: (*seg_id).to_owned(),
+                    },
+                    i as u32,
+                );
+            }
+        }
+        assert_eq!(mgr.len(), 100);
+
+        // Cap at 50 — need to evict 3 oldest segments (60 entries) to get to 40.
+        // After evicting segment 0 (20 removed → 80), segment 1 (20 removed → 60),
+        // segment 2 (20 removed → 40). 40 <= 50, done.
+        let evicted = mgr.evict_if_over_cap(50, "test_table");
+        assert_eq!(evicted, 60, "should evict entries from 3 oldest segments");
+        assert_eq!(mgr.len(), 40, "should have 40 remaining (segments 3 and 4)");
+
+        // Verify oldest 3 segments are gone.
+        for i in 0..60u64 {
+            assert!(
+                mgr.lookup(i).is_none(),
+                "entry {i} from evicted segments should be gone"
+            );
+        }
+        // Newest 2 segments remain.
+        for i in 60..100u64 {
+            assert!(
+                mgr.lookup(i).is_some(),
+                "entry {i} from newest segments should remain"
+            );
+        }
+    }
+
+    #[test]
+    fn evict_skips_mutable_entries() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let seg = Arc::new(MutableSegment::new_with_upsert(schema, 0, 0));
+
+        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+
+        // 10 mutable entries.
+        for i in 0..10u64 {
+            mgr.add_record(i, SegmentRef::Mutable(Arc::clone(&seg)), i as u32);
+        }
+        // 10 immutable entries.
+        for i in 10..20u64 {
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: "seg_old".into(),
+                },
+                (i - 10) as u32,
+            );
+        }
+
+        assert_eq!(mgr.len(), 20);
+
+        // Cap at 5 — evict all immutable entries but mutable entries remain.
+        let evicted = mgr.evict_if_over_cap(5, "test_table");
+        assert_eq!(evicted, 10, "should evict all 10 immutable entries");
+        assert_eq!(
+            mgr.len(),
+            10,
+            "10 mutable entries should remain (never evicted)"
+        );
+
+        // Mutable entries still present.
+        for i in 0..10u64 {
+            assert!(mgr.lookup(i).is_some(), "mutable entry {i} should remain");
+        }
+    }
+
+    #[test]
+    fn evict_returns_total_evicted_count() {
+        let mut mgr = PartitionUpsertManager::new(vec!["id".into()]);
+
+        for i in 0..30u64 {
+            let seg_id = if i < 10 {
+                "seg_a"
+            } else if i < 20 {
+                "seg_b"
+            } else {
+                "seg_c"
+            };
+            mgr.add_record(
+                i,
+                SegmentRef::Immutable {
+                    segment_id: seg_id.into(),
+                },
+                (i % 10) as u32,
+            );
+        }
+
+        // Cap at 15 — evict seg_a (10), leaving 20. Still over 15, evict
+        // seg_b (10), leaving 10.
+        let evicted = mgr.evict_if_over_cap(15, "test_table");
+        assert_eq!(evicted, 20, "should evict 20 entries total (seg_a + seg_b)");
+        assert_eq!(mgr.len(), 10, "only seg_c should remain");
     }
 }

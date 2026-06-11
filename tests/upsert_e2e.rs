@@ -147,6 +147,7 @@ fn dual_purpose_upsert_config() -> UpsertConfig {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
+        max_entries: None,
     }
 }
 
@@ -647,6 +648,7 @@ fn upsert_config_persists_across_catalog_reload() {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["id".to_owned()],
         comparison_column: None,
+        max_entries: None,
     };
 
     // Create a catalog, add a table with upsert config, and save.
