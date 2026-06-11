@@ -104,7 +104,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None, None)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None, None, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
@@ -654,6 +654,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
         None,
         None,
         None,
+        None,
         0,
         0,
     )
@@ -720,6 +721,7 @@ async fn flush_without_star_tree_config_skips_index() {
         "cities",
         data_dir,
         Arc::clone(&schema),
+        None,
         None,
         None,
         None,
@@ -951,6 +953,7 @@ async fn inverted_index_prunes_segments_during_query() {
         Some(&inv_cols),
         None,
         None,
+        None,
     )
     .await
     .expect("write_segment seg1 should succeed");
@@ -960,6 +963,7 @@ async fn inverted_index_prunes_segments_during_query() {
         &data_dir,
         None,
         Some(&inv_cols),
+        None,
         None,
         None,
     )
@@ -1053,7 +1057,7 @@ async fn inverted_index_handles_compound_equality_predicates() {
     let inv_cols = vec!["city".to_owned(), "country".to_owned()];
 
     let (schema, meta) =
-        write_segment(&csv, "cities", &data_dir, None, Some(&inv_cols), None, None)
+        write_segment(&csv, "cities", &data_dir, None, Some(&inv_cols), None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -1114,7 +1118,7 @@ async fn query_works_without_inverted_index() {
         "cities.csv",
         "city,country,population\nTokyo,JP,14000000\nBerlin,DE,3600000\n",
     );
-    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None)
+    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None, None)
         .await
         .expect("write_segment should succeed");
 
@@ -1194,6 +1198,7 @@ async fn flush_with_inverted_index_then_query() {
         Some(&inv_cols),
         None,
         None,
+        None,
         0,
         0,
     )
@@ -1209,6 +1214,7 @@ async fn flush_with_inverted_index_then_query() {
         Arc::clone(&schema),
         None,
         Some(&inv_cols),
+        None,
         None,
         None,
         0,

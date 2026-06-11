@@ -475,6 +475,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         None,
         None,
         None,
+        None,
         0,
         0,
     )
@@ -489,6 +490,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         "profiles",
         data_dir,
         Arc::clone(&schema),
+        None,
         None,
         None,
         None,

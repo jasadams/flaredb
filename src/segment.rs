@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::TableParquetOptions;
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::basic::Encoding;
 use datafusion::parquet::file::metadata::SortingColumn;
 use datafusion::parquet::file::properties::{DEFAULT_MAX_ROW_GROUP_ROW_COUNT, WriterProperties};
 use datafusion::prelude::*;
@@ -40,6 +41,9 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 pub(crate) fn build_writer_properties(
     bloom_configs: Option<&[BloomFilterColumnConfig]>,
     sorting_columns: Option<Vec<SortingColumn>>,
+    schema: &SchemaRef,
+    sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
 ) -> WriterProperties {
     let mut builder =
         WriterProperties::builder().set_max_row_group_row_count(Some(parquet_row_group_size()));
@@ -59,6 +63,72 @@ pub(crate) fn build_writer_properties(
 
     if let Some(sorting) = sorting_columns {
         builder = builder.set_sorting_columns(Some(sorting));
+    }
+
+    // --- Per-column encoding overrides ---
+    //
+    // Sorted columns benefit from delta encodings that exploit ordering:
+    //   - Integer/timestamp → DELTA_BINARY_PACKED (varint deltas)
+    //   - String → DELTA_BYTE_ARRAY (prefix compression for sorted strings)
+    //
+    // No-dictionary columns (high cardinality) benefit from delta encodings
+    // that avoid the dictionary overhead:
+    //   - String → DELTA_LENGTH_BYTE_ARRAY (length-prefixed, no dictionary)
+    //   - Integer → DELTA_BINARY_PACKED
+
+    if let Some(col_name) = sorted_column
+        && let Ok(field) = schema.field_with_name(col_name)
+    {
+        let col_path = datafusion::parquet::schema::types::ColumnPath::from(col_name);
+        let encoding = match field.data_type() {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Timestamp(_, _) => Some(Encoding::DELTA_BINARY_PACKED),
+            DataType::Utf8 | DataType::LargeUtf8 => Some(Encoding::DELTA_BYTE_ARRAY),
+            _ => None,
+        };
+        if let Some(enc) = encoding {
+            builder = builder
+                .set_column_encoding(col_path.clone(), enc)
+                .set_column_dictionary_enabled(col_path, false);
+        }
+    }
+
+    if let Some(columns) = no_dictionary_columns {
+        for col_name in columns {
+            // Skip if this column is already handled as the sorted column.
+            if sorted_column == Some(col_name.as_str()) {
+                continue;
+            }
+            if let Ok(field) = schema.field_with_name(col_name) {
+                let col_path =
+                    datafusion::parquet::schema::types::ColumnPath::from(col_name.as_str());
+                let encoding = match field.data_type() {
+                    DataType::Utf8 | DataType::LargeUtf8 => Some(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+                    DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Timestamp(_, _) => Some(Encoding::DELTA_BINARY_PACKED),
+                    _ => None,
+                };
+                if let Some(enc) = encoding {
+                    builder = builder
+                        .set_column_encoding(col_path.clone(), enc)
+                        .set_column_dictionary_enabled(col_path, false);
+                }
+            }
+        }
     }
 
     builder.build()
@@ -91,11 +161,12 @@ fn write_batches_to_parquet(
     batches: &[datafusion::arrow::array::RecordBatch],
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
 ) -> Result<()> {
     let file = std::fs::File::create(parquet_path)
         .with_context(|| format!("failed to create Parquet file: {}", parquet_path.display()))?;
     let sorting = resolve_sorting_columns(schema, sorted_column);
-    let props = build_writer_properties(bloom_filter_columns, sorting);
+    let props = build_writer_properties(bloom_filter_columns, sorting, schema, sorted_column, no_dictionary_columns);
     let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
         .context("failed to create ArrowWriter")?;
 
@@ -151,6 +222,10 @@ async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
 /// each batch before writing to Parquet. The returned schema includes the
 /// derived columns.
 #[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "write_segment needs all these parameters; a config struct would add indirection for no benefit"
+)]
 pub async fn write_segment(
     source_path: &Path,
     table_name: &str,
@@ -159,6 +234,7 @@ pub async fn write_segment(
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
 ) -> Result<(SchemaRef, SegmentMetadata)> {
     let df = read_source_file(source_path).await?;
 
@@ -187,7 +263,8 @@ pub async fn write_segment(
     // need to collect batches so we can build the index from them.
     let needs_collect = transforms.is_some_and(|t| !t.is_empty())
         || inverted_index_columns.is_some_and(|c| !c.is_empty())
-        || bloom_filter_columns.is_some_and(|c| !c.is_empty());
+        || bloom_filter_columns.is_some_and(|c| !c.is_empty())
+        || no_dictionary_columns.is_some_and(|c| !c.is_empty());
 
     let (schema, row_count, collected_batches) =
         if let Some(transforms) = transforms.filter(|t| !t.is_empty()) {
@@ -215,6 +292,7 @@ pub async fn write_segment(
                 &transformed_batches,
                 bloom_filter_columns,
                 sorted_column,
+                no_dictionary_columns,
             )?;
 
             (full_schema, total_rows, Some(transformed_batches))
@@ -236,6 +314,7 @@ pub async fn write_segment(
                 &batches,
                 bloom_filter_columns,
                 sorted_column,
+                no_dictionary_columns,
             )?;
 
             (base_schema, total_rows, Some(batches))
@@ -441,7 +520,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None, None)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -514,7 +593,7 @@ mod tests {
         .expect("write CSV");
 
         let (_schema, metadata) =
-            write_segment(&csv_path, "cities", data_dir, None, None, None, None)
+            write_segment(&csv_path, "cities", data_dir, None, None, None, None, None)
                 .await
                 .expect("write_segment should succeed");
 
@@ -567,7 +646,7 @@ mod tests {
         .expect("write CSV");
 
         let (_schema, metadata) =
-            write_segment(&csv_path, "cities", data_dir, None, None, None, None)
+            write_segment(&csv_path, "cities", data_dir, None, None, None, None, None)
                 .await
                 .expect("write_segment should succeed");
 
@@ -668,6 +747,7 @@ mod tests {
             None,
             Some(&bloom_configs),
             None,
+            None,
         )
         .await
         .expect("write_segment with bloom filters should succeed");
@@ -766,6 +846,7 @@ mod tests {
             None,
             Some(&bloom_configs),
             None,
+            None,
         )
         .await
         .expect("write_segment with bloom filters should succeed");
@@ -862,7 +943,7 @@ mod tests {
         .expect("write CSV");
 
         let (_schema, metadata) =
-            write_segment(&csv_path, "cities", data_dir, None, None, None, None)
+            write_segment(&csv_path, "cities", data_dir, None, None, None, None, None)
                 .await
                 .expect("write_segment should succeed");
 
@@ -1221,7 +1302,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let parquet_path = tmp.path().join("data.parquet");
 
-        write_batches_to_parquet(&parquet_path, &schema, &[batch], None, Some("id"))
+        write_batches_to_parquet(&parquet_path, &schema, &[batch], None, Some("id"), None)
             .expect("write_batches_to_parquet should succeed");
 
         // Read back the Parquet file metadata and verify sorting columns.
@@ -1287,7 +1368,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("create temp dir");
         let parquet_path = tmp.path().join("data.parquet");
 
-        write_batches_to_parquet(&parquet_path, &schema, &[batch], None, None)
+        write_batches_to_parquet(&parquet_path, &schema, &[batch], None, None, None)
             .expect("write_batches_to_parquet should succeed");
 
         // Read back the Parquet file metadata and verify no sorting columns.
@@ -1299,6 +1380,315 @@ mod tests {
         assert!(
             row_group.sorting_columns().is_none(),
             "sorting_columns should be None when no sorted column is configured"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FLA-66: Per-column Parquet encoding tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sorted_int64_column_gets_delta_binary_packed_encoding() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+
+        let props = build_writer_properties(None, None, &schema, Some("ts"), None);
+
+        let ts_path = ColumnPath::from("ts");
+        assert_eq!(
+            props.encoding(&ts_path),
+            Some(Encoding::DELTA_BINARY_PACKED),
+            "sorted Int64 column should use DELTA_BINARY_PACKED encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&ts_path),
+            "sorted Int64 column should have dictionary disabled"
+        );
+    }
+
+    #[test]
+    fn sorted_timestamp_column_gets_delta_binary_packed_encoding() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("value", DataType::Float64, false),
+        ]));
+
+        let props = build_writer_properties(None, None, &schema, Some("event_time"), None);
+
+        let col_path = ColumnPath::from("event_time");
+        assert_eq!(
+            props.encoding(&col_path),
+            Some(Encoding::DELTA_BINARY_PACKED),
+            "sorted Timestamp column should use DELTA_BINARY_PACKED encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&col_path),
+            "sorted Timestamp column should have dictionary disabled"
+        );
+    }
+
+    #[test]
+    fn sorted_utf8_column_gets_delta_byte_array_encoding() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let props = build_writer_properties(None, None, &schema, Some("name"), None);
+
+        let name_path = ColumnPath::from("name");
+        assert_eq!(
+            props.encoding(&name_path),
+            Some(Encoding::DELTA_BYTE_ARRAY),
+            "sorted Utf8 column should use DELTA_BYTE_ARRAY encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&name_path),
+            "sorted Utf8 column should have dictionary disabled"
+        );
+    }
+
+    #[test]
+    fn no_dictionary_utf8_column_gets_delta_length_byte_array_encoding() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("url", DataType::Utf8, false),
+        ]));
+
+        let no_dict = vec!["url".to_owned()];
+        let props = build_writer_properties(None, None, &schema, None, Some(&no_dict));
+
+        let url_path = ColumnPath::from("url");
+        assert_eq!(
+            props.encoding(&url_path),
+            Some(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+            "no-dictionary Utf8 column (non-sorted) should use DELTA_LENGTH_BYTE_ARRAY encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&url_path),
+            "no-dictionary column should have dictionary disabled"
+        );
+    }
+
+    #[test]
+    fn no_dictionary_int_column_gets_delta_binary_packed_encoding() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("counter", DataType::Int32, false),
+        ]));
+
+        let no_dict = vec!["counter".to_owned()];
+        let props = build_writer_properties(None, None, &schema, None, Some(&no_dict));
+
+        let counter_path = ColumnPath::from("counter");
+        assert_eq!(
+            props.encoding(&counter_path),
+            Some(Encoding::DELTA_BINARY_PACKED),
+            "no-dictionary Int32 column should use DELTA_BINARY_PACKED encoding"
+        );
+        assert!(
+            !props.dictionary_enabled(&counter_path),
+            "no-dictionary Int32 column should have dictionary disabled"
+        );
+    }
+
+    #[test]
+    fn sorted_utf8_column_in_no_dictionary_list_uses_delta_byte_array() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        // When a Utf8 column is BOTH the sorted column AND in no_dictionary_columns,
+        // it should get DELTA_BYTE_ARRAY (sorted encoding wins over no-dict encoding).
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let no_dict = vec!["name".to_owned()];
+        let props = build_writer_properties(None, None, &schema, Some("name"), Some(&no_dict));
+
+        let name_path = ColumnPath::from("name");
+        assert_eq!(
+            props.encoding(&name_path),
+            Some(Encoding::DELTA_BYTE_ARRAY),
+            "sorted column in no_dictionary_columns should use DELTA_BYTE_ARRAY (sorted wins)"
+        );
+    }
+
+    #[test]
+    fn default_columns_keep_default_encoding() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("score", DataType::Float64, false),
+        ]));
+
+        // Only "ts" is sorted; "name" and "score" are untouched.
+        let props = build_writer_properties(None, None, &schema, Some("ts"), None);
+
+        // "name" should have no encoding override (None = use default).
+        let name_path = ColumnPath::from("name");
+        assert_eq!(
+            props.encoding(&name_path),
+            None,
+            "non-sorted, non-no-dict column should have no encoding override"
+        );
+
+        // "score" (Float64) should have no encoding override.
+        let score_path = ColumnPath::from("score");
+        assert_eq!(
+            props.encoding(&score_path),
+            None,
+            "Float64 column should have no encoding override"
+        );
+    }
+
+    #[test]
+    fn round_trip_with_delta_binary_packed_sorted_column() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::file::reader::SerializedFileReader;
+        use std::fs::File;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+
+        let batch = datafusion::arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![100, 200, 300, 400, 500])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])),
+            ],
+        )
+        .expect("failed to create test RecordBatch");
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let parquet_path = tmp.path().join("delta_encoded.parquet");
+
+        // Write with DELTA_BINARY_PACKED encoding on the sorted "ts" column.
+        let sorting = resolve_sorting_columns(&schema, Some("ts"));
+        let props = build_writer_properties(None, sorting, &schema, Some("ts"), None);
+        let file = std::fs::File::create(&parquet_path).expect("create file");
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))
+            .expect("create ArrowWriter");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        // Read back and verify data integrity.
+        let arrow_reader =
+            datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                std::fs::File::open(&parquet_path).expect("open file"),
+            )
+            .expect("create reader builder")
+            .build()
+            .expect("build reader");
+
+        let read_batches: Vec<_> = arrow_reader
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("read batches");
+
+        let total_rows: usize = read_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 5, "round-trip should preserve all 5 rows");
+
+        // Verify the "ts" values are correct.
+        let ts_col = read_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("should be Int64Array");
+        assert_eq!(
+            ts_col.values(),
+            &[100, 200, 300, 400, 500],
+            "round-trip should preserve exact ts values"
+        );
+
+        // Verify the "value" column is also correct.
+        let value_col = read_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("should be Int64Array");
+        assert_eq!(
+            value_col.values(),
+            &[10, 20, 30, 40, 50],
+            "round-trip should preserve exact value column data"
+        );
+
+        // Verify Parquet metadata has sorting info.
+        let file = File::open(&parquet_path).expect("open file for metadata check");
+        let reader = SerializedFileReader::new(file).expect("create reader for metadata");
+        let rg_meta = reader.metadata().row_group(0);
+        assert!(
+            rg_meta.sorting_columns().is_some(),
+            "round-trip file should have sorting column metadata"
+        );
+
+        // Verify the "ts" column chunk actually uses DELTA_BINARY_PACKED encoding
+        // in the written Parquet file metadata.
+        let ts_col_idx = rg_meta
+            .columns()
+            .iter()
+            .position(|c| c.column_path().string() == "ts")
+            .expect("should find 'ts' column in row group metadata");
+        let col_meta = rg_meta.column(ts_col_idx);
+        let encodings: Vec<_> = col_meta.encodings().collect();
+        assert!(
+            encodings.contains(&Encoding::DELTA_BINARY_PACKED),
+            "ts column chunk must use DELTA_BINARY_PACKED encoding, got: {encodings:?}",
+        );
+    }
+
+    #[test]
+    fn no_encoding_override_when_no_sorted_or_no_dict_columns() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::schema::types::ColumnPath;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+
+        // No sorted column, no no_dictionary_columns.
+        let props = build_writer_properties(None, None, &schema, None, None);
+
+        let id_path = ColumnPath::from("id");
+        let name_path = ColumnPath::from("name");
+
+        assert_eq!(
+            props.encoding(&id_path),
+            None,
+            "Int64 column should have no encoding override when no config is set"
+        );
+        assert_eq!(
+            props.encoding(&name_path),
+            None,
+            "Utf8 column should have no encoding override when no config is set"
         );
     }
 }

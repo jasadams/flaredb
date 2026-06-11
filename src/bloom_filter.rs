@@ -210,6 +210,7 @@ mod tests {
             None,
             Some(&bloom_configs),
             None,
+            None,
         )
         .await
         .expect("write_segment with bloom filters should succeed");

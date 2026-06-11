@@ -1014,7 +1014,13 @@ impl IngestionTask {
         // Look up the table's star-tree config, inverted index columns, and
         // bloom filter columns from the catalog so we can build indexes inline
         // during the flush.
-        let (star_tree_config, inverted_index_columns, bloom_filter_columns, sorted_column) = {
+        let (
+            star_tree_config,
+            inverted_index_columns,
+            bloom_filter_columns,
+            sorted_column,
+            no_dictionary_columns,
+        ) = {
             let cat = ctx
                 .catalog
                 .read()
@@ -1024,8 +1030,9 @@ impl IngestionTask {
             let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
             let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
             let sc = table.and_then(|t| t.sorted_column().map(String::from));
+            let ndc = table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec));
             drop(cat);
-            (stc, inv, bloom, sc)
+            (stc, inv, bloom, sc, ndc)
         };
 
         let flush_start = std::time::Instant::now();
@@ -1038,6 +1045,7 @@ impl IngestionTask {
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
             sorted_column.as_deref(),
+            no_dictionary_columns.as_deref(),
             ctx.partition,
             latest_offset,
         )
@@ -1225,6 +1233,7 @@ impl IngestionTask {
         inverted_index_columns: Option<&[String]>,
         bloom_filter_columns: Option<&[crate::catalog::BloomFilterColumnConfig]>,
         sorted_column: Option<&str>,
+        no_dictionary_columns: Option<&[String]>,
         partition: i32,
         latest_offset: i64,
     ) -> Result<Option<crate::catalog::SegmentMetadata>> {
@@ -1240,6 +1249,7 @@ impl IngestionTask {
                 inverted_index_columns,
                 bloom_filter_columns,
                 sorted_column,
+                no_dictionary_columns,
                 partition,
                 latest_offset,
             )
