@@ -34,7 +34,8 @@ use crate::segment_query::{AggregationRequest, Segment};
 pub struct QueryStats {
     /// Wall-clock time for segment execution in milliseconds.
     pub elapsed_ms: u64,
-    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, or `"PARTIAL"`.
+    /// Query execution path: `"STAR_TREE"`, `"FULL_SCAN"`, `"PARTIAL"`, or
+    /// `"DATAFUSION"` (pure `DataFusion`, no segment query exec).
     pub path: String,
     /// Total number of segments queried.
     pub segments_total: usize,
