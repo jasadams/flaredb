@@ -12,17 +12,24 @@
 //! Nothing is mocked. Every test uses real `MutableSegment` instances, real
 //! bitmap filtering, real Parquet files, and real catalog persistence.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::*;
 use tempfile::TempDir;
 
+use rust_olap::bitmap_registry;
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::upsert::manager::PartitionUpsertManager;
 use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 // ---------------------------------------------------------------------------
@@ -676,5 +683,329 @@ fn upsert_config_persists_across_catalog_reload() {
     assert!(
         table.star_tree_config().is_none(),
         "star-tree config should be None for an upsert table"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test: BitmapRegistry invalidation across segments (full E2E)
+// ---------------------------------------------------------------------------
+
+/// Exercise the full upsert invalidation path through the `BitmapRegistry`:
+/// ingest batch 1, flush to an immutable Parquet segment, register the bitmap
+/// in the registry, use the `PartitionUpsertManager` to detect a PK collision
+/// from batch 2, flip the bitmap bit in the registry, flush batch 2, then
+/// verify that:
+///   (a) reading both segments with bitmaps sourced from the registry (not
+///       disk) produces the correct non-invalidated rows, and
+///   (b) a `SELECT COUNT(*)` through the full DataFusion pipeline (which
+///       routes through `SegmentQueryPlanner` with the bitmap registry
+///       attached) returns the correct count.
+///
+/// No `valid_docs.bitmap` file is written to disk — the in-memory registry
+/// is the sole source of truth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bitmap_registry_invalidation_across_segments() {
+    use rust_olap::segment_query::filter_batches_by_bitmap;
+
+    let tmp = TempDir::new().expect("should create temp dir");
+    let data_dir = tmp.path();
+    let schema = upsert_test_schema();
+    let table_name = "bm_upsert";
+
+    // ── Step 1: Create catalog with an upsert-enabled table ──────────
+    let catalog = Arc::new(RwLock::new(
+        Catalog::load(data_dir).expect("should load catalog"),
+    ));
+    {
+        let mut cat = catalog.write().expect("catalog write lock");
+        cat.create_table_with_config(
+            table_name,
+            Arc::clone(&schema),
+            None,
+            Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+        )
+        .expect("should create upsert table");
+        cat.save().expect("should save catalog");
+    }
+
+    // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
+    let bitmap_registry = bitmap_registry::new_bitmap_registry();
+    let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
+
+    // ── Step 3: Ingest batch 1 into a MutableSegment ─────────────────
+    let seg1 = Arc::new(MutableSegment::new_with_upsert(
+        Arc::clone(&schema),
+        0,
+        0,
+    ));
+
+    let batch1 = make_batch(&[1, 2, 3], &["alice", "bob", "carol"], &[100, 200, 300]);
+    seg1.append(batch1, 10)
+        .expect("append batch 1 should succeed");
+
+    // ── Step 4: Freeze and flush batch 1 to an immutable segment ─────
+    let (frozen1, _offset1) = seg1.freeze().expect("freeze should succeed");
+    let meta1 = flush_batches(
+        frozen1,
+        table_name,
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        10,
+    )
+    .await
+    .expect("flush batch 1 should succeed")
+    .expect("should return Some for non-empty batch");
+
+    let seg1_id = meta1.id.clone();
+    let seg1_dir = data_dir.join("tables").join(table_name).join(&seg1_id);
+
+    // Register segment 1 in the catalog.
+    {
+        let mut cat = catalog.write().expect("catalog write lock");
+        cat.add_segment(table_name, meta1)
+            .expect("should add segment 1");
+        cat.save().expect("should save catalog");
+    }
+
+    // ── Step 5: Register an all-valid bitmap in the BitmapRegistry ───
+    let mut bitmap1 = roaring::RoaringBitmap::new();
+    bitmap1.insert_range(0..3); // All 3 rows valid: alice(0), bob(1), carol(2).
+    bitmap_registry::register_bitmap(&bitmap_registry, table_name, &seg1_id, bitmap1)
+        .expect("register bitmap should succeed");
+
+    // ── Step 6: Build the upsert manager's PK index from the flushed segment ─
+    upsert_mgr
+        .rebuild_from_segments(&[(seg1_id.clone(), seg1_dir.clone())])
+        .expect("rebuild from segments should succeed");
+
+    assert_eq!(
+        upsert_mgr.len(),
+        3,
+        "PK index should contain 3 entries after rebuild"
+    );
+
+    // ── Step 7: Detect PK collision for id=2 (bob) ───────────────────
+    // Use the same hashing as the upsert manager to look up bob's existing
+    // location. hash_pk_bytes uses the same xxhash64 algorithm as the manager.
+    let bob_pk_hash = rust_olap::upsert::manager::hash_pk_bytes(&[&2_i64.to_le_bytes()]);
+    let old_location = upsert_mgr.lookup(bob_pk_hash);
+
+    assert!(
+        old_location.is_some(),
+        "bob's PK (id=2) should exist in the index after rebuild"
+    );
+    let bob_doc_id = old_location.unwrap().doc_id;
+    assert_eq!(
+        bob_doc_id, 1,
+        "bob should be at doc_id 1 in segment 1 (row order: alice=0, bob=1, carol=2)"
+    );
+
+    // ── Step 8: Flip the bitmap bit — simulate upsert invalidation ───
+    // Access the bitmap through the registry's public type alias and flip
+    // bob's bit to mark the old row as invalidated. No valid_docs.bitmap
+    // file is written to disk — the registry is the sole source of truth.
+    let bitmap1_lock = {
+        let reg = bitmap_registry.read().expect("registry read lock");
+        let table_bitmaps = reg
+            .get(table_name)
+            .expect("table should exist in registry");
+        Arc::clone(
+            table_bitmaps
+                .get(&seg1_id)
+                .expect("segment bitmap should exist in registry"),
+        )
+    };
+    bitmap1_lock
+        .write()
+        .expect("bitmap write lock")
+        .remove(bob_doc_id);
+
+    // ── Step 9: Verify the bitmap state ──────────────────────────────
+    {
+        let bm = bitmap1_lock.read().expect("bitmap read lock");
+        assert!(bm.contains(0), "alice (doc_id 0) should still be valid");
+        assert!(
+            !bm.contains(1),
+            "bob (doc_id 1) should be invalidated"
+        );
+        assert!(bm.contains(2), "carol (doc_id 2) should still be valid");
+        assert_eq!(
+            bm.len(),
+            2,
+            "2 valid rows should remain in the bitmap after invalidation"
+        );
+    }
+
+    // Confirm no bitmap file exists on disk — the in-memory registry
+    // is the sole source of truth.
+    assert!(
+        !seg1_dir.join("valid_docs.bitmap").exists(),
+        "no bitmap file should exist on disk for segment 1"
+    );
+
+    // ── Step 10: Ingest batch 2, freeze, and flush to segment 2 ──────
+    let seg2 = Arc::new(MutableSegment::new_with_upsert(
+        Arc::clone(&schema),
+        0,
+        0,
+    ));
+    let batch2 = make_batch(&[2], &["bob_updated"], &[999]);
+    seg2.append(batch2, 20)
+        .expect("append batch 2 should succeed");
+
+    let (frozen2, _offset2) = seg2.freeze().expect("freeze seg2 should succeed");
+    let meta2 = flush_batches(
+        frozen2,
+        table_name,
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        20,
+    )
+    .await
+    .expect("flush batch 2 should succeed")
+    .expect("should return Some for non-empty batch");
+
+    let seg2_id = meta2.id.clone();
+    let seg2_dir = data_dir.join("tables").join(table_name).join(&seg2_id);
+
+    // Register segment 2 in the catalog.
+    {
+        let mut cat = catalog.write().expect("catalog write lock");
+        cat.add_segment(table_name, meta2)
+            .expect("should add segment 2");
+        cat.save().expect("should save catalog");
+    }
+
+    // Register an all-valid bitmap for segment 2 (single row: bob_updated).
+    let mut bitmap2 = roaring::RoaringBitmap::new();
+    bitmap2.insert(0);
+    bitmap_registry::register_bitmap(&bitmap_registry, table_name, &seg2_id, bitmap2)
+        .expect("register bitmap for seg2 should succeed");
+
+    // ── Step 11: Read both segments, apply bitmaps from registry ─────
+    // This proves the BitmapRegistry is the source of truth at query
+    // time: bitmaps are read from the in-memory registry (not disk).
+
+    // Segment 1: read raw Parquet, filter by the registry bitmap.
+    let seg1_batches = read_parquet_batches(&seg1_dir.join("data.parquet"));
+    let seg1_bitmap = bitmap1_lock.read().expect("bitmap read lock").clone();
+    let seg1_filtered =
+        filter_batches_by_bitmap(&seg1_batches, &seg1_bitmap).expect("filter should succeed");
+
+    // Segment 2: read raw Parquet; all rows valid.
+    let seg2_batches = read_parquet_batches(&seg2_dir.join("data.parquet"));
+    let seg2_bitmap_lock = {
+        let reg = bitmap_registry.read().expect("registry read lock");
+        let table_bitmaps = reg
+            .get(table_name)
+            .expect("table should exist in registry");
+        Arc::clone(
+            table_bitmaps
+                .get(&seg2_id)
+                .expect("segment 2 bitmap should exist in registry"),
+        )
+    };
+    let seg2_bitmap = seg2_bitmap_lock.read().expect("bitmap read lock").clone();
+    let seg2_filtered =
+        filter_batches_by_bitmap(&seg2_batches, &seg2_bitmap).expect("filter should succeed");
+
+    // Combine filtered results from both segments.
+    let mut combined = extract_rows(&seg1_filtered);
+    combined.extend(extract_rows(&seg2_filtered));
+    combined.sort_by_key(|r| r.0);
+
+    assert_eq!(
+        combined.len(),
+        3,
+        "combined valid rows should be 3 (alice, bob_updated, carol)"
+    );
+    assert_eq!(
+        combined,
+        vec![
+            (1, "alice".to_owned(), 100),
+            (2, "bob_updated".to_owned(), 999),
+            (3, "carol".to_owned(), 300),
+        ],
+        "bob's old row should be replaced by the updated version via BitmapRegistry invalidation"
+    );
+
+    // ── Step 12: Query COUNT(*) through full DataFusion pipeline ─────
+    // The COUNT(*) query goes through StarTreeOptimizer -> SegmentQueryNode
+    // -> SegmentQueryPlanner -> build_cached_segments, which reads bitmaps
+    // from the in-memory registry via bitmap_from_registry_or_disk.
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(
+        Arc::clone(&catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+    );
+    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog),
+        data_dir.to_path_buf(),
+        index_cache,
+        Some(inverted_cache),
+        Some(bloom_cache),
+    )
+    .with_bitmap_registry(bitmap_registry.clone());
+
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+
+    // COUNT(*) on an upsert table routes through the SegmentQuery path
+    // where the bitmap registry determines valid-row cardinality.
+    let df = ctx
+        .sql(&format!("SELECT COUNT(*) FROM {table_name}"))
+        .await
+        .expect("SQL should parse");
+    let count_batches = df.collect().await.expect("query should execute");
+
+    assert_eq!(count_batches.len(), 1, "COUNT(*) should return one batch");
+    let count_array = count_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT(*) should return Int64Array");
+    assert_eq!(
+        count_array.value(0),
+        3,
+        "COUNT(*) should be 3 (alice + bob_updated + carol) — bob's old row excluded by BitmapRegistry"
     );
 }
