@@ -1012,36 +1012,43 @@ pub fn filter_batches_by_bitmap(
     bitmap: &roaring::RoaringBitmap,
 ) -> Result<Vec<RecordBatch>> {
     use datafusion::arrow::array::BooleanArray;
-    use datafusion::arrow::compute;
+    use datafusion::arrow::compute::filter_record_batch;
 
+    // Fast path: count total rows and check if bitmap covers all of them.
+    let total_rows: u32 = batches
+        .iter()
+        .map(|b| u32::try_from(b.num_rows()).unwrap_or(u32::MAX))
+        .sum();
+    if bitmap.len() >= u64::from(total_rows) {
+        return Ok(batches.to_vec());
+    }
+
+    // Per-batch filtering with fast-path for fully-valid batches.
     let mut result = Vec::with_capacity(batches.len());
     let mut global_offset: u32 = 0;
-
     for batch in batches {
         let num_rows =
             u32::try_from(batch.num_rows()).context("batch row count exceeds u32::MAX")?;
-
-        let mut keep = vec![false; batch.num_rows()];
-        let mut any_valid = false;
-        for i in 0..num_rows {
-            if bitmap.contains(global_offset + i) {
-                keep[i as usize] = true;
-                any_valid = true;
+        let batch_valid = bitmap.range_cardinality(global_offset..(global_offset + num_rows));
+        if batch_valid == u64::from(num_rows) {
+            result.push(batch.clone());
+        } else if batch_valid > 0 {
+            let mut keep = vec![false; batch.num_rows()];
+            for i in 0..num_rows {
+                if bitmap.contains(global_offset + i) {
+                    keep[i as usize] = true;
+                }
             }
-        }
-
-        if any_valid {
             let bool_array = BooleanArray::from(keep);
-            let filtered = compute::filter_record_batch(batch, &bool_array)
+            let filtered = filter_record_batch(batch, &bool_array)
                 .context("failed to filter batch by validity bitmap")?;
             if filtered.num_rows() > 0 {
                 result.push(filtered);
             }
         }
-
+        // batch_valid == 0: skip the entire batch (all rows invalid)
         global_offset += num_rows;
     }
-
     Ok(result)
 }
 
@@ -1532,6 +1539,110 @@ mod tests {
         assert!(
             !is_metadata_count_star(&req),
             "COUNT(*) with exclusion predicate should NOT match"
+        );
+    }
+
+    // ─── filter_batches_by_bitmap tests ───────────────────────────────
+
+    /// Helper: build a single-column Int64 batch with the given values.
+    fn make_bitmap_test_batch(values: &[i64]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "val",
+            DataType::Int64,
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values.to_vec()))])
+            .expect("test batch construction should not fail")
+    }
+
+    #[test]
+    fn filter_batches_by_bitmap_all_valid_is_noop() {
+        let batches = vec![
+            make_bitmap_test_batch(&[10, 20, 30]),
+            make_bitmap_test_batch(&[40, 50, 60]),
+        ];
+        let mut bitmap = roaring::RoaringBitmap::new();
+        for i in 0..6_u32 {
+            bitmap.insert(i);
+        }
+
+        let result = filter_batches_by_bitmap(&batches, &bitmap)
+            .expect("filter should succeed");
+
+        assert_eq!(
+            result.len(),
+            2,
+            "all-valid bitmap should return same number of batches"
+        );
+        assert_eq!(
+            result[0].num_rows(),
+            3,
+            "first batch should have 3 rows"
+        );
+        assert_eq!(
+            result[1].num_rows(),
+            3,
+            "second batch should have 3 rows"
+        );
+    }
+
+    #[test]
+    fn filter_batches_by_bitmap_per_batch_skip() {
+        let batches = vec![
+            make_bitmap_test_batch(&[1, 2, 3]),   // rows 0,1,2
+            make_bitmap_test_batch(&[4, 5, 6]),   // rows 3,4,5
+            make_bitmap_test_batch(&[7, 8, 9]),   // rows 6,7,8
+        ];
+        let mut bitmap = roaring::RoaringBitmap::new();
+        // Batch 0: fully valid (0,1,2)
+        bitmap.insert(0);
+        bitmap.insert(1);
+        bitmap.insert(2);
+        // Batch 1: partially valid (3,5 but not 4)
+        bitmap.insert(3);
+        bitmap.insert(5);
+        // Batch 2: fully invalid (none of 6,7,8)
+
+        let result = filter_batches_by_bitmap(&batches, &bitmap)
+            .expect("filter should succeed");
+
+        assert_eq!(
+            result.len(),
+            2,
+            "should have 2 batches (batch 2 fully invalid, skipped)"
+        );
+        assert_eq!(
+            result[0].num_rows(),
+            3,
+            "batch 0 fully valid, should have 3 rows"
+        );
+        assert_eq!(
+            result[1].num_rows(),
+            2,
+            "batch 1 partially valid, should have 2 rows"
+        );
+
+        // Verify the filtered values in batch 1 are [4, 6] (rows 3 and 5).
+        let vals = result[1]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("column should be Int64Array");
+        assert_eq!(vals.value(0), 4, "first kept row should be 4");
+        assert_eq!(vals.value(1), 6, "second kept row should be 6");
+    }
+
+    #[test]
+    fn filter_batches_by_bitmap_empty_bitmap_returns_empty() {
+        let batches = vec![make_bitmap_test_batch(&[1, 2, 3])];
+        let bitmap = roaring::RoaringBitmap::new();
+
+        let result = filter_batches_by_bitmap(&batches, &bitmap)
+            .expect("filter should succeed");
+
+        assert!(
+            result.is_empty(),
+            "empty bitmap should produce empty result"
         );
     }
 }
