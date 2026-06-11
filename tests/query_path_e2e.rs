@@ -100,6 +100,26 @@ impl OptimizationTestHarness {
         );
     }
 
+    /// Assert the query is rewritten to `SegmentQuery` but every segment
+    /// falls back to the Parquet scan path (no index used). This proves a
+    /// test exercises `query_via_scan_async`, not the star-tree querier.
+    async fn assert_scan_fallback(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.indexed_segments, 0,
+            "expected no indexed segments for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.scan_segments > 0,
+            "expected at least one scan segment for: {sql}\ngot: {info:?}"
+        );
+    }
+
     async fn assert_inverted_count(&self, sql: &str) {
         let info = self.query_path(sql).await;
         assert_eq!(
@@ -1935,4 +1955,221 @@ async fn fla87_ungrouped_range_on_transform_column_uses_star_tree() {
     let h = build_fla87_harness().await;
     h.assert_uses_index("SELECT SUM(value) FROM events WHERE event_time >= '2026-06-01 13:00:00'")
         .await;
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-90 — DISTINCTCOUNTHLL must honor predicates on the scan path
+// ---------------------------------------------------------------------------
+//
+// The bug: `query_via_scan_async` collected the HLL columns with NO filters
+// applied, so sketches covered every row in the segment while non-HLL
+// aggregates were correctly filtered. These tests force the scan path
+// (star-tree config present, index files deleted) and self-validate against
+// `COUNT(DISTINCT ...)` ground truth, which DataFusion computes
+// index-independently.
+
+/// Distinct sessions: 2026-05-25 has 20 (`old_0..old_19`), 2026-05-27 has 8
+/// (`new_0..new_7`); 28 total, NOTHING on 2026-05-26 (a gap inside the
+/// segment's min/max, so a range targeting it survives stats pruning yet
+/// matches zero rows). Each session appears in 2 rows. Even-indexed
+/// sessions are `click`, odd are `view`; `i % 4 < 2` is tenant `acme`
+/// (14 sessions), the rest `beta`.
+fn fla90_events_csv() -> String {
+    let mut csv = String::from("event_time,event_type,tenant,session_id,duration_ms\n");
+    for (date, count, prefix) in [("2026-05-25", 20, "old"), ("2026-05-27", 8, "new")] {
+        for i in 0..count {
+            let etype = if i % 2 == 0 { "click" } else { "view" };
+            let tenant = if i % 4 < 2 { "acme" } else { "beta" };
+            for minute in [10, 40] {
+                csv.push_str(&format!(
+                    "{date} 11:{minute}:00,{etype},{tenant},{prefix}_{i},100\n"
+                ));
+            }
+        }
+    }
+    csv
+}
+
+/// Build the events harness for the FLA-90 tests, then delete the star-tree
+/// index files so every segment takes the scan path while the optimizer
+/// still rewrites the query to `SegmentQuery`.
+async fn build_fla90_scan_harness() -> OptimizationTestHarness {
+    use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+
+    let h = OptimizationTestHarness::builder()
+        .table("events", &fla90_events_csv())
+        .transform_configs(vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )])
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec![
+                "event_date".to_owned(),
+                "tenant".to_owned(),
+                "event_type".to_owned(),
+            ],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "session_id".to_owned(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 2,
+        })
+        .build()
+        .await;
+
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    let data_dir = h._tmp.path().join("data");
+    for entry in std::fs::read_dir(data_dir.join("tables").join("events")).unwrap() {
+        let idx_path = entry.unwrap().path().join(STAR_TREE_INDEX_FILENAME);
+        if idx_path.exists() {
+            std::fs::remove_file(&idx_path).unwrap();
+        }
+    }
+
+    h
+}
+
+fn fla90_scalar_i64(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> i64 {
+    use datafusion::arrow::array::Int64Array;
+    batches
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .expect("expected a non-empty result batch")
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64 scalar result")
+        .value(0)
+}
+
+/// Run the HLL query and its `COUNT(DISTINCT)` ground truth, asserting the
+/// HLL estimate lands within ±1 of the exact distinct count of MATCHING
+/// rows (HLL is near-exact at these cardinalities; the buggy whole-segment
+/// sketch is far outside this window).
+async fn fla90_assert_hll_matches_exact(h: &OptimizationTestHarness, where_clause: &str) {
+    let hll_sql =
+        format!("SELECT DISTINCTCOUNTHLL(session_id) AS d FROM events WHERE {where_clause}");
+    let exact_sql =
+        format!("SELECT COUNT(DISTINCT session_id) AS d FROM events WHERE {where_clause}");
+
+    h.assert_scan_fallback(&hll_sql).await;
+
+    let hll = fla90_scalar_i64(&h.execute_sql(&hll_sql).await);
+    let exact = fla90_scalar_i64(&h.execute_sql(&exact_sql).await);
+
+    assert!(
+        (exact - 1..=exact + 1).contains(&hll),
+        "DISTINCTCOUNTHLL must reflect only rows matching `{where_clause}`: \
+         expected ~{exact}, got {hll} (28 = whole-segment distinct count)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla90_hll_scan_range_predicate_filters_sketch() {
+    let h = build_fla90_scan_harness().await;
+    // Matches the 8 `new_*` sessions on 2026-05-27 — a strict subset.
+    fla90_assert_hll_matches_exact(&h, "event_time >= '2026-05-27 00:00:00'").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla90_hll_scan_equality_predicate_filters_sketch() {
+    let h = build_fla90_scan_harness().await;
+    // tenant=acme owns 14 of the 28 sessions.
+    fla90_assert_hll_matches_exact(&h, "tenant = 'acme'").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla90_hll_scan_zero_matching_rows_returns_zero() {
+    let h = build_fla90_scan_harness().await;
+    // The range targets the empty 2026-05-26 gap INSIDE the segment's
+    // min/max span, so stats pruning keeps the segment but zero rows match.
+    let hll_sql = "SELECT DISTINCTCOUNTHLL(session_id) AS d FROM events \
+                   WHERE event_time >= '2026-05-26 00:00:00' \
+                   AND event_time < '2026-05-27 00:00:00'";
+
+    h.assert_scan_fallback(hll_sql).await;
+
+    let hll = fla90_scalar_i64(&h.execute_sql(hll_sql).await);
+    assert_eq!(
+        hll, 0,
+        "no rows match the predicate, so the distinct count must be 0 \
+         (28 = whole-segment distinct count)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla90_hll_scan_grouped_range_predicate_filters_per_group() {
+    use datafusion::arrow::array::Int64Array;
+    use std::collections::HashMap;
+
+    let h = build_fla90_scan_harness().await;
+    // Group by event_type with a time-range predicate on a non-dimension
+    // column: each group's sketch must cover only the matching rows
+    // (4 click + 4 view sessions on 2026-05-27, vs 14/14 whole-segment).
+    let hll_sql = "SELECT event_type, DISTINCTCOUNTHLL(session_id) AS d, COUNT(*) AS c \
+                   FROM events WHERE event_time >= '2026-05-27 00:00:00' GROUP BY event_type";
+
+    h.assert_scan_fallback(hll_sql).await;
+
+    let mut got: HashMap<String, (i64, i64)> = HashMap::new();
+    for batch in &h.execute_sql(hll_sql).await {
+        let types = extract_utf8_column(batch.column(0).as_ref());
+        let distincts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 distinct column");
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 count column");
+        for row in 0..batch.num_rows() {
+            got.insert(
+                types[row].clone(),
+                (distincts.value(row), counts.value(row)),
+            );
+        }
+    }
+
+    assert_eq!(got.len(), 2, "expected click and view groups, got {got:?}");
+    for etype in ["click", "view"] {
+        let (distinct, count) = got[etype];
+        assert_eq!(
+            count, 8,
+            "{etype}: COUNT(*) should cover the 8 matching rows"
+        );
+        assert!(
+            (3..=5).contains(&distinct),
+            "{etype}: per-group sketch must cover only matching rows: \
+             expected ~4 distinct sessions, got {distinct} \
+             (14 = whole-segment per-group distinct count)"
+        );
+    }
+}
+
+/// Extract a Utf8 or Utf8View column as strings (scan results may be either).
+fn extract_utf8_column(array: &dyn datafusion::arrow::array::Array) -> Vec<String> {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::DataType;
+    match array.data_type() {
+        DataType::Utf8 => {
+            let arr = array.as_string::<i32>();
+            (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
+        }
+        DataType::Utf8View => {
+            let arr = array.as_string_view();
+            (0..arr.len()).map(|i| arr.value(i).to_owned()).collect()
+        }
+        other => panic!("expected Utf8/Utf8View column, got {other}"),
+    }
 }

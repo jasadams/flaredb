@@ -17,7 +17,7 @@ use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
-    hll_column_names, project_batches_for_hll,
+    hll_column_names,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -428,7 +428,7 @@ impl ParquetSegment {
         // - Bitmap present: register parquet, select only needed columns,
         //   collect those, filter by bitmap, then register as MemTable.
         let t0 = std::time::Instant::now();
-        let (mut df, raw_for_hll, read_rows) = if has_bitmap {
+        let (mut df, read_rows) = if has_bitmap {
             // Register parquet so DataFusion prunes columns during read.
             ctx.register_parquet("raw_parquet", parquet_str, ParquetReadOptions::default())
                 .await
@@ -469,12 +469,6 @@ impl ParquetSegment {
                 return Ok(RecordBatch::new_empty(schema));
             }
 
-            let hll_data = if has_hll {
-                Some(project_batches_for_hll(&filtered_batches, request)?)
-            } else {
-                None
-            };
-
             let batch_schema = filtered_batches[0].schema();
             let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
                 .context("failed to create MemTable from filtered Parquet data")?;
@@ -484,7 +478,7 @@ impl ParquetSegment {
                 .table("segment_data")
                 .await
                 .context("failed to read MemTable as DataFrame")?;
-            (df, hll_data, rows)
+            (df, rows)
         } else {
             // Register parquet directly — DataFusion handles column pruning
             // and predicate pushdown. Reads only the columns the query needs.
@@ -497,26 +491,11 @@ impl ParquetSegment {
                     )
                 })?;
 
-            let hll_data = if has_hll {
-                let hll_col_names = hll_column_names(request);
-                let select_exprs: Vec<Expr> = hll_col_names.iter().map(|c| col(*c)).collect();
-                let all = ctx
-                    .table("segment_data")
-                    .await?
-                    .select(select_exprs)?
-                    .collect()
-                    .await
-                    .context("failed to collect projected data for HLL")?;
-                Some(all)
-            } else {
-                None
-            };
-
             let df = ctx
                 .table("segment_data")
                 .await
                 .context("failed to read registered Parquet table")?;
-            (df, hll_data, 0)
+            (df, 0)
         };
         let read_us = t0.elapsed().as_micros();
 
@@ -569,6 +548,24 @@ impl ParquetSegment {
                     })?;
             }
         }
+
+        // HLL input must come from the SAME filtered DataFrame the non-HLL
+        // aggregates run on, so sketches honor the validity bitmap AND every
+        // predicate. On the no-bitmap branch the filters push down into the
+        // Parquet scan, pruning row groups instead of reading the segment.
+        let raw_for_hll = if has_hll {
+            let hll_col_names = hll_column_names(request);
+            let select_exprs: Vec<Expr> = hll_col_names.iter().map(|c| col(*c)).collect();
+            Some(
+                df.clone()
+                    .select(select_exprs)?
+                    .collect()
+                    .await
+                    .context("failed to collect filtered data for HLL")?,
+            )
+        } else {
+            None
+        };
 
         let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
@@ -2190,6 +2187,61 @@ mod tests {
                 ("US".to_owned(), 14_700_000),
             ],
             "scan with invalidated bitmap should exclude Berlin"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hll_scan_with_bitmap_applies_both_bitmap_and_predicate() {
+        // The bitmap branch of the scan path must filter HLL input by the
+        // validity bitmap AND the query predicates. The bug: only the bitmap
+        // was applied, so the sketch covered every valid row in the segment.
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(0); // Invalidate NYC (US).
+
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "city".to_owned(),
+                function: AggFunction::DistinctCountHll,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "country".to_owned(),
+                value: "US".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // Invalidated rows force the scan path — this query provably
+        // exercises the bitmap branch of `query_via_scan_async`.
+        assert!(
+            !segment.can_use_index(&request),
+            "invalidated rows must force the scan path"
+        );
+
+        let result = segment.query(&request).expect("query should succeed");
+
+        let sketches = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+            .expect("Binary HLL sketch column");
+        let hll =
+            crate::hll::HyperLogLog::deserialize(sketches.value(0)).expect("deserialize sketch");
+
+        // Valid US rows: LA + Chicago (NYC invalidated). The buggy sketch
+        // covered all 5 valid rows regardless of the country predicate.
+        assert_eq!(
+            hll.count(),
+            2,
+            "sketch must cover only valid rows matching country='US'"
         );
     }
 
