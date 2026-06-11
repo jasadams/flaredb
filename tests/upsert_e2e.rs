@@ -474,6 +474,8 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         None,
         None,
         None,
+        0,
+        0,
     )
     .await
     .expect("flush should succeed")
@@ -490,6 +492,8 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         None,
         None,
         None,
+        0,
+        1,
     )
     .await
     .expect("flush should succeed")

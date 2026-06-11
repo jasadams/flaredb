@@ -654,6 +654,8 @@ async fn flush_with_star_tree_config_builds_index_inline() {
         None,
         None,
         None,
+        0,
+        0,
     )
     .await
     .expect("flush should succeed")
@@ -722,6 +724,8 @@ async fn flush_without_star_tree_config_skips_index() {
         None,
         None,
         None,
+        0,
+        0,
     )
     .await
     .expect("flush should succeed")
@@ -1190,6 +1194,8 @@ async fn flush_with_inverted_index_then_query() {
         Some(&inv_cols),
         None,
         None,
+        0,
+        0,
     )
     .await
     .expect("flush should succeed")
@@ -1205,6 +1211,8 @@ async fn flush_with_inverted_index_then_query() {
         Some(&inv_cols),
         None,
         None,
+        0,
+        1,
     )
     .await
     .expect("flush should succeed")

@@ -244,6 +244,14 @@ impl IngestionTask {
             .get(partition)
             .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
 
+        // Reconcile orphaned segments from prior crashes before starting consumption.
+        {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            super::flush::reconcile_orphaned_segments(&data_dir, &config.table_name, &cat)?;
+        }
+
         let consumer =
             Self::create_consumer_with_retry(&config, partition, start_offset, &health_registry)?;
 
@@ -1030,6 +1038,8 @@ impl IngestionTask {
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
             sorted_column.as_deref(),
+            ctx.partition,
+            latest_offset,
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
@@ -1188,6 +1198,8 @@ impl IngestionTask {
         inverted_index_columns: Option<&[String]>,
         bloom_filter_columns: Option<&[crate::catalog::BloomFilterColumnConfig]>,
         sorted_column: Option<&str>,
+        partition: i32,
+        latest_offset: i64,
     ) -> Result<Option<crate::catalog::SegmentMetadata>> {
         let mut last_error = None;
 
@@ -1201,6 +1213,8 @@ impl IngestionTask {
                 inverted_index_columns,
                 bloom_filter_columns,
                 sorted_column,
+                partition,
+                latest_offset,
             )
             .await
             {

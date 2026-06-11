@@ -316,7 +316,9 @@ struct TableMetadataDef {
 /// Metadata for a single immutable segment within a table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SegmentMetadata {
-    /// ULID identifier for this segment.
+    /// Segment identifier. Deterministic IDs use the format
+    /// `{table_name}__p{partition}__o{latest_offset}` (from the ingestion
+    /// pipeline). Legacy segments may still carry ULID-based IDs.
     pub id: String,
     /// Number of rows in this segment's Parquet file.
     pub row_count: usize,
@@ -928,12 +930,26 @@ impl Catalog {
 
     /// Add a segment to an existing table.
     ///
+    /// This operation is idempotent: if a segment with the same ID already
+    /// exists in the table's segment list, the call is a no-op (logged at
+    /// `info` level). This handles the crash-after-catalog-write case where
+    /// a replayed flush tries to re-add the same segment.
+    ///
     /// Returns an error if the table does not exist.
     pub fn add_segment(&mut self, table_name: &str, segment: SegmentMetadata) -> Result<()> {
         let table = self
             .tables
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
+
+        if table.segments.iter().any(|s| s.id == segment.id) {
+            tracing::info!(
+                table = table_name,
+                segment_id = segment.id,
+                "segment already exists in catalog, skipping duplicate add"
+            );
+            return Ok(());
+        }
 
         table.segments.push(segment);
         Ok(())
