@@ -1263,6 +1263,70 @@ impl Segment for MutableSegment {
         }
     }
 
+    fn can_prune(&self, request: &AggregationRequest) -> bool {
+        // 1. Lock the buffer; if poisoned, don't prune (safe default).
+        let Ok(buffer) = self.buffer.read() else {
+            return false;
+        };
+
+        // 2. Empty buffer or stats prove no match → prune.
+        if buffer.is_empty()
+            || crate::segment_indexes::stats_prove_no_match(&buffer.stats, request)
+        {
+            return true;
+        }
+
+        // 3. Dictionary bitmap filtering — only for pure equality
+        //    predicates; ranges and exclusions fall through (can't prune).
+        if request.predicates.is_empty()
+            || !request.range_predicates.is_empty()
+            || !request.exclusion_predicates.is_empty()
+        {
+            return false;
+        }
+
+        // Check each equality predicate against the dictionary. If ANY
+        // predicate value is absent from the dictionary, zero rows match.
+        // If all values are present, intersect matching row bitmaps.
+        // Does NOT intersect with the validity bitmap — intentionally
+        // less precise but avoids O(dead-rows) cost.
+        let mut result_bitmap: Option<RoaringBitmap> = None;
+
+        for pred in &request.predicates {
+            let Some(col_idx) = buffer.output_schema.index_of(&pred.column).ok() else {
+                return false;
+            };
+
+            let dict_idx = match buffer.sources[col_idx] {
+                ColSource::Dict(d) => d,
+                ColSource::Primitive(_) => return false,
+            };
+
+            let values_array = buffer.dicts[dict_idx].values_array();
+            let Ok(dict_id) = dict_id_of(&values_array, &pred.value) else {
+                return false;
+            };
+
+            let pred_bitmap = if dict_id < 0 {
+                // Value not in dictionary. Because predicates are
+                // AND-conjuncted, one absent value makes the entire
+                // conjunction empty — no row can satisfy all predicates.
+                // We can prune immediately without checking the
+                // remaining predicates.
+                return true;
+            } else {
+                buffer.dicts[dict_idx].matching_row_ids(dict_id)
+            };
+
+            result_bitmap = Some(match result_bitmap {
+                None => pred_bitmap,
+                Some(existing) => existing & pred_bitmap,
+            });
+        }
+
+        result_bitmap.is_some_and(|bm| bm.is_empty())
+    }
+
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         tracing::debug!(rows = self.num_rows(), "memory scan");
         let handle = tokio::runtime::Handle::try_current()
@@ -3439,6 +3503,156 @@ mod tests {
         assert!(
             seg.build_filter(&request).is_none(),
             "in-range equality on a primitive column cannot be bitmap-filtered"
+        );
+    }
+
+    // ─── can_prune() tests (FLA-95) ─────────────────────────────────────
+
+    fn count_star_request_with_eq(column: &str, value: &str) -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: column.to_owned(),
+                value: value.to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    #[test]
+    fn can_prune_empty_buffer() {
+        use crate::segment_query::Segment;
+
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        // Empty mutable segment — no rows, so any predicate trivially
+        // matches nothing and should be prunable.
+        let request = count_star_request_with_eq("country", "US");
+        assert!(
+            seg.can_prune(&request),
+            "empty mutable segment should be prunable"
+        );
+    }
+
+    #[test]
+    fn can_prune_stats_prove_no_match() {
+        use crate::segment_query::Segment;
+
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        // population range is [2_700_000, 8_000_000]. Querying for
+        // 99_999_999 is outside that range — stats should prune.
+        let request = count_star_request_with_eq("population", "99999999");
+        assert!(
+            seg.can_prune(&request),
+            "stats outside min/max range should prune"
+        );
+    }
+
+    #[test]
+    fn can_prune_dict_value_absent() {
+        use crate::segment_query::Segment;
+
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        // "TOKYO" is not in the city dictionary — zero rows can match,
+        // so the segment should be prunable.
+        let request = count_star_request_with_eq("city", "TOKYO");
+        assert!(
+            seg.can_prune(&request),
+            "predicate value absent from dictionary should prune"
+        );
+    }
+
+    #[test]
+    fn can_prune_matching_rows_not_pruned() {
+        use crate::segment_query::Segment;
+
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        // "US" is present in the country dictionary — matching rows
+        // exist, so the segment must NOT be pruned.
+        let request = count_star_request_with_eq("country", "US");
+        assert!(
+            !seg.can_prune(&request),
+            "segment with matching rows should NOT be pruned"
+        );
+    }
+
+    #[test]
+    fn can_prune_upsert_all_dead_not_pruned() {
+        use crate::segment_query::Segment;
+
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+
+        // Rows: 0=NYC/US, 1=LA/US, 2=Berlin/DE
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Berlin"],
+                &["US", "US", "DE"],
+                &[8_000_000, 4_000_000, 3_500_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        // Invalidate both US rows — they are "dead" but still in the
+        // dictionary.
+        seg.invalidate_row(0).expect("invalidate should succeed");
+        seg.invalidate_row(1).expect("invalidate should succeed");
+
+        // can_prune intentionally does NOT check the validity bitmap,
+        // so it should return false even though all matching rows are
+        // dead. This is by design: correctness over precision.
+        let request = count_star_request_with_eq("country", "US");
+        assert!(
+            !seg.can_prune(&request),
+            "can_prune must NOT check validity bitmap — all-dead-rows \
+             segment should NOT be pruned (by design)"
         );
     }
 }
