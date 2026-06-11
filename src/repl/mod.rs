@@ -70,6 +70,11 @@ pub struct ReplState {
     /// bitmaps so upsert invalidations use in-memory bit flips instead of
     /// per-row disk I/O.
     pub bitmap_registry: rust_olap::bitmap_registry::BitmapRegistry,
+    /// Shared registry of live table providers. Ingestion registers each
+    /// table's `MutableTableProvider` here so background tasks (compaction)
+    /// can refresh the immutable segment snapshot after deleting segments.
+    pub table_provider_registry:
+        rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
 }
 
 impl ReplState {
@@ -79,18 +84,27 @@ impl ReplState {
         health_registry: HealthRegistry,
         task_health: TaskHealthRegistry,
     ) -> Self {
+        let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
+        let table_provider_registry =
+            rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
         Self {
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
             retention_task: BackgroundRetentionTask::new(Arc::clone(&catalog), data_dir.clone()),
-            compaction_task: BackgroundCompactionTask::new(catalog, data_dir),
+            compaction_task: BackgroundCompactionTask::new(
+                catalog,
+                data_dir,
+                Arc::clone(&bitmap_registry),
+                Arc::clone(&table_provider_registry),
+            ),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
             task_health,
             memory_pressure_monitor: None,
             memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pk_index_registry: rust_olap::upsert::new_pk_index_registry(),
-            bitmap_registry: rust_olap::bitmap_registry::new_bitmap_registry(),
+            bitmap_registry,
+            table_provider_registry,
         }
     }
 }

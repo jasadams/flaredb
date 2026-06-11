@@ -95,6 +95,11 @@ pub async fn handle_stop(
 
     rust_olap::bitmap_registry::remove_table_bitmaps(&repl_state.bitmap_registry, table_name)?;
 
+    rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+    )?;
+
     {
         let mut cat = catalog
             .write()

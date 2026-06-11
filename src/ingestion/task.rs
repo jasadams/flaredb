@@ -1173,49 +1173,9 @@ impl IngestionTask {
 
         // Rebuild the immutable SegmentTable from the updated catalog so
         // queries see the newly flushed segment.
-        {
-            use crate::parquet_segment::ParquetSegment;
-
-            let segment_info = {
-                let cat = ctx
-                    .catalog
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                cat.get_table(&ctx.config.table_name).map(|table_meta| {
-                    let data_dir = cat.data_dir().to_path_buf();
-                    let seg_data: Vec<_> = table_meta
-                        .segments()
-                        .iter()
-                        .map(|seg| (seg.id.clone(), seg.row_count))
-                        .collect();
-                    (data_dir, seg_data)
-                })
-            };
-
-            if let Some((data_dir, seg_data)) = segment_info {
-                let segments: Vec<Arc<ParquetSegment>> = seg_data
-                    .iter()
-                    .map(|(id, row_count)| {
-                        let seg_dir = data_dir
-                            .join("tables")
-                            .join(&ctx.config.table_name)
-                            .join(id);
-                        Arc::new(ParquetSegment::new(
-                            seg_dir,
-                            Arc::clone(&ctx.schema),
-                            None,
-                            None,
-                            *row_count,
-                        ))
-                    })
-                    .collect();
-                let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
-                    Arc::clone(&ctx.schema),
-                    segments,
-                ));
-                ctx.table_provider.swap_immutable(new_immutable);
-            }
-        }
+        ctx.table_provider
+            .refresh_immutable_from_catalog(&ctx.catalog, &ctx.config.table_name)
+            .context("failed to refresh table provider after flush")?;
 
         ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         Ok(())

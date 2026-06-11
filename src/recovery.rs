@@ -375,6 +375,15 @@ pub fn start_ingestion_pipeline(
     )
     .context("failed to register MutableTableProvider with DataFusion")?;
 
+    // Register the live provider so background tasks (compaction) can refresh
+    // its immutable snapshot when the segment set changes outside the flush
+    // path.
+    rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+        Arc::clone(&mutable_provider),
+    )?;
+
     // Load existing validity bitmaps into the registry for upsert tables.
     if upsert_config.is_some() {
         for (seg_id, seg_dir) in &segment_dirs {

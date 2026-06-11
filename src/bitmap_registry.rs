@@ -154,6 +154,27 @@ pub(crate) fn flush_dirty_bitmaps(
     Ok(())
 }
 
+/// Remove a single segment's bitmap from the registry.
+///
+/// Must be called when a segment is deleted (e.g. by compaction removing a
+/// fully-dead segment) so that subsequent [`flush_dirty_bitmaps`] calls do
+/// not attempt to write into the deleted segment directory.
+pub fn remove_segment_bitmap(
+    registry: &BitmapRegistry,
+    table_name: &str,
+    segment_id: &str,
+) -> Result<()> {
+    let mut reg = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+
+    if let Some(table_bitmaps) = reg.get_mut(table_name) {
+        table_bitmaps.remove(segment_id);
+    }
+    drop(reg);
+    Ok(())
+}
+
 /// Remove all bitmaps for a table from the registry.
 pub fn remove_table_bitmaps(registry: &BitmapRegistry, table_name: &str) -> Result<()> {
     let mut reg = registry

@@ -8,9 +8,11 @@
 //! ingestion.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
@@ -21,6 +23,56 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::union::UnionExec;
 
 use super::mutable_segment::MutableSegment;
+use crate::catalog::Catalog;
+
+/// Shared registry mapping `table_name → live MutableTableProvider`.
+///
+/// Ingestion registers each table's provider here when streaming starts so
+/// that background tasks (e.g. compaction) can refresh the provider's
+/// immutable segment snapshot after changing the segment set. Without this,
+/// a provider would keep serving a stale snapshot that references deleted
+/// segment files until the next flush rebuilds it.
+pub type TableProviderRegistry = Arc<RwLock<HashMap<String, Arc<MutableTableProvider>>>>;
+
+/// Create a new empty table provider registry.
+#[must_use]
+pub fn new_table_provider_registry() -> TableProviderRegistry {
+    Arc::new(RwLock::new(HashMap::new()))
+}
+
+/// Register a table's live provider so background tasks can refresh it.
+pub fn register_table_provider(
+    registry: &TableProviderRegistry,
+    table_name: &str,
+    provider: Arc<MutableTableProvider>,
+) -> Result<()> {
+    let mut reg = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("table provider registry lock poisoned: {e}"))?;
+    reg.insert(table_name.to_owned(), provider);
+    drop(reg);
+    Ok(())
+}
+
+/// Remove a table's provider from the registry (e.g. when ingestion stops).
+pub fn deregister_table_provider(registry: &TableProviderRegistry, table_name: &str) -> Result<()> {
+    let mut reg = registry
+        .write()
+        .map_err(|e| anyhow::anyhow!("table provider registry lock poisoned: {e}"))?;
+    reg.remove(table_name);
+    drop(reg);
+    Ok(())
+}
+
+/// Look up a table's live provider.
+#[must_use]
+pub fn get_table_provider(
+    registry: &TableProviderRegistry,
+    table_name: &str,
+) -> Option<Arc<MutableTableProvider>> {
+    let reg = registry.read().ok()?;
+    reg.get(table_name).map(Arc::clone)
+}
 
 /// A `DataFusion` [`TableProvider`] that presents both immutable Parquet
 /// segments and in-memory mutable segments as a single logical table.
@@ -70,6 +122,51 @@ impl MutableTableProvider {
         if let Ok(mut guard) = self.immutable_table.write() {
             *guard = new_table;
         }
+    }
+
+    /// Rebuild the immutable `SegmentTable` snapshot from the catalog's
+    /// current segment list and swap it in.
+    ///
+    /// Called after any operation that changes a table's segment set outside
+    /// the flush path (e.g. compaction deleting a dead segment), so queries
+    /// through this provider stop referencing removed segment files.
+    pub fn refresh_immutable_from_catalog(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        table_name: &str,
+    ) -> Result<()> {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table_meta = cat
+            .get_table(table_name)
+            .with_context(|| format!("table '{table_name}' not found in catalog"))?;
+        let data_dir = cat.data_dir().to_path_buf();
+        let seg_data: Vec<_> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| (seg.id.clone(), seg.row_count))
+            .collect();
+        drop(cat);
+        let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
+            .iter()
+            .map(|(id, row_count)| {
+                let seg_dir = data_dir.join("tables").join(table_name).join(id);
+                Arc::new(crate::parquet_segment::ParquetSegment::new(
+                    seg_dir,
+                    Arc::clone(&self.schema),
+                    None,
+                    None,
+                    *row_count,
+                ))
+            })
+            .collect();
+        let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&self.schema),
+            segments,
+        ));
+        self.swap_immutable(new_immutable);
+        Ok(())
     }
 }
 

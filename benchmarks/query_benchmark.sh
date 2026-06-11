@@ -60,16 +60,58 @@ run_median() {
   echo "${sorted[$((RUNS/2))]}"
 }
 
+# Run the query once and verify the response is a real result, not an error.
+# A timed benchmark of an error response is meaningless — error responses
+# return in 1-2ms and masquerade as wins (this masked the FLA-88 incident).
+# Prints nothing on success; prints the error message on failure.
+check_query() {
+  local endpoint="$1"
+  local sql="$2"
+  local backend="$3"
+  local body
+  body=$(curl -s -X POST "$endpoint" -H 'Content-Type: application/json' \
+    -d "{\"sql\":\"$sql\"}")
+
+  if [ "$backend" = "pinot" ]; then
+    # Pinot reports errors via a non-empty exceptions array.
+    echo "$body" | jq -r '(.exceptions // [])[0].message // empty' 2>/dev/null | head -1
+  else
+    # FlareDB reports errors as {"error": "..."}; a valid response has
+    # result_table.
+    local err
+    err=$(echo "$body" | jq -r '.error // empty' 2>/dev/null | head -1)
+    if [ -n "$err" ]; then
+      echo "$err"
+    elif ! echo "$body" | jq -e '.result_table' > /dev/null 2>&1; then
+      echo "malformed response (no result_table): ${body:0:120}"
+    fi
+  fi
+}
+
 run_query() {
   local num="$1"
   local cat="$2"
   local sql="$3"
 
-  local p=$(run_median "http://localhost:18099/query/sql" "$sql" "")
-  local f=$(run_median "http://localhost:28099/query/sql" "$sql" "X-Include-Stats: true")
+  local p_err f_err p f
+  p_err=$(check_query "http://localhost:18099/query/sql" "$sql" "pinot")
+  f_err=$(check_query "http://localhost:28099/query/sql" "$sql" "flare")
+
+  if [ -n "$p_err" ]; then
+    p="FAIL"
+    echo "$num PINOT ERROR: $p_err" >&2
+  else
+    p=$(run_median "http://localhost:18099/query/sql" "$sql" "")
+  fi
+  if [ -n "$f_err" ]; then
+    f="FAIL"
+    echo "$num FLARE ERROR: $f_err" >&2
+  else
+    f=$(run_median "http://localhost:28099/query/sql" "$sql" "X-Include-Stats: true")
+  fi
 
   local ratio="N/A"
-  if [ "$p" -gt 0 ] 2>/dev/null; then
+  if [ "$p" != "FAIL" ] && [ "$f" != "FAIL" ] && [ "$p" -gt 0 ] 2>/dev/null; then
     ratio=$(echo "scale=1; $f / $p" | bc 2>/dev/null || echo "N/A")
   fi
 
@@ -93,8 +135,11 @@ run_query() {
     [ "$segs" -eq 0 ] && segs=$(echo "$plan" | grep -o 'partition_sizes=\[[0-9, ]*\]' | head -1 | grep -o '[0-9]*' | paste -sd+ | bc 2>/dev/null || echo "-")
   fi
 
-  echo "| $num | $cat | $p | $f | ${ratio}x | $path | $segs |"
-  echo "| $num | $cat | $p | $f | ${ratio}x | $path | $segs |" >> "$OUTFILE"
+  local ratio_disp="${ratio}x"
+  [ "$ratio" = "N/A" ] && ratio_disp="N/A"
+
+  echo "| $num | $cat | $p | $f | $ratio_disp | $path | $segs |"
+  echo "| $num | $cat | $p | $f | $ratio_disp | $path | $segs |" >> "$OUTFILE"
 }
 
 # Write header

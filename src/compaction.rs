@@ -10,13 +10,22 @@ use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use roaring::RoaringBitmap;
 use tokio::task::JoinHandle;
 
+use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::Catalog;
+use crate::ingestion::mutable_table_provider::TableProviderRegistry;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment::build_writer_properties;
 use crate::segment_query::filter_batches_by_bitmap;
 
 /// A list of `(table_name, segment_id)` pairs identifying segments.
 type SegmentList = Vec<(String, String)>;
+
+/// Minimum age of an unreferenced segment directory before the orphan
+/// sweep deletes it. The grace period lets in-flight queries that hold a
+/// provider snapshot referencing a just-deleted segment finish before the
+/// files disappear, and protects segment directories that a concurrent
+/// flush has written but not yet added to the catalog.
+const ORPHAN_DIR_MIN_AGE: Duration = Duration::from_hours(1);
 
 // ---------------------------------------------------------------------------
 // CompactionPolicy
@@ -62,6 +71,8 @@ impl Default for CompactionPolicy {
 pub struct BackgroundCompactionTask {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
+    bitmap_registry: BitmapRegistry,
+    provider_registry: TableProviderRegistry,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     policy: CompactionPolicy,
@@ -70,12 +81,25 @@ pub struct BackgroundCompactionTask {
 impl BackgroundCompactionTask {
     /// Create a new `BackgroundCompactionTask` that is not yet running.
     ///
+    /// The bitmap and provider registries are the live in-memory state that
+    /// segment deletion must keep consistent: deleting a segment without
+    /// removing its registry bitmap halts ingestion on the next bitmap
+    /// flush, and without refreshing the live provider every data-scanning
+    /// query on the table fails (FLA-88).
+    ///
     /// Call [`start`] to spawn the background scanning loop.
     #[must_use]
-    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    pub fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        data_dir: PathBuf,
+        bitmap_registry: BitmapRegistry,
+        provider_registry: TableProviderRegistry,
+    ) -> Self {
         Self {
             catalog,
             data_dir,
+            bitmap_registry,
+            provider_registry,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             policy: CompactionPolicy::default(),
@@ -95,6 +119,8 @@ impl BackgroundCompactionTask {
 
         let catalog = Arc::clone(&self.catalog);
         let data_dir = self.data_dir.clone();
+        let bitmap_registry = Arc::clone(&self.bitmap_registry);
+        let provider_registry = Arc::clone(&self.provider_registry);
         let shutdown = Arc::clone(&self.shutdown);
         let scan_interval_secs = self.policy.scan_interval.as_secs();
         let policy = self.policy.clone();
@@ -109,8 +135,16 @@ impl BackgroundCompactionTask {
                     let catalog_c = Arc::clone(&catalog);
                     let data_dir_c = data_dir.clone();
                     let policy_c = policy.clone();
+                    let bitmap_registry_c = Arc::clone(&bitmap_registry);
+                    let provider_registry_c = Arc::clone(&provider_registry);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        scan_and_compact(&catalog_c, &data_dir_c, &policy_c);
+                        scan_and_compact(
+                            &catalog_c,
+                            &data_dir_c,
+                            &policy_c,
+                            &bitmap_registry_c,
+                            &provider_registry_c,
+                        );
                     })
                     .await
                     {
@@ -339,9 +373,18 @@ fn scan_and_compact(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     policy: &CompactionPolicy,
+    bitmap_registry: &BitmapRegistry,
+    provider_registry: &TableProviderRegistry,
 ) {
     // Recover from any incomplete compaction operations before scanning.
     recover_incomplete_compactions(data_dir);
+
+    // Sweep segment directories that were logically deleted on an earlier
+    // pass (or orphaned by a crash). The age guard gives in-flight queries
+    // time to drain and protects mid-flush directories.
+    if let Err(e) = remove_orphan_segment_dirs(catalog, data_dir, ORPHAN_DIR_MIN_AGE) {
+        tracing::warn!("compaction: orphan directory sweep failed: {e:#}");
+    }
 
     let (to_compact, to_delete) = match collect_compaction_candidates(catalog, policy) {
         Ok(result) => result,
@@ -357,7 +400,13 @@ fn scan_and_compact(
 
     // Process full deletions first (cheaper).
     for (table_name, segment_id) in to_delete {
-        if let Err(e) = delete_dead_segment(catalog, data_dir, &table_name, &segment_id) {
+        if let Err(e) = delete_dead_segment(
+            catalog,
+            &table_name,
+            &segment_id,
+            bitmap_registry,
+            provider_registry,
+        ) {
             tracing::warn!(
                 "compaction: failed to delete dead segment {segment_id} from {table_name}: {e:#}"
             );
@@ -366,7 +415,14 @@ fn scan_and_compact(
 
     // Process compactions.
     for (table_name, segment_id) in to_compact {
-        if let Err(e) = compact_segment(catalog, data_dir, &table_name, &segment_id) {
+        if let Err(e) = compact_segment(
+            catalog,
+            data_dir,
+            &table_name,
+            &segment_id,
+            bitmap_registry,
+            provider_registry,
+        ) {
             tracing::warn!(
                 "compaction: failed to compact segment {segment_id} from {table_name}: {e:#}"
             );
@@ -443,24 +499,26 @@ fn collect_compaction_candidates(
     Ok((to_compact, to_delete))
 }
 
-/// Remove a fully-dead segment: delete its directory first, then update the
-/// catalog.
+/// Remove a fully-dead segment from all live state: catalog first, then the
+/// in-memory bitmap registry, then the table's live provider snapshot.
 ///
-/// Disk-first ordering ensures we never have a catalog that references a
-/// non-existent directory. If directory deletion fails, the catalog is left
-/// untouched and the operation can be retried on the next compaction pass.
+/// Catalog-first ordering means no new query snapshot can reference the
+/// segment once removal begins. The segment's registry bitmap is removed so
+/// the next `flush_dirty_bitmaps` does not try to write into the deleted
+/// directory (which would fail and halt ingestion — FLA-88). The live
+/// `MutableTableProvider` snapshot is rebuilt so running ingestion tables
+/// stop serving the deleted segment immediately.
+///
+/// The directory itself is NOT deleted here: it becomes unreferenced and is
+/// swept by [`remove_orphan_segment_dirs`] on a later pass, once the
+/// [`ORPHAN_DIR_MIN_AGE`] grace period lets in-flight queries drain.
 fn delete_dead_segment(
     catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &std::path::Path,
     table_name: &str,
     segment_id: &str,
+    bitmap_registry: &BitmapRegistry,
+    provider_registry: &TableProviderRegistry,
 ) -> Result<()> {
-    let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
-    if segment_dir.exists() {
-        std::fs::remove_dir_all(&segment_dir)
-            .with_context(|| format!("failed to delete segment dir: {}", segment_dir.display()))?;
-    }
-
     {
         let mut cat = catalog
             .write()
@@ -469,8 +527,133 @@ fn delete_dead_segment(
         cat.save()?;
     }
 
+    crate::bitmap_registry::remove_segment_bitmap(bitmap_registry, table_name, segment_id)
+        .with_context(|| {
+            format!("failed to remove bitmap registry entry for segment '{segment_id}'")
+        })?;
+
+    if let Some(provider) =
+        crate::ingestion::mutable_table_provider::get_table_provider(provider_registry, table_name)
+    {
+        provider
+            .refresh_immutable_from_catalog(catalog, table_name)
+            .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
+    }
+
     tracing::info!("compaction: deleted fully-dead segment {segment_id} from table {table_name}");
     Ok(())
+}
+
+/// Delete segment directories that are no longer referenced by the catalog
+/// and are older than `min_age`.
+///
+/// This is the physical-deletion half of dead-segment removal (the logical
+/// half is [`delete_dead_segment`]) and also cleans up directories orphaned
+/// by a crash between catalog update and sweep. The age guard (directory
+/// mtime) protects two windows:
+/// - in-flight queries holding a provider snapshot that still references a
+///   just-removed segment
+/// - segment directories a concurrent flush has written but not yet added
+///   to the catalog
+///
+/// Staging (`.compacting`) and backup (`.old`) directories are owned by
+/// [`recover_incomplete_compactions`] and are skipped here.
+fn remove_orphan_segment_dirs(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &std::path::Path,
+    min_age: Duration,
+) -> Result<()> {
+    // Snapshot the referenced segment ids per table under a read lock.
+    let referenced: Vec<(String, std::collections::HashSet<String>)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .iter()
+            .filter_map(|table_name| {
+                cat.get_table(table_name).map(|t| {
+                    (
+                        (*table_name).to_owned(),
+                        t.segments().iter().map(|s| s.id.clone()).collect(),
+                    )
+                })
+            })
+            .collect()
+    };
+
+    let now = std::time::SystemTime::now();
+
+    for (table_name, segment_ids) in referenced {
+        let table_dir = data_dir.join("tables").join(&table_name);
+        let Ok(entries) = std::fs::read_dir(&table_dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Compaction staging/backup dirs are handled by crash recovery.
+            let is_special = std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext == "compacting" || ext == "old");
+            if is_special {
+                continue;
+            }
+            if segment_ids.contains(name) {
+                continue;
+            }
+
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough {
+                continue;
+            }
+
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::warn!(
+                    "compaction: failed to remove orphan segment dir {}: {e}",
+                    path.display()
+                );
+            } else {
+                tracing::info!(
+                    "compaction: removed orphan segment dir {} (not referenced by catalog)",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Fetch the bloom filter and sorted column config for a table from the
+/// catalog (read lock).
+fn table_compaction_config(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+) -> Result<(
+    Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
+    Option<String>,
+)> {
+    let cat = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    let table = cat
+        .get_table(table_name)
+        .context("table disappeared during compaction")?;
+    let configs = table.bloom_filter_columns().map(<[_]>::to_vec);
+    let sorted = table.sorted_column().map(String::from);
+    drop(cat);
+    Ok((configs, sorted))
 }
 
 /// Read all batches from a Parquet file synchronously and return them with
@@ -583,6 +766,8 @@ fn compact_segment(
     data_dir: &std::path::Path,
     table_name: &str,
     segment_id: &str,
+    bitmap_registry: &BitmapRegistry,
+    provider_registry: &TableProviderRegistry,
 ) -> Result<()> {
     let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
     let staging_dir = segment_dir.with_file_name(format!("{segment_id}.compacting"));
@@ -613,22 +798,16 @@ fn compact_segment(
 
     // Step 4: If no live rows, delete the segment entirely.
     if live_row_count == 0 {
-        return delete_dead_segment(catalog, data_dir, table_name, segment_id);
+        return delete_dead_segment(
+            catalog,
+            table_name,
+            segment_id,
+            bitmap_registry,
+            provider_registry,
+        );
     }
 
-    // Fetch bloom filter and sorted column config from catalog (read lock).
-    let (bloom_configs, sorted_column) = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table = cat
-            .get_table(table_name)
-            .context("table disappeared during compaction")?;
-        let configs = table.bloom_filter_columns().map(<[_]>::to_vec);
-        let sorted = table.sorted_column().map(String::from);
-        drop(cat);
-        (configs, sorted)
-    };
+    let (bloom_configs, sorted_column) = table_compaction_config(catalog, table_name)?;
 
     // Step 5: Write compacted files to the staging directory.
     write_compacted_files(
@@ -1143,8 +1322,15 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run compaction.
-        compact_segment(&catalog_arc, data_dir, "users", "seg-compact")
-            .expect("compact should succeed");
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-compact",
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        )
+        .expect("compact should succeed");
 
         // Verify catalog was updated.
         let cat = catalog_arc.read().expect("read lock");
@@ -1245,8 +1431,15 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run compaction — should delete the segment.
-        compact_segment(&catalog_arc, data_dir, "users", "seg-dead")
-            .expect("compact should succeed");
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-dead",
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        )
+        .expect("compact should succeed");
 
         // Segment should be removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -1258,10 +1451,17 @@ mod tests {
 
         drop(cat);
 
-        // Segment directory should be deleted.
+        // The directory survives until the orphan sweep (grace period for
+        // in-flight queries).
+        assert!(
+            seg_dir.exists(),
+            "segment directory should survive until the orphan sweep"
+        );
+        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
+            .expect("orphan sweep should succeed");
         assert!(
             !seg_dir.exists(),
-            "segment directory should be deleted when all rows are dead"
+            "segment directory should be swept once unreferenced"
         );
     }
 
@@ -1290,8 +1490,10 @@ mod tests {
         std::fs::write(seg_dir.join("data.parquet"), b"fake").expect("write fake parquet");
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        delete_dead_segment(&catalog_arc, data_dir, "events", "dead-seg")
+        delete_dead_segment(&catalog_arc, "events", "dead-seg", &registry, &providers)
             .expect("delete should succeed");
 
         // Verify removal from catalog.
@@ -1305,8 +1507,18 @@ mod tests {
         );
         drop(cat);
 
-        // Verify directory deletion.
-        assert!(!seg_dir.exists(), "segment directory should be deleted");
+        // The directory survives the logical delete (grace period for
+        // in-flight queries) and is removed by the orphan sweep.
+        assert!(
+            seg_dir.exists(),
+            "segment directory should survive until the orphan sweep"
+        );
+        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
+            .expect("orphan sweep should succeed");
+        assert!(
+            !seg_dir.exists(),
+            "segment directory should be deleted by the orphan sweep"
+        );
     }
 
     #[test]
@@ -1330,8 +1542,10 @@ mod tests {
 
         // Do NOT create the directory — should not error.
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        delete_dead_segment(&catalog_arc, data_dir, "events", "ghost-seg")
+        delete_dead_segment(&catalog_arc, "events", "ghost-seg", &registry, &providers)
             .expect("delete should succeed even if dir is missing");
 
         let cat = catalog_arc.read().expect("read lock");
@@ -1578,8 +1792,15 @@ mod tests {
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
-        compact_segment(&catalog_arc, data_dir, "users", "seg-idx")
-            .expect("compact should succeed");
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-idx",
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        )
+        .expect("compact should succeed");
 
         // Verify index fields were cleared.
         let cat = catalog_arc.read().expect("read lock");
@@ -1605,10 +1826,11 @@ mod tests {
     }
 
     #[test]
-    fn delete_dead_segment_disk_first() {
-        // Verify that directory is deleted before catalog is updated.
-        // We do this by checking that if the segment directory existed and
-        // was successfully deleted, the catalog update happens afterward.
+    fn delete_dead_segment_catalog_first_dir_deferred() {
+        // The catalog must be updated (and persisted) by the logical delete,
+        // while the directory survives until the orphan sweep — so no query
+        // snapshot built from the catalog can ever reference a missing
+        // directory, and in-flight queries can drain before files disappear.
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path();
 
@@ -1621,43 +1843,302 @@ mod tests {
         catalog
             .add_segment(
                 "events",
-                segment_with_invalids("disk-first-seg", old, 100, Some(100)),
+                segment_with_invalids("deferred-seg", old, 100, Some(100)),
             )
             .expect("add segment");
         catalog.save().expect("save");
 
         // Create the segment directory with some files.
-        let seg_dir = data_dir
-            .join("tables")
-            .join("events")
-            .join("disk-first-seg");
+        let seg_dir = data_dir.join("tables").join("events").join("deferred-seg");
         std::fs::create_dir_all(&seg_dir).expect("create dir");
         std::fs::write(seg_dir.join("data.parquet"), b"test-data").expect("write file");
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        delete_dead_segment(&catalog_arc, data_dir, "events", "disk-first-seg")
-            .expect("delete should succeed");
+        delete_dead_segment(
+            &catalog_arc,
+            "events",
+            "deferred-seg",
+            &registry,
+            &providers,
+        )
+        .expect("delete should succeed");
 
-        // Directory should be gone.
-        assert!(!seg_dir.exists(), "segment directory should be deleted");
-
-        // Catalog should also have the segment removed.
+        // Catalog updated and persisted; directory still present.
         let cat = catalog_arc.read().expect("read lock");
-        let table = cat.get_table("events").expect("table exists");
         assert!(
-            table.segments().is_empty(),
+            cat.get_table("events")
+                .expect("table exists")
+                .segments()
+                .is_empty(),
             "segment should be removed from catalog"
         );
         drop(cat);
 
-        // Verify the catalog was persisted to disk correctly by reloading.
         let reloaded = Catalog::load(data_dir).expect("reload catalog");
-        let table = reloaded.get_table("events").expect("table exists");
         assert!(
-            table.segments().is_empty(),
+            reloaded
+                .get_table("events")
+                .expect("table exists")
+                .segments()
+                .is_empty(),
             "segment removal should be persisted to disk"
         );
+
+        assert!(
+            seg_dir.exists(),
+            "directory must survive the logical delete for in-flight queries"
+        );
+    }
+
+    #[test]
+    fn orphan_sweep_respects_age_guard_and_special_dirs() {
+        // Young unreferenced dirs (e.g. a concurrent flush that has not yet
+        // updated the catalog) and compaction staging/backup dirs must not
+        // be swept; referenced dirs must never be swept regardless of age.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("events", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment(
+                "events",
+                segment_with_invalids("referenced-seg", old, 100, Some(0)),
+            )
+            .expect("add segment");
+        catalog.save().expect("save");
+
+        let table_dir = data_dir.join("tables").join("events");
+        let referenced = table_dir.join("referenced-seg");
+        let orphan = table_dir.join("orphan-seg");
+        let staging = table_dir.join("orphan-seg.compacting");
+        let backup = table_dir.join("orphan-seg.old");
+        for dir in [&referenced, &orphan, &staging, &backup] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        // With a large min_age nothing is old enough — the orphan survives.
+        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::from_secs(3600))
+            .expect("sweep should succeed");
+        assert!(orphan.exists(), "young orphan must survive the age guard");
+
+        // With zero min_age the orphan is swept; referenced and
+        // staging/backup dirs are untouched.
+        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
+            .expect("sweep should succeed");
+        assert!(!orphan.exists(), "old orphan dir should be swept");
+        assert!(referenced.exists(), "referenced dir must never be swept");
+        assert!(
+            staging.exists(),
+            ".compacting dir is owned by crash recovery"
+        );
+        assert!(backup.exists(), ".old dir is owned by crash recovery");
+    }
+
+    // -- FLA-88: coordination with live in-memory state --
+
+    #[test]
+    fn delete_dead_segment_cleans_bitmap_registry() {
+        // FLA-88 repro: a fully-dead segment is deleted while its validity
+        // bitmap is still registered in the in-memory registry. The next
+        // flush_dirty_bitmaps must succeed (it previously tried to write
+        // into the deleted directory, failed, and halted ingestion).
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("events", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment("events", segment_with_invalids("dead-seg", old, 4, Some(4)))
+            .expect("add dead segment");
+        // A second, live segment so flush_dirty_bitmaps has real work to do.
+        catalog
+            .add_segment("events", segment_with_invalids("live-seg", old, 4, Some(1)))
+            .expect("add live segment");
+        catalog.save().expect("save");
+
+        write_test_segment(
+            data_dir,
+            "events",
+            "dead-seg",
+            &[1, 2, 3, 4],
+            &["a", "b", "c", "d"],
+            &[],
+        );
+        write_test_segment(
+            data_dir,
+            "events",
+            "live-seg",
+            &[5, 6, 7, 8],
+            &["e", "f", "g", "h"],
+            &[0, 1, 2],
+        );
+
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        crate::bitmap_registry::register_bitmap(
+            &registry,
+            "events",
+            "dead-seg",
+            RoaringBitmap::new(),
+        )
+        .expect("register dead bitmap");
+        let live_bitmap: RoaringBitmap = [0u32, 1, 2].into_iter().collect();
+        crate::bitmap_registry::register_bitmap(&registry, "events", "live-seg", live_bitmap)
+            .expect("register live bitmap");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+
+        delete_dead_segment(&catalog_arc, "events", "dead-seg", &registry, &providers)
+            .expect("delete should succeed");
+
+        // The deleted segment's bitmap must be gone from the registry so the
+        // next flush does not try to write into the deleted directory.
+        assert!(
+            crate::bitmap_registry::get_bitmap(&registry, "events", "dead-seg").is_none(),
+            "deleted segment's bitmap must be removed from the registry"
+        );
+
+        // The next bitmap flush for the table must succeed — this is the call
+        // that halted ingestion in the incident.
+        crate::bitmap_registry::flush_dirty_bitmaps(&registry, &catalog_arc, data_dir, "events")
+            .expect("flush_dirty_bitmaps must succeed after dead segment deletion");
+    }
+
+    #[tokio::test]
+    async fn delete_dead_segment_refreshes_live_provider() {
+        // FLA-88 repro: queries on actively-ingesting tables go through a
+        // registered MutableTableProvider whose immutable SegmentTable
+        // snapshot references segment files directly. Deleting a dead
+        // segment must refresh that snapshot, otherwise every data-scanning
+        // query on the table fails with "No such file or directory".
+        use crate::ingestion::mutable_segment::MutableSegment;
+        use crate::ingestion::mutable_table_provider::MutableTableProvider;
+        use crate::parquet_segment::ParquetSegment;
+        use crate::table_provider::SegmentTable;
+        use datafusion::prelude::SessionContext;
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("events", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment("events", segment_with_invalids("dead-seg", old, 4, Some(4)))
+            .expect("add dead segment");
+        catalog
+            .add_segment("events", segment_with_invalids("live-seg", old, 4, Some(0)))
+            .expect("add live segment");
+        catalog.save().expect("save");
+
+        let dead_dir = write_test_segment(
+            data_dir,
+            "events",
+            "dead-seg",
+            &[1, 2, 3, 4],
+            &["a", "b", "c", "d"],
+            &[],
+        );
+        let live_dir = write_test_segment(
+            data_dir,
+            "events",
+            "live-seg",
+            &[5, 6, 7, 8],
+            &["e", "f", "g", "h"],
+            &[0, 1, 2, 3],
+        );
+
+        // Build the live provider exactly as ingestion does: an immutable
+        // SegmentTable snapshot wrapped in a MutableTableProvider.
+        let schema = test_schema();
+        let segments = vec![
+            Arc::new(ParquetSegment::new(
+                dead_dir,
+                Arc::clone(&schema),
+                None,
+                None,
+                4,
+            )),
+            Arc::new(ParquetSegment::new(
+                live_dir,
+                Arc::clone(&schema),
+                None,
+                None,
+                4,
+            )),
+        ];
+        let immutable: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), segments));
+        let mutable_segments = Arc::new(RwLock::new(vec![Arc::new(MutableSegment::new(
+            Arc::clone(&schema),
+            0,
+            0,
+        ))]));
+        let provider = Arc::new(MutableTableProvider::new(
+            Arc::clone(&schema),
+            immutable,
+            mutable_segments,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("events", Arc::clone(&provider) as _)
+            .expect("register provider");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        crate::ingestion::mutable_table_provider::register_table_provider(
+            &providers,
+            "events",
+            Arc::clone(&provider),
+        )
+        .expect("register provider in registry");
+
+        delete_dead_segment(&catalog_arc, "events", "dead-seg", &registry, &providers)
+            .expect("delete should succeed");
+
+        // Simulate the post-grace-period state: the orphan sweep physically
+        // removes the now-unreferenced directory. If the provider snapshot
+        // was not refreshed it would still reference the deleted files and
+        // the query below would fail.
+        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
+            .expect("orphan sweep should succeed");
+        let dead_dir = data_dir.join("tables").join("events").join("dead-seg");
+        assert!(
+            !dead_dir.exists(),
+            "unreferenced dead segment dir should be swept"
+        );
+
+        // A data-scanning query through the live provider must succeed after
+        // the deletion (this is what broke the profiles table in the
+        // incident). COUNT(*) is excluded on purpose — it is served from
+        // metadata and masks the breakage.
+        let df = ctx
+            .sql("SELECT name FROM events ORDER BY name")
+            .await
+            .expect("plan query");
+        let batches = df
+            .collect()
+            .await
+            .expect("query through live provider must succeed after dead segment deletion");
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 4, "only the live segment's rows should remain");
     }
 
     // -- Lifecycle tests --
@@ -1667,7 +2148,12 @@ mod tests {
         let tmp = TempDir::new().expect("create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut task = BackgroundCompactionTask::new(catalog_arc, tmp.path().to_path_buf());
+        let mut task = BackgroundCompactionTask::new(
+            catalog_arc,
+            tmp.path().to_path_buf(),
+            crate::bitmap_registry::new_bitmap_registry(),
+            crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        );
 
         // Should not panic or hang.
         task.shutdown().await;
@@ -1678,7 +2164,12 @@ mod tests {
         let tmp = TempDir::new().expect("create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut task = BackgroundCompactionTask::new(catalog_arc, tmp.path().to_path_buf());
+        let mut task = BackgroundCompactionTask::new(
+            catalog_arc,
+            tmp.path().to_path_buf(),
+            crate::bitmap_registry::new_bitmap_registry(),
+            crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        );
 
         task.start();
         // Give the loop a moment to start.
@@ -1697,7 +2188,12 @@ mod tests {
         let tmp = TempDir::new().expect("create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("load catalog");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut task = BackgroundCompactionTask::new(catalog_arc, tmp.path().to_path_buf());
+        let mut task = BackgroundCompactionTask::new(
+            catalog_arc,
+            tmp.path().to_path_buf(),
+            crate::bitmap_registry::new_bitmap_registry(),
+            crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        );
 
         task.start();
         task.start(); // Should be a no-op since handle already exists.
