@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use datafusion::physical_plan::ExecutionPlan;
 
-use crate::pk_optimizer::PkLookupExec;
 use crate::query_exec::SegmentQueryExec;
 
 /// Which top-level execution path a query took.
@@ -11,10 +10,6 @@ pub enum QueryPath {
     /// The optimizer rewrote the query to use segment-level execution.
     /// Individual segments may use an index or scan, depending on coverage.
     SegmentQuery,
-
-    /// The PK index optimizer rewrote the query to a direct hash lookup
-    /// against the in-memory PK index on an upsert table.
-    PkLookup,
 
     /// The optimizer did not match — the query went through `DataFusion`'s
     /// normal execution path (Parquet scan, projection, etc.).
@@ -63,7 +58,6 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
     let mut indexed = 0usize;
     let mut total = 0usize;
     let mut found = false;
-    let mut pk_lookup_found = false;
     let mut metadata_only_found = false;
     let mut inverted_count_found = false;
 
@@ -72,7 +66,6 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
         &mut found,
         &mut indexed,
         &mut total,
-        &mut pk_lookup_found,
         &mut metadata_only_found,
         &mut inverted_count_found,
     );
@@ -90,13 +83,6 @@ pub fn extract_query_path(plan: &Arc<dyn ExecutionPlan>) -> QueryPathInfo {
             indexed_segments: total,
             scan_segments: 0,
             total_segments: total,
-        }
-    } else if pk_lookup_found {
-        QueryPathInfo {
-            path: QueryPath::PkLookup,
-            indexed_segments: 0,
-            scan_segments: 0,
-            total_segments: 0,
         }
     } else if found {
         QueryPathInfo {
@@ -120,7 +106,6 @@ fn walk_plan(
     found: &mut bool,
     indexed: &mut usize,
     total: &mut usize,
-    pk_lookup_found: &mut bool,
     metadata_only_found: &mut bool,
     inverted_count_found: &mut bool,
 ) {
@@ -136,17 +121,12 @@ fn walk_plan(
         *total += tot;
     }
 
-    if plan.as_any().downcast_ref::<PkLookupExec>().is_some() {
-        *pk_lookup_found = true;
-    }
-
     for child in plan.children() {
         walk_plan(
             child.as_ref(),
             found,
             indexed,
             total,
-            pk_lookup_found,
             metadata_only_found,
             inverted_count_found,
         );
