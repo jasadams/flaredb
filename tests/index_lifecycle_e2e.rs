@@ -104,7 +104,7 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None, None, None, None)
+    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None, None, None)
         .await
         .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
@@ -1118,7 +1118,7 @@ async fn query_works_without_inverted_index() {
         "cities.csv",
         "city,country,population\nTokyo,JP,14000000\nBerlin,DE,3600000\n",
     );
-    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None, None, None)
+    let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None, None)
         .await
         .expect("write_segment should succeed");
 

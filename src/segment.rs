@@ -520,7 +520,7 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None, None, None, None)
+        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -1657,12 +1657,10 @@ mod tests {
             .position(|c| c.column_path().string() == "ts")
             .expect("should find 'ts' column in row group metadata");
         let col_meta = rg_meta.column(ts_col_idx);
+        let encodings: Vec<_> = col_meta.encodings().collect();
         assert!(
-            col_meta
-                .encodings()
-                .contains(&Encoding::DELTA_BINARY_PACKED),
-            "ts column chunk must use DELTA_BINARY_PACKED encoding, got: {:?}",
-            col_meta.encodings(),
+            encodings.contains(&Encoding::DELTA_BINARY_PACKED),
+            "ts column chunk must use DELTA_BINARY_PACKED encoding, got: {encodings:?}",
         );
     }
 

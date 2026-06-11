@@ -560,7 +560,7 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir, None, None, None, None, None, None)
+        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir, None, None, None, None, None)
             .await
             .expect("write_segment should succeed");
 
@@ -615,7 +615,7 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\nShanghai,China,24870000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir, None, None, None, None, None, None)
+        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir, None, None, None, None, None)
             .await
             .expect("write_segment should succeed");
 

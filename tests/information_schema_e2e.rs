@@ -90,7 +90,7 @@ async fn information_schema_tables_lists_registered_table() {
         "id,name,amount\n1,alice,99.5\n2,bob,42.0\n",
     );
 
-    let (schema, metadata) = write_segment(&csv, "orders", &data_dir, None, None, None, None, None, None)
+    let (schema, metadata) = write_segment(&csv, "orders", &data_dir, None, None, None, None, None)
         .await
         .expect("write_segment should succeed");
 
@@ -136,7 +136,7 @@ async fn information_schema_columns_shows_schema() {
         "id,name,amount\n1,widget,10.5\n2,gadget,20.0\n",
     );
 
-    let (schema, metadata) = write_segment(&csv, "products", &data_dir, None, None, None, None, None, None)
+    let (schema, metadata) = write_segment(&csv, "products", &data_dir, None, None, None, None, None)
         .await
         .expect("write_segment should succeed");
 
