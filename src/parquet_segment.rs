@@ -861,58 +861,15 @@ impl ParquetSegment {
     /// Returns `true` if column statistics prove no rows can match the
     /// request's predicates (equality and range). Called inside
     /// `build_filter()` as the first pruning stage.
+    ///
+    /// The comparison logic lives in
+    /// [`crate::segment_indexes::stats_prove_no_match`], shared with
+    /// [`crate::ingestion::mutable_segment::MutableSegment`] so both segment
+    /// types prune with identical semantics.
     fn stats_prove_no_match(&self, request: &AggregationRequest) -> bool {
-        let Some(stats) = self.indexes.column_stats() else {
-            return false;
-        };
-
-        // Equality predicates: value outside [min, max] → prune
-        for pred in &request.predicates {
-            let Some(col_stats) = stats.get(&pred.column) else {
-                continue;
-            };
-            let Some(pred_val) = col_stats.min.parse_predicate(&pred.value) else {
-                continue;
-            };
-            if pred_val < col_stats.min || pred_val > col_stats.max {
-                return true;
-            }
-        }
-
-        // Range predicates: no overlap with [min, max] → prune
-        for rp in &request.range_predicates {
-            let Some(col_stats) = stats.get(&rp.column) else {
-                continue;
-            };
-            // Query's lower bound > segment's max → no overlap
-            if let Some(ref lower) = rp.lower
-                && let Some(lower_val) = col_stats.min.parse_predicate(lower)
-            {
-                let prune = if rp.lower_inclusive {
-                    lower_val > col_stats.max
-                } else {
-                    lower_val >= col_stats.max
-                };
-                if prune {
-                    return true;
-                }
-            }
-            // Query's upper bound < segment's min → no overlap
-            if let Some(ref upper) = rp.upper
-                && let Some(upper_val) = col_stats.min.parse_predicate(upper)
-            {
-                let prune = if rp.upper_inclusive {
-                    upper_val < col_stats.min
-                } else {
-                    upper_val <= col_stats.min
-                };
-                if prune {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.indexes
+            .column_stats()
+            .is_some_and(|stats| crate::segment_indexes::stats_prove_no_match(stats, request))
     }
 
     /// Returns `true` if bloom filters prove that at least one equality
@@ -3067,6 +3024,154 @@ mod tests {
         assert!(
             !segment.stats_prove_no_match(&request),
             "segment without stats should never prune"
+        );
+    }
+
+    // ─── stats_prune timestamp tests (FLA-91) ────────────────────────────
+    //
+    // Range predicates on Timestamp columns arrive as epoch-MILLISECOND
+    // strings (`extract_literal_as_string` normalizes all Timestamp scalar
+    // units to millis). Parquet stores Timestamp stats as raw Int64 in the
+    // column's own unit, so stats must be normalized to millis at load time
+    // or the comparison is meaningless for non-millisecond columns.
+
+    /// Write a single-segment Parquet file with a timestamp column of the
+    /// given unit and a `duration_ms` Int64 column. Constructed exactly like
+    /// `MutableTableProvider::refresh_immutable_from_catalog` builds segments
+    /// (`ParquetSegment::new(dir, schema, None, None, n)`).
+    fn write_timestamp_segment(
+        unit: datafusion::arrow::datatypes::TimeUnit,
+        times: &[i64],
+    ) -> (TempDir, PathBuf, SchemaRef) {
+        use datafusion::arrow::array::ArrayRef;
+        use datafusion::arrow::datatypes::{Field, Schema, TimeUnit};
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let segment_dir = tmp.path().join("segment");
+        std::fs::create_dir_all(&segment_dir).expect("create segment dir");
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Timestamp(unit, None), false),
+            Field::new("duration_ms", DataType::Int64, false),
+        ]));
+
+        let time_array: ArrayRef = match unit {
+            TimeUnit::Millisecond => Arc::new(
+                datafusion::arrow::array::TimestampMillisecondArray::from(times.to_vec()),
+            ),
+            TimeUnit::Microsecond => Arc::new(
+                datafusion::arrow::array::TimestampMicrosecondArray::from(times.to_vec()),
+            ),
+            TimeUnit::Nanosecond => Arc::new(
+                datafusion::arrow::array::TimestampNanosecondArray::from(times.to_vec()),
+            ),
+            TimeUnit::Second => {
+                Arc::new(datafusion::arrow::array::TimestampSecondArray::from(
+                    times.to_vec(),
+                ))
+            }
+        };
+        let durations: ArrayRef = Arc::new(Int64Array::from(vec![1i64; times.len()]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![time_array, durations])
+            .expect("create timestamp batch");
+
+        let file = std::fs::File::create(segment_dir.join("data.parquet"))
+            .expect("create parquet file");
+        let mut writer =
+            datafusion::parquet::arrow::ArrowWriter::try_new(file, Arc::clone(&schema), None)
+                .expect("create ArrowWriter");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        (tmp, segment_dir, schema)
+    }
+
+    fn time_range_request(
+        lower: Option<&str>,
+        lower_inclusive: bool,
+        upper: Option<&str>,
+        upper_inclusive: bool,
+    ) -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "duration_ms".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![RangePredicate {
+                column: "event_time".to_owned(),
+                lower: lower.map(str::to_owned),
+                lower_inclusive,
+                upper: upper.map(str::to_owned),
+                upper_inclusive,
+            }],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_timestamp_millis_lower_bound_above_max() {
+        // Production case (events.event_time is Timestamp(Millisecond)):
+        // a millis predicate above max must prune. Documents FLA-91
+        // candidate cause 2 NOT reproducing for millisecond columns —
+        // this passes against pre-fix code.
+        let (_tmp, segment_dir, schema) = write_timestamp_segment(
+            datafusion::arrow::datatypes::TimeUnit::Millisecond,
+            &[1_000_000, 2_000_000],
+        );
+        // Same construction as refresh_immutable_from_catalog (cause 1).
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 2);
+
+        let request = time_range_request(Some("2000001"), true, None, false);
+        assert!(
+            segment.stats_prove_no_match(&request),
+            "millis lower bound above max(event_time) must prune"
+        );
+
+        let overlapping = time_range_request(Some("1500000"), true, None, false);
+        assert!(
+            !segment.stats_prove_no_match(&overlapping),
+            "millis lower bound inside the range must NOT prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_timestamp_micros_lower_bound_normalized_to_millis() {
+        // Data at 1_000_000ms..2_000_000ms stored in MICROSECONDS.
+        // The predicate arrives in millis; stats must be normalized to
+        // millis so the comparison is in one unit.
+        let (_tmp, segment_dir, schema) = write_timestamp_segment(
+            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+            &[1_000_000_000, 2_000_000_000],
+        );
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 2);
+
+        let request = time_range_request(Some("2000001"), true, None, false);
+        assert!(
+            segment.stats_prove_no_match(&request),
+            "millis lower bound above max must prune a microsecond column \
+             (raw micros stats would dwarf the millis predicate and never prune)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prune_timestamp_micros_upper_bound_within_range_not_pruned() {
+        // CORRECTNESS: an upper bound INSIDE the data range must never
+        // prune. Without unit normalization the millis predicate
+        // (1_500_000) compares below the raw micros min (1_000_000_000)
+        // and wrongly proves "no match" — silently dropping live rows.
+        let (_tmp, segment_dir, schema) = write_timestamp_segment(
+            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+            &[1_000_000_000, 2_000_000_000],
+        );
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 2);
+
+        let request = time_range_request(None, false, Some("1500000"), true);
+        assert!(
+            !segment.stats_prove_no_match(&request),
+            "millis upper bound inside the data range must NOT prune a \
+             microsecond column"
         );
     }
 }

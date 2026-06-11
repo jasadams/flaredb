@@ -54,6 +54,15 @@ impl ColumnStatValue {
             Self::Bytes(_) => Some(Self::Bytes(value.as_bytes().to_vec())),
         }
     }
+
+    /// Name of the stat's type, for log messages.
+    const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Int64(_) => "Int64",
+            Self::Double(_) => "Double",
+            Self::Bytes(_) => "Bytes",
+        }
+    }
 }
 
 /// Per-column min/max statistics for a single segment.
@@ -61,6 +70,96 @@ impl ColumnStatValue {
 pub struct ColumnStats {
     pub min: ColumnStatValue,
     pub max: ColumnStatValue,
+}
+
+/// Returns `true` if the column statistics prove that no rows can match the
+/// request's predicates (equality and range).
+///
+/// Shared by [`crate::parquet_segment::ParquetSegment`] (Parquet footer
+/// min/max stats) and [`crate::ingestion::mutable_segment::MutableSegment`]
+/// (in-memory min/max tracked on append) so both segment types prune with
+/// identical semantics.
+///
+/// Timestamp values on BOTH sides are epoch milliseconds: the optimizer
+/// normalizes Timestamp predicate literals to millis
+/// (`extract_literal_as_string`) and stats loaders normalize stored
+/// Timestamp stats to millis. A predicate value that does not parse as the
+/// column's stat type indicates a stats/predicate type mismatch — that is
+/// logged loudly (never silently skipped) and the column is not pruned.
+pub fn stats_prove_no_match(
+    stats: &HashMap<String, ColumnStats>,
+    request: &crate::segment_query::AggregationRequest,
+) -> bool {
+    // Equality predicates: value outside [min, max] → prune
+    for pred in &request.predicates {
+        let Some(col_stats) = stats.get(&pred.column) else {
+            continue;
+        };
+        let Some(pred_val) = col_stats.min.parse_predicate(&pred.value) else {
+            tracing::warn!(
+                column = %pred.column,
+                value = %pred.value,
+                stat_type = col_stats.min.type_name(),
+                "stats pruning skipped: equality predicate value does not \
+                 parse as the column's stat type — stats/predicate mismatch"
+            );
+            continue;
+        };
+        if pred_val < col_stats.min || pred_val > col_stats.max {
+            return true;
+        }
+    }
+
+    // Range predicates: no overlap with [min, max] → prune
+    for rp in &request.range_predicates {
+        let Some(col_stats) = stats.get(&rp.column) else {
+            continue;
+        };
+        // Query's lower bound > segment's max → no overlap
+        if let Some(ref lower) = rp.lower {
+            if let Some(lower_val) = col_stats.min.parse_predicate(lower) {
+                let prune = if rp.lower_inclusive {
+                    lower_val > col_stats.max
+                } else {
+                    lower_val >= col_stats.max
+                };
+                if prune {
+                    return true;
+                }
+            } else {
+                tracing::warn!(
+                    column = %rp.column,
+                    value = %lower,
+                    stat_type = col_stats.min.type_name(),
+                    "stats pruning skipped: range lower bound does not parse \
+                     as the column's stat type — stats/predicate mismatch"
+                );
+            }
+        }
+        // Query's upper bound < segment's min → no overlap
+        if let Some(ref upper) = rp.upper {
+            if let Some(upper_val) = col_stats.min.parse_predicate(upper) {
+                let prune = if rp.upper_inclusive {
+                    upper_val < col_stats.min
+                } else {
+                    upper_val <= col_stats.min
+                };
+                if prune {
+                    return true;
+                }
+            } else {
+                tracing::warn!(
+                    column = %rp.column,
+                    value = %upper,
+                    stat_type = col_stats.min.type_name(),
+                    "stats pruning skipped: range upper bound does not parse \
+                     as the column's stat type — stats/predicate mismatch"
+                );
+            }
+        }
+    }
+
+    false
 }
 
 // ─── SegmentIndexes ────────────────────────────────────────────────────
@@ -211,7 +310,8 @@ impl SegmentIndexes {
                     continue;
                 };
 
-                let (rg_min, rg_max) = extract_min_max(statistics);
+                let logical_type = col_meta.column_descr().logical_type_ref();
+                let (rg_min, rg_max) = extract_min_max(statistics, logical_type);
 
                 let entry = stats_map.entry(col_name).or_insert((None, None));
 
@@ -272,19 +372,49 @@ impl SegmentIndexes {
     }
 }
 
+/// Divisor that converts a raw Int64 timestamp stat in the column's own
+/// unit to epoch milliseconds. `1` for non-timestamp columns and
+/// millisecond timestamps.
+fn timestamp_millis_divisor(logical_type: Option<&datafusion::parquet::basic::LogicalType>) -> i64 {
+    use datafusion::parquet::basic::{LogicalType, TimeUnit};
+    match logical_type {
+        Some(LogicalType::Timestamp { unit, .. }) => match unit {
+            TimeUnit::MILLIS => 1,
+            TimeUnit::MICROS => 1_000,
+            TimeUnit::NANOS => 1_000_000,
+        },
+        _ => 1,
+    }
+}
+
+/// Ceiling division for the max-stat normalization.
+const fn div_ceil_i64(v: i64, d: i64) -> i64 {
+    -((-v).div_euclid(d))
+}
+
 /// Extract typed min/max values from Parquet column statistics.
+///
+/// Int64 stats on Timestamp columns are normalized to epoch MILLISECONDS so
+/// they compare in the same unit as predicate bounds (the optimizer
+/// normalizes all Timestamp literals to millis). The min is floored and the
+/// max is ceiled, so sub-millisecond truncation can only WIDEN the stats
+/// range — pruning stays sound.
 fn extract_min_max(
     stats: &datafusion::parquet::file::statistics::Statistics,
+    logical_type: Option<&datafusion::parquet::basic::LogicalType>,
 ) -> (Option<ColumnStatValue>, Option<ColumnStatValue>) {
     use datafusion::parquet::file::statistics::Statistics;
+    let ts_divisor = timestamp_millis_divisor(logical_type);
     match stats {
         Statistics::Int32(s) => (
             s.min_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
             s.max_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
         ),
         Statistics::Int64(s) => (
-            s.min_opt().map(|v| ColumnStatValue::Int64(*v)),
-            s.max_opt().map(|v| ColumnStatValue::Int64(*v)),
+            s.min_opt()
+                .map(|v| ColumnStatValue::Int64(v.div_euclid(ts_divisor))),
+            s.max_opt()
+                .map(|v| ColumnStatValue::Int64(div_ceil_i64(*v, ts_divisor))),
         ),
         Statistics::Float(s) => (
             s.min_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),

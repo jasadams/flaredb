@@ -26,6 +26,7 @@ use datafusion::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::ingestion::forward_index::DictColumn;
+use crate::segment_indexes::{ColumnStatValue, ColumnStats};
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
@@ -37,17 +38,27 @@ use crate::segment_query::{
 const INITIAL_BUILDER_CAPACITY: usize = 4096;
 
 fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
+    use datafusion::arrow::array::{
+        TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
+        TimestampSecondBuilder,
+    };
+    use datafusion::arrow::datatypes::TimeUnit;
     match dt {
         DataType::Int64 => Ok(Box::new(Int64Builder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
-        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => {
-            Ok(Box::new(
-                datafusion::arrow::array::TimestampMillisecondBuilder::with_capacity(
-                    INITIAL_BUILDER_CAPACITY,
-                ),
-            ))
-        }
+        DataType::Timestamp(TimeUnit::Second, _) => Ok(Box::new(
+            TimestampSecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
+        )),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(Box::new(
+            TimestampMillisecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
+        )),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(Box::new(
+            TimestampMicrosecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
+        )),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(Box::new(
+            TimestampNanosecondBuilder::with_capacity(INITIAL_BUILDER_CAPACITY),
+        )),
         DataType::Float64 => Ok(Box::new(Float64Builder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
@@ -57,6 +68,32 @@ fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
         ))),
         other => bail!("unsupported column type for builder: {other}"),
     }
+}
+
+/// Copy values of a typed timestamp array into its matching builder.
+fn append_timestamp_values<T>(
+    builder: &mut dyn ArrayBuilder,
+    array: &dyn Array,
+) -> Result<()>
+where
+    T: datafusion::arrow::datatypes::ArrowTimestampType,
+{
+    let arr = array
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::PrimitiveArray<T>>()
+        .context("timestamp array type does not match its schema unit")?;
+    let b = builder
+        .as_any_mut()
+        .downcast_mut::<datafusion::arrow::array::PrimitiveBuilder<T>>()
+        .context("timestamp builder type does not match its schema unit")?;
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            b.append_null();
+        } else {
+            b.append_value(arr.value(i));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -79,20 +116,23 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
                 }
             }
         }
-        DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
-                .context("expected TimestampMillisecondArray")?;
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<datafusion::arrow::array::TimestampMillisecondBuilder>()
-                .context("expected TimestampMillisecondBuilder")?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    b.append_null();
-                } else {
-                    b.append_value(arr.value(i));
+        DataType::Timestamp(unit, _) => {
+            use datafusion::arrow::datatypes::{
+                TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+                TimestampNanosecondType, TimestampSecondType,
+            };
+            match unit {
+                TimeUnit::Second => {
+                    append_timestamp_values::<TimestampSecondType>(builder, array)?;
+                }
+                TimeUnit::Millisecond => {
+                    append_timestamp_values::<TimestampMillisecondType>(builder, array)?;
+                }
+                TimeUnit::Microsecond => {
+                    append_timestamp_values::<TimestampMicrosecondType>(builder, array)?;
+                }
+                TimeUnit::Nanosecond => {
+                    append_timestamp_values::<TimestampNanosecondType>(builder, array)?;
                 }
             }
         }
@@ -165,6 +205,94 @@ fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) ->
     Ok(())
 }
 
+/// Min/max of one appended array as [`ColumnStatValue`]s, for the buffer's
+/// per-column statistics.
+///
+/// Timestamp values are normalized to epoch MILLISECONDS so they compare in
+/// the same unit as predicate bounds (the optimizer normalizes all Timestamp
+/// literals to millis). The min is floored and the max is ceiled so sub-
+/// millisecond truncation can only WIDEN the range — pruning stays sound.
+/// Returns `None` for types without stats support (e.g. Boolean) and for
+/// all-null arrays; absent stats simply never prune.
+fn array_min_max(array: &dyn Array) -> Option<(ColumnStatValue, ColumnStatValue)> {
+    use datafusion::arrow::compute;
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    match array.data_type() {
+        DataType::Int64 => {
+            let arr = array.as_any().downcast_ref::<Int64Array>()?;
+            Some((
+                ColumnStatValue::Int64(compute::min(arr)?),
+                ColumnStatValue::Int64(compute::max(arr)?),
+            ))
+        }
+        DataType::Timestamp(unit, _) => {
+            // Reinterpret as raw Int64 in the column's own unit, then
+            // convert to millis: floor the min, ceil the max.
+            let raw = compute::cast(array, &DataType::Int64).ok()?;
+            let raw = raw.as_any().downcast_ref::<Int64Array>()?;
+            let raw_min = compute::min(raw)?;
+            let raw_max = compute::max(raw)?;
+            let (min_ms, max_ms) = match unit {
+                TimeUnit::Second => (raw_min.checked_mul(1_000)?, raw_max.checked_mul(1_000)?),
+                TimeUnit::Millisecond => (raw_min, raw_max),
+                TimeUnit::Microsecond => {
+                    (raw_min.div_euclid(1_000), -((-raw_max).div_euclid(1_000)))
+                }
+                TimeUnit::Nanosecond => (
+                    raw_min.div_euclid(1_000_000),
+                    -((-raw_max).div_euclid(1_000_000)),
+                ),
+            };
+            Some((
+                ColumnStatValue::Int64(min_ms),
+                ColumnStatValue::Int64(max_ms),
+            ))
+        }
+        DataType::Float64 => {
+            let arr = array.as_any().downcast_ref::<Float64Array>()?;
+            Some((
+                ColumnStatValue::Double(compute::min(arr)?),
+                ColumnStatValue::Double(compute::max(arr)?),
+            ))
+        }
+        DataType::Utf8 => {
+            let arr = array.as_any().downcast_ref::<StringArray>()?;
+            Some((
+                ColumnStatValue::Bytes(compute::min_string(arr)?.as_bytes().to_vec()),
+                ColumnStatValue::Bytes(compute::max_string(arr)?.as_bytes().to_vec()),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Widen the stats entry for `column` to cover a new batch's min/max.
+fn merge_column_stats(
+    stats: &mut HashMap<String, ColumnStats>,
+    column: &str,
+    batch_min: ColumnStatValue,
+    batch_max: ColumnStatValue,
+) {
+    use std::cmp::Ordering;
+    if let Some(entry) = stats.get_mut(column) {
+        if batch_min.partial_cmp(&entry.min) == Some(Ordering::Less) {
+            entry.min = batch_min;
+        }
+        if batch_max.partial_cmp(&entry.max) == Some(Ordering::Greater) {
+            entry.max = batch_max;
+        }
+    } else {
+        stats.insert(
+            column.to_owned(),
+            ColumnStats {
+                min: batch_min,
+                max: batch_max,
+            },
+        );
+    }
+}
+
 /// Where an output column's data is sourced from during reconstruction.
 enum ColSource {
     /// Non-string column: index into `ns_builders` and each frozen sub-batch.
@@ -208,6 +336,12 @@ struct SegmentBuffer {
     frozen_rows: usize,
     /// Active (in-flight) rows not yet frozen.
     active_rows: usize,
+    /// Per-column min/max over every appended row, keyed by column name.
+    /// Timestamp values are normalized to epoch milliseconds (matching how
+    /// the optimizer normalizes predicate literals). Used by
+    /// [`MutableSegment::build_filter`] for stats pruning — the in-memory
+    /// equivalent of Parquet footer statistics. Cleared on [`Self::reset`].
+    stats: HashMap<String, ColumnStats>,
 }
 
 const BUILDER_FLUSH_THRESHOLD: usize = 10_000;
@@ -302,6 +436,7 @@ impl SegmentBuffer {
             dicts,
             frozen_rows: 0,
             active_rows: 0,
+            stats: HashMap::new(),
         })
     }
 
@@ -328,6 +463,14 @@ impl SegmentBuffer {
                         .context("expected Utf8 column for dictionary-encoded field")?;
                     self.dicts[d].append_string_array(strings)?;
                 }
+            }
+            if let Some((batch_min, batch_max)) = array_min_max(array) {
+                merge_column_stats(
+                    &mut self.stats,
+                    self.output_schema.field(col_idx).name(),
+                    batch_min,
+                    batch_max,
+                );
             }
         }
         self.active_rows += batch.num_rows();
@@ -591,6 +734,7 @@ impl SegmentBuffer {
         self.frozen_lens.clear();
         self.frozen_rows = 0;
         self.active_rows = 0;
+        self.stats.clear();
         for d in &mut self.dicts {
             d.clear();
         }
@@ -1023,7 +1167,29 @@ impl Segment for MutableSegment {
     ) -> Option<Box<dyn crate::index_filter::IndexFilter>> {
         use crate::index_filter::{AndFilter, InvertedIndexFilter, ValidDocIdsFilter};
 
-        // Only handle pure equality predicates — no ranges, no exclusions.
+        // 1. Stats pruning first — mirrors ParquetSegment::build_filter. An
+        //    empty buffer (the post-flush state of a live table) trivially
+        //    matches nothing, and per-column min/max tracked on append can
+        //    prove no rows match equality/range predicates. Without this, a
+        //    live table's registered mutable segment survives every range
+        //    query and the PRUNED fast path is unreachable (FLA-91).
+        {
+            let buffer = match self.buffer.read() {
+                Ok(guard) => guard,
+                Err(e) => {
+                    tracing::error!("buffer lock poisoned in MutableSegment::build_filter: {e}");
+                    return None;
+                }
+            };
+            if buffer.is_empty()
+                || crate::segment_indexes::stats_prove_no_match(&buffer.stats, request)
+            {
+                return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+            }
+        }
+
+        // 2. Dictionary bitmap filtering — only for pure equality
+        //    predicates; ranges and exclusions fall through to the scan.
         if request.predicates.is_empty() {
             return None;
         }
@@ -3038,6 +3204,256 @@ mod tests {
             filter.count(),
             Some(2),
             "city = 'NYC' with row 2 invalidated should match 2 live rows"
+        );
+    }
+
+    // ─── stats pruning tests (FLA-91) ────────────────────────────────────
+    //
+    // A mutable segment must be prunable by the planner exactly like a
+    // Parquet segment: range/equality predicates that provably exclude every
+    // buffered row (or an empty post-flush buffer) must yield an empty
+    // filter so `SegmentQueryExec` drops the segment and the PRUNED fast
+    // path stays reachable for live tables.
+
+    fn timeseries_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("event_hour", DataType::Utf8, false),
+            Field::new("duration_ms", DataType::Int64, false),
+        ]))
+    }
+
+    fn make_timeseries_batch(
+        schema: &SchemaRef,
+        times_ms: &[i64],
+        hours: &[&str],
+        durations: &[i64],
+    ) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(datafusion::arrow::array::TimestampMillisecondArray::from(
+                    times_ms.to_vec(),
+                )),
+                Arc::new(StringArray::from(hours.to_vec())),
+                Arc::new(Int64Array::from(durations.to_vec())),
+            ],
+        )
+        .expect("failed to create test timeseries RecordBatch")
+    }
+
+    fn range_request(
+        column: &str,
+        lower: Option<&str>,
+        lower_inclusive: bool,
+        upper: Option<&str>,
+        upper_inclusive: bool,
+    ) -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "duration_ms".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![crate::segment_query::RangePredicate {
+                column: column.to_owned(),
+                lower: lower.map(str::to_owned),
+                lower_inclusive,
+                upper: upper.map(str::to_owned),
+                upper_inclusive,
+            }],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    #[test]
+    fn empty_mutable_segment_is_pruned_by_build_filter() {
+        // A live table always has a registered mutable segment. After the
+        // final flush it is empty — a range query must not keep it alive
+        // (this is what blocked the PRUNED path on the benchmark env).
+        let seg = MutableSegment::new(timeseries_schema(), 0, 0);
+
+        let request = range_request("event_time", Some("1000"), false, None, false);
+        let filter = seg
+            .build_filter(&request)
+            .expect("empty mutable segment must yield a filter so the planner can prune it");
+        assert_eq!(
+            filter.count(),
+            Some(0),
+            "empty mutable segment must match zero rows"
+        );
+    }
+
+    #[test]
+    fn range_predicate_above_timestamp_max_prunes_mutable_segment() {
+        let schema = timeseries_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_timeseries_batch(
+                &schema,
+                &[1_000, 3_000, 5_000],
+                &["2026-06-11 05", "2026-06-11 05", "2026-06-11 06"],
+                &[10, 20, 30],
+            ),
+            1,
+        )
+        .expect("append should succeed");
+
+        // Lower bound strictly above max(event_time) = 5000 → no row can match.
+        let request = range_request("event_time", Some("6000"), false, None, false);
+        let filter = seg
+            .build_filter(&request)
+            .expect("range predicate excluding all rows must yield an empty filter");
+        assert_eq!(filter.count(), Some(0));
+    }
+
+    #[test]
+    fn range_predicate_overlapping_timestamp_range_does_not_prune() {
+        let schema = timeseries_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_timeseries_batch(
+                &schema,
+                &[1_000, 3_000, 5_000],
+                &["2026-06-11 05", "2026-06-11 05", "2026-06-11 06"],
+                &[10, 20, 30],
+            ),
+            1,
+        )
+        .expect("append should succeed");
+
+        // Lower bound inside [1000, 5000] → rows may match; the segment must
+        // NOT be pruned (range predicates fall through to the scan path).
+        let request = range_request("event_time", Some("3000"), false, None, false);
+        assert!(
+            seg.build_filter(&request).is_none(),
+            "overlapping range must not prune the mutable segment"
+        );
+    }
+
+    #[test]
+    fn range_predicate_above_dict_column_max_prunes_mutable_segment() {
+        // Production shape: `event_time > X` is translated by the optimizer
+        // to a range predicate on the derived Utf8 dimension (event_hour),
+        // which is a dictionary column in the mutable buffer.
+        let schema = timeseries_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_timeseries_batch(
+                &schema,
+                &[1_000, 3_000],
+                &["2026-06-11 05", "2026-06-11 06"],
+                &[10, 20],
+            ),
+            1,
+        )
+        .expect("append should succeed");
+
+        let request = range_request("event_hour", Some("2026-06-11 07"), true, None, false);
+        let filter = seg
+            .build_filter(&request)
+            .expect("string range predicate excluding all rows must yield an empty filter");
+        assert_eq!(filter.count(), Some(0));
+    }
+
+    #[test]
+    fn freeze_resets_mutable_segment_stats() {
+        let schema = timeseries_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_timeseries_batch(&schema, &[1_000, 2_000], &["a", "a"], &[10, 20]),
+            1,
+        )
+        .expect("append should succeed");
+        seg.freeze().expect("freeze should succeed");
+
+        // New data after the flush: stats must reflect ONLY the new rows.
+        seg.append(
+            make_timeseries_batch(&schema, &[10_000], &["b"], &[30]),
+            2,
+        )
+        .expect("append should succeed");
+
+        // Upper bound below the new min (10000) but above the OLD min
+        // (1000): stale stats would fail to prune this.
+        let prune_request = range_request("event_time", None, false, Some("3000"), true);
+        let filter = seg
+            .build_filter(&prune_request)
+            .expect("range below post-freeze min must prune");
+        assert_eq!(filter.count(), Some(0));
+
+        // Lower bound below the new min: overlaps the new data → no prune.
+        let keep_request = range_request("event_time", Some("5000"), false, None, false);
+        assert!(
+            seg.build_filter(&keep_request).is_none(),
+            "range covering post-freeze data must not prune"
+        );
+    }
+
+    #[test]
+    fn equality_predicate_outside_primitive_minmax_prunes_mutable_segment() {
+        let schema = timeseries_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_timeseries_batch(&schema, &[1_000], &["a"], &[100]),
+            1,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "duration_ms".to_owned(),
+                value: "99999".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let filter = seg
+            .build_filter(&request)
+            .expect("equality outside [min, max] on a primitive column must prune");
+        assert_eq!(filter.count(), Some(0));
+    }
+
+    #[test]
+    fn equality_predicate_within_primitive_minmax_returns_none() {
+        // Inside [min, max] stats cannot prune, and primitive columns have
+        // no dictionary to filter on — the segment falls through to scan.
+        let schema = timeseries_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_timeseries_batch(&schema, &[1_000, 2_000], &["a", "a"], &[100, 200]),
+            1,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "duration_ms".to_owned(),
+                value: "150".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            seg.build_filter(&request).is_none(),
+            "in-range equality on a primitive column cannot be bitmap-filtered"
         );
     }
 }
