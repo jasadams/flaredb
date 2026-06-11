@@ -218,6 +218,8 @@ pub async fn handle_flush(
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
             sorted_column.as_deref(),
+            seg.partition(),
+            latest_offset,
         )
         .await
         .context("failed to flush batches to Parquet during manual flush")?;

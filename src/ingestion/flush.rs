@@ -19,7 +19,9 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::SchemaRef;
 
-use crate::catalog::{BloomFilterColumnConfig, SegmentMetadata};
+use datafusion::parquet::file::reader::FileReader;
+
+use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::builder::CubeIndexBuilder;
 use crate::inverted_index;
@@ -33,6 +35,10 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// Returns `None` when the input contains zero rows (nothing to flush).
 /// Otherwise writes `{data_dir}/tables/{table_name}/{segment_id}/data.parquet`
 /// and returns the corresponding `SegmentMetadata` for catalog registration.
+///
+/// The segment ID is derived deterministically from `{table_name}__p{partition}__o{latest_offset}`,
+/// making the flush idempotent: if a crash occurs mid-flush, replaying the same
+/// messages produces the same segment ID and skips already-written files.
 #[allow(clippy::too_many_arguments)]
 pub async fn flush_batches(
     batches: Vec<RecordBatch>,
@@ -43,6 +49,8 @@ pub async fn flush_batches(
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    partition: i32,
+    latest_offset: i64,
 ) -> Result<Option<SegmentMetadata>> {
     flush_batches_with_cube(
         batches,
@@ -54,6 +62,8 @@ pub async fn flush_batches(
         inverted_index_columns,
         bloom_filter_columns,
         sorted_column,
+        partition,
+        latest_offset,
     )
     .await
 }
@@ -76,11 +86,78 @@ pub async fn flush_batches_with_cube(
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    partition: i32,
+    latest_offset: i64,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
     if row_count == 0 {
         return Ok(None);
+    }
+
+    // Derive a deterministic segment ID from the table, partition, and offset.
+    // This makes flush idempotent: replaying the same Kafka messages after a
+    // crash produces the same ID, and the existing segment is skipped below.
+    let segment_id = format!("{table_name}__p{partition}__o{latest_offset}");
+
+    // Create the segment directory.
+    let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
+    std::fs::create_dir_all(&segment_dir).with_context(|| {
+        format!(
+            "failed to create segment directory: {}",
+            segment_dir.display()
+        )
+    })?;
+
+    // Idempotent write: if a previous flush already wrote a valid data.parquet,
+    // skip the write and return metadata from the existing file. This handles
+    // the crash-after-parquet-write-but-before-catalog-update case.
+    let parquet_path = segment_dir.join("data.parquet");
+    if parquet_path.exists() {
+        let size_bytes = std::fs::metadata(&parquet_path)
+            .with_context(|| {
+                format!(
+                    "failed to read metadata for existing Parquet file: {}",
+                    parquet_path.display()
+                )
+            })?
+            .len();
+
+        // Read the actual row count from the on-disk Parquet file's footer
+        // metadata rather than trusting the in-memory batches (which may
+        // differ from what was previously written).
+        let file = std::fs::File::open(&parquet_path).with_context(|| {
+            format!(
+                "failed to open existing Parquet file for metadata read: {}",
+                parquet_path.display()
+            )
+        })?;
+        let reader = datafusion::parquet::file::reader::SerializedFileReader::new(file)
+            .context("failed to read existing Parquet metadata")?;
+        let parquet_row_count = reader.metadata().file_metadata().num_rows();
+        let on_disk_row_count = usize::try_from(parquet_row_count)
+            .context("Parquet row count exceeds usize")?;
+
+        tracing::info!(
+            table = table_name,
+            segment_id,
+            size_bytes,
+            row_count = on_disk_row_count,
+            "segment already exists on disk, skipping write (idempotent flush)"
+        );
+
+        return Ok(Some(SegmentMetadata {
+            id: segment_id,
+            row_count: on_disk_row_count,
+            size_bytes,
+            created_at: Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+        }));
     }
 
     // Merge all batches into a single RecordBatch, then drop the source
@@ -96,22 +173,9 @@ pub async fn flush_batches_with_cube(
         merged
     };
 
-    // Generate a ULID segment ID.
-    let segment_id = ulid::Ulid::new().to_string();
-
-    // Create the segment directory.
-    let segment_dir = data_dir.join("tables").join(table_name).join(&segment_id);
-    std::fs::create_dir_all(&segment_dir).with_context(|| {
-        format!(
-            "failed to create segment directory: {}",
-            segment_dir.display()
-        )
-    })?;
-
     // Write data.parquet into the segment directory using ArrowWriter so we
     // can pass bloom filter properties (DataFusion's write_parquet does not
     // expose per-column WriterProperties).
-    let parquet_path = segment_dir.join("data.parquet");
     let tmp_parquet_path = segment_dir.join("data.parquet.tmp");
     {
         let file = std::fs::File::create(&tmp_parquet_path).with_context(|| {
@@ -279,6 +343,169 @@ pub async fn flush_batches_with_cube(
     }))
 }
 
+/// Pattern matching deterministic segment IDs: `{table}__p{digit+}__o{digit+}`.
+///
+/// Uses double-underscore separators (`__p`, `__o`) to avoid false positives
+/// from table names that contain single underscores.
+///
+/// Used by reconciliation to distinguish deterministic segments from legacy
+/// ULID-named ones.
+fn is_deterministic_segment_id(table_name: &str, dir_name: &str) -> bool {
+    let prefix = format!("{table_name}__p");
+    let Some(rest) = dir_name.strip_prefix(&prefix) else {
+        return false;
+    };
+    // rest should be: {digits}__o{digits}
+    let Some(o_pos) = rest.find("__o") else {
+        return false;
+    };
+    let partition_part = &rest[..o_pos];
+    let offset_part = &rest[o_pos + 3..];
+    !partition_part.is_empty()
+        && partition_part.chars().all(|c| c.is_ascii_digit())
+        && !offset_part.is_empty()
+        && offset_part.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Scan a table's segment directory and clean up orphaned segments left by
+/// incomplete flushes.
+///
+/// **Deterministic segments** (`{table}__p\d+__o\d+`) that are NOT in the
+/// catalog are removed — they represent a flush that wrote the directory but
+/// crashed before the catalog was updated. Since the flush is idempotent,
+/// replaying from the Kafka offset will recreate them cleanly.
+///
+/// **Legacy ULID-named segments** are left untouched.
+///
+/// Additionally, any `.parquet.tmp` or `*.tmp` files inside segment
+/// directories are deleted (leftovers from the atomic tmp+rename write
+/// pattern after a crash mid-write).
+pub fn reconcile_orphaned_segments(
+    data_dir: &Path,
+    table_name: &str,
+    catalog: &Catalog,
+) -> Result<()> {
+    let table_dir = data_dir.join("tables").join(table_name);
+    if !table_dir.exists() {
+        return Ok(());
+    }
+
+    // Collect the set of segment IDs currently registered in the catalog.
+    let catalog_ids: std::collections::HashSet<&str> = catalog
+        .get_table(table_name)
+        .map(|t| t.segments().iter().map(|s| s.id.as_str()).collect())
+        .unwrap_or_default();
+
+    let entries = std::fs::read_dir(&table_dir).with_context(|| {
+        format!(
+            "failed to read table directory for reconciliation: {}",
+            table_dir.display()
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read directory entry in: {}",
+                table_dir.display()
+            )
+        })?;
+        let file_type = entry.file_type().with_context(|| {
+            format!(
+                "failed to get file type for: {}",
+                entry.path().display()
+            )
+        })?;
+
+        if !file_type.is_dir() {
+            // Clean up stray tmp files at the table level.
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.ends_with(".tmp") {
+                tracing::info!(
+                    table = table_name,
+                    file = %entry.path().display(),
+                    "removing stray tmp file during reconciliation"
+                );
+                std::fs::remove_file(entry.path()).with_context(|| {
+                    format!(
+                        "failed to remove tmp file: {}",
+                        entry.path().display()
+                    )
+                })?;
+            }
+            continue;
+        }
+
+        let dir_name = entry.file_name();
+        let dir_name_str = dir_name.to_string_lossy();
+        let segment_path = entry.path();
+
+        // Clean up any .tmp files inside this segment directory regardless
+        // of whether it's deterministic or legacy.
+        clean_tmp_files_in_dir(&segment_path)?;
+
+        // Only process deterministic-named segments for orphan deletion.
+        if is_deterministic_segment_id(table_name, &dir_name_str)
+            && !catalog_ids.contains(dir_name_str.as_ref())
+        {
+            tracing::info!(
+                table = table_name,
+                segment_id = %dir_name_str,
+                "removing orphaned deterministic segment not in catalog"
+            );
+            std::fs::remove_dir_all(&segment_path).with_context(|| {
+                format!(
+                    "failed to remove orphaned segment directory: {}",
+                    segment_path.display()
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Delete all `*.tmp` files inside a single directory (non-recursive).
+fn clean_tmp_files_in_dir(dir: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to read segment directory for tmp cleanup: {}",
+                    dir.display()
+                )
+            });
+        }
+    };
+
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read directory entry in: {}",
+                dir.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".tmp") {
+            tracing::info!(
+                file = %entry.path().display(),
+                "removing tmp file during reconciliation"
+            );
+            std::fs::remove_file(entry.path()).with_context(|| {
+                format!(
+                    "failed to remove tmp file: {}",
+                    entry.path().display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn sort_batch_by_column(batch: &RecordBatch, column_name: &str) -> Result<RecordBatch> {
     let col_idx = batch
         .schema()
@@ -356,6 +583,8 @@ mod tests {
             None,
             None,
             None,
+            0,
+            100,
         )
         .await
         .expect("flush_batches should succeed")
@@ -370,11 +599,10 @@ mod tests {
             "Parquet file size should be greater than zero"
         );
 
-        // Verify segment ID is a valid ULID (26 characters).
+        // Verify deterministic segment ID format.
         assert_eq!(
-            metadata.id.len(),
-            26,
-            "ULID segment ID should be 26 characters"
+            metadata.id, "users__p0__o100",
+            "segment ID should be deterministic from table/partition/offset"
         );
 
         // Verify the Parquet file exists on disk.
@@ -408,6 +636,8 @@ mod tests {
             None,
             None,
             None,
+            0,
+            0,
         )
         .await
         .expect("flush_batches should succeed")
@@ -469,6 +699,8 @@ mod tests {
             None,
             None,
             None,
+            0,
+            0,
         )
         .await
         .expect("flush_batches should succeed for empty input");
@@ -485,6 +717,8 @@ mod tests {
             None,
             None,
             None,
+            0,
+            0,
         )
         .await
         .expect("flush_batches should succeed for zero-row batch");
@@ -514,6 +748,8 @@ mod tests {
             None,
             None,
             None,
+            0,
+            0,
         )
         .await
         .expect("flush_batches should succeed")
@@ -541,6 +777,8 @@ mod tests {
             None,
             None,
             None,
+            0,
+            0,
         )
         .await
         .expect("flush_batches should succeed")
@@ -585,6 +823,8 @@ mod tests {
             None,
             None,
             Some("id"),
+            0,
+            0,
         )
         .await
         .expect("flush_batches should succeed")
@@ -630,5 +870,281 @@ mod tests {
         assert_eq!(names.value(0), "a", "names should follow sort order");
         assert_eq!(names.value(1), "b");
         assert_eq!(names.value(2), "c");
+    }
+
+    // -----------------------------------------------------------------------
+    // New tests for FLA-21: deterministic segment IDs + idempotent flush
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn deterministic_segment_id_from_partition_and_offset() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let schema = test_schema();
+
+        let batch = make_batch(&schema, &[1, 2], &["a", "b"], &[1.0, 2.0]);
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            None,
+            3,
+            42,
+        )
+        .await
+        .expect("flush should succeed")
+        .expect("should return Some");
+
+        assert_eq!(
+            meta.id, "events__p3__o42",
+            "segment ID should encode table, partition, and offset"
+        );
+
+        // Verify the same params produce the same ID (determinism).
+        // We can't flush again to the same dir because it already exists,
+        // but we can verify the format is deterministic by construction.
+        let expected_id = format!("events__p{}__o{}", 3, 42);
+        assert_eq!(meta.id, expected_id);
+    }
+
+    #[tokio::test]
+    async fn idempotent_flush_skips_existing_segment() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let schema = test_schema();
+
+        let batch1 = make_batch(&schema, &[1, 2], &["a", "b"], &[1.0, 2.0]);
+        let meta1 = flush_batches(
+            vec![batch1],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            None,
+            0,
+            100,
+        )
+        .await
+        .expect("first flush should succeed")
+        .expect("should return Some");
+
+        assert_eq!(meta1.id, "events__p0__o100");
+        let original_size = meta1.size_bytes;
+
+        // Flush again with same partition/offset — should skip the write.
+        let batch2 = make_batch(&schema, &[1, 2], &["a", "b"], &[1.0, 2.0]);
+        let meta2 = flush_batches(
+            vec![batch2],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            None,
+            0,
+            100,
+        )
+        .await
+        .expect("second flush should succeed (idempotent)")
+        .expect("should return Some");
+
+        assert_eq!(
+            meta2.id, "events__p0__o100",
+            "idempotent flush should return same segment ID"
+        );
+        assert_eq!(
+            meta2.size_bytes, original_size,
+            "idempotent flush should return same file size"
+        );
+    }
+
+    #[test]
+    fn idempotent_catalog_add_skips_duplicate() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load catalog");
+
+        let schema = test_schema();
+        catalog
+            .create_table("events", Arc::clone(&schema))
+            .expect("create_table should succeed");
+
+        let seg = SegmentMetadata {
+            id: "events__p0__o100".to_owned(),
+            row_count: 10,
+            size_bytes: 1024,
+            created_at: Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+        };
+
+        // Add once.
+        catalog
+            .add_segment("events", seg.clone())
+            .expect("first add should succeed");
+        assert_eq!(
+            catalog.get_table("events").unwrap().segments().len(),
+            1,
+            "should have 1 segment"
+        );
+
+        // Add again — should be a no-op.
+        catalog
+            .add_segment("events", seg)
+            .expect("duplicate add should succeed (idempotent)");
+        assert_eq!(
+            catalog.get_table("events").unwrap().segments().len(),
+            1,
+            "should still have 1 segment after duplicate add"
+        );
+    }
+
+    #[test]
+    fn reconcile_removes_orphaned_deterministic_segments() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load catalog");
+
+        let schema = test_schema();
+        catalog
+            .create_table("events", Arc::clone(&schema))
+            .expect("create_table should succeed");
+
+        // Register one segment in the catalog.
+        let registered = SegmentMetadata {
+            id: "events__p0__o100".to_owned(),
+            row_count: 5,
+            size_bytes: 512,
+            created_at: Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+        };
+        catalog
+            .add_segment("events", registered)
+            .expect("add should succeed");
+
+        let table_dir = tmp.path().join("tables").join("events");
+        std::fs::create_dir_all(&table_dir).expect("create table dir");
+
+        // Create the registered segment dir on disk.
+        std::fs::create_dir_all(table_dir.join("events__p0__o100")).expect("create registered dir");
+
+        // Create an orphaned deterministic segment (not in catalog).
+        std::fs::create_dir_all(table_dir.join("events__p0__o200")).expect("create orphan dir");
+
+        // Create a legacy ULID-named segment (should be left alone).
+        let ulid_name = ulid::Ulid::new().to_string();
+        std::fs::create_dir_all(table_dir.join(&ulid_name)).expect("create ULID dir");
+
+        reconcile_orphaned_segments(tmp.path(), "events", &catalog)
+            .expect("reconcile should succeed");
+
+        // Registered segment should still exist.
+        assert!(
+            table_dir.join("events__p0__o100").exists(),
+            "registered segment should not be deleted"
+        );
+
+        // Orphaned deterministic segment should be deleted.
+        assert!(
+            !table_dir.join("events__p0__o200").exists(),
+            "orphaned deterministic segment should be deleted"
+        );
+
+        // Legacy ULID segment should still exist.
+        assert!(
+            table_dir.join(&ulid_name).exists(),
+            "legacy ULID segment should not be deleted"
+        );
+    }
+
+    #[test]
+    fn reconcile_cleans_tmp_files_in_segment_dirs() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("should load catalog");
+
+        let table_dir = tmp.path().join("tables").join("events");
+
+        // Create a ULID segment dir with tmp files inside.
+        let ulid_name = ulid::Ulid::new().to_string();
+        let seg_dir = table_dir.join(&ulid_name);
+        std::fs::create_dir_all(&seg_dir).expect("create seg dir");
+        std::fs::write(seg_dir.join("data.parquet.tmp"), b"incomplete").expect("write tmp");
+        std::fs::write(seg_dir.join("startree.idx.tmp"), b"incomplete").expect("write idx tmp");
+        std::fs::write(seg_dir.join("data.parquet"), b"valid").expect("write parquet");
+
+        reconcile_orphaned_segments(tmp.path(), "events", &catalog)
+            .expect("reconcile should succeed");
+
+        // tmp files should be deleted.
+        assert!(
+            !seg_dir.join("data.parquet.tmp").exists(),
+            "data.parquet.tmp should be cleaned up"
+        );
+        assert!(
+            !seg_dir.join("startree.idx.tmp").exists(),
+            "startree.idx.tmp should be cleaned up"
+        );
+        // Valid files should remain.
+        assert!(
+            seg_dir.join("data.parquet").exists(),
+            "data.parquet should not be deleted"
+        );
+    }
+
+    #[test]
+    fn is_deterministic_segment_id_matches_correctly() {
+        // Valid patterns.
+        assert!(is_deterministic_segment_id("events", "events__p0__o100"));
+        assert!(is_deterministic_segment_id("events", "events__p3__o42"));
+        assert!(is_deterministic_segment_id(
+            "my_table",
+            "my_table__p12__o999"
+        ));
+
+        // ULID should not match.
+        assert!(!is_deterministic_segment_id(
+            "events",
+            "01HFZXM8N9Y5D3KGQR3B7W6P4E"
+        ));
+
+        // Wrong table prefix.
+        assert!(!is_deterministic_segment_id("events", "other__p0__o100"));
+
+        // Single-underscore separator should not match (old format).
+        assert!(!is_deterministic_segment_id("events", "events_p0_o100"));
+
+        // Missing offset.
+        assert!(!is_deterministic_segment_id("events", "events__p0"));
+
+        // Non-numeric partition.
+        assert!(!is_deterministic_segment_id("events", "events__pA__o100"));
+
+        // Empty partition.
+        assert!(!is_deterministic_segment_id("events", "events__p__o100"));
+
+        // Empty offset.
+        assert!(!is_deterministic_segment_id("events", "events__p0__o"));
+    }
+
+    #[test]
+    fn reconcile_noop_when_table_dir_does_not_exist() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let catalog = Catalog::load(tmp.path()).expect("should load catalog");
+
+        // Should not error when table directory doesn't exist.
+        reconcile_orphaned_segments(tmp.path(), "nonexistent", &catalog)
+            .expect("reconcile should succeed for missing table dir");
     }
 }

@@ -409,6 +409,10 @@ async fn main() {
 
     println!("\n=== Test 4: Full lifecycle — {total_rows} rows, flush every {flush_size} ===\n");
 
+    // The bench directory is wiped and recreated on every run, so using
+    // `total_ingested as i64` as the `latest_offset` parameter is safe:
+    // no prior segments exist that could collide with the deterministic
+    // segment ID `{table}__p{partition}__o{offset}`.
     let data_dir = PathBuf::from("/tmp/df_bench_segments");
     if data_dir.exists() {
         std::fs::remove_dir_all(&data_dir).expect("failed to clean bench dir");
@@ -461,6 +465,8 @@ async fn main() {
                 None,
                 None,
                 None,
+                0,
+                total_ingested as i64,
             )
             .await
             .expect("flush failed");
@@ -521,6 +527,8 @@ async fn main() {
     // ── Test 5: Full lifecycle — Parquet segments + cube index (no star-tree) ──
     println!("\n=== Test 5: Cube index — {total_rows} rows, flush every {flush_size} ===\n");
 
+    // Same as above: directory is wiped each run, so `cube_total_ingested`
+    // as the offset is safe for deterministic segment IDs.
     let cube_data_dir = PathBuf::from("/tmp/df_bench_cube_segments");
     if cube_data_dir.exists() {
         std::fs::remove_dir_all(&cube_data_dir).expect("failed to clean cube bench dir");
@@ -555,6 +563,8 @@ async fn main() {
                 None,
                 None,
                 None,
+                0,
+                cube_total_ingested as i64,
             )
             .await
             .expect("cube flush failed");
