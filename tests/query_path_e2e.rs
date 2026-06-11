@@ -909,10 +909,13 @@ async fn timestamp_range_with_equality_uses_index() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timestamp_range_upper_bound_translated() {
     let h = build_events_harness().await;
-    // Upper-bound range: event_time <= ...
+    // Upper-bound range: an exclusive, day-aligned bound is exactly
+    // translatable (`< 2026-05-28 00:00:00` ≡ `event_date < '2026-05-28'`).
+    // The previous `<= 23:59:59` shape is misaligned and now keeps the raw
+    // predicate (FLA-93) — covered by the fla93_* tests.
     h.assert_uses_index(
         "SELECT event_date, COUNT(*) FROM events \
-         WHERE event_time <= '2026-05-27 23:59:59' GROUP BY event_date",
+         WHERE event_time < '2026-05-28 00:00:00' GROUP BY event_date",
     )
     .await;
 }
@@ -920,10 +923,12 @@ async fn timestamp_range_upper_bound_translated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timestamp_range_both_bounds_translated() {
     let h = build_events_harness().await;
-    // Both bounds: event_time >= ... AND event_time <= ...
+    // Both bounds aligned: inclusive lower at a granule start + exclusive
+    // upper at a granule start — the only window shape that translates
+    // exactly (FLA-93).
     h.assert_uses_index(
         "SELECT event_date, SUM(duration_ms) FROM events \
-         WHERE event_time >= '2026-05-25 00:00:00' AND event_time <= '2026-05-27 23:59:59' \
+         WHERE event_time >= '2026-05-25 00:00:00' AND event_time < '2026-05-28 00:00:00' \
          GROUP BY event_date",
     )
     .await;
@@ -2359,4 +2364,270 @@ async fn fla91_in_range_mutable_segment_is_not_pruned() {
         info.total_segments, 1,
         "immutable segments pruned, mutable segment kept: {info:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-93 — range predicate translation to derived time dimensions must
+// be exact, not granule-coarsened
+// ---------------------------------------------------------------------------
+//
+// The bug: `try_translate_range_predicate` replaced a raw `event_time` range
+// predicate with the truncated derived-dimension predicate (`event_time > X`
+// → `event_hour > trunc(X)`), preserving the original bound inclusivity. The
+// translated predicate became the ONLY row filter on every execution path, so
+// any bound not aligned to the dimension granularity returned wrong results:
+// an exclusive lower bound dropped the entire boundary granule (undercount),
+// an inclusive lower bound mid-granule pulled in the whole granule
+// (overcount), with the symmetric pair on upper bounds.
+//
+// Ground truth for every test is hand-computed from FLA93_EVENTS_CSV below —
+// NOT derived from the optimizer path under test.
+
+/// Five rows across three hours of 2026-06-10. Hand-computed expectations in
+/// the tests reference these rows by their timestamp.
+const FLA93_EVENTS_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-10 06:30:00,click,1,10
+2026-06-10 07:05:00,click,2,100
+2026-06-10 07:30:00,view,3,200
+2026-06-10 07:45:00,click,4,400
+2026-06-10 08:15:00,view,5,800
+";
+
+fn fla93_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_hour",
+        TransformFunction::HourFromTimestamp,
+    )]
+}
+
+fn fla93_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Events harness with an HOUR-granularity transform (`event_time` →
+/// `event_hour`), the granularity where misaligned live-window bounds bite.
+async fn build_fla93_hour_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .build()
+        .await
+}
+
+/// Run COUNT(*) and SUM(duration_ms) with the given WHERE clause through the
+/// full optimizer session and assert both against hand-computed ground truth.
+async fn fla93_assert_exact(
+    h: &OptimizationTestHarness,
+    where_clause: &str,
+    expected_count: i64,
+    expected_sum: i64,
+) {
+    let count_sql = format!("SELECT COUNT(*) FROM events WHERE {where_clause}");
+    let count = fla90_scalar_i64(&h.execute_sql(&count_sql).await);
+    assert_eq!(
+        count, expected_count,
+        "COUNT(*) wrong for `{where_clause}`: expected {expected_count}, got {count}"
+    );
+
+    let sum_sql = format!("SELECT SUM(duration_ms) FROM events WHERE {where_clause}");
+    let sum = fla90_scalar_i64(&h.execute_sql(&sum_sql).await);
+    assert_eq!(
+        sum, expected_sum,
+        "SUM(duration_ms) wrong for `{where_clause}`: expected {expected_sum}, got {sum}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_exclusive_lower_bound_mid_granule_does_not_drop_boundary_hour() {
+    // The benchmark Q03/Q08 shape: `event_time > <mid-hour instant>`.
+    // Matching rows: 07:30, 07:45, 08:15 → count 3, sum 200+400+800 = 1400.
+    // Pre-fix: `event_hour > '2026-06-10 07'` dropped ALL of hour 07 →
+    // count 1, sum 800 (undercount).
+    let h = build_fla93_hour_harness().await;
+    fla93_assert_exact(&h, "event_time > '2026-06-10 07:10:00'", 3, 1400).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_inclusive_lower_bound_mid_granule_does_not_include_earlier_rows() {
+    // The overcount twin: `event_time >= <mid-hour instant>` must NOT count
+    // the 07:05 row. Matching rows: 07:30, 07:45, 08:15 → count 3, sum 1400.
+    // Pre-fix: `event_hour >= '2026-06-10 07'` pulled in 07:05 →
+    // count 4, sum 1500 (overcount).
+    let h = build_fla93_hour_harness().await;
+    fla93_assert_exact(&h, "event_time >= '2026-06-10 07:10:00'", 3, 1400).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_inclusive_upper_bound_mid_granule_does_not_include_later_rows() {
+    // `event_time <= '07:30:00'` matches 06:30, 07:05, 07:30 → count 3,
+    // sum 10+100+200 = 310.
+    // Pre-fix: `event_hour <= '2026-06-10 07'` pulled in 07:45 →
+    // count 4, sum 710 (overcount).
+    let h = build_fla93_hour_harness().await;
+    fla93_assert_exact(&h, "event_time <= '2026-06-10 07:30:00'", 3, 310).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_exclusive_upper_bound_mid_granule_does_not_drop_boundary_hour() {
+    // `event_time < '07:30:00'` matches 06:30, 07:05 → count 2, sum 110.
+    // Pre-fix: `event_hour < '2026-06-10 07'` dropped ALL of hour 07 →
+    // count 1, sum 10 (undercount).
+    let h = build_fla93_hour_harness().await;
+    fla93_assert_exact(&h, "event_time < '2026-06-10 07:30:00'", 2, 110).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_exclusive_lower_bound_at_granule_start_is_still_exact() {
+    // `event_time > '07:00:00'` (aligned but EXCLUSIVE) excludes only the
+    // exact instant 07:00:00 — every hour-07 row after it must match:
+    // 07:05, 07:30, 07:45, 08:15 → count 4, sum 1500.
+    // Pre-fix: `event_hour > '2026-06-10 07'` dropped hour 07 entirely →
+    // count 1, sum 800.
+    let h = build_fla93_hour_harness().await;
+    fla93_assert_exact(&h, "event_time > '2026-06-10 07:00:00'", 4, 1500).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_inclusive_upper_bound_at_granule_start_is_still_exact() {
+    // `event_time <= '08:00:00'` (aligned but INCLUSIVE) includes the exact
+    // instant 08:00:00 of hour 08 and nothing after: 06:30, 07:05, 07:30,
+    // 07:45 → count 4, sum 710.
+    // Pre-fix: `event_hour <= '2026-06-10 08'` pulled in 08:15 →
+    // count 5, sum 1510.
+    let h = build_fla93_hour_harness().await;
+    fla93_assert_exact(&h, "event_time <= '2026-06-10 08:00:00'", 4, 710).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_aligned_window_remains_exact_and_uses_index() {
+    // The dashboard window shape: inclusive-aligned lower + exclusive-aligned
+    // upper is EXACTLY translatable — it must keep the star-tree fast path
+    // and exact results. Matches hour 07: 07:05, 07:30, 07:45 → count 3,
+    // sum 700.
+    let h = build_fla93_hour_harness().await;
+    let window = "event_time >= '2026-06-10 07:00:00' AND event_time < '2026-06-10 08:00:00'";
+
+    h.assert_uses_index(&format!(
+        "SELECT SUM(duration_ms) FROM events WHERE {window}"
+    ))
+    .await;
+    fla93_assert_exact(&h, window, 3, 700).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_aligned_inclusive_lower_uses_index() {
+    // Aligned inclusive lower bound alone must keep the star-tree path.
+    let h = build_fla93_hour_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-10 07:00:00'",
+    )
+    .await;
+    fla93_assert_exact(&h, "event_time >= '2026-06-10 07:00:00'", 4, 1500).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_misaligned_bound_routes_to_scan_fallback() {
+    // Misaligned bounds cannot be answered exactly from pre-aggregated
+    // star-tree nodes — the raw predicate must be kept and segments routed
+    // to the scan path (NOT silently approximated via the index, and NOT
+    // bailed out of SegmentQuery entirely, which would lose stats pruning).
+    let h = build_fla93_hour_harness().await;
+    h.assert_scan_fallback(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-10 07:10:00'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_misaligned_window_outside_all_segments_still_pruned() {
+    // A misaligned window strictly outside every segment's [min, max] must
+    // still hit the PRUNED fast path with zero segments: the raw
+    // `event_time` predicate prunes via FLA-91's normalized column stats.
+    let h = build_fla93_hour_harness().await;
+    h.assert_pruned("SELECT SUM(duration_ms) FROM events WHERE event_time > '2027-01-01 00:23:45'")
+        .await;
+}
+
+/// Mutable-segment rows in the FULL fla93 events schema (base + derived
+/// `event_hour`), as the ingestion task appends post-transform batches.
+const FLA93_MUTABLE_ROWS: &str = "\
+event_time,event_type,user_id,duration_ms,event_hour
+2026-06-10 09:05:00,click,7,32,2026-06-10 09
+2026-06-10 09:40:00,view,8,64,2026-06-10 09
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_misaligned_bound_filters_mutable_segment_rows_exactly() {
+    // The live-window scenario: buffered (mutable segment) rows mid-hour
+    // with a misaligned bound. `event_time > '09:10:00'` matches only the
+    // 09:40 mutable row → count 1, sum 64. All immutable rows are earlier.
+    // Pre-fix: `event_hour > '2026-06-10 09'` matched nothing → count 0.
+    let h = OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .mutable_segment(FLA93_MUTABLE_ROWS)
+        .build()
+        .await;
+
+    let count = fla90_scalar_i64(
+        &h.execute_sql("SELECT COUNT(*) FROM events WHERE event_time > '2026-06-10 09:10:00'")
+            .await,
+    );
+    assert_eq!(
+        count, 1,
+        "only the 09:40 mutable row matches `event_time > 09:10:00`"
+    );
+
+    let sum = fla90_scalar_i64(
+        &h.execute_sql(
+            "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-10 09:10:00'",
+        )
+        .await,
+    );
+    assert_eq!(sum, 64, "only the 09:40 mutable row (duration 64) matches");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla93_day_granularity_misaligned_bound_is_exact() {
+    // DATE_FROM_TIMESTAMP has the same failure mode at day granularity: any
+    // sub-day bound is misaligned. `event_time > '2026-05-26 12:00:00'`
+    // matches 2026-05-27 08:00, 16:00 and 2026-05-28 12:00, 20:00 from
+    // EVENTS_CSV → count 4, sum 500+600+700+800 = 2600.
+    // Pre-fix: `event_date > '2026-05-26'` happens to give the same rows
+    // ONLY because no row falls between 12:00 and midnight on the 26th —
+    // so use a bound that bites: `> '2026-05-27 10:00:00'` matches
+    // 2026-05-27 16:00 and both 05-28 rows → count 3, sum 600+700+800=2100.
+    // Pre-fix: `event_date > '2026-05-27'` dropped the 16:00 row →
+    // count 2, sum 1500 (undercount).
+    let h = build_events_harness().await;
+    let count = fla90_scalar_i64(
+        &h.execute_sql("SELECT COUNT(*) FROM events WHERE event_time > '2026-05-27 10:00:00'")
+            .await,
+    );
+    assert_eq!(count, 3, "rows at 05-27 16:00, 05-28 12:00, 05-28 20:00");
+
+    let sum = fla90_scalar_i64(
+        &h.execute_sql(
+            "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-05-27 10:00:00'",
+        )
+        .await,
+    );
+    assert_eq!(sum, 2100, "600 + 700 + 800");
 }

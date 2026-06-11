@@ -299,6 +299,26 @@ impl SegmentIndexes {
         let mut stats_map: HashMap<String, (Option<ColumnStatValue>, Option<ColumnStatValue>)> =
             HashMap::new();
 
+        // The embedded Arrow schema resolves timestamp units that parquet's
+        // logical types cannot represent: second-granularity Arrow timestamps
+        // are written as plain INT64 with NO logical type, so the divisor
+        // lookup below would otherwise leave their stats in seconds while
+        // predicate bounds are epoch millis (FLA-93).
+        let arrow_types: HashMap<String, datafusion::arrow::datatypes::DataType> =
+            datafusion::parquet::arrow::parquet_to_arrow_schema(
+                metadata.file_metadata().schema_descr(),
+                metadata.file_metadata().key_value_metadata(),
+            )
+            .ok()
+            .map(|schema| {
+                schema
+                    .fields()
+                    .iter()
+                    .map(|f| (f.name().clone(), f.data_type().clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         for rg_idx in 0..num_row_groups {
             let rg_meta = metadata.row_group(rg_idx);
 
@@ -311,7 +331,8 @@ impl SegmentIndexes {
                 };
 
                 let logical_type = col_meta.column_descr().logical_type_ref();
-                let (rg_min, rg_max) = extract_min_max(statistics, logical_type);
+                let (rg_min, rg_max) =
+                    extract_min_max(statistics, logical_type, arrow_types.get(&col_name));
 
                 let entry = stats_map.entry(col_name).or_insert((None, None));
 
@@ -372,20 +393,36 @@ impl SegmentIndexes {
     }
 }
 
-/// Divisor that converts a raw Int64 timestamp stat in the column's own
-/// unit to epoch milliseconds. `1` for non-timestamp columns and
-/// millisecond timestamps.
-const fn timestamp_millis_divisor(
+/// `(multiplier, divisor)` pair that converts a raw Int64 timestamp stat in
+/// the column's own unit to epoch milliseconds. `(1, 1)` for non-timestamp
+/// columns and millisecond timestamps.
+///
+/// The Arrow type (from the embedded `ARROW:schema` metadata) takes
+/// precedence: parquet has no SECONDS timestamp unit, so second-granularity
+/// Arrow timestamps carry no parquet logical type at all. Files without
+/// Arrow metadata resolve through the parquet logical type.
+const fn timestamp_millis_conversion(
+    arrow_type: Option<&datafusion::arrow::datatypes::DataType>,
     logical_type: Option<&datafusion::parquet::basic::LogicalType>,
-) -> i64 {
-    use datafusion::parquet::basic::{LogicalType, TimeUnit};
+) -> (i64, i64) {
+    use datafusion::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
+    use datafusion::parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
+
+    if let Some(DataType::Timestamp(unit, _)) = arrow_type {
+        return match unit {
+            ArrowTimeUnit::Second => (1_000, 1),
+            ArrowTimeUnit::Millisecond => (1, 1),
+            ArrowTimeUnit::Microsecond => (1, 1_000),
+            ArrowTimeUnit::Nanosecond => (1, 1_000_000),
+        };
+    }
     match logical_type {
         Some(LogicalType::Timestamp { unit, .. }) => match unit {
-            TimeUnit::MILLIS => 1,
-            TimeUnit::MICROS => 1_000,
-            TimeUnit::NANOS => 1_000_000,
+            ParquetTimeUnit::MILLIS => (1, 1),
+            ParquetTimeUnit::MICROS => (1, 1_000),
+            ParquetTimeUnit::NANOS => (1, 1_000_000),
         },
-        _ => 1,
+        _ => (1, 1),
     }
 }
 
@@ -404,9 +441,10 @@ const fn div_ceil_i64(v: i64, d: i64) -> i64 {
 fn extract_min_max(
     stats: &datafusion::parquet::file::statistics::Statistics,
     logical_type: Option<&datafusion::parquet::basic::LogicalType>,
+    arrow_type: Option<&datafusion::arrow::datatypes::DataType>,
 ) -> (Option<ColumnStatValue>, Option<ColumnStatValue>) {
     use datafusion::parquet::file::statistics::Statistics;
-    let ts_divisor = timestamp_millis_divisor(logical_type);
+    let (ts_mul, ts_divisor) = timestamp_millis_conversion(arrow_type, logical_type);
     match stats {
         Statistics::Int32(s) => (
             s.min_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
@@ -414,9 +452,10 @@ fn extract_min_max(
         ),
         Statistics::Int64(s) => (
             s.min_opt()
-                .map(|v| ColumnStatValue::Int64(v.div_euclid(ts_divisor))),
-            s.max_opt()
-                .map(|v| ColumnStatValue::Int64(div_ceil_i64(*v, ts_divisor))),
+                .map(|v| ColumnStatValue::Int64(v.saturating_mul(ts_mul).div_euclid(ts_divisor))),
+            s.max_opt().map(|v| {
+                ColumnStatValue::Int64(div_ceil_i64(v.saturating_mul(ts_mul), ts_divisor))
+            }),
         ),
         Statistics::Float(s) => (
             s.min_opt().map(|v| ColumnStatValue::Double(f64::from(*v))),

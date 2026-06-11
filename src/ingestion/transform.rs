@@ -491,6 +491,80 @@ pub fn translate_literal_to_dimension(
     }
 }
 
+/// Whether a range-predicate literal sits exactly on a granule boundary of
+/// the expression's output domain (e.g. `2026-06-10 07:00:00` for an
+/// hour-granularity transform).
+///
+/// A translated predicate is an exact substitute for the raw predicate only
+/// when the bound literal is granule-aligned (the optimizer additionally
+/// checks that the bound's inclusivity matches the truncation direction).
+/// For a misaligned literal the truncated value no longer represents the
+/// same point on the timeline, so the translated predicate is merely a
+/// superset filter and must not replace the raw row filter (FLA-93).
+///
+/// Literals that cannot be parsed are reported as misaligned — the caller
+/// keeps the raw predicate, which is always correct.
+pub fn is_literal_granule_aligned(literal: &str, expression: &TransformExpression) -> bool {
+    use chrono::Timelike;
+
+    match expression {
+        TransformExpression::Legacy { function, .. } => match function {
+            TransformFunction::DateFromTimestamp | TransformFunction::DateFromString => {
+                parse_literal_to_datetime(literal)
+                    .is_some_and(|dt| dt.time() == chrono::NaiveTime::MIN)
+            }
+            TransformFunction::HourFromTimestamp | TransformFunction::HourFromString => {
+                parse_literal_to_datetime(literal)
+                    .is_some_and(|dt| dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0)
+            }
+        },
+        // Prefix extraction: a literal no longer than the kept prefix is its
+        // own truncation, so lexicographic comparison against the derived
+        // column sees the full literal.
+        TransformExpression::Substr { start, length, .. } => {
+            *start == 0 && literal.chars().count() <= *length
+        }
+        TransformExpression::DateFormat { pattern, .. } => parse_literal_to_datetime(literal)
+            .is_some_and(|dt| datetime_aligned_to_pattern(&dt, pattern)),
+        // Epoch seconds keep everything down to the second.
+        TransformExpression::ToEpochSeconds { .. } => {
+            parse_literal_to_datetime(literal).is_some_and(|dt| dt.nanosecond() == 0)
+        }
+        // Epoch millis is lossless for millisecond-precision literals (the
+        // optimizer normalizes timestamp scalars to epoch millis).
+        TransformExpression::ToEpochMillis { .. } => {
+            parse_literal_to_datetime(literal).is_some_and(|dt| dt.nanosecond() % 1_000_000 == 0)
+        }
+    }
+}
+
+/// Whether `dt` is aligned to the granularity captured by a `dateFormat`
+/// pattern: every component FINER than the finest specifier in the pattern
+/// must be at its minimum.
+fn datetime_aligned_to_pattern(dt: &chrono::NaiveDateTime, pattern: &str) -> bool {
+    use chrono::{Datelike, Timelike};
+
+    if pattern.contains("%S") {
+        return dt.nanosecond() == 0;
+    }
+    if pattern.contains("%M") {
+        return dt.second() == 0 && dt.nanosecond() == 0;
+    }
+    if pattern.contains("%H") {
+        return dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0;
+    }
+    if pattern.contains("%d") {
+        return dt.time() == chrono::NaiveTime::MIN;
+    }
+    if pattern.contains("%m") {
+        return dt.day() == 1 && dt.time() == chrono::NaiveTime::MIN;
+    }
+    if pattern.contains("%Y") {
+        return dt.month() == 1 && dt.day() == 1 && dt.time() == chrono::NaiveTime::MIN;
+    }
+    false
+}
+
 /// Legacy translate helper — handles the old `TransformFunction` enum.
 fn translate_literal_legacy(literal: &str, function: TransformFunction) -> Option<String> {
     match function {
@@ -1419,6 +1493,130 @@ mod tests {
             TransformFunction::HourFromTimestamp.is_range_translatable(),
             "HourFromTimestamp produces YYYY-MM-DD HH — monotonically ordered"
         );
+    }
+
+    // -- is_literal_granule_aligned (FLA-93) --
+
+    fn date_expr() -> TransformExpression {
+        TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::DateFromTimestamp,
+        }
+    }
+
+    fn hour_expr() -> TransformExpression {
+        TransformExpression::Legacy {
+            source_column: "ts".to_owned(),
+            function: TransformFunction::HourFromTimestamp,
+        }
+    }
+
+    #[test]
+    fn aligned_midnight_is_day_aligned() {
+        assert!(is_literal_granule_aligned(
+            "2026-06-10 00:00:00",
+            &date_expr()
+        ));
+        assert!(is_literal_granule_aligned("2026-06-10", &date_expr()));
+    }
+
+    #[test]
+    fn mid_day_is_not_day_aligned() {
+        assert!(!is_literal_granule_aligned(
+            "2026-06-10 07:10:00",
+            &date_expr()
+        ));
+        assert!(!is_literal_granule_aligned(
+            "2026-06-10 23:59:59",
+            &date_expr()
+        ));
+    }
+
+    #[test]
+    fn top_of_hour_is_hour_aligned() {
+        assert!(is_literal_granule_aligned(
+            "2026-06-10 07:00:00",
+            &hour_expr()
+        ));
+    }
+
+    #[test]
+    fn mid_hour_is_not_hour_aligned() {
+        assert!(!is_literal_granule_aligned(
+            "2026-06-10 07:10:00",
+            &hour_expr()
+        ));
+        assert!(!is_literal_granule_aligned(
+            "2026-06-10 07:00:01",
+            &hour_expr()
+        ));
+        assert!(!is_literal_granule_aligned(
+            "2026-06-10 07:00:00.500",
+            &hour_expr()
+        ));
+    }
+
+    #[test]
+    fn epoch_millis_literal_alignment() {
+        // 2026-06-10 07:00:00 UTC = 1781074800000 ms; +1s is misaligned.
+        assert!(is_literal_granule_aligned("1781074800000", &hour_expr()));
+        assert!(!is_literal_granule_aligned("1781074801000", &hour_expr()));
+    }
+
+    #[test]
+    fn unparseable_literal_is_not_aligned() {
+        assert!(!is_literal_granule_aligned("not-a-timestamp", &hour_expr()));
+    }
+
+    #[test]
+    fn substr_prefix_alignment_depends_on_length() {
+        let expr = TransformExpression::Substr {
+            column: "ts".to_owned(),
+            start: 0,
+            length: 10,
+        };
+        // A literal that IS its own truncation is aligned.
+        assert!(is_literal_granule_aligned("2026-06-10", &expr));
+        // A longer literal loses information when truncated.
+        assert!(!is_literal_granule_aligned("2026-06-10 07:00:00", &expr));
+    }
+
+    #[test]
+    fn date_format_pattern_alignment() {
+        let day = TransformExpression::DateFormat {
+            column: "ts".to_owned(),
+            pattern: "%Y-%m-%d".to_owned(),
+        };
+        assert!(is_literal_granule_aligned("2026-06-10 00:00:00", &day));
+        assert!(!is_literal_granule_aligned("2026-06-10 07:00:00", &day));
+
+        let hour = TransformExpression::DateFormat {
+            column: "ts".to_owned(),
+            pattern: "%Y-%m-%d %H".to_owned(),
+        };
+        assert!(is_literal_granule_aligned("2026-06-10 07:00:00", &hour));
+        assert!(!is_literal_granule_aligned("2026-06-10 07:30:00", &hour));
+    }
+
+    #[test]
+    fn epoch_conversions_alignment() {
+        let secs = TransformExpression::ToEpochSeconds {
+            column: "ts".to_owned(),
+        };
+        assert!(is_literal_granule_aligned("2026-06-10 07:10:05", &secs));
+        assert!(!is_literal_granule_aligned(
+            "2026-06-10 07:10:05.250",
+            &secs
+        ));
+
+        let millis = TransformExpression::ToEpochMillis {
+            column: "ts".to_owned(),
+        };
+        assert!(is_literal_granule_aligned(
+            "2026-06-10 07:10:05.250",
+            &millis
+        ));
+        assert!(is_literal_granule_aligned("1781074801000", &millis));
     }
 
     // -- translate_literal_to_dimension --

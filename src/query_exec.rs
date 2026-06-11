@@ -912,27 +912,26 @@ async fn execute_scan_query(
             .map_err(|e| anyhow::anyhow!("filter failed: {e}"))?;
     }
 
+    // Range bound literals are typed to the column's schema type (raw
+    // timestamp bounds arrive as epoch-millisecond strings). Collect the
+    // exprs first: `df.schema()` borrows `df`, which the filter loop moves.
+    let mut range_filters: Vec<Expr> = Vec::new();
     for rp in &request.range_predicates {
-        if let Some(ref lower) = rp.lower {
-            let bound_expr = if rp.lower_inclusive {
-                col(&rp.column).gt_eq(lit(lower.as_str()))
-            } else {
-                col(&rp.column).gt(lit(lower.as_str()))
-            };
-            df = df
-                .filter(bound_expr)
-                .map_err(|e| anyhow::anyhow!("range filter failed: {e}"))?;
-        }
-        if let Some(ref upper) = rp.upper {
-            let bound_expr = if rp.upper_inclusive {
-                col(&rp.column).lt_eq(lit(upper.as_str()))
-            } else {
-                col(&rp.column).lt(lit(upper.as_str()))
-            };
-            df = df
-                .filter(bound_expr)
-                .map_err(|e| anyhow::anyhow!("range filter failed: {e}"))?;
-        }
+        let field = df
+            .schema()
+            .field_with_unqualified_name(&rp.column)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "range predicate column '{}' not in scan view: {e}",
+                    rp.column
+                )
+            })?;
+        range_filters.extend(rp.filter_exprs(field.data_type())?);
+    }
+    for bound_expr in range_filters {
+        df = df
+            .filter(bound_expr)
+            .map_err(|e| anyhow::anyhow!("range filter failed: {e}"))?;
     }
 
     let non_hll_aggs: Vec<&crate::segment_query::AggregateExpr> = request
