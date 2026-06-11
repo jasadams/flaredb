@@ -131,7 +131,6 @@ async fn main() -> Result<()> {
     );
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
-    let pk_optimizer = rust_olap::pk_optimizer::PkIndexOptimizer::new(Arc::clone(&catalog_arc));
     let segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog_arc),
         data_dir.clone(),
@@ -141,12 +140,8 @@ async fn main() -> Result<()> {
     )
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
-    let pk_lookup_planner = rust_olap::pk_optimizer::PkLookupPlanner::new(
-        Arc::clone(&repl_state.pk_index_registry),
-        data_dir.clone(),
-    );
     let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(pk_lookup_planner), Arc::new(segment_query_planner)],
+        extension_planners: vec![Arc::new(segment_query_planner)],
     };
     let config = rust_olap::default_session_config().with_information_schema(true);
 
@@ -173,7 +168,6 @@ async fn main() -> Result<()> {
             .with_config(config)
             .with_runtime_env(runtime_env)
             .with_default_features()
-            .with_optimizer_rule(Arc::new(pk_optimizer))
             .with_optimizer_rule(Arc::new(optimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
@@ -182,7 +176,6 @@ async fn main() -> Result<()> {
         SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
-            .with_optimizer_rule(Arc::new(pk_optimizer))
             .with_optimizer_rule(Arc::new(optimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
