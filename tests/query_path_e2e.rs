@@ -374,6 +374,7 @@ async fn load_csv_segment_with_transforms(
         inverted_index_columns,
         None,
         None,
+        None,
     )
     .await
     .expect("write_segment should succeed");

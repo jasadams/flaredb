@@ -477,14 +477,17 @@ async fn process_bloom_filter(
         return Ok(());
     }
 
-    // Read the sorted column config from the catalog so we can preserve
-    // sorting metadata when rewriting the Parquet file.
-    let sorted_column = {
+    // Read the sorted column and no-dictionary column configs from the catalog
+    // so we can preserve encoding metadata when rewriting the Parquet file.
+    let (sorted_column, no_dictionary_columns) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(&job.table_name)
-            .and_then(|t| t.sorted_column().map(String::from))
+        let table = cat.get_table(&job.table_name);
+        let sc = table.and_then(|t| t.sorted_column().map(String::from));
+        let ndc = table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec));
+        drop(cat);
+        (sc, ndc)
     };
 
     // Write the new Parquet file with bloom filters to a staging path.
@@ -501,7 +504,13 @@ async fn process_bloom_filter(
             )
         })?;
         let sorting = crate::segment::resolve_sorting_columns(&schema, sorted_column.as_deref());
-        let props = build_writer_properties(Some(&configs_owned), sorting);
+        let props = build_writer_properties(
+            Some(&configs_owned),
+            sorting,
+            &schema,
+            sorted_column.as_deref(),
+            no_dictionary_columns.as_deref(),
+        );
         let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
             file,
             Arc::clone(&schema),

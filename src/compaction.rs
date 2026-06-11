@@ -647,25 +647,34 @@ fn remove_orphan_segment_dirs(
     Ok(())
 }
 
-/// Fetch the bloom filter and sorted column config for a table from the
-/// catalog (read lock).
+/// Per-column Parquet writer config extracted from the catalog for compaction.
+struct CompactionWriterConfig {
+    bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
+    sorted_column: Option<String>,
+    no_dictionary_columns: Option<Vec<String>>,
+}
+
+/// Fetch the bloom filter, sorted column, and no-dictionary column config
+/// for a table from the catalog (read lock).
 fn table_compaction_config(
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
-) -> Result<(
-    Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
-    Option<String>,
-)> {
+) -> Result<CompactionWriterConfig> {
     let cat = catalog
         .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
     let table = cat
         .get_table(table_name)
         .context("table disappeared during compaction")?;
-    let configs = table.bloom_filter_columns().map(<[_]>::to_vec);
-    let sorted = table.sorted_column().map(String::from);
+    let bloom_filter_columns = table.bloom_filter_columns().map(<[_]>::to_vec);
+    let sorted_column = table.sorted_column().map(String::from);
+    let no_dictionary_columns = table.no_dictionary_columns().map(<[_]>::to_vec);
     drop(cat);
-    Ok((configs, sorted))
+    Ok(CompactionWriterConfig {
+        bloom_filter_columns,
+        sorted_column,
+        no_dictionary_columns,
+    })
 }
 
 /// Read all batches from a Parquet file synchronously and return them with
@@ -710,6 +719,7 @@ fn write_compacted_files(
     live_row_count: usize,
     bloom_configs: Option<&[crate::catalog::BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
 ) -> Result<()> {
     std::fs::create_dir_all(staging_dir)
         .with_context(|| format!("failed to create staging dir: {}", staging_dir.display()))?;
@@ -726,7 +736,13 @@ fn write_compacted_files(
             )
         })?;
         let sorting = crate::segment::resolve_sorting_columns(schema, sorted_column);
-        let props = build_writer_properties(bloom_configs, sorting);
+        let props = build_writer_properties(
+            bloom_configs,
+            sorting,
+            schema,
+            sorted_column,
+            no_dictionary_columns,
+        );
         let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
             .context("failed to create ArrowWriter for compaction")?;
 
@@ -962,15 +978,16 @@ fn stage_live_rows(
         return Ok(None);
     }
 
-    let (bloom_configs, sorted_column) = table_compaction_config(catalog, table_name)?;
+    let writer_config = table_compaction_config(catalog, table_name)?;
 
     write_compacted_files(
         staging_dir,
         &schema,
         &filtered,
         live_row_count,
-        bloom_configs.as_deref(),
-        sorted_column.as_deref(),
+        writer_config.bloom_filter_columns.as_deref(),
+        writer_config.sorted_column.as_deref(),
+        writer_config.no_dictionary_columns.as_deref(),
     )?;
 
     // Size of the compacted file for the catalog update (rename-invariant).

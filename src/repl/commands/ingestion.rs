@@ -176,7 +176,14 @@ pub async fn handle_flush(
         guard.clone()
     };
 
-    let (schema, star_tree_config, inverted_index_columns, bloom_filter_columns, sorted_column) = {
+    let (
+        schema,
+        star_tree_config,
+        inverted_index_columns,
+        bloom_filter_columns,
+        sorted_column,
+        no_dictionary_columns,
+    ) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -188,8 +195,9 @@ pub async fn handle_flush(
         let inv = table_meta.inverted_index_columns().map(<[_]>::to_vec);
         let bloom = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
         let sc = table_meta.sorted_column().map(String::from);
+        let ndc = table_meta.no_dictionary_columns().map(<[_]>::to_vec);
         drop(cat);
-        (s, stc, inv, bloom, sc)
+        (s, stc, inv, bloom, sc, ndc)
     };
 
     let mut total_flushed: usize = 0;
@@ -218,6 +226,7 @@ pub async fn handle_flush(
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
             sorted_column.as_deref(),
+            no_dictionary_columns.as_deref(),
             seg.partition(),
             latest_offset,
         )

@@ -307,6 +307,12 @@ struct TableMetadataDef {
     /// Optional column name to sort by when flushing to Parquet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sorted_column: Option<String>,
+    /// Optional list of columns that should NOT use dictionary encoding.
+    /// These columns get delta-based encodings instead, which is better for
+    /// high-cardinality strings (e.g., UUIDs, URLs) and already-sorted
+    /// integer columns where dictionary overhead exceeds the benefit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_dictionary_columns: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +370,7 @@ pub struct TableMetadata {
     bloom_filter_columns: Option<Vec<BloomFilterColumnConfig>>,
     upsert_config: Option<UpsertConfig>,
     sorted_column: Option<String>,
+    no_dictionary_columns: Option<Vec<String>>,
 }
 
 impl TableMetadata {
@@ -450,6 +457,11 @@ impl TableMetadata {
     /// The column to sort by when flushing to Parquet, if any.
     pub fn sorted_column(&self) -> Option<&str> {
         self.sorted_column.as_deref()
+    }
+
+    /// Columns that should not use dictionary encoding, if any.
+    pub fn no_dictionary_columns(&self) -> Option<&[String]> {
+        self.no_dictionary_columns.as_deref()
     }
 }
 
@@ -567,6 +579,7 @@ impl Catalog {
                     bloom_filter_columns: def.bloom_filter_columns,
                     upsert_config: def.upsert_config,
                     sorted_column: def.sorted_column,
+                    no_dictionary_columns: def.no_dictionary_columns,
                 },
             );
         }
@@ -837,6 +850,7 @@ impl Catalog {
                     bloom_filter_columns: meta.bloom_filter_columns.clone(),
                     upsert_config: meta.upsert_config.clone(),
                     sorted_column: meta.sorted_column.clone(),
+                    no_dictionary_columns: meta.no_dictionary_columns.clone(),
                 },
             );
         }
@@ -922,6 +936,7 @@ impl Catalog {
                 bloom_filter_columns: None,
                 upsert_config,
                 sorted_column: None,
+                no_dictionary_columns: None,
             },
         );
 

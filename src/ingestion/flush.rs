@@ -49,6 +49,7 @@ pub async fn flush_batches(
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
     partition: i32,
     latest_offset: i64,
 ) -> Result<Option<SegmentMetadata>> {
@@ -62,6 +63,7 @@ pub async fn flush_batches(
         inverted_index_columns,
         bloom_filter_columns,
         sorted_column,
+        no_dictionary_columns,
         partition,
         latest_offset,
     )
@@ -86,6 +88,7 @@ pub async fn flush_batches_with_cube(
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
     partition: i32,
     latest_offset: i64,
 ) -> Result<Option<SegmentMetadata>> {
@@ -135,8 +138,8 @@ pub async fn flush_batches_with_cube(
         let reader = datafusion::parquet::file::reader::SerializedFileReader::new(file)
             .context("failed to read existing Parquet metadata")?;
         let parquet_row_count = reader.metadata().file_metadata().num_rows();
-        let on_disk_row_count = usize::try_from(parquet_row_count)
-            .context("Parquet row count exceeds usize")?;
+        let on_disk_row_count =
+            usize::try_from(parquet_row_count).context("Parquet row count exceeds usize")?;
 
         tracing::info!(
             table = table_name,
@@ -188,7 +191,13 @@ pub async fn flush_batches_with_cube(
             .try_clone()
             .context("failed to clone file handle for fsync")?;
         let sorting = crate::segment::resolve_sorting_columns(&schema, sorted_column);
-        let props = build_writer_properties(bloom_filter_columns, sorting);
+        let props = build_writer_properties(
+            bloom_filter_columns,
+            sorting,
+            &schema,
+            sorted_column,
+            no_dictionary_columns,
+        );
         let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
             file,
             Arc::clone(&schema),
@@ -405,17 +414,11 @@ pub fn reconcile_orphaned_segments(
 
     for entry in entries {
         let entry = entry.with_context(|| {
-            format!(
-                "failed to read directory entry in: {}",
-                table_dir.display()
-            )
+            format!("failed to read directory entry in: {}", table_dir.display())
         })?;
-        let file_type = entry.file_type().with_context(|| {
-            format!(
-                "failed to get file type for: {}",
-                entry.path().display()
-            )
-        })?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to get file type for: {}", entry.path().display()))?;
 
         if !file_type.is_dir() {
             // Clean up stray tmp files at the table level.
@@ -428,10 +431,7 @@ pub fn reconcile_orphaned_segments(
                     "removing stray tmp file during reconciliation"
                 );
                 std::fs::remove_file(entry.path()).with_context(|| {
-                    format!(
-                        "failed to remove tmp file: {}",
-                        entry.path().display()
-                    )
+                    format!("failed to remove tmp file: {}", entry.path().display())
                 })?;
             }
             continue;
@@ -482,12 +482,8 @@ fn clean_tmp_files_in_dir(dir: &Path) -> Result<()> {
     };
 
     for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "failed to read directory entry in: {}",
-                dir.display()
-            )
-        })?;
+        let entry = entry
+            .with_context(|| format!("failed to read directory entry in: {}", dir.display()))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.ends_with(".tmp") {
@@ -496,10 +492,7 @@ fn clean_tmp_files_in_dir(dir: &Path) -> Result<()> {
                 "removing tmp file during reconciliation"
             );
             std::fs::remove_file(entry.path()).with_context(|| {
-                format!(
-                    "failed to remove tmp file: {}",
-                    entry.path().display()
-                )
+                format!("failed to remove tmp file: {}", entry.path().display())
             })?;
         }
     }
@@ -583,6 +576,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             100,
         )
@@ -632,6 +626,7 @@ mod tests {
             "scores",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -699,6 +694,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             0,
         )
@@ -713,6 +709,7 @@ mod tests {
             "empty_table",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -748,6 +745,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             0,
         )
@@ -773,6 +771,7 @@ mod tests {
             "single",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -823,6 +822,7 @@ mod tests {
             None,
             None,
             Some("id"),
+            None,
             0,
             0,
         )
@@ -891,6 +891,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             3,
             42,
         )
@@ -925,6 +926,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             100,
         )
@@ -942,6 +944,7 @@ mod tests {
             "events",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
