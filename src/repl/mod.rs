@@ -85,6 +85,7 @@ impl ReplState {
         task_health: TaskHealthRegistry,
     ) -> Self {
         let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
+        let pk_index_registry = rust_olap::upsert::new_pk_index_registry();
         let table_provider_registry =
             rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
         Self {
@@ -95,6 +96,7 @@ impl ReplState {
                 catalog,
                 data_dir,
                 Arc::clone(&bitmap_registry),
+                Arc::clone(&pk_index_registry),
                 Arc::clone(&table_provider_registry),
             ),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
@@ -102,7 +104,7 @@ impl ReplState {
             task_health,
             memory_pressure_monitor: None,
             memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            pk_index_registry: rust_olap::upsert::new_pk_index_registry(),
+            pk_index_registry,
             bitmap_registry,
             table_provider_registry,
         }

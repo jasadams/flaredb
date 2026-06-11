@@ -76,6 +76,12 @@ pub(crate) fn get_bitmap(
 ///
 /// This runs during segment flush — not per-row — so flushing all bitmaps
 /// for the table is acceptable.
+///
+/// The registry snapshot is taken while holding the catalog write lock:
+/// compaction holds that lock across its directory swap and registry bitmap
+/// replacement, so snapshotting under it guarantees we never write a
+/// pre-compaction (old `doc_id` space) bitmap into a post-compaction segment
+/// directory (FLA-89).
 #[allow(clippy::significant_drop_tightening)]
 pub(crate) fn flush_dirty_bitmaps(
     registry: &BitmapRegistry,
@@ -83,6 +89,10 @@ pub(crate) fn flush_dirty_bitmaps(
     data_dir: &Path,
     table_name: &str,
 ) -> Result<()> {
+    let mut cat = catalog
+        .write()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
     let bitmaps_snapshot: Vec<(String, RoaringBitmap)> = {
         let reg = registry
             .read()
@@ -104,11 +114,6 @@ pub(crate) fn flush_dirty_bitmaps(
     if bitmaps_snapshot.is_empty() {
         return Ok(());
     }
-
-    // Write each bitmap to disk and update the catalog.
-    let mut cat = catalog
-        .write()
-        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
 
     for (segment_id, bitmap) in &bitmaps_snapshot {
         let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);

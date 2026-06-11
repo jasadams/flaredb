@@ -16,6 +16,7 @@ use crate::ingestion::mutable_table_provider::TableProviderRegistry;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment::build_writer_properties;
 use crate::segment_query::filter_batches_by_bitmap;
+use crate::upsert::PkIndexRegistry;
 
 /// A list of `(table_name, segment_id)` pairs identifying segments.
 type SegmentList = Vec<(String, String)>;
@@ -72,6 +73,7 @@ pub struct BackgroundCompactionTask {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     bitmap_registry: BitmapRegistry,
+    pk_index_registry: PkIndexRegistry,
     provider_registry: TableProviderRegistry,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -81,11 +83,14 @@ pub struct BackgroundCompactionTask {
 impl BackgroundCompactionTask {
     /// Create a new `BackgroundCompactionTask` that is not yet running.
     ///
-    /// The bitmap and provider registries are the live in-memory state that
-    /// segment deletion must keep consistent: deleting a segment without
-    /// removing its registry bitmap halts ingestion on the next bitmap
-    /// flush, and without refreshing the live provider every data-scanning
-    /// query on the table fails (FLA-88).
+    /// The bitmap, PK index, and provider registries are the live in-memory
+    /// state that segment deletion and rewriting must keep consistent:
+    /// deleting a segment without removing its registry bitmap halts
+    /// ingestion on the next bitmap flush, and without refreshing the live
+    /// provider every data-scanning query on the table fails (FLA-88).
+    /// Rewriting a segment renumbers `doc_id`s, so the registry bitmap and
+    /// the PK index must be moved into the new `doc_id` space in lockstep
+    /// (FLA-89).
     ///
     /// Call [`start`] to spawn the background scanning loop.
     #[must_use]
@@ -93,12 +98,14 @@ impl BackgroundCompactionTask {
         catalog: Arc<RwLock<Catalog>>,
         data_dir: PathBuf,
         bitmap_registry: BitmapRegistry,
+        pk_index_registry: PkIndexRegistry,
         provider_registry: TableProviderRegistry,
     ) -> Self {
         Self {
             catalog,
             data_dir,
             bitmap_registry,
+            pk_index_registry,
             provider_registry,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
@@ -120,6 +127,7 @@ impl BackgroundCompactionTask {
         let catalog = Arc::clone(&self.catalog);
         let data_dir = self.data_dir.clone();
         let bitmap_registry = Arc::clone(&self.bitmap_registry);
+        let pk_index_registry = Arc::clone(&self.pk_index_registry);
         let provider_registry = Arc::clone(&self.provider_registry);
         let shutdown = Arc::clone(&self.shutdown);
         let scan_interval_secs = self.policy.scan_interval.as_secs();
@@ -136,6 +144,7 @@ impl BackgroundCompactionTask {
                     let data_dir_c = data_dir.clone();
                     let policy_c = policy.clone();
                     let bitmap_registry_c = Arc::clone(&bitmap_registry);
+                    let pk_index_registry_c = Arc::clone(&pk_index_registry);
                     let provider_registry_c = Arc::clone(&provider_registry);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         scan_and_compact(
@@ -143,6 +152,7 @@ impl BackgroundCompactionTask {
                             &data_dir_c,
                             &policy_c,
                             &bitmap_registry_c,
+                            &pk_index_registry_c,
                             &provider_registry_c,
                         );
                     })
@@ -374,6 +384,7 @@ fn scan_and_compact(
     data_dir: &std::path::Path,
     policy: &CompactionPolicy,
     bitmap_registry: &BitmapRegistry,
+    pk_index_registry: &PkIndexRegistry,
     provider_registry: &TableProviderRegistry,
 ) {
     // Recover from any incomplete compaction operations before scanning.
@@ -421,6 +432,7 @@ fn scan_and_compact(
             &table_name,
             &segment_id,
             bitmap_registry,
+            pk_index_registry,
             provider_registry,
         ) {
             tracing::warn!(
@@ -749,55 +761,61 @@ fn write_compacted_files(
     Ok(())
 }
 
-/// Rewrite a segment, keeping only live rows according to its validity bitmap.
+/// Rewrite a segment, keeping only live rows according to its validity bitmap,
+/// coordinating with the live in-memory upsert state (FLA-89).
 ///
-/// Uses a crash-safe four-phase directory swap:
-/// 1. Read `data.parquet` and `valid_docs.bitmap`, filter to live rows
-/// 2. Write compacted files to a staging directory (`{segment_id}.compacting`)
-/// 3. Rename `segment_dir` → `segment_dir.old` (backup old data)
-/// 4. Rename `staging_dir` → `segment_dir` (promote new data)
-/// 5. Update catalog metadata
-/// 6. Delete `segment_dir.old` (cleanup)
+/// The rewrite renumbers `doc_id`s (only live rows remain, `0..N`), so three
+/// pieces of in-memory state must move in lockstep with the directory swap:
+/// the segment's registry bitmap, the PK index entries pointing at the
+/// segment, and the table's live provider snapshot.
 ///
-/// A crash at any point leaves the segment in a state that
-/// [`recover_incomplete_compactions`] can repair on the next compaction scan.
+/// **Phase 1 (no locks, expensive)**: [`stage_live_rows`] snapshots the LIVE
+/// bitmap, filters the Parquet data to live rows, and writes the staging
+/// directory.
+///
+/// **Phase 2 (critical section, cheap)**: lock the table's
+/// `PartitionUpsertManager` (freezes all upsert processing — invalidations
+/// are applied under that lock), then the catalog write lock (serializes
+/// against `flush_dirty_bitmaps`, which snapshots registry bitmaps under it).
+/// Re-check that the live bitmap still equals the Phase 1 snapshot — if
+/// upserts landed during the rewrite, abort and let the next scan retry.
+/// Then swap directories, replace the registry bitmap with a fresh all-valid
+/// bitmap in the new `doc_id` space, update the catalog, rebuild the PK
+/// index for the segment, and refresh the live provider.
+///
+/// Lock order is manager → catalog → registries; no other path acquires the
+/// manager while holding the catalog, so the order is acyclic.
+///
+/// The directory swap itself is the same crash-safe sequence as before
+/// (backup rename → promote rename), repaired on restart by
+/// [`recover_incomplete_compactions`].
 fn compact_segment(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     table_name: &str,
     segment_id: &str,
     bitmap_registry: &BitmapRegistry,
+    pk_index_registry: &PkIndexRegistry,
     provider_registry: &TableProviderRegistry,
 ) -> Result<()> {
     let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
     let staging_dir = segment_dir.with_file_name(format!("{segment_id}.compacting"));
     let backup_dir = segment_dir.with_file_name(format!("{segment_id}.old"));
-    let parquet_path = segment_dir.join("data.parquet");
 
-    // Clean up any leftover staging directory from a previous interrupted attempt.
-    if staging_dir.exists() {
-        std::fs::remove_dir_all(&staging_dir).with_context(|| {
-            format!(
-                "failed to remove stale staging dir: {}",
-                staging_dir.display()
-            )
-        })?;
-    }
+    // ---- Phase 1: snapshot, filter, and stage (no locks held) ----
 
-    // Step 1: Read Parquet data synchronously.
-    let (schema, batches) = read_parquet_batches(&parquet_path)?;
-
-    // Step 2: Load validity bitmap.
-    let bitmap = ParquetSegment::load_bitmap(&segment_dir)?
-        .context("compaction target has no validity bitmap")?;
-
-    // Step 3: Filter batches.
-    let filtered = filter_batches_by_bitmap(&batches, &bitmap)?;
-
-    let live_row_count: usize = filtered.iter().map(RecordBatch::num_rows).sum();
-
-    // Step 4: If no live rows, delete the segment entirely.
-    if live_row_count == 0 {
+    let Some((bitmap_snapshot, live_row_count, new_size)) = stage_live_rows(
+        catalog,
+        table_name,
+        segment_id,
+        &segment_dir,
+        &staging_dir,
+        bitmap_registry,
+    )?
+    else {
+        // No live rows remain — delete the segment entirely. A fully-dead
+        // segment has no PK index entries pointing at it (upserts repoint
+        // entries as they invalidate rows), so no PK coordination is needed.
         return delete_dead_segment(
             catalog,
             table_name,
@@ -805,85 +823,84 @@ fn compact_segment(
             bitmap_registry,
             provider_registry,
         );
-    }
+    };
 
-    let (bloom_configs, sorted_column) = table_compaction_config(catalog, table_name)?;
+    // ---- Phase 2: critical section ----
 
-    // Step 5: Write compacted files to the staging directory.
-    write_compacted_files(
-        &staging_dir,
-        &schema,
-        &filtered,
-        live_row_count,
-        bloom_configs.as_deref(),
-        sorted_column.as_deref(),
+    // Freeze upsert processing for the table. Multi-partition tables share
+    // one manager, so this blocks every partition's upsert path at once.
+    let manager_arc = pk_index_registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("PK index registry lock poisoned: {e}"))?
+        .get(table_name)
+        .map(Arc::clone);
+    let mut manager_guard = match manager_arc.as_ref() {
+        Some(mutex) => Some(
+            mutex
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let swapped = swap_segment_and_live_state(
+        catalog,
+        table_name,
+        segment_id,
+        bitmap_registry,
+        &StagedRewrite {
+            segment_dir: &segment_dir,
+            staging_dir: &staging_dir,
+            backup_dir: &backup_dir,
+            bitmap_snapshot: &bitmap_snapshot,
+            live_row_count,
+            new_size,
+        },
     )?;
-
-    // Phase 1: Backup old segment data.
-    std::fs::rename(&segment_dir, &backup_dir).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            segment_dir.display(),
-            backup_dir.display()
-        )
-    })?;
-
-    // Phase 2: Promote staging directory to segment directory.
-    std::fs::rename(&staging_dir, &segment_dir).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            staging_dir.display(),
-            segment_dir.display()
-        )
-    })?;
-
-    // Read the new parquet file size for catalog update.
-    let new_parquet_path = segment_dir.join("data.parquet");
-    let new_size = std::fs::metadata(&new_parquet_path)
-        .with_context(|| {
+    if !swapped {
+        // Upserts invalidated more rows while the staging files were being
+        // written — the rewrite is stale. Abort; the segment remains a
+        // candidate and the next scan retries against the newer bitmap.
+        drop(manager_guard);
+        std::fs::remove_dir_all(&staging_dir).with_context(|| {
             format!(
-                "failed to read metadata for compacted file: {}",
-                new_parquet_path.display()
+                "failed to remove aborted staging dir: {}",
+                staging_dir.display()
             )
-        })?
-        .len();
-
-    // Phase 3: Update catalog with new metadata.
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        let table = cat
-            .get_table(table_name)
-            .context("table disappeared during compaction")?;
-
-        let seg = table
-            .segments()
-            .iter()
-            .find(|s| s.id == segment_id)
-            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
-
-        // Remove and re-add with updated fields. Preserves original created_at
-        // so retention policies still work correctly.
-        let mut updated_seg = seg.clone();
-        updated_seg.row_count = live_row_count;
-        updated_seg.size_bytes = new_size;
-        updated_seg.invalid_row_count = Some(0);
-        // Clear index fields since the data has changed — indexes must be rebuilt.
-        updated_seg.index_config_hash = None;
-        updated_seg.index_size_bytes = None;
-        updated_seg.indexed_at = None;
-
-        cat.remove_segment(table_name, segment_id)?;
-        cat.add_segment(table_name, updated_seg)?;
-        cat.save()?;
+        })?;
+        tracing::info!(
+            "compaction: live bitmap for segment {segment_id} in table {table_name} \
+             changed during rewrite; retrying on next scan"
+        );
+        return Ok(());
     }
 
-    // Phase 4: Clean up the backup directory.
+    // Still under the manager lock: repoint the PK index at the new doc_id
+    // space by re-scanning the compacted file — the same correction the
+    // flush path performs after freeze() compacts out invalidated rows.
+    if let Some(mgr) = manager_guard.as_deref_mut() {
+        mgr.rebuild_segment_index(segment_id, &segment_dir)
+            .with_context(|| {
+                format!("failed to rebuild PK index for compacted segment '{segment_id}'")
+            })?;
+    }
+    drop(manager_guard);
+
+    // Clean up the backup directory.
     if backup_dir.exists() {
         std::fs::remove_dir_all(&backup_dir)
             .with_context(|| format!("failed to remove backup dir: {}", backup_dir.display()))?;
+    }
+
+    // Refresh the live provider so queries stop using the stale snapshot
+    // (pre-compaction row_count and segment metadata). Done after releasing
+    // the catalog write lock — the refresh takes a catalog read lock.
+    if let Some(provider) =
+        crate::ingestion::mutable_table_provider::get_table_provider(provider_registry, table_name)
+    {
+        provider
+            .refresh_immutable_from_catalog(catalog, table_name)
+            .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
     }
 
     tracing::info!(
@@ -892,6 +909,179 @@ fn compact_segment(
     );
 
     Ok(())
+}
+
+/// Phase 1 of [`compact_segment`]: snapshot the live validity bitmap, filter
+/// the segment's rows by it, and write the staged files (no locks held).
+///
+/// The in-memory registry bitmap is authoritative — it holds invalidations
+/// that have not been flushed to disk yet (vector 1 of FLA-89). The on-disk
+/// bitmap is used only when no registry entry exists, i.e. no ingestion has
+/// ever registered in-memory state for the segment, in which case disk is
+/// the only source and no concurrent upserts are possible.
+///
+/// Returns `None` when no rows are live (the caller deletes the segment
+/// instead of rewriting it), otherwise the bitmap snapshot the staged files
+/// were filtered by, the live row count, and the staged Parquet file size.
+fn stage_live_rows(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    segment_id: &str,
+    segment_dir: &std::path::Path,
+    staging_dir: &std::path::Path,
+    bitmap_registry: &BitmapRegistry,
+) -> Result<Option<(RoaringBitmap, usize, u64)>> {
+    // Clean up any leftover staging directory from a previous interrupted attempt.
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(staging_dir).with_context(|| {
+            format!(
+                "failed to remove stale staging dir: {}",
+                staging_dir.display()
+            )
+        })?;
+    }
+
+    let (schema, batches) = read_parquet_batches(&segment_dir.join("data.parquet"))?;
+
+    let bitmap_snapshot: RoaringBitmap =
+        match crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id) {
+            Some(bitmap_lock) => bitmap_lock
+                .read()
+                .map_err(|e| {
+                    anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}")
+                })?
+                .clone(),
+            None => ParquetSegment::load_bitmap(segment_dir)?
+                .context("compaction target has no validity bitmap")?,
+        };
+
+    let filtered = filter_batches_by_bitmap(&batches, &bitmap_snapshot)?;
+
+    let live_row_count: usize = filtered.iter().map(RecordBatch::num_rows).sum();
+    if live_row_count == 0 {
+        return Ok(None);
+    }
+
+    let (bloom_configs, sorted_column) = table_compaction_config(catalog, table_name)?;
+
+    write_compacted_files(
+        staging_dir,
+        &schema,
+        &filtered,
+        live_row_count,
+        bloom_configs.as_deref(),
+        sorted_column.as_deref(),
+    )?;
+
+    // Size of the compacted file for the catalog update (rename-invariant).
+    let new_size = std::fs::metadata(staging_dir.join("data.parquet"))
+        .context("failed to read metadata for compacted staging file")?
+        .len();
+
+    Ok(Some((bitmap_snapshot, live_row_count, new_size)))
+}
+
+/// A segment rewrite staged on disk by [`stage_live_rows`], ready for the
+/// atomic swap.
+struct StagedRewrite<'a> {
+    segment_dir: &'a std::path::Path,
+    staging_dir: &'a std::path::Path,
+    backup_dir: &'a std::path::Path,
+    /// The live bitmap the staged files were filtered by.
+    bitmap_snapshot: &'a RoaringBitmap,
+    live_row_count: usize,
+    new_size: u64,
+}
+
+/// The atomic half of [`compact_segment`]: under the catalog write lock,
+/// verify the live bitmap is unchanged, swap the segment directories, replace
+/// the registry bitmap with a fresh all-valid bitmap in the new `doc_id`
+/// space, and update the catalog metadata.
+///
+/// Returns `Ok(false)` if the live bitmap diverged from the staged snapshot
+/// (the caller aborts and retries on a later scan). The caller must hold the
+/// table's upsert manager lock, which freezes the only writer of the
+/// segment's bitmap; the catalog write lock serializes the swap against
+/// `flush_dirty_bitmaps`, which snapshots registry bitmaps under it.
+fn swap_segment_and_live_state(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    segment_id: &str,
+    bitmap_registry: &BitmapRegistry,
+    staged: &StagedRewrite<'_>,
+) -> Result<bool> {
+    let mut cat = catalog
+        .write()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+    // Optimistic re-check: the Phase 1 snapshot is only valid if no upsert
+    // invalidated further rows while the staging files were written.
+    let registry_entry =
+        crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id);
+    if let Some(ref bitmap_lock) = registry_entry {
+        let live = bitmap_lock
+            .read()
+            .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?;
+        if *live != *staged.bitmap_snapshot {
+            return Ok(false);
+        }
+    }
+
+    // Backup old segment data, then promote the staging directory.
+    std::fs::rename(staged.segment_dir, staged.backup_dir).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            staged.segment_dir.display(),
+            staged.backup_dir.display()
+        )
+    })?;
+    std::fs::rename(staged.staging_dir, staged.segment_dir).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            staged.staging_dir.display(),
+            staged.segment_dir.display()
+        )
+    })?;
+
+    // Replace the registry bitmap with a fresh all-valid bitmap in the new
+    // doc_id space. A new entry (not in-place mutation) keeps in-flight
+    // queries that already hold the old bitmap Arc consistent with the old
+    // file they have open.
+    if registry_entry.is_some() {
+        let new_row_count =
+            u32::try_from(staged.live_row_count).context("compacted row count exceeds u32::MAX")?;
+        let fresh: RoaringBitmap = (0..new_row_count).collect();
+        crate::bitmap_registry::register_bitmap(bitmap_registry, table_name, segment_id, fresh)?;
+    }
+
+    // Update catalog metadata.
+    let table = cat
+        .get_table(table_name)
+        .context("table disappeared during compaction")?;
+
+    let seg = table
+        .segments()
+        .iter()
+        .find(|s| s.id == segment_id)
+        .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+
+    // Remove and re-add with updated fields. Preserves original created_at
+    // so retention policies still work correctly.
+    let mut updated_seg = seg.clone();
+    updated_seg.row_count = staged.live_row_count;
+    updated_seg.size_bytes = staged.new_size;
+    updated_seg.invalid_row_count = Some(0);
+    // Clear index fields since the data has changed — indexes must be rebuilt.
+    updated_seg.index_config_hash = None;
+    updated_seg.index_size_bytes = None;
+    updated_seg.indexed_at = None;
+
+    cat.remove_segment(table_name, segment_id)?;
+    cat.add_segment(table_name, updated_seg)?;
+    cat.save()?;
+    drop(cat);
+
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1518,7 @@ mod tests {
             "users",
             "seg-compact",
             &crate::bitmap_registry::new_bitmap_registry(),
+            &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
         )
         .expect("compact should succeed");
@@ -1437,6 +1628,7 @@ mod tests {
             "users",
             "seg-dead",
             &crate::bitmap_registry::new_bitmap_registry(),
+            &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
         )
         .expect("compact should succeed");
@@ -1798,6 +1990,7 @@ mod tests {
             "users",
             "seg-idx",
             &crate::bitmap_registry::new_bitmap_registry(),
+            &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
         )
         .expect("compact should succeed");
@@ -2141,6 +2334,325 @@ mod tests {
         assert_eq!(total_rows, 4, "only the live segment's rows should remain");
     }
 
+    // -- FLA-89: partial compaction must coordinate with live upsert state --
+
+    /// Read all `id` column values from a segment's `data.parquet`, in row order.
+    fn read_segment_ids(seg_dir: &std::path::Path) -> Vec<i64> {
+        let file = std::fs::File::open(seg_dir.join("data.parquet")).expect("open parquet");
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .expect("reader builder")
+            .build()
+            .expect("reader");
+        let mut ids = Vec::new();
+        for batch in reader {
+            let batch = batch.expect("read batch");
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column is Int64");
+            ids.extend(col.iter().map(|v| v.expect("non-null id")));
+        }
+        ids
+    }
+
+    /// Catalog + on-disk segment fixture for the FLA-89 tests: 5 rows
+    /// (ids 1..=5), `disk_valid` rows valid in the on-disk bitmap.
+    fn setup_compaction_fixture(
+        data_dir: &std::path::Path,
+        disk_valid: &[u32],
+        invalid_count: usize,
+    ) -> Arc<RwLock<Catalog>> {
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("users", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+
+        let ids = [1, 2, 3, 4, 5];
+        let names = ["Alice", "Bob", "Charlie", "Dave", "Eve"];
+        let seg_dir = write_test_segment(data_dir, "users", "seg-live", &ids, &names, disk_valid);
+
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        let size_bytes = std::fs::metadata(seg_dir.join("data.parquet"))
+            .expect("parquet meta")
+            .len();
+        catalog
+            .add_segment(
+                "users",
+                SegmentMetadata {
+                    id: "seg-live".to_owned(),
+                    row_count: 5,
+                    size_bytes,
+                    created_at: old,
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: Some(invalid_count),
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                },
+            )
+            .expect("add segment");
+        catalog.save().expect("save");
+        Arc::new(RwLock::new(catalog))
+    }
+
+    #[test]
+    fn compact_uses_live_registry_bitmap_not_stale_disk_bitmap() {
+        // Vector 1: rows invalidated via the in-memory registry since the
+        // last bitmap flush must NOT survive compaction. The on-disk bitmap
+        // is stale (all rows valid); the authoritative live bitmap in the
+        // registry has rows 1 and 3 (ids 2 and 4) upsert-invalidated.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Disk bitmap: ALL rows valid (stale — last flushed before the upserts).
+        let catalog_arc = setup_compaction_fixture(data_dir, &[0, 1, 2, 3, 4], 2);
+
+        // Live registry bitmap: rows 1 and 3 invalidated, not yet flushed.
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let live: RoaringBitmap = [0u32, 2, 4].into_iter().collect();
+        crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
+            .expect("register live bitmap");
+
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-live",
+            &registry,
+            &crate::upsert::new_pk_index_registry(),
+            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        )
+        .expect("compact should succeed");
+
+        let seg_dir = data_dir.join("tables").join("users").join("seg-live");
+        let ids = read_segment_ids(&seg_dir);
+        assert_eq!(
+            ids,
+            vec![1, 3, 5],
+            "compaction must drop rows invalidated in the live registry bitmap \
+             (ids 2 and 4 were upsert-superseded after the last bitmap flush)"
+        );
+    }
+
+    #[test]
+    fn flush_after_compaction_does_not_clobber_rewritten_bitmap() {
+        // Vector 2: after compaction renumbers doc_ids, the registry must
+        // hold a fresh all-valid bitmap in the NEW doc_id space so the next
+        // flush_dirty_bitmaps does not write the old-space bitmap over the
+        // rewritten segment.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        // Disk and registry agree: rows 0, 2, 4 valid (vector 2 isolated).
+        let catalog_arc = setup_compaction_fixture(data_dir, &[0, 2, 4], 2);
+
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let live: RoaringBitmap = [0u32, 2, 4].into_iter().collect();
+        crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
+            .expect("register live bitmap");
+
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-live",
+            &registry,
+            &crate::upsert::new_pk_index_registry(),
+            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        )
+        .expect("compact should succeed");
+
+        // The next bitmap flush must not clobber the rewritten segment.
+        crate::bitmap_registry::flush_dirty_bitmaps(&registry, &catalog_arc, data_dir, "users")
+            .expect("flush_dirty_bitmaps should succeed");
+
+        let seg_dir = data_dir.join("tables").join("users").join("seg-live");
+        let on_disk = ParquetSegment::load_bitmap(&seg_dir)
+            .expect("load bitmap")
+            .expect("bitmap exists");
+        let expected: RoaringBitmap = (0u32..3).collect();
+        assert_eq!(
+            on_disk, expected,
+            "after compaction + flush, the on-disk bitmap must be all-valid \
+             in the new doc_id space {{0,1,2}} — not the stale old-space bitmap"
+        );
+    }
+
+    #[test]
+    fn compaction_rebuilds_pk_index_doc_ids() {
+        // Vector 3: the PK index maps PK → (segment_id, doc_id). After
+        // compaction renumbers doc_ids, upserting a PK whose row survived
+        // must invalidate the CORRECT row in the new doc_id space.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let catalog_arc = setup_compaction_fixture(data_dir, &[0, 2, 4], 2);
+        let seg_dir = data_dir.join("tables").join("users").join("seg-live");
+
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let live: RoaringBitmap = [0u32, 2, 4].into_iter().collect();
+        crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
+            .expect("register live bitmap");
+
+        // Build the PK index exactly as ingestion startup does, and register
+        // it so compaction can coordinate with it.
+        let mut mgr = crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]);
+        mgr.rebuild_from_segments(&[("seg-live".to_owned(), seg_dir.clone())])
+            .expect("rebuild PK index");
+        let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
+        let pk_registry = crate::upsert::new_pk_index_registry();
+        pk_registry
+            .write()
+            .expect("pk registry lock")
+            .insert("users".to_owned(), Arc::clone(&mgr_arc));
+
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-live",
+            &registry,
+            &pk_registry,
+            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        )
+        .expect("compact should succeed");
+
+        // Locate the surviving row for id=5 in the rewritten file.
+        let new_ids = read_segment_ids(&seg_dir);
+        let expected_doc_id = u32::try_from(
+            new_ids
+                .iter()
+                .position(|&id| id == 5)
+                .expect("id 5 survived compaction"),
+        )
+        .expect("doc_id fits u32");
+
+        // Simulate the upsert of PK id=5: the old location returned by the
+        // index is the row that gets invalidated.
+        let schema = test_schema();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![5_i64])),
+                Arc::new(StringArray::from(vec![Some("Eve v2")])),
+            ],
+        )
+        .expect("create upsert batch");
+
+        let mut mgr = mgr_arc.lock().expect("manager lock");
+        let pk_hash = mgr.hash_primary_key(&batch, 0).expect("hash PK");
+        let old = mgr
+            .add_record(
+                pk_hash,
+                crate::upsert::manager::SegmentRef::Immutable {
+                    segment_id: "seg-new".to_owned(),
+                },
+                0,
+            )
+            .expect("PK id=5 must already be in the index");
+        drop(mgr);
+
+        assert!(
+            matches!(
+                &old.segment_ref,
+                crate::upsert::manager::SegmentRef::Immutable { segment_id } if segment_id == "seg-live"
+            ),
+            "old location should reference the compacted segment"
+        );
+        assert_eq!(
+            old.doc_id, expected_doc_id,
+            "PK index must hold the post-compaction doc_id for id=5 — a stale \
+             old-space doc_id would invalidate the wrong row"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_refreshes_live_provider_row_count() {
+        // Shared with FLA-88: the live MutableTableProvider caches an
+        // immutable SegmentTable snapshot with the pre-compaction row_count.
+        // COUNT(*) is served from that metadata, so a stale snapshot reports
+        // phantom rows after compaction.
+        use crate::ingestion::mutable_segment::MutableSegment;
+        use crate::ingestion::mutable_table_provider::MutableTableProvider;
+        use crate::table_provider::SegmentTable;
+        use datafusion::prelude::SessionContext;
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let catalog_arc = setup_compaction_fixture(data_dir, &[0, 2, 4], 2);
+        let seg_dir = data_dir.join("tables").join("users").join("seg-live");
+
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let live: RoaringBitmap = [0u32, 2, 4].into_iter().collect();
+        crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
+            .expect("register live bitmap");
+
+        // Build the live provider exactly as ingestion does.
+        let schema = test_schema();
+        let segments = vec![Arc::new(crate::parquet_segment::ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            5,
+        ))];
+        let immutable: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(SegmentTable::new(Arc::clone(&schema), segments));
+        let mutable_segments = Arc::new(RwLock::new(vec![Arc::new(MutableSegment::new(
+            Arc::clone(&schema),
+            0,
+            0,
+        ))]));
+        let provider = Arc::new(MutableTableProvider::new(
+            Arc::clone(&schema),
+            immutable,
+            mutable_segments,
+        ));
+
+        let ctx = SessionContext::new();
+        ctx.register_table("users", Arc::clone(&provider) as _)
+            .expect("register provider");
+
+        let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        crate::ingestion::mutable_table_provider::register_table_provider(
+            &providers,
+            "users",
+            Arc::clone(&provider),
+        )
+        .expect("register provider in registry");
+
+        compact_segment(
+            &catalog_arc,
+            data_dir,
+            "users",
+            "seg-live",
+            &registry,
+            &crate::upsert::new_pk_index_registry(),
+            &providers,
+        )
+        .expect("compact should succeed");
+
+        let df = ctx
+            .sql("SELECT COUNT(*) AS cnt FROM users")
+            .await
+            .expect("plan query");
+        let batches = df.collect().await.expect("collect");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count is Int64")
+            .value(0);
+        assert_eq!(
+            count, 3,
+            "live provider must reflect the post-compaction row_count, \
+             not the stale pre-compaction snapshot"
+        );
+    }
+
     // -- Lifecycle tests --
 
     #[tokio::test]
@@ -2152,6 +2664,7 @@ mod tests {
             catalog_arc,
             tmp.path().to_path_buf(),
             crate::bitmap_registry::new_bitmap_registry(),
+            crate::upsert::new_pk_index_registry(),
             crate::ingestion::mutable_table_provider::new_table_provider_registry(),
         );
 
@@ -2168,6 +2681,7 @@ mod tests {
             catalog_arc,
             tmp.path().to_path_buf(),
             crate::bitmap_registry::new_bitmap_registry(),
+            crate::upsert::new_pk_index_registry(),
             crate::ingestion::mutable_table_provider::new_table_provider_registry(),
         );
 
@@ -2192,6 +2706,7 @@ mod tests {
             catalog_arc,
             tmp.path().to_path_buf(),
             crate::bitmap_registry::new_bitmap_registry(),
+            crate::upsert::new_pk_index_registry(),
             crate::ingestion::mutable_table_provider::new_table_provider_registry(),
         );
 

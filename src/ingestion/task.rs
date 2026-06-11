@@ -897,8 +897,13 @@ impl IngestionTask {
     /// flipped — no disk I/O. Bitmaps are flushed to disk during segment
     /// flush via `flush_dirty_bitmaps`.
     ///
-    /// Collects invalidation targets while holding the manager lock, then
-    /// releases the lock before performing invalidations.
+    /// Invalidations are applied while still holding the manager lock: the
+    /// compaction coordination protocol (FLA-89) takes the manager lock to
+    /// freeze upsert processing before renumbering a segment's `doc_id`s,
+    /// which is only sound if no invalidation captured in the old `doc_id`
+    /// space can be applied after the lock is released. Applying as we go
+    /// also means a PK index entry is never repointed without its old row
+    /// being invalidated (a mid-batch error previously left such duplicates).
     fn process_upsert_batch(
         upsert_mutex: &std::sync::Mutex<PartitionUpsertManager>,
         batch: &datafusion::arrow::array::RecordBatch,
@@ -907,55 +912,41 @@ impl IngestionTask {
         bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
         table_name: &str,
     ) -> Result<()> {
-        // Hold the manager lock for the duration of PK hashing and index
-        // updates, collecting any rows that need invalidation.
-        let invalidations: Vec<(SegmentRef, u32)> = {
-            let mut mgr = upsert_mutex
-                .lock()
-                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
+        let mut mgr = upsert_mutex
+            .lock()
+            .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
 
-            let mut to_invalidate = Vec::new();
+        for row_offset in 0..batch.num_rows() {
+            let pk_hash = mgr
+                .hash_primary_key(batch, row_offset)
+                .with_context(|| format!("failed to hash PK for row {row_offset}"))?;
 
-            for row_offset in 0..batch.num_rows() {
-                let pk_hash = mgr
-                    .hash_primary_key(batch, row_offset)
-                    .with_context(|| format!("failed to hash PK for row {row_offset}"))?;
+            let doc_id = start_row + u32::try_from(row_offset).context("row offset overflow")?;
 
-                let doc_id =
-                    start_row + u32::try_from(row_offset).context("row offset overflow")?;
+            let old = mgr.add_record(
+                pk_hash,
+                SegmentRef::Mutable(Arc::clone(mutable_segment)),
+                doc_id,
+            );
 
-                let old = mgr.add_record(
-                    pk_hash,
-                    SegmentRef::Mutable(Arc::clone(mutable_segment)),
-                    doc_id,
-                );
-
-                if let Some(old_location) = old {
-                    to_invalidate.push((old_location.segment_ref, old_location.doc_id));
-                }
-            }
-
-            drop(mgr);
-            to_invalidate
-        };
-
-        // Apply invalidations outside the manager lock.
-        for (segment_ref, doc_id) in &invalidations {
-            match segment_ref {
-                SegmentRef::Mutable(old_seg) => {
-                    old_seg.invalidate_row(*doc_id)?;
-                }
-                SegmentRef::Immutable { segment_id } => {
-                    Self::invalidate_immutable_row(
-                        bitmap_registry,
-                        table_name,
-                        segment_id,
-                        *doc_id,
-                    )?;
+            if let Some(old_location) = old {
+                match &old_location.segment_ref {
+                    SegmentRef::Mutable(old_seg) => {
+                        old_seg.invalidate_row(old_location.doc_id)?;
+                    }
+                    SegmentRef::Immutable { segment_id } => {
+                        Self::invalidate_immutable_row(
+                            bitmap_registry,
+                            table_name,
+                            segment_id,
+                            old_location.doc_id,
+                        )?;
+                    }
                 }
             }
         }
 
+        drop(mgr);
         Ok(())
     }
 
