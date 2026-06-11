@@ -3065,18 +3065,16 @@ mod tests {
             TimeUnit::Nanosecond => Arc::new(
                 datafusion::arrow::array::TimestampNanosecondArray::from(times.to_vec()),
             ),
-            TimeUnit::Second => {
-                Arc::new(datafusion::arrow::array::TimestampSecondArray::from(
-                    times.to_vec(),
-                ))
-            }
+            TimeUnit::Second => Arc::new(datafusion::arrow::array::TimestampSecondArray::from(
+                times.to_vec(),
+            )),
         };
         let durations: ArrayRef = Arc::new(Int64Array::from(vec![1i64; times.len()]));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![time_array, durations])
             .expect("create timestamp batch");
 
-        let file = std::fs::File::create(segment_dir.join("data.parquet"))
-            .expect("create parquet file");
+        let file =
+            std::fs::File::create(segment_dir.join("data.parquet")).expect("create parquet file");
         let mut writer =
             datafusion::parquet::arrow::ArrowWriter::try_new(file, Arc::clone(&schema), None)
                 .expect("create ArrowWriter");

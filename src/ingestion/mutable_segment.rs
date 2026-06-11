@@ -71,10 +71,7 @@ fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
 }
 
 /// Copy values of a typed timestamp array into its matching builder.
-fn append_timestamp_values<T>(
-    builder: &mut dyn ArrayBuilder,
-    array: &dyn Array,
-) -> Result<()>
+fn append_timestamp_values<T>(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()>
 where
     T: datafusion::arrow::datatypes::ArrowTimestampType,
 {
@@ -3373,11 +3370,8 @@ mod tests {
         seg.freeze().expect("freeze should succeed");
 
         // New data after the flush: stats must reflect ONLY the new rows.
-        seg.append(
-            make_timeseries_batch(&schema, &[10_000], &["b"], &[30]),
-            2,
-        )
-        .expect("append should succeed");
+        seg.append(make_timeseries_batch(&schema, &[10_000], &["b"], &[30]), 2)
+            .expect("append should succeed");
 
         // Upper bound below the new min (10000) but above the OLD min
         // (1000): stale stats would fail to prune this.
@@ -3399,11 +3393,8 @@ mod tests {
     fn equality_predicate_outside_primitive_minmax_prunes_mutable_segment() {
         let schema = timeseries_schema();
         let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
-        seg.append(
-            make_timeseries_batch(&schema, &[1_000], &["a"], &[100]),
-            1,
-        )
-        .expect("append should succeed");
+        seg.append(make_timeseries_batch(&schema, &[1_000], &["a"], &[100]), 1)
+            .expect("append should succeed");
 
         let request = AggregationRequest {
             group_by: vec![],

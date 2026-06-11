@@ -321,22 +321,24 @@ impl HarnessBuilder {
         let mutable_registry = self.mutable_segment_csv.as_ref().map(|csv| {
             let full_schema = {
                 let cat = catalog.read().unwrap();
-                let table = cat
-                    .get_table(&self.table_name)
-                    .expect("table must exist in catalog");
-                Arc::clone(table.schema())
+                let schema = Arc::clone(
+                    cat.get_table(&self.table_name)
+                        .expect("table must exist in catalog")
+                        .schema(),
+                );
+                drop(cat);
+                schema
             };
             let segment = Arc::new(MutableSegment::new(Arc::clone(&full_schema), 0, 0));
             if !csv.trim().is_empty() {
                 let batch = batch_from_csv(&full_schema, csv);
                 segment.append(batch, 0).expect("append to mutable segment");
             }
-            let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
-                std::collections::HashMap::from([(
+            let registry: MutableSegmentsRegistry =
+                Arc::new(RwLock::new(std::collections::HashMap::from([(
                     self.table_name.clone(),
                     Arc::new(RwLock::new(vec![segment])),
-                )]),
-            ));
+                )])));
             registry
         });
 
@@ -2280,7 +2282,7 @@ fn extract_utf8_column(array: &dyn datafusion::arrow::array::Array) -> Vec<Strin
 // segment query": the mutable segment survived pruning unconditionally.
 
 /// Mutable-segment rows in the FULL events schema (base + derived
-/// event_date), as the ingestion task appends post-transform batches.
+/// `event_date`), as the ingestion task appends post-transform batches.
 const MUTABLE_ROWS_JUNE: &str = "\
 event_time,event_type,user_id,duration_ms,event_date
 2026-06-15 10:00:00,click,7,900,2026-06-15
@@ -2292,8 +2294,10 @@ async fn fla91_range_outside_all_immutable_segments_takes_pruned_path() {
     // No mutable segment: every Parquet segment's event_date stats are
     // below the translated lower bound → all pruned, zero segments.
     let h = build_events_harness().await;
-    h.assert_pruned("SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'")
-        .await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2307,8 +2311,10 @@ async fn fla91_pruned_path_with_empty_live_mutable_segment() {
         .mutable_segment("")
         .build()
         .await;
-    h.assert_pruned("SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'")
-        .await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2323,8 +2329,10 @@ async fn fla91_pruned_path_with_out_of_range_live_mutable_segment() {
         .mutable_segment(MUTABLE_ROWS_JUNE)
         .build()
         .await;
-    h.assert_pruned("SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'")
-        .await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

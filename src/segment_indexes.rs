@@ -86,8 +86,8 @@ pub struct ColumnStats {
 /// Timestamp stats to millis. A predicate value that does not parse as the
 /// column's stat type indicates a stats/predicate type mismatch — that is
 /// logged loudly (never silently skipped) and the column is not pruned.
-pub fn stats_prove_no_match(
-    stats: &HashMap<String, ColumnStats>,
+pub fn stats_prove_no_match<S: std::hash::BuildHasher>(
+    stats: &HashMap<String, ColumnStats, S>,
     request: &crate::segment_query::AggregationRequest,
 ) -> bool {
     // Equality predicates: value outside [min, max] → prune
@@ -375,7 +375,9 @@ impl SegmentIndexes {
 /// Divisor that converts a raw Int64 timestamp stat in the column's own
 /// unit to epoch milliseconds. `1` for non-timestamp columns and
 /// millisecond timestamps.
-fn timestamp_millis_divisor(logical_type: Option<&datafusion::parquet::basic::LogicalType>) -> i64 {
+const fn timestamp_millis_divisor(
+    logical_type: Option<&datafusion::parquet::basic::LogicalType>,
+) -> i64 {
     use datafusion::parquet::basic::{LogicalType, TimeUnit};
     match logical_type {
         Some(LogicalType::Timestamp { unit, .. }) => match unit {
@@ -820,8 +822,8 @@ mod tests {
     fn parse_predicate_double() {
         let template = ColumnStatValue::Double(0.0);
         assert_eq!(
-            template.parse_predicate("3.14"),
-            Some(ColumnStatValue::Double(3.14))
+            template.parse_predicate("3.5"),
+            Some(ColumnStatValue::Double(3.5))
         );
     }
 
