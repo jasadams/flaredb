@@ -516,7 +516,7 @@ async fn query_sql(
             let captured = rust_olap::query_exec::QUERY_STATS.with(|slot| slot.borrow().clone());
             let path = captured
                 .as_ref()
-                .map_or_else(|| "unknown".to_owned(), |s| s.path.clone());
+                .map_or_else(|| "DATAFUSION".to_owned(), |s| s.path.clone());
             (r, path, captured)
         })
         .await;
@@ -526,7 +526,15 @@ async fn query_sql(
 
     match result {
         Ok(mut response) => {
-            if include_stats && let Some(mut qs) = captured_stats {
+            if include_stats {
+                let mut qs =
+                    captured_stats.unwrap_or_else(|| rust_olap::query_exec::QueryStats {
+                        elapsed_ms: 0,
+                        path: "DATAFUSION".to_owned(),
+                        segments_total: 0,
+                        segments_indexed: 0,
+                        rows_scanned: 0,
+                    });
                 qs.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 response.query_stats = Some(qs);
             }
@@ -1233,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn include_stats_header_omits_stats_for_non_segment_queries() {
+    async fn include_stats_header_returns_datafusion_path_for_non_segment_queries() {
         let ctx = SessionContext::new();
         let router = create_router(test_state_with_ctx(ctx));
 
@@ -1263,13 +1271,20 @@ mod tests {
             json["result_table"].is_object(),
             "response should contain result_table"
         );
-        // Non-segment queries (like SELECT 1) have no QueryStats populated
-        // by the SegmentQueryPlanner — stats are correctly omitted.
-        // Full E2E stats verification with segment tables is covered in
-        // query_path_e2e tests.
+        // Non-segment queries (like SELECT 1) bypass SegmentQueryExec but
+        // should still return stats with path="DATAFUSION" when the header
+        // is present.
+        let qs = json
+            .get("query_stats")
+            .expect("all queries with X-Include-Stats should return query_stats");
+        assert_eq!(
+            qs.get("path").and_then(|v| v.as_str()),
+            Some("DATAFUSION"),
+            "non-segment queries should report DATAFUSION path"
+        );
         assert!(
-            json.get("query_stats").is_none(),
-            "non-segment queries should not have query_stats, got: {json}"
+            qs.get("elapsed_ms").is_some(),
+            "query_stats should include elapsed_ms"
         );
     }
 
@@ -1306,6 +1321,63 @@ mod tests {
         assert!(
             json.get("query_stats").is_none(),
             "response should NOT contain query_stats without the header, got: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_for_pure_datafusion_query_shows_datafusion_path() {
+        // SELECT 1+1 goes through pure DataFusion — never SegmentQueryExec.
+        // With X-Include-Stats the response must include fallback stats.
+        let ctx = SessionContext::new();
+        let router = create_router(test_state_with_ctx(ctx));
+
+        let body = serde_json::json!({ "sql": "SELECT 1 + 1 AS two" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .header("X-Include-Stats", "true")
+            .body(Body::from(serde_json::to_vec(&body).expect("serialize")))
+            .expect("build request");
+
+        let response = router.oneshot(request).await.expect("oneshot should work");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("deserialize response");
+
+        let qs = json
+            .get("query_stats")
+            .expect("pure DataFusion query should return query_stats with header");
+
+        assert_eq!(
+            qs.get("path").and_then(|v| v.as_str()),
+            Some("DATAFUSION"),
+            "path should be DATAFUSION for non-segment queries"
+        );
+        assert!(
+            qs.get("elapsed_ms")
+                .and_then(|v| v.as_u64())
+                .is_some(),
+            "elapsed_ms must be present and numeric"
+        );
+        assert_eq!(
+            qs.get("segments_total").and_then(|v| v.as_u64()),
+            Some(0),
+            "segments_total should be 0 for pure DataFusion queries"
+        );
+        assert_eq!(
+            qs.get("segments_indexed").and_then(|v| v.as_u64()),
+            Some(0),
+            "segments_indexed should be 0 for pure DataFusion queries"
+        );
+        assert_eq!(
+            qs.get("rows_scanned").and_then(|v| v.as_u64()),
+            Some(0),
+            "rows_scanned should be 0 for pure DataFusion queries"
         );
     }
 }
