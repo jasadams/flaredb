@@ -20,6 +20,14 @@ TIMESTAMP=$(date -u +"%Y%m%d-%H%M%S")
 FLARE_VERSION=$(curl -s http://localhost:28099/health 2>/dev/null | jq -r '"\(.version // "unknown") (\(.image_tag // "unknown"))"' 2>/dev/null || echo "unknown")
 OUTFILE="$RESULTS_DIR/${TIMESTAMP}.md"
 
+# Value-comparison state: temp files survive subshell boundaries; MISMATCHES
+# accumulates query numbers that diverge; LAST_VERDICT is set by compare_result.
+_PBODY=$(mktemp)
+_FBODY=$(mktemp)
+trap 'rm -f "$_PBODY" "$_FBODY"' EXIT
+MISMATCHES=()
+LAST_VERDICT="OK"
+
 # Fetch dynamic values from Pinot
 CANONICAL=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
   -d '{"sql":"SELECT canonical_id FROM events WHERE tenant_id = '\''acme-corp'\'' LIMIT 1"}' | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
@@ -73,9 +81,12 @@ check_query() {
     -d "{\"sql\":\"$sql\"}")
 
   if [ "$backend" = "pinot" ]; then
+    # Capture body for value comparison (file write survives the subshell).
+    printf '%s' "$body" > "$_PBODY"
     # Pinot reports errors via a non-empty exceptions array.
     echo "$body" | jq -r '(.exceptions // [])[0].message // empty' 2>/dev/null | head -1
   else
+    printf '%s' "$body" > "$_FBODY"
     # FlareDB reports errors as {"error": "..."}; a valid response has
     # result_table.
     local err
@@ -85,6 +96,70 @@ check_query() {
     elif ! echo "$body" | jq -e '.result_table' > /dev/null 2>&1; then
       echo "malformed response (no result_table): ${body:0:120}"
     fi
+  fi
+}
+
+# Compare the result VALUES from the pre-timing check_query run.
+# Reads $_PBODY (Pinot) and $_FBODY (FlareDB) written by check_query.
+# Sets LAST_VERDICT and appends to MISMATCHES on divergence.
+# Must be called directly (not in a subshell) to update globals.
+#
+# HLL tolerance rationale: DISTINCTCOUNTHLL is approximate by design on both
+# sides (Pinot and FlareDB both use HyperLogLog++).  Typical error for
+# HLL++ at the sketch sizes these systems use is <2%, so a 5% relative
+# tolerance — floored at 5 absolute to avoid false positives near zero —
+# lets legitimate approximation pass while flagging gross divergences like
+# the FLA-90 bug class (0 vs 17188: diff 17188 >> tol 859).
+compare_result() {
+  local num="$1"
+  local sql="$2"
+  LAST_VERDICT="OK"
+
+  local is_hll=0
+  echo "$sql" | grep -qi "DISTINCTCOUNTHLL" && is_hll=1
+
+  local result
+  result=$(jq -n \
+    --arg pb "$(cat "$_PBODY")" \
+    --arg fb "$(cat "$_FBODY")" \
+    --argjson hll "$is_hll" \
+    'def safe_num(v): if (v|type)=="number" then v elif (v|type)=="string" then (v|tonumber? // 0) else 0 end;
+     def hll_ok(p;f): (safe_num(p)) as $p|(safe_num(f)) as $f|
+       (if $p>$f then $p-$f else $f-$p end) as $diff|
+       ([$p,$f]|max) as $bigger|
+       (if $bigger*0.05<5 then 5 else $bigger*0.05 end) as $tol|
+       $diff<=$tol;
+     ($pb|try fromjson catch {}) as $pj|
+     ($fb|try fromjson catch {}) as $fj|
+     ($pj.resultTable.rows//[]) as $pr|
+     ($fj.result_table.rows//[]) as $fr|
+     ($pr|length) as $pc|($fr|length) as $fc|
+     if $pc!=$fc then "MISMATCH(rows:p=\($pc),f=\($fc))"
+     elif $pc==0 then "OK"
+     else
+       ($pr|sort_by(.[0]|tostring)) as $ps|
+       ($fr|sort_by(.[0]|tostring)) as $fs|
+       [range($pc)|. as $i|
+         ($ps[$i]) as $prow|($fs[$i]) as $frow|
+         ($prow|length) as $nc|
+         range($nc)|. as $j|
+         ($prow[$j]) as $pv|($frow[$j]) as $fv|
+         if ($hll==1) and ($pc==1 or $j>0)
+         then if hll_ok($pv;$fv) then empty
+              else {i:$i,j:$j,key:($prow[0]|tostring),pv:($pv|tostring),fv:($fv|tostring)} end
+         else if ($pv|tostring)==($fv|tostring) then empty
+              else {i:$i,j:$j,key:($prow[0]|tostring),pv:($pv|tostring),fv:($fv|tostring)} end
+         end
+       ] as $diffs|
+       if ($diffs|length)==0 then "OK"
+       else "MISMATCH(\($diffs|length):key=\($diffs[0].key)(p=\($diffs[0].pv),f=\($diffs[0].fv)))"
+       end
+     end' 2>/dev/null) || result="PARSE-ERROR"
+
+  LAST_VERDICT="$result"
+  if [[ "$result" != "OK" && "$result" != "PARSE-ERROR" ]]; then
+    MISMATCHES+=("$num")
+    printf '%s VALUE-MISMATCH: %s\n' "$num" "$result" >&2
   fi
 }
 
@@ -135,11 +210,19 @@ run_query() {
     [ "$segs" -eq 0 ] && segs=$(echo "$plan" | grep -o 'partition_sizes=\[[0-9, ]*\]' | head -1 | grep -o '[0-9]*' | paste -sd+ | bc 2>/dev/null || echo "-")
   fi
 
+  # Compare result values from the pre-timing check_query fetch.
+  # Called directly (not in a subshell) so it can update MISMATCHES.
+  local verdict="N/A"
+  if [ "$p" != "FAIL" ] && [ "$f" != "FAIL" ]; then
+    compare_result "$num" "$sql"
+    verdict="$LAST_VERDICT"
+  fi
+
   local ratio_disp="${ratio}x"
   [ "$ratio" = "N/A" ] && ratio_disp="N/A"
 
-  echo "| $num | $cat | $p | $f | $ratio_disp | $path | $segs |"
-  echo "| $num | $cat | $p | $f | $ratio_disp | $path | $segs |" >> "$OUTFILE"
+  echo "| $num | $cat | $p | $f | $ratio_disp | $path | $segs | $verdict |"
+  echo "| $num | $cat | $p | $f | $ratio_disp | $path | $segs | $verdict |" >> "$OUTFILE"
 }
 
 # Write header
@@ -151,8 +234,8 @@ cat > "$OUTFILE" <<HEADER
 - canonical_id: $CANONICAL
 - event_id: $EVENT_ID
 
-| # | Category | Pinot (ms) | Flare (ms) | Ratio | Path | Segs |
-|---|----------|-----------|-----------|-------|------|------|
+| # | Category | Pinot (ms) | Flare (ms) | Ratio | Path | Segs | Verdict |
+|---|----------|-----------|-----------|-------|------|------|---------|
 HEADER
 
 # Warm up
@@ -238,5 +321,15 @@ run_query "Q45" "TenantAgg" "SELECT page_url as key, COUNT(*) as count FROM even
 echo "" >> "$OUTFILE"
 echo "Measured with curl wall-clock time (includes network round-trip to k8s pod)." >> "$OUTFILE"
 
+if [ ${#MISMATCHES[@]} -gt 0 ]; then
+  {
+    echo ""
+    echo "## Value Mismatches"
+    printf 'VALUE-MISMATCH on: %s\n' "${MISMATCHES[*]}"
+  } | tee -a "$OUTFILE" >&2
+fi
+
 echo "" >&2
 echo "Results saved to: $OUTFILE" >&2
+
+[ ${#MISMATCHES[@]} -eq 0 ] || exit 1
