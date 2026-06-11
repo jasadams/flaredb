@@ -98,6 +98,7 @@ fn setup_upsert_env() -> (SessionContext, PkIndexRegistry, TempDir) {
         mode: UpsertMode::Full,
         primary_key_columns: vec!["tenant_id".to_owned(), "user_id".to_owned()],
         comparison_column: None,
+        max_entries: None,
     };
     catalog
         .create_table_with_config("profiles", Arc::clone(&schema), None, Some(upsert_config))

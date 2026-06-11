@@ -1136,6 +1136,18 @@ impl IngestionTask {
                 bitmap,
             )?;
 
+            // Read the PK index cap before taking the manager lock to avoid
+            // holding catalog + manager locks simultaneously.
+            let pk_max_entries = {
+                let cat = ctx
+                    .catalog
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+                cat.get_table(&ctx.config.table_name)
+                    .and_then(|t| t.upsert_config())
+                    .and_then(|uc| uc.max_entries)
+            };
+
             let mut mgr = upsert_mutex
                 .lock()
                 .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
@@ -1148,6 +1160,21 @@ impl IngestionTask {
                 .with_context(|| {
                     format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
                 })?;
+
+            // Evict PK index entries for the oldest segments if the index
+            // exceeds the configured cap.
+            if let Some(max_entries) = pk_max_entries {
+                let evicted = mgr.evict_if_over_cap(max_entries, &ctx.config.table_name);
+                if evicted > 0 {
+                    tracing::info!(
+                        table = ctx.config.table_name,
+                        evicted,
+                        remaining = mgr.len(),
+                        max_entries,
+                        "evicted PK index entries for oldest segments",
+                    );
+                }
+            }
         }
 
         // Write offset checkpoint.
