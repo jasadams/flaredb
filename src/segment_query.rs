@@ -238,6 +238,17 @@ pub trait Segment: Send + Sync {
     fn build_filter(&self, _request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
         None
     }
+
+    /// Returns `true` when the segment's cheap indexes (stats, bloom,
+    /// inverted) prove zero rows can match — WITHOUT intersecting the
+    /// validity bitmap, which is O(dead-row-volume) on upsert tables.
+    ///
+    /// Used by `SegmentQueryExec` for the prune decision only; the full
+    /// `build_filter()` (including validity bitmap) is still used for
+    /// query execution.
+    fn can_prune(&self, _request: &AggregationRequest) -> bool {
+        false
+    }
 }
 
 /// Info needed to include a segment's cube index in a batched query plan.

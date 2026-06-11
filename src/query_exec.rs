@@ -206,17 +206,14 @@ impl SegmentQueryExec {
             Boundedness::Bounded,
         ));
 
-        // Prune segments whose indexes prove no rows can match.
-        // Stats, bloom, and inverted index checks all happen inside
-        // build_filter(). If it returns Some(filter) with a count of 0,
-        // the segment is pruned.
+        // Prune segments whose cheap indexes (stats, bloom, inverted)
+        // prove no rows can match. Uses `can_prune()` which avoids the
+        // expensive validity bitmap intersection — O(1)/O(index) instead
+        // of O(dead-rows) on upsert tables during compaction.
         let pre_prune = segments.len();
         let segments: Vec<Arc<dyn Segment>> = segments
             .into_iter()
-            .filter(|seg| {
-                seg.build_filter(&request)
-                    .is_none_or(|f| f.count().is_none_or(|c| c > 0))
-            })
+            .filter(|seg| !seg.can_prune(&request))
             .collect();
         let pruned_count = pre_prune - segments.len();
         if pruned_count > 0 {

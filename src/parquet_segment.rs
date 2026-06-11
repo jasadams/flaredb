@@ -845,6 +845,40 @@ impl Segment for ParquetSegment {
             Some(inverted_filter)
         }
     }
+
+    fn can_prune(&self, request: &AggregationRequest) -> bool {
+        // 1. Stats pruning — O(1) check against per-column min/max.
+        if self.stats_prove_no_match(request) {
+            return true;
+        }
+
+        // 2. Bloom pruning — O(1) per predicate hash probe.
+        if !request.predicates.is_empty() {
+            let eq_pairs: Vec<(String, String)> = request
+                .predicates
+                .iter()
+                .map(|p| (p.column.clone(), p.value.clone()))
+                .collect();
+            if self.bloom_proves_absent(&eq_pairs) {
+                return true;
+            }
+        }
+
+        // 3. Inverted index — only for pure equality predicates (no range
+        //    or exclusion). If the bitmap is empty, no rows match.
+        //    Does NOT intersect with the validity bitmap — intentionally
+        //    less precise than build_filter() but avoids O(dead-rows) cost.
+        if !request.predicates.is_empty()
+            && request.range_predicates.is_empty()
+            && request.exclusion_predicates.is_empty()
+            && let Some(bitmap) = self.inverted_match_internal(&request.predicates)
+            && bitmap.is_empty()
+        {
+            return true;
+        }
+
+        false
+    }
 }
 
 impl ParquetSegment {
@@ -3162,6 +3196,151 @@ mod tests {
             !segment.stats_prove_no_match(&request),
             "millis upper bound inside the data range must NOT prune a \
              microsecond column"
+        );
+    }
+
+    // ─── can_prune tests (FLA-95) ────────────────────────────────────────
+
+    /// Set up a segment with inverted index and bloom filter on the
+    /// `country` column (string). Uses the standard cities test CSV:
+    /// NYC/US, LA/US, Chicago/US, Berlin/DE, Munich/DE, Tokyo/JP.
+    async fn setup_segment_with_indexes() -> (TempDir, PathBuf, SchemaRef) {
+        use crate::catalog::BloomFilterColumnConfig;
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let csv_path = write_test_csv(&csv_dir);
+        let inv_cols = vec!["country".to_owned()];
+        let bloom_cols = vec![BloomFilterColumnConfig {
+            column: "country".to_owned(),
+            fpp: 0.01,
+            ndv: Some(10),
+        }];
+
+        let (schema, seg_meta) = write_segment(
+            &csv_path,
+            "cities",
+            &data_dir,
+            None,
+            Some(&inv_cols),
+            Some(&bloom_cols),
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        (tmp, segment_dir, schema)
+    }
+
+    fn count_star_request_with_eq(column: &str, value: &str) -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: column.to_owned(),
+                value: value.to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_stats_out_of_range() {
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // population range: [1500000, 14000000], query for 99999999 → outside range
+        let request = count_star_request_with_eq("population", "99999999");
+        assert!(
+            segment.can_prune(&request),
+            "stats outside range should prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_bloom_proves_absent() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // Bloom filter on "country" — "ZZ" is definitely not in the segment.
+        let request = count_star_request_with_eq("country", "ZZ");
+        assert!(
+            segment.can_prune(&request),
+            "bloom filter proving absence should prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_value_absent_from_segment() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // "FR" passes stats (it's within the [DE, US] range) and may
+        // pass bloom (false positives are possible), but the inverted
+        // index will return an empty bitmap because no rows have "FR".
+        // We test the invariant: if we get this far, the inverted
+        // index empty check should prune.
+        //
+        // If bloom happens to catch it first, that's also a valid prune
+        // — both paths return true. The test still proves can_prune
+        // returns true for an absent value within the stats range.
+        let request = count_star_request_with_eq("country", "FR");
+        assert!(
+            segment.can_prune(&request),
+            "value absent from inverted index should prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_matching_rows_returns_false() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let segment = ParquetSegment::new(segment_dir, schema, None, None, 6);
+
+        // "US" is present in the segment — should NOT prune.
+        let request = count_star_request_with_eq("country", "US");
+        assert!(
+            !segment.can_prune(&request),
+            "segment with matching rows should NOT prune"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_upsert_all_dead_rows_returns_false() {
+        // Create an upsert segment where all rows matching "US" are
+        // invalidated. can_prune should still return false because it
+        // intentionally does NOT check the validity bitmap.
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+
+        // Create with all 6 rows valid initially.
+        let mut valid_bitmap = RoaringBitmap::new();
+        for i in 0..6u32 {
+            valid_bitmap.insert(i);
+        }
+        // Remove the US rows (rows 0=NYC, 1=LA, 2=Chicago based on CSV order).
+        valid_bitmap.remove(0);
+        valid_bitmap.remove(1);
+        valid_bitmap.remove(2);
+
+        let segment =
+            ParquetSegment::new(segment_dir, schema, None, Some(valid_bitmap), 6);
+
+        // "US" rows exist in the inverted index but are all dead.
+        // can_prune should return false — the segment scan will
+        // produce 0 rows, but that's OK (correctness over precision).
+        let request = count_star_request_with_eq("country", "US");
+        assert!(
+            !segment.can_prune(&request),
+            "can_prune must NOT check validity bitmap — all-dead-rows \
+             segment should NOT be pruned (by design)"
         );
     }
 }
