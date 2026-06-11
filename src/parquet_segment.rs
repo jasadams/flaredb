@@ -511,27 +511,19 @@ impl ParquetSegment {
                 })?;
         }
 
-        // Apply range predicates as filters.
+        // Apply range predicates as filters, typed to the column's schema
+        // type (raw timestamp bounds arrive as epoch-millisecond strings).
         for rp in &request.range_predicates {
-            if let Some(ref lower) = rp.lower {
-                let bound_expr = if rp.lower_inclusive {
-                    col(&rp.column).gt_eq(lit(lower.as_str()))
-                } else {
-                    col(&rp.column).gt(lit(lower.as_str()))
-                };
-                df = df.filter(bound_expr).with_context(|| {
-                    format!("failed to apply lower bound filter on '{}'", rp.column)
-                })?;
-            }
-            if let Some(ref upper) = rp.upper {
-                let bound_expr = if rp.upper_inclusive {
-                    col(&rp.column).lt_eq(lit(upper.as_str()))
-                } else {
-                    col(&rp.column).lt(lit(upper.as_str()))
-                };
-                df = df.filter(bound_expr).with_context(|| {
-                    format!("failed to apply upper bound filter on '{}'", rp.column)
-                })?;
+            let field = self.schema.field_with_name(&rp.column).with_context(|| {
+                format!(
+                    "range predicate column '{}' not in segment schema",
+                    rp.column
+                )
+            })?;
+            for bound_expr in rp.filter_exprs(field.data_type())? {
+                df = df
+                    .filter(bound_expr)
+                    .with_context(|| format!("failed to apply range filter on '{}'", rp.column))?;
             }
         }
 

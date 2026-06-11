@@ -56,6 +56,93 @@ pub struct RangePredicate {
     pub upper_inclusive: bool,
 }
 
+impl RangePredicate {
+    /// Build the `DataFusion` filter expressions for this predicate's bounds,
+    /// with literals typed to match the column's Arrow type.
+    ///
+    /// Predicate values arrive as strings — the optimizer normalizes
+    /// timestamp scalars to epoch-millisecond strings (`"1748162400000"`).
+    /// Comparing such a string literal against a non-Utf8 column would make
+    /// `DataFusion` coerce by *parsing* the string in the column's type
+    /// (e.g. as an ISO timestamp), which fails for epoch strings. Typing
+    /// the literal explicitly keeps raw-column range predicates (FLA-93)
+    /// correct on every scan path.
+    pub fn filter_exprs(&self, data_type: &DataType) -> Result<Vec<Expr>> {
+        let mut exprs = Vec::with_capacity(2);
+        if let Some(ref lower) = self.lower {
+            let bound = typed_bound_lit(lower, data_type)
+                .with_context(|| format!("lower bound on column '{}'", self.column))?;
+            exprs.push(if self.lower_inclusive {
+                col(&self.column).gt_eq(bound)
+            } else {
+                col(&self.column).gt(bound)
+            });
+        }
+        if let Some(ref upper) = self.upper {
+            let bound = typed_bound_lit(upper, data_type)
+                .with_context(|| format!("upper bound on column '{}'", self.column))?;
+            exprs.push(if self.upper_inclusive {
+                col(&self.column).lt_eq(bound)
+            } else {
+                col(&self.column).lt(bound)
+            });
+        }
+        Ok(exprs)
+    }
+}
+
+/// Build a literal expression for a range bound, typed to the column's
+/// Arrow type. Timestamp bound values are epoch-millisecond strings
+/// (the optimizer's normalized form) and are converted to the column's
+/// timestamp unit.
+fn typed_bound_lit(value: &str, data_type: &DataType) -> Result<Expr> {
+    use datafusion::arrow::datatypes::TimeUnit;
+    use datafusion::common::ScalarValue;
+
+    let expr = match data_type {
+        DataType::Int64 => lit(value
+            .parse::<i64>()
+            .with_context(|| format!("range bound '{value}' is not a valid Int64"))?),
+        DataType::Int32 => lit(value
+            .parse::<i32>()
+            .with_context(|| format!("range bound '{value}' is not a valid Int32"))?),
+        DataType::Float64 => lit(value
+            .parse::<f64>()
+            .with_context(|| format!("range bound '{value}' is not a valid Float64"))?),
+        DataType::Timestamp(unit, tz) => {
+            let millis = value.parse::<i64>().with_context(|| {
+                format!("range bound '{value}' is not an epoch-millisecond value")
+            })?;
+            let scalar =
+                match unit {
+                    TimeUnit::Second => {
+                        ScalarValue::TimestampSecond(Some(millis.div_euclid(1000)), tz.clone())
+                    }
+                    TimeUnit::Millisecond => {
+                        ScalarValue::TimestampMillisecond(Some(millis), tz.clone())
+                    }
+                    TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(
+                        Some(millis.checked_mul(1000).with_context(|| {
+                            format!("range bound '{value}' overflows microseconds")
+                        })?),
+                        tz.clone(),
+                    ),
+                    TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(
+                        Some(millis.checked_mul(1_000_000).with_context(|| {
+                            format!("range bound '{value}' overflows nanoseconds")
+                        })?),
+                        tz.clone(),
+                    ),
+                };
+            Expr::Literal(scalar, None)
+        }
+        // Utf8 family and everything else: string comparison (matches the
+        // dictionary/dimension column behavior).
+        _ => lit(value),
+    };
+    Ok(expr)
+}
+
 /// An exclusion predicate: `column != value` or `column NOT IN (v1, v2, ...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExclusionPredicate {

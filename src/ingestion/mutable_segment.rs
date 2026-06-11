@@ -1437,7 +1437,7 @@ impl MutableSegment {
 
         let t0 = Instant::now();
         let batch_schema = batches[0].schema();
-        let mem_table = MemTable::try_new(batch_schema, vec![batches])
+        let mem_table = MemTable::try_new(Arc::clone(&batch_schema), vec![batches])
             .context("failed to create MemTable from mutable segment snapshot")?;
         let memtable_us = t0.elapsed().as_micros();
 
@@ -1472,27 +1472,21 @@ impl MutableSegment {
             })?;
         }
 
-        // Apply range predicates as filters.
+        // Apply range predicates as filters, typed to the snapshot column's
+        // type (raw timestamp bounds arrive as epoch-millisecond strings).
+        // Range predicate columns are always emitted in their table-schema
+        // type (never Int32 dict IDs — see `aggregation_snapshot`).
         for rp in &request.range_predicates {
-            if let Some(ref lower) = rp.lower {
-                let bound_expr = if rp.lower_inclusive {
-                    col(&rp.column).gt_eq(lit(lower.as_str()))
-                } else {
-                    col(&rp.column).gt(lit(lower.as_str()))
-                };
-                df = df.filter(bound_expr).with_context(|| {
-                    format!("failed to apply lower bound filter on '{}'", rp.column)
-                })?;
-            }
-            if let Some(ref upper) = rp.upper {
-                let bound_expr = if rp.upper_inclusive {
-                    col(&rp.column).lt_eq(lit(upper.as_str()))
-                } else {
-                    col(&rp.column).lt(lit(upper.as_str()))
-                };
-                df = df.filter(bound_expr).with_context(|| {
-                    format!("failed to apply upper bound filter on '{}'", rp.column)
-                })?;
+            let field = batch_schema.field_with_name(&rp.column).with_context(|| {
+                format!(
+                    "range predicate column '{}' not in mutable segment snapshot",
+                    rp.column
+                )
+            })?;
+            for bound_expr in rp.filter_exprs(field.data_type())? {
+                df = df
+                    .filter(bound_expr)
+                    .with_context(|| format!("failed to apply range filter on '{}'", rp.column))?;
             }
         }
 

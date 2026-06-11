@@ -10,7 +10,9 @@ use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRul
 use datafusion::physical_plan::ExecutionPlan;
 
 use crate::catalog::Catalog;
-use crate::ingestion::transform::{TransformConfig, translate_literal_to_dimension};
+use crate::ingestion::transform::{
+    TransformConfig, is_literal_granule_aligned, translate_literal_to_dimension,
+};
 use crate::query_exec::SegmentQueryNode;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate,
@@ -483,29 +485,47 @@ fn classify_range_predicates(
 
         if is_non_dimension {
             // Attempt to translate via transform configs.
-            if let Some(translated) = try_translate_range_predicate(
+            match try_translate_range_predicate(
                 &rp,
                 &dims,
                 transform_configs.unwrap_or(&[]),
                 group_by,
                 &config.dimensions_split_order,
             ) {
-                tracing::debug!(
-                    table = table_name,
-                    source_column = %rp.column,
-                    derived_column = %translated.column,
-                    "translated non-dimension range predicate to derived dimension"
-                );
-                merge_range_predicate(&mut range_predicates, translated);
-            } else {
-                // No valid transform found → bail to Parquet scan.
-                tracing::debug!(
-                    table = table_name,
-                    column = %rp.column,
-                    "star-tree skip: range predicate on non-dimension column \
-                     with no translatable transform"
-                );
-                return None;
+                RangeTranslation::Translated(translated) => {
+                    tracing::debug!(
+                        table = table_name,
+                        source_column = %rp.column,
+                        derived_column = %translated.column,
+                        "translated non-dimension range predicate to derived dimension"
+                    );
+                    merge_range_predicate(&mut range_predicates, translated);
+                }
+                RangeTranslation::KeepRaw => {
+                    // A transform exists but the bound is not exactly
+                    // representable at the derived granularity. Keep the RAW
+                    // predicate: segments route to the scan path (the raw
+                    // column is not a star-tree dimension) where the
+                    // predicate filters rows exactly and still prunes
+                    // segments via column stats (FLA-93).
+                    tracing::debug!(
+                        table = table_name,
+                        column = %rp.column,
+                        "range predicate bound not aligned to derived dimension \
+                         granularity — keeping raw predicate (scan path)"
+                    );
+                    merge_range_predicate(&mut range_predicates, rp);
+                }
+                RangeTranslation::NoTransform => {
+                    // No valid transform found → bail to Parquet scan.
+                    tracing::debug!(
+                        table = table_name,
+                        column = %rp.column,
+                        "star-tree skip: range predicate on non-dimension column \
+                         with no translatable transform"
+                    );
+                    return None;
+                }
             }
         } else {
             // Dimension range predicate — merge directly.
@@ -514,6 +534,21 @@ fn classify_range_predicates(
     }
 
     Some(range_predicates)
+}
+
+/// Outcome of attempting to translate a non-dimension range predicate to a
+/// derived dimension.
+#[derive(Debug)]
+enum RangeTranslation {
+    /// The bound is exactly representable at the derived granularity — the
+    /// translated predicate may replace the raw one everywhere.
+    Translated(RangePredicate),
+    /// A transform exists but the bound is NOT exactly representable
+    /// (misaligned literal or mismatched inclusivity). The raw predicate
+    /// must remain the row filter; segments take the scan path.
+    KeepRaw,
+    /// No candidate transform derives a dimension from this column.
+    NoTransform,
 }
 
 /// Attempt to translate a non-dimension range predicate to a derived
@@ -533,14 +568,24 @@ fn classify_range_predicates(
 /// over `event_date`), preventing coarse transforms from discarding
 /// sub-day filtering for ungrouped aggregations.
 ///
-/// Returns `None` if no valid translation is possible.
+/// The translated predicate replaces the raw predicate as the row filter on
+/// every execution path, so it is only produced when the substitution is
+/// EXACT (FLA-93). A truncated bound represents the same row set as the raw
+/// bound only when the literal sits on a granule boundary and the
+/// inclusivity matches the truncation direction:
+///   - lower bounds: `col >= <granule start>` ≡ `dim >= trunc(start)`; an
+///     exclusive `>` would also exclude rows inside the boundary granule.
+///   - upper bounds: `col < <granule start>` ≡ `dim < trunc(start)`; an
+///     inclusive `<=` would also include rows inside the boundary granule.
+///
+/// Any other bound shape returns [`RangeTranslation::KeepRaw`].
 fn try_translate_range_predicate(
     rp: &RangePredicate,
     dims: &HashSet<&str>,
     transform_configs: &[TransformConfig],
     group_by: &[String],
     dimensions_split_order: &[String],
-) -> Option<RangePredicate> {
+) -> RangeTranslation {
     // Find candidate transforms: source matches, derived is a dimension,
     // and function supports range translation.
     let candidates: Vec<&TransformConfig> = transform_configs
@@ -553,13 +598,13 @@ fn try_translate_range_predicate(
         .collect();
 
     if candidates.is_empty() {
-        return None;
+        return RangeTranslation::NoTransform;
     }
 
     // Prefer the candidate whose derived_column is in the GROUP BY.
     // Otherwise pick the candidate whose derived_column appears deepest
     // in dimensions_split_order (finest granularity).
-    let chosen = candidates
+    let Some(chosen) = candidates
         .iter()
         .find(|tc| group_by.iter().any(|gb| gb == &tc.derived_column))
         .or_else(|| {
@@ -568,19 +613,43 @@ fn try_translate_range_predicate(
                     .iter()
                     .position(|d| d == &tc.derived_column)
             })
-        })?;
+        })
+    else {
+        return RangeTranslation::NoTransform;
+    };
+
+    // Exactness check: granule-aligned literal + inclusivity matching the
+    // truncation direction (see function docs). Misaligned bounds keep the
+    // raw predicate — never a silently coarsened filter.
+    let lower_exact = rp
+        .lower
+        .as_ref()
+        .is_none_or(|v| rp.lower_inclusive && is_literal_granule_aligned(v, &chosen.expression));
+    let upper_exact = rp
+        .upper
+        .as_ref()
+        .is_none_or(|v| !rp.upper_inclusive && is_literal_granule_aligned(v, &chosen.expression));
+    if !(lower_exact && upper_exact) {
+        return RangeTranslation::KeepRaw;
+    }
 
     // Translate bound values.
     let translated_lower = match &rp.lower {
-        Some(val) => Some(translate_literal_to_dimension(val, &chosen.expression)?),
+        Some(val) => match translate_literal_to_dimension(val, &chosen.expression) {
+            Some(t) => Some(t),
+            None => return RangeTranslation::KeepRaw,
+        },
         None => None,
     };
     let translated_upper = match &rp.upper {
-        Some(val) => Some(translate_literal_to_dimension(val, &chosen.expression)?),
+        Some(val) => match translate_literal_to_dimension(val, &chosen.expression) {
+            Some(t) => Some(t),
+            None => return RangeTranslation::KeepRaw,
+        },
         None => None,
     };
 
-    Some(RangePredicate {
+    RangeTranslation::Translated(RangePredicate {
         column: chosen.derived_column.clone(),
         lower: translated_lower,
         lower_inclusive: rp.lower_inclusive,
@@ -2585,7 +2654,7 @@ mod tests {
 
         let rp = RangePredicate {
             column: "event_time".to_owned(),
-            lower: Some("2026-05-25 14:30:00".to_owned()),
+            lower: Some("2026-05-25 00:00:00".to_owned()),
             lower_inclusive: true,
             upper: None,
             upper_inclusive: false,
@@ -2593,7 +2662,9 @@ mod tests {
 
         let result =
             try_translate_range_predicate(&rp, &dims, &transforms, &group_by, &split_order);
-        let translated = result.expect("should translate");
+        let RangeTranslation::Translated(translated) = result else {
+            panic!("should translate, got {result:?}");
+        };
         assert_eq!(
             translated.column, "event_date",
             "should prefer event_date because it's in GROUP BY"
@@ -2637,7 +2708,9 @@ mod tests {
 
         let result =
             try_translate_range_predicate(&rp, &dims, &transforms, &group_by, &split_order);
-        let translated = result.expect("should fall back to deepest dimension");
+        let RangeTranslation::Translated(translated) = result else {
+            panic!("should fall back to deepest dimension, got {result:?}");
+        };
         assert_eq!(
             translated.column, "event_hour",
             "should pick event_hour (deeper in split order) over event_date"
@@ -2665,7 +2738,10 @@ mod tests {
         };
 
         let result = try_translate_range_predicate(&rp, &dims, &transforms, &[], &split_order);
-        assert!(result.is_none(), "no matching source column");
+        assert!(
+            matches!(result, RangeTranslation::NoTransform),
+            "no matching source column, got {result:?}"
+        );
     }
 
     #[test]
@@ -2682,7 +2758,10 @@ mod tests {
         };
 
         let result = try_translate_range_predicate(&rp, &dims, &[], &[], &split_order);
-        assert!(result.is_none(), "empty transforms should return None");
+        assert!(
+            matches!(result, RangeTranslation::NoTransform),
+            "empty transforms should report NoTransform, got {result:?}"
+        );
     }
 
     #[test]
@@ -2701,16 +2780,140 @@ mod tests {
             column: "event_time".to_owned(),
             lower: Some("2026-05-25 00:00:00".to_owned()),
             lower_inclusive: true,
-            upper: Some("2026-05-31 23:59:59".to_owned()),
+            upper: Some("2026-06-01 00:00:00".to_owned()),
             upper_inclusive: false,
         };
 
         let result = try_translate_range_predicate(&rp, &dims, &transforms, &[], &split_order);
-        let translated = result.expect("should translate both bounds");
+        let RangeTranslation::Translated(translated) = result else {
+            panic!("should translate both bounds, got {result:?}");
+        };
         assert_eq!(translated.column, "event_date");
         assert_eq!(translated.lower, Some("2026-05-25".to_owned()));
         assert!(translated.lower_inclusive);
-        assert_eq!(translated.upper, Some("2026-05-31".to_owned()));
+        assert_eq!(translated.upper, Some("2026-06-01".to_owned()));
         assert!(!translated.upper_inclusive);
+    }
+
+    // ─── Unit tests: exactness rules (FLA-93) ──────────────────────────
+
+    fn fla93_date_transform() -> Vec<TransformConfig> {
+        use crate::ingestion::transform::TransformFunction;
+        vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )]
+    }
+
+    fn fla93_translate(rp: &RangePredicate) -> RangeTranslation {
+        let dims: HashSet<&str> = HashSet::from(["event_date"]);
+        let split_order = vec!["event_date".to_owned()];
+        try_translate_range_predicate(rp, &dims, &fla93_date_transform(), &[], &split_order)
+    }
+
+    #[test]
+    fn translate_keeps_raw_for_misaligned_inclusive_lower() {
+        // Mid-granule literal: `>= 14:30` cannot be answered by `>= trunc()`.
+        let result = fla93_translate(&RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 14:30:00".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        });
+        assert!(
+            matches!(result, RangeTranslation::KeepRaw),
+            "misaligned inclusive lower must keep the raw predicate, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn translate_keeps_raw_for_aligned_exclusive_lower() {
+        // `> <granule start>` excludes only the boundary instant, but the
+        // translated `dim > trunc()` would exclude the whole granule.
+        let result = fla93_translate(&RangePredicate {
+            column: "event_time".to_owned(),
+            lower: Some("2026-05-25 00:00:00".to_owned()),
+            lower_inclusive: false,
+            upper: None,
+            upper_inclusive: false,
+        });
+        assert!(
+            matches!(result, RangeTranslation::KeepRaw),
+            "aligned exclusive lower must keep the raw predicate, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn translate_keeps_raw_for_aligned_inclusive_upper() {
+        // `<= <granule start>` includes only the boundary instant, but the
+        // translated `dim <= trunc()` would include the whole granule.
+        let result = fla93_translate(&RangePredicate {
+            column: "event_time".to_owned(),
+            lower: None,
+            lower_inclusive: false,
+            upper: Some("2026-05-28 00:00:00".to_owned()),
+            upper_inclusive: true,
+        });
+        assert!(
+            matches!(result, RangeTranslation::KeepRaw),
+            "aligned inclusive upper must keep the raw predicate, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn translate_keeps_raw_for_misaligned_exclusive_upper() {
+        let result = fla93_translate(&RangePredicate {
+            column: "event_time".to_owned(),
+            lower: None,
+            lower_inclusive: false,
+            upper: Some("2026-05-27 23:59:59".to_owned()),
+            upper_inclusive: false,
+        });
+        assert!(
+            matches!(result, RangeTranslation::KeepRaw),
+            "misaligned exclusive upper must keep the raw predicate, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn translate_aligned_exclusive_upper_is_exact() {
+        let result = fla93_translate(&RangePredicate {
+            column: "event_time".to_owned(),
+            lower: None,
+            lower_inclusive: false,
+            upper: Some("2026-05-28 00:00:00".to_owned()),
+            upper_inclusive: false,
+        });
+        let RangeTranslation::Translated(translated) = result else {
+            panic!("aligned exclusive upper translates exactly, got {result:?}");
+        };
+        assert_eq!(translated.upper, Some("2026-05-28".to_owned()));
+        assert!(!translated.upper_inclusive);
+    }
+
+    #[test]
+    fn classify_keeps_raw_predicate_for_misaligned_bound() {
+        // End-to-end through classify: the request must carry the RAW
+        // event_time predicate (scan path), not a coarsened event_date one.
+        let config = test_config_with_event_date();
+        let transforms = test_transform_configs();
+
+        let range_expr = col("event_time").gt(Expr::Literal(
+            ScalarValue::Utf8(Some("2026-05-25 14:30:00".to_owned())),
+            None,
+        ));
+
+        let result =
+            classify_range_predicates("test", &[range_expr], &config, Some(&transforms), &[]);
+        let predicates = result.expect("misaligned bound must not bail the rewrite");
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(
+            predicates[0].column, "event_time",
+            "raw predicate must be kept verbatim"
+        );
+        assert_eq!(predicates[0].lower, Some("2026-05-25 14:30:00".to_owned()));
+        assert!(!predicates[0].lower_inclusive);
     }
 }
