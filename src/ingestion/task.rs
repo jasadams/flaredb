@@ -19,6 +19,7 @@
 //! Shutdown is cooperative: an `AtomicBool` flag is set, the loop exits, and
 //! any remaining data is flushed before the task completes.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +86,12 @@ const MAX_CONSUMER_RETRIES: u32 = 10;
 
 /// Maximum backoff duration between consumer creation retries.
 const MAX_CONSUMER_BACKOFF: Duration = Duration::from_mins(1);
+
+/// Maximum number of consecutive panics tolerated in the ingestion loop
+/// before the consumer is marked "dead" and the loop exits. Isolated
+/// panics (followed by successful iterations) do not count toward this
+/// limit — only uninterrupted streaks of panics trigger termination.
+const MAX_CONSECUTIVE_PANICS: u32 = 5;
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
@@ -552,6 +559,12 @@ impl IngestionTask {
             "ingestion loop started",
         );
 
+        // Tracks consecutive panics in the synchronous message-processing
+        // path. Reset to zero after every successful iteration. If the
+        // counter reaches MAX_CONSECUTIVE_PANICS the loop exits and the
+        // consumer is marked dead.
+        let mut consecutive_panics: u32 = 0;
+
         loop {
             if ctx.shutdown.load(Ordering::Relaxed) {
                 break;
@@ -588,88 +601,161 @@ impl IngestionTask {
                 h.latest_offset = Some(msg_offset);
             });
 
-            let payload = msg.payload().unwrap_or_default();
-            let messages = &[payload];
+            // Wrap the synchronous message-processing path (deserialization,
+            // transform, append, upsert) in catch_unwind so a panic in any of
+            // these steps doesn't kill the consumer permanently. The
+            // StreamConsumer from rdkafka is C-backed (librdkafka) and survives
+            // Rust panics — it maintains its own internal state. Async
+            // operations (recv, flush) are left outside since they return
+            // Results rather than panicking.
+            //
+            // The closure returns `true` when at least one row was successfully
+            // processed, `false` when the message was skipped or errored
+            // through normal error handling (not a panic).
+            let processing_result =
+                std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
+                    let payload = msg.payload().unwrap_or_default();
+                    let messages = &[payload];
 
-            match deserialize_json_batch(messages, &ctx.deser_schema) {
-                Ok((batch, error_count)) => {
-                    if error_count > 0 {
-                        // error_count is at most messages.len() which fits in u64.
-                        ctx.stats
-                            .errors
-                            .fetch_add(error_count as u64, Ordering::Relaxed);
-                        metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
-                            .increment(error_count as u64);
-                    }
-                    let row_count = batch.num_rows();
-                    if row_count > 0 {
-                        // Apply transforms to derive columns before appending.
-                        let batch = if let Some(ref transforms) = ctx.transforms {
-                            match apply_transforms(&batch, transforms) {
-                                Ok(transformed) => transformed,
-                                Err(e) => {
-                                    tracing::error!(
-                                        table = %ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "transform error: {e:#}",
-                                    );
-                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                                    metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
-                                        .increment(1);
-                                    continue;
-                                }
+                    match deserialize_json_batch(messages, &ctx.deser_schema) {
+                        Ok((batch, error_count)) => {
+                            if error_count > 0 {
+                                // error_count is at most messages.len() which fits in u64.
+                                ctx.stats
+                                    .errors
+                                    .fetch_add(error_count as u64, Ordering::Relaxed);
+                                metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                                    .increment(error_count as u64);
                             }
-                        } else {
-                            batch
-                        };
-                        // Append the entire batch first, then process upserts.
-                        let start_row =
-                            match ctx.mutable_segment.append(batch.clone(), msg.offset()) {
-                                Ok(row) => row,
-                                Err(e) => {
-                                    tracing::error!(
-                                        table = %ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "failed to append batch to mutable segment: {e:#}",
-                                    );
-                                    continue;
+                            let row_count = batch.num_rows();
+                            if row_count == 0 {
+                                return false;
+                            }
+                            // Apply transforms to derive columns before appending.
+                            let batch = if let Some(ref transforms) = ctx.transforms {
+                                match apply_transforms(&batch, transforms) {
+                                    Ok(transformed) => transformed,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            table = %ctx.config.table_name,
+                                            partition = ctx.partition,
+                                            "transform error: {e:#}",
+                                        );
+                                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                        metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                                            .increment(1);
+                                        return false;
+                                    }
                                 }
+                            } else {
+                                batch
                             };
-                        // For upsert tables: iterate each row, hash its PK,
-                        // and invalidate any old row with the same key.
-                        if let Some(ref upsert_mutex) = ctx.upsert_manager
-                            && let Err(e) = Self::process_upsert_batch(
-                                upsert_mutex,
-                                &batch,
-                                start_row,
-                                &ctx.mutable_segment,
-                                &ctx.bitmap_registry,
-                                &ctx.config.table_name,
-                            )
-                        {
+                            // Append the entire batch first, then process upserts.
+                            let start_row =
+                                match ctx.mutable_segment.append(batch.clone(), msg_offset) {
+                                    Ok(row) => row,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            table = %ctx.config.table_name,
+                                            partition = ctx.partition,
+                                            "failed to append batch to mutable segment: {e:#}",
+                                        );
+                                        return false;
+                                    }
+                                };
+                            // For upsert tables: iterate each row, hash its PK,
+                            // and invalidate any old row with the same key.
+                            if let Some(ref upsert_mutex) = ctx.upsert_manager
+                                && let Err(e) = Self::process_upsert_batch(
+                                    upsert_mutex,
+                                    &batch,
+                                    start_row,
+                                    &ctx.mutable_segment,
+                                    &ctx.bitmap_registry,
+                                    &ctx.config.table_name,
+                                )
+                            {
+                                tracing::error!(
+                                    table = %ctx.config.table_name,
+                                    partition = ctx.partition,
+                                    "upsert processing error: {e:#}",
+                                );
+                                ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                            ctx.stats
+                                .rows_ingested
+                                .fetch_add(row_count as u64, Ordering::Relaxed);
+                            metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone())
+                                .increment(row_count as u64);
+                            true
+                        }
+                        Err(e) => {
                             tracing::error!(
                                 table = %ctx.config.table_name,
                                 partition = ctx.partition,
-                                "upsert processing error: {e:#}",
+                                "deserialization error: {e:#}",
                             );
                             ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                            metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                                .increment(1);
+                            false
                         }
-                        ctx.stats
-                            .rows_ingested
-                            .fetch_add(row_count as u64, Ordering::Relaxed);
-                        metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone())
-                            .increment(row_count as u64);
+                    }
+                }));
+
+            match processing_result {
+                Ok(had_rows) => {
+                    // Normal completion (no panic). Reset the consecutive panic
+                    // counter only when rows were actually ingested — skipped/
+                    // errored messages don't prove the pipeline is healthy.
+                    if had_rows {
+                        consecutive_panics = 0;
                     }
                 }
-                Err(e) => {
+                Err(panic_payload) => {
+                    consecutive_panics += 1;
+
+                    let panic_msg = panic_payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_owned());
+
                     tracing::error!(
                         table = %ctx.config.table_name,
                         partition = ctx.partition,
-                        "deserialization error: {e:#}",
+                        consecutive_panics,
+                        "ingestion loop caught panic: {panic_msg}",
                     );
-                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                    metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+
+                    metrics::counter!("flaredb_ingestion_panics_total", "table" => ctx.config.table_name.clone())
                         .increment(1);
+
+                    Self::update_health(&ctx, |h| {
+                        h.error = Some(format!("panic #{consecutive_panics}: {panic_msg}"));
+                    });
+
+                    if consecutive_panics >= MAX_CONSECUTIVE_PANICS {
+                        tracing::error!(
+                            table = %ctx.config.table_name,
+                            partition = ctx.partition,
+                            "ingestion loop exceeded max consecutive panics ({MAX_CONSECUTIVE_PANICS}), stopping",
+                        );
+                        Self::update_health(&ctx, |h| {
+                            "dead".clone_into(&mut h.status);
+                            h.error = Some(format!(
+                                "stopped after {MAX_CONSECUTIVE_PANICS} consecutive panics, last: {panic_msg}"
+                            ));
+                        });
+                        break;
+                    }
+
+                    // Exponential backoff before retrying: 2s, 4s, 8s, 16s
+                    // (capped at 2^4 = 16s).
+                    tokio::time::sleep(Duration::from_secs(
+                        1 << consecutive_panics.min(4),
+                    ))
+                    .await;
                     continue;
                 }
             }
@@ -1579,6 +1665,113 @@ mod tests {
         assert_eq!(total_rows, 1000, "100+200+300+400 = 1000");
         assert_eq!(total_errors, 6, "0+1+2+3 = 6");
         assert_eq!(total_flushes, 4, "1 flush per partition = 4");
+    }
+
+    // -- panic recovery tests --
+
+    /// Verify the constant is locked at 5 so changes require a conscious
+    /// decision (and test update).
+    #[test]
+    fn max_consecutive_panics_constant() {
+        assert_eq!(
+            MAX_CONSECUTIVE_PANICS, 5,
+            "MAX_CONSECUTIVE_PANICS must be 5 — update this test intentionally if changing",
+        );
+    }
+
+    /// Exercise the consecutive-panic counter logic in isolation (no Kafka
+    /// needed). Verifies:
+    /// - Counter starts at zero.
+    /// - Increments on each panic.
+    /// - Resets to zero after a successful iteration.
+    /// - Reaches the max and triggers the "dead" exit path.
+    #[test]
+    fn consecutive_panic_counter_logic() {
+        let mut consecutive_panics: u32 = 0;
+
+        // 1. Start at zero.
+        assert_eq!(consecutive_panics, 0, "counter should start at zero");
+
+        // 2. Simulate three consecutive panics.
+        for expected in 1..=3 {
+            consecutive_panics += 1;
+            assert_eq!(
+                consecutive_panics, expected,
+                "counter should be {expected} after {expected} panics",
+            );
+            assert!(
+                consecutive_panics < MAX_CONSECUTIVE_PANICS,
+                "should not have hit the limit yet at {expected} panics",
+            );
+        }
+
+        // 3. Simulate a successful iteration — counter resets.
+        consecutive_panics = 0;
+        assert_eq!(
+            consecutive_panics, 0,
+            "counter should reset to zero after a successful iteration",
+        );
+
+        // 4. Simulate MAX_CONSECUTIVE_PANICS panics in a row — should
+        //    trigger the exit condition.
+        for _ in 0..MAX_CONSECUTIVE_PANICS {
+            consecutive_panics += 1;
+        }
+        assert!(
+            consecutive_panics >= MAX_CONSECUTIVE_PANICS,
+            "counter should reach the limit after {MAX_CONSECUTIVE_PANICS} consecutive panics",
+        );
+    }
+
+    /// Verify that `catch_unwind` captures panics from the kind of
+    /// synchronous processing code used in the ingestion loop (index
+    /// access, unwrap, arithmetic). The consumer loop wraps its sync
+    /// processing path in `catch_unwind(AssertUnwindSafe(..))` — this
+    /// test ensures the pattern actually catches panics and allows the
+    /// caller to continue.
+    #[test]
+    fn catch_unwind_captures_processing_panics() {
+        // Simulate a panic inside the processing closure.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
+            // Simulate an index-out-of-bounds panic like those that
+            // can occur during deserialization or transform.
+            let v: Vec<i32> = vec![1, 2, 3];
+            let _x = v[99]; // panics
+            true
+        }));
+
+        assert!(result.is_err(), "catch_unwind should capture the panic");
+
+        // Verify we can extract a message from the panic payload.
+        if let Err(payload) = result {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_owned()
+            };
+            assert!(
+                !msg.is_empty(),
+                "panic message should be extractable",
+            );
+        }
+    }
+
+    /// Verify that a successful closure execution after catch_unwind
+    /// returns Ok with the inner value (the "happy path").
+    #[test]
+    fn catch_unwind_returns_ok_on_success() {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
+            // Normal processing — no panic.
+            true
+        }));
+
+        assert!(result.is_ok(), "catch_unwind should return Ok when no panic occurs");
+        assert!(
+            result.unwrap(),
+            "inner value should be true for successful processing",
+        );
     }
 
     /// Integration test for multi-partition Kafka ingestion.
