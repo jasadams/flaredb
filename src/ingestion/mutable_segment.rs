@@ -29,7 +29,7 @@ use crate::ingestion::forward_index::DictColumn;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
     build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
-    project_batches_for_hll,
+    hll_column_names,
 };
 
 // ─── Column builders ────────────────────────────────────────────────
@@ -1123,9 +1123,9 @@ impl MutableSegment {
         &self,
         request: &AggregationRequest,
     ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
-        // Range and exclusion predicate columns must stay Utf8: dict IDs are not
-        // value-ordered (so range bounds are meaningless on them), and exclusion
-        // predicates are not applied in this path.
+        // Range and exclusion predicate columns must stay Utf8: dict IDs are
+        // not value-ordered (so range bounds are meaningless on them), and
+        // exclusion filters compare the literal string values.
         let mut keep_utf8: HashSet<&str> = HashSet::new();
         for p in &request.range_predicates {
             keep_utf8.insert(p.column.as_str());
@@ -1273,14 +1273,6 @@ impl MutableSegment {
             .sum();
 
         let t0 = Instant::now();
-        let raw_for_hll = if has_hll {
-            Some(project_batches_for_hll(&batches, request)?)
-        } else {
-            None
-        };
-        let hll_clone_us = t0.elapsed().as_micros();
-
-        let t0 = Instant::now();
         let batch_schema = batches[0].schema();
         let mem_table = MemTable::try_new(batch_schema, vec![batches])
             .context("failed to create MemTable from mutable segment snapshot")?;
@@ -1340,7 +1332,43 @@ impl MutableSegment {
                 })?;
             }
         }
+
+        // Apply exclusion predicates as filters. Exclusion columns are
+        // emitted as Utf8 (never Int32 dict IDs), so string comparison is
+        // valid here.
+        for ep in &request.exclusion_predicates {
+            for value in &ep.values {
+                df = df
+                    .filter(col(&ep.column).not_eq(lit(value.as_str())))
+                    .with_context(|| {
+                        format!(
+                            "failed to apply exclusion filter: {} != '{}'",
+                            ep.column, value
+                        )
+                    })?;
+            }
+        }
         let filter_us = t0.elapsed().as_micros();
+
+        // HLL input must come from the SAME filtered DataFrame the non-HLL
+        // aggregates run on, so sketches honor the query predicates. Group-by
+        // columns stay in Int32 dict-ID space here, matching the key space
+        // `compute_hll_sketches_for_scan` uses for the base batch.
+        let t0 = Instant::now();
+        let raw_for_hll = if has_hll {
+            let hll_col_names = hll_column_names(request);
+            let select_exprs: Vec<Expr> = hll_col_names.iter().map(|c| col(*c)).collect();
+            Some(
+                df.clone()
+                    .select(select_exprs)?
+                    .collect()
+                    .await
+                    .context("failed to collect filtered data for HLL")?,
+            )
+        } else {
+            None
+        };
+        let hll_clone_us = t0.elapsed().as_micros();
 
         let non_hll_aggs: Vec<&AggregateExpr> = request
             .aggregates
@@ -1960,6 +1988,113 @@ mod tests {
             (1..=2).contains(&got["JP"]),
             "JP ~1 distinct, got {}",
             got["JP"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_with_exclusion_predicate_filters_rows() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago", "Berlin", "Munich"],
+                &["US", "US", "US", "DE", "DE"],
+                &[8_000_000, 4_000_000, 2_700_000, 3_700_000, 1_500_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![crate::segment_query::ExclusionPredicate {
+                column: "country".to_owned(),
+                values: vec!["US".to_owned()],
+            }],
+        };
+
+        let result = seg.query(&request).expect("query should succeed");
+        let counts = extract_i64_values(result.column(0).as_ref());
+
+        assert_eq!(
+            counts[0], 2,
+            "COUNT(*) excluding country='US' must count only the 2 DE rows"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_hll_with_predicate_filters_sketch() {
+        use datafusion::arrow::array::BinaryArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("session", DataType::Utf8, false),
+        ]));
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        // Sessions are disjoint per country: US has 10, DE 3, JP 1 (14 total),
+        // so a sketch that ignores the predicate is visibly inflated.
+        let mut countries: Vec<&str> = Vec::new();
+        let mut sessions: Vec<String> = Vec::new();
+        for i in 0..50 {
+            countries.push("US");
+            sessions.push(format!("u{}", i % 10));
+        }
+        for i in 0..20 {
+            countries.push("DE");
+            sessions.push(format!("d{}", i % 3));
+        }
+        for _ in 0..5 {
+            countries.push("JP");
+            sessions.push("j0".to_owned());
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(countries)),
+                Arc::new(StringArray::from(
+                    sessions.iter().map(String::as_str).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+        seg.append(batch, 1).expect("append");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "session".to_owned(),
+                function: AggFunction::DistinctCountHll,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "country".to_owned(),
+                value: "US".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        let result = seg.query(&request).expect("hll query");
+
+        let sketches = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("Binary HLL sketch column");
+        let hll = crate::hll::HyperLogLog::deserialize(sketches.value(0)).expect("deserialize");
+
+        assert!(
+            (9..=11).contains(&hll.count()),
+            "sketch must cover only country='US' rows (~10 distinct), got {} \
+             (14 = whole-segment distinct count)",
+            hll.count()
         );
     }
 
