@@ -239,6 +239,14 @@ pub trait Segment: Send + Sync {
         None
     }
 
+    /// Whether this segment has a validity bitmap (upsert table).
+    ///
+    /// Segments with validity bitmaps must be queried individually (not
+    /// batched) so their per-segment bitmap filtering is applied.
+    fn has_validity_bitmap(&self) -> bool {
+        false
+    }
+
     /// Returns `true` when the segment's cheap indexes (stats, bloom,
     /// inverted) prove zero rows can match — WITHOUT intersecting the
     /// validity bitmap, which is O(dead-row-volume) on upsert tables.

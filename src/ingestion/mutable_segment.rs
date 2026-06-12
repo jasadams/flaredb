@@ -1327,6 +1327,10 @@ impl Segment for MutableSegment {
         result_bitmap.is_some_and(|bm| bm.is_empty())
     }
 
+    fn has_validity_bitmap(&self) -> bool {
+        self.valid_doc_ids.is_some()
+    }
+
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         tracing::debug!(rows = self.num_rows(), "memory scan");
         let handle = tokio::runtime::Handle::try_current()
