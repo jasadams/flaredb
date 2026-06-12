@@ -107,11 +107,15 @@ async fn main() -> Result<()> {
         256 * 1024 * 1024,
     ));
 
+    let parquet_metadata_cache =
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(1024));
+
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog_arc),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         Some(Arc::clone(&range_cache)),
+        Arc::clone(&parquet_metadata_cache),
     );
 
     let mut repl_state = ReplState::new(
@@ -119,6 +123,7 @@ async fn main() -> Result<()> {
         data_dir.clone(),
         Arc::clone(&health_registry),
         Arc::clone(&task_health),
+        Arc::clone(&parquet_metadata_cache),
     );
 
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
@@ -445,6 +450,7 @@ mod tests {
             data_dir.to_path_buf(),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
         state.indexer.start();
         state
@@ -549,6 +555,7 @@ mod tests {
             Arc::clone(&inverted_cache),
             Arc::clone(&bloom_cache),
             None,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
@@ -940,7 +947,11 @@ mod tests {
         let schema = Arc::clone(table_meta.schema());
         drop(cat);
 
-        let table = rust_olap::table_provider::SegmentTable::new(schema, segments);
+        let table = rust_olap::table_provider::SegmentTable::new(
+            schema,
+            segments,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
         ctx.register_table("cities", Arc::new(table))
             .expect("register");
 

@@ -20,8 +20,10 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
 use roaring::RoaringBitmap;
 
-use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::file::metadata::ParquetMetaData;
 
+use crate::parquet_metadata_cache::{CachedParquetFileReaderFactory, ParquetMetadataCache};
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
 
@@ -38,6 +40,7 @@ use crate::segment_query::Segment;
 pub struct SegmentTable {
     schema: SchemaRef,
     segments: Vec<Arc<ParquetSegment>>,
+    parquet_metadata_cache: Arc<ParquetMetadataCache>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -45,16 +48,23 @@ impl fmt::Debug for SegmentTable {
         f.debug_struct("SegmentTable")
             .field("schema", &self.schema)
             .field("segment_count", &self.segments.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl SegmentTable {
-    /// Create a new `SegmentTable` from the table schema and a list of
-    /// `ParquetSegment`s. Each segment owns its bloom filter and inverted
-    /// index handles, so index-based pruning is delegated to the segments.
-    pub const fn new(schema: SchemaRef, segments: Vec<Arc<ParquetSegment>>) -> Self {
-        Self { schema, segments }
+    /// Create a new `SegmentTable` from the table schema, a list of
+    /// `ParquetSegment`s, and a shared Parquet metadata cache.
+    pub const fn new(
+        schema: SchemaRef,
+        segments: Vec<Arc<ParquetSegment>>,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    ) -> Self {
+        Self {
+            schema,
+            segments,
+            parquet_metadata_cache,
+        }
     }
 }
 
@@ -205,6 +215,20 @@ impl TableProvider for SegmentTable {
             source = source.with_predicate(pred);
         }
 
+        // Wire the metadata cache as the file reader factory so footer reads
+        // are served from the in-process LRU on all queries after the first.
+        // Clone the store so it is available both for the factory and for the
+        // access-plan builder below — planning pre-warms the cache so that
+        // execution's get_metadata call always gets a hit.
+        let store = state
+            .runtime_env()
+            .object_store(ObjectStoreUrl::local_filesystem())?;
+        let factory = CachedParquetFileReaderFactory::new(
+            Arc::clone(&self.parquet_metadata_cache),
+            Arc::clone(&store),
+        );
+        source = source.with_parquet_file_reader_factory(Arc::new(factory));
+
         // Build a FileScanConfig with one file group per segment. Each segment
         // file becomes its own partition, enabling parallel reads.
         let mut builder =
@@ -230,12 +254,22 @@ impl TableProvider for SegmentTable {
             let mut file = PartitionedFile::new(path_str, file_size);
 
             // If the inverted index produced a match bitmap for this segment,
-            // use it to build a ParquetAccessPlan that skips row groups with
-            // zero matching rows.
-            if let Some(bm) = bitmap
-                && let Some(access_plan) = build_access_plan_from_bitmap(path, bm)
-            {
-                file = file.with_extensions(Arc::new(access_plan));
+            // load metadata from the cache (pre-warming it for execution) and
+            // build a ParquetAccessPlan that skips row groups with zero matches.
+            if let Some(bm) = bitmap {
+                let metadata = self
+                    .parquet_metadata_cache
+                    .get_or_load(&store, path)
+                    .await
+                    .map_err(|e| {
+                        datafusion::common::DataFusionError::Execution(format!(
+                            "load parquet metadata for {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                if let Some(access_plan) = build_access_plan_from_bitmap(&metadata, bm) {
+                    file = file.with_extensions(Arc::new(access_plan));
+                }
             }
 
             builder = builder.with_file(file);
@@ -358,39 +392,16 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
 
 /// Build a [`ParquetAccessPlan`] from an inverted index match bitmap.
 ///
-/// Reads the Parquet file's metadata to determine row group boundaries, then
+/// Uses pre-loaded Parquet metadata to determine row group boundaries, then
 /// checks whether any bitmap positions fall within each row group. Row groups
 /// with zero matching rows are marked as skipped.
 ///
-/// Returns `None` if the Parquet metadata cannot be read (safe fallback — the
-/// segment will be scanned in full).
+/// Returns `None` when no plan is needed (zero row groups, or no rows were
+/// actually skipped or selected differently from a full scan).
 fn build_access_plan_from_bitmap(
-    path: &std::path::Path,
+    metadata: &ParquetMetaData,
     bitmap: &RoaringBitmap,
 ) -> Option<ParquetAccessPlan> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::debug!(
-                "access plan: failed to open {} for row group metadata — scanning all row groups: {e}",
-                path.display()
-            );
-            return None;
-        }
-    };
-
-    let reader = match SerializedFileReader::new(file) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(
-                "access plan: failed to read Parquet metadata for {} — scanning all row groups: {e}",
-                path.display()
-            );
-            return None;
-        }
-    };
-
-    let metadata = reader.metadata();
     let num_row_groups = metadata.num_row_groups();
 
     if num_row_groups == 0 {
@@ -399,6 +410,9 @@ fn build_access_plan_from_bitmap(
 
     let mut access_plan = ParquetAccessPlan::new_all(num_row_groups);
     let mut skipped_count: usize = 0;
+    let mut selection_count: usize = 0;
+    let mut total_selected_rows: u64 = 0;
+    let mut total_rg_rows: u64 = 0;
     let mut row_offset: u64 = 0;
 
     for rg_idx in 0..num_row_groups {
@@ -406,9 +420,8 @@ fn build_access_plan_from_bitmap(
         let rg_num_rows_i64 = rg_meta.num_rows();
         if rg_num_rows_i64 < 0 {
             tracing::debug!(
-                "access plan: unexpected negative row count {} in {} row group {} — scanning all row groups",
+                "access plan: unexpected negative row count {} in row group {} — skipping access plan",
                 rg_num_rows_i64,
-                path.display(),
                 rg_idx
             );
             return None;
@@ -420,33 +433,127 @@ fn build_access_plan_from_bitmap(
         let start_u32 = u32::try_from(row_offset).unwrap_or(u32::MAX);
         let end_u32 = u32::try_from(rg_end).unwrap_or(u32::MAX);
 
-        let has_match = if start_u32 < end_u32 {
-            bitmap.range_cardinality(start_u32..end_u32) > 0
-        } else {
-            // If both are u32::MAX (overflow), we cannot safely prune —
-            // conservatively assume there are matches.
-            true
-        };
+        if start_u32 >= end_u32 {
+            // Overflow — conservatively scan all rows in this row group.
+            total_rg_rows += rg_num_rows;
+            total_selected_rows += rg_num_rows;
+            row_offset = rg_end;
+            continue;
+        }
 
-        if !has_match {
+        let cardinality = bitmap.range_cardinality(start_u32..end_u32);
+
+        if cardinality == 0 {
+            // No matching rows in this row group — skip entirely.
             access_plan.skip(rg_idx);
             skipped_count += 1;
+            row_offset = rg_end;
+            continue;
         }
+
+        let rg_rows = end_u32 - start_u32;
+        total_rg_rows += u64::from(rg_rows);
+
+        if cardinality == u64::from(rg_rows) {
+            // Bitmap covers ALL rows — leave as Scan (no selection needed).
+            total_selected_rows += u64::from(rg_rows);
+            row_offset = rg_end;
+            continue;
+        }
+
+        // Build a RowSelection from the bitmap positions within this row group.
+        let row_selection = bitmap_range_to_row_selection(bitmap, start_u32, end_u32);
+        total_selected_rows += cardinality;
+        selection_count += 1;
+
+        access_plan.scan_selection(rg_idx, row_selection);
 
         row_offset = rg_end;
     }
 
-    if skipped_count > 0 {
-        let segment_dir = path
-            .parent()
-            .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
+    if skipped_count > 0 || selection_count > 0 {
         tracing::debug!(
-            "inverted index access plan: skipping {skipped_count}/{num_row_groups} row groups for segment {}",
-            segment_dir
+            target: "query_profile",
+            skipped_rgs = skipped_count,
+            selection_rgs = selection_count,
+            total_rgs = num_row_groups,
+            selected_rows = total_selected_rows,
+            total_rows = total_rg_rows,
+            "inverted index access plan",
         );
     }
 
     Some(access_plan)
+}
+
+/// Convert a range of positions from a [`RoaringBitmap`] into a
+/// [`RowSelection`] suitable for `DataFusion`'s Parquet reader.
+///
+/// The bitmap stores global row positions (u32). This function extracts
+/// positions in `[rg_start, rg_end)`, converts them to row-group-local
+/// offsets, and emits a sequence of `RowSelector::skip` / `select` runs.
+/// Consecutive selected positions are merged into a single `select(N)` for
+/// efficiency.
+///
+/// # Panics
+///
+/// Panics if `rg_start >= rg_end` (caller must ensure a valid range).
+fn bitmap_range_to_row_selection(
+    bitmap: &RoaringBitmap,
+    rg_start: u32,
+    rg_end: u32,
+) -> RowSelection {
+    debug_assert!(
+        rg_start < rg_end,
+        "bitmap_range_to_row_selection requires rg_start < rg_end"
+    );
+
+    let rg_rows = (rg_end - rg_start) as usize;
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    let mut cursor: u32 = 0; // position within row group (0-based)
+
+    // Iterate bitmap positions within this row group's range. Positions are
+    // guaranteed to be in ascending order by RoaringBitmap.
+    let mut run_start: Option<u32> = None;
+    let mut run_len: u32 = 0;
+
+    for global_pos in bitmap.range(rg_start..rg_end) {
+        let local_pos = global_pos - rg_start;
+
+        if let Some(rs) = run_start {
+            if local_pos == rs + run_len {
+                // Extend the current consecutive run.
+                run_len += 1;
+                continue;
+            }
+            // Flush the previous run: skip gap, then select run.
+            if rs > cursor {
+                selectors.push(RowSelector::skip((rs - cursor) as usize));
+            }
+            selectors.push(RowSelector::select(run_len as usize));
+            cursor = rs + run_len;
+        }
+
+        // Start a new run at this position.
+        run_start = Some(local_pos);
+        run_len = 1;
+    }
+
+    // Flush the final run.
+    if let Some(rs) = run_start {
+        if rs > cursor {
+            selectors.push(RowSelector::skip((rs - cursor) as usize));
+        }
+        selectors.push(RowSelector::select(run_len as usize));
+        cursor = rs + run_len;
+    }
+
+    // Skip remaining rows after the last match.
+    if (cursor as usize) < rg_rows {
+        selectors.push(RowSelector::skip(rg_rows - cursor as usize));
+    }
+
+    RowSelection::from(selectors)
 }
 
 // ---------------------------------------------------------------------------
@@ -456,9 +563,14 @@ fn build_access_plan_from_bitmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet_metadata_cache::ParquetMetadataCache;
     use crate::segment::write_segment;
     use datafusion::prelude::*;
     use tempfile::TempDir;
+
+    fn no_cache() -> Arc<ParquetMetadataCache> {
+        Arc::new(ParquetMetadataCache::new(0))
+    }
 
     /// Helper: create a small CSV file with the given rows and return its path.
     fn write_csv(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
@@ -521,8 +633,8 @@ mod tests {
             None,
             meta2.row_count,
         ));
-        let segment_table = SegmentTable::new(schema1, vec![seg1, seg2]);
-        let ctx = SessionContext::new();
+        let segment_table = SegmentTable::new(schema1, vec![seg1, seg2], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("test_table", Arc::new(segment_table))
             .expect("register_table should succeed");
 
@@ -574,8 +686,8 @@ mod tests {
             None,
             meta.row_count,
         ));
-        let segment_table = SegmentTable::new(schema, vec![seg]);
-        let ctx = SessionContext::new();
+        let segment_table = SegmentTable::new(schema, vec![seg], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("proj_test", Arc::new(segment_table))
             .expect("register_table should succeed");
 
@@ -630,8 +742,8 @@ mod tests {
             None,
             meta.row_count,
         ));
-        let segment_table = SegmentTable::new(schema, vec![seg]);
-        let ctx = SessionContext::new();
+        let segment_table = SegmentTable::new(schema, vec![seg], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("filter_test", Arc::new(segment_table))
             .expect("register_table should succeed");
 
@@ -659,8 +771,8 @@ mod tests {
             ),
         ]));
 
-        let segment_table = SegmentTable::new(schema, vec![]);
-        let ctx = SessionContext::new();
+        let segment_table = SegmentTable::new(schema, vec![], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("empty_table", Arc::new(segment_table))
             .expect("register_table should succeed");
 
@@ -725,8 +837,8 @@ mod tests {
             None,
             meta2.row_count,
         ));
-        let segment_table = SegmentTable::new(schema, vec![seg1, seg2]);
-        let ctx = SessionContext::new();
+        let segment_table = SegmentTable::new(schema, vec![seg1, seg2], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("multi_test", Arc::new(segment_table))
             .expect("register_table should succeed");
 
@@ -748,5 +860,239 @@ mod tests {
             .downcast_ref::<datafusion::arrow::array::StringArray>()
             .expect("city column should be StringArray");
         assert_eq!(city_col.value(0), "Tokyo");
+    }
+
+    // -----------------------------------------------------------------------
+    // Unit tests for bitmap_range_to_row_selection
+    // -----------------------------------------------------------------------
+
+    /// Helper: extract the (skip, select) run lengths from a `RowSelection`.
+    fn selection_to_runs(selection: &RowSelection) -> Vec<(bool, usize)> {
+        // RowSelection iterates as RowSelector values.
+        selection.iter().map(|s| (s.skip, s.row_count)).collect()
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_single_position() {
+        let mut bm = RoaringBitmap::new();
+        bm.insert(5); // row 5 in a 10-row row group
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 10);
+        let runs = selection_to_runs(&sel);
+
+        // skip(5), select(1), skip(4)
+        assert_eq!(
+            runs,
+            vec![(true, 5), (false, 1), (true, 4)],
+            "single position at index 5 in 10-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_consecutive_positions() {
+        let mut bm = RoaringBitmap::new();
+        bm.insert(2);
+        bm.insert(3);
+        bm.insert(4);
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 8);
+        let runs = selection_to_runs(&sel);
+
+        // skip(2), select(3), skip(3)
+        assert_eq!(
+            runs,
+            vec![(true, 2), (false, 3), (true, 3)],
+            "consecutive positions 2-4 in 8-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_scattered_positions() {
+        let mut bm = RoaringBitmap::new();
+        bm.insert(0);
+        bm.insert(3);
+        bm.insert(7);
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 10);
+        let runs = selection_to_runs(&sel);
+
+        // select(1), skip(2), select(1), skip(3), select(1), skip(2)
+        assert_eq!(
+            runs,
+            vec![
+                (false, 1),
+                (true, 2),
+                (false, 1),
+                (true, 3),
+                (false, 1),
+                (true, 2)
+            ],
+            "scattered positions 0,3,7 in 10-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_first_and_last() {
+        let mut bm = RoaringBitmap::new();
+        bm.insert(0);
+        bm.insert(9);
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 10);
+        let runs = selection_to_runs(&sel);
+
+        // select(1), skip(8), select(1)
+        assert_eq!(
+            runs,
+            vec![(false, 1), (true, 8), (false, 1)],
+            "first and last positions in 10-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_with_offset() {
+        // Simulate row group starting at global offset 1000.
+        let mut bm = RoaringBitmap::new();
+        bm.insert(1002);
+        bm.insert(1003);
+        bm.insert(1007);
+
+        let sel = bitmap_range_to_row_selection(&bm, 1000, 1010);
+        let runs = selection_to_runs(&sel);
+
+        // skip(2), select(2), skip(3), select(1), skip(2)
+        assert_eq!(
+            runs,
+            vec![(true, 2), (false, 2), (true, 3), (false, 1), (true, 2)],
+            "positions 1002,1003,1007 with rg_start=1000 in 10-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_all_selected() {
+        let mut bm = RoaringBitmap::new();
+        for i in 0..5 {
+            bm.insert(i);
+        }
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 5);
+        let runs = selection_to_runs(&sel);
+
+        // select(5) — all rows
+        assert_eq!(
+            runs,
+            vec![(false, 5)],
+            "all positions selected in 5-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_last_position_only() {
+        let mut bm = RoaringBitmap::new();
+        bm.insert(4);
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 5);
+        let runs = selection_to_runs(&sel);
+
+        // skip(4), select(1)
+        assert_eq!(
+            runs,
+            vec![(true, 4), (false, 1)],
+            "last position only in 5-row group"
+        );
+    }
+
+    #[test]
+    fn bitmap_to_row_selection_mixed_runs() {
+        // Two consecutive runs separated by a gap.
+        let mut bm = RoaringBitmap::new();
+        bm.insert(1);
+        bm.insert(2);
+        // gap at 3
+        bm.insert(4);
+        bm.insert(5);
+        bm.insert(6);
+
+        let sel = bitmap_range_to_row_selection(&bm, 0, 8);
+        let runs = selection_to_runs(&sel);
+
+        // skip(1), select(2), skip(1), select(3), skip(1)
+        assert_eq!(
+            runs,
+            vec![(true, 1), (false, 2), (true, 1), (false, 3), (true, 1)],
+            "two consecutive runs with a gap"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Unit test: build_access_plan_from_bitmap produces Selection variant
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn access_plan_uses_row_selection_for_sparse_bitmap() {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::physical_plan::parquet::RowGroupAccess;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+
+        let tmp = TempDir::new().expect("create temp dir");
+        let parquet_path = tmp.path().join("test.parquet");
+
+        // Create a small Parquet file with 10 rows in a single row group.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+
+        let ids: Vec<i64> = (0..10).collect();
+        let names: Vec<String> = (0..10).map(|i| format!("name_{i}")).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(names)),
+            ],
+        )
+        .expect("create RecordBatch");
+
+        let file = std::fs::File::create(&parquet_path).expect("create Parquet file");
+        let mut writer =
+            ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("create ArrowWriter");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        // Load ParquetMetaData directly — no path in build_access_plan_from_bitmap.
+        let metadata = {
+            let f = std::fs::File::open(&parquet_path).expect("open parquet file");
+            ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Optional)
+                .parse_and_finish(&f)
+                .expect("load parquet metadata")
+        };
+
+        // Build a bitmap selecting rows 2, 5, 6 out of 10.
+        let mut bitmap = RoaringBitmap::new();
+        bitmap.insert(2);
+        bitmap.insert(5);
+        bitmap.insert(6);
+
+        let access_plan = build_access_plan_from_bitmap(&metadata, &bitmap)
+            .expect("should produce an access plan");
+
+        // The file has 1 row group. With only 3 of 10 rows matching,
+        // the access plan should use Selection (not Scan or Skip).
+        let row_groups = access_plan.inner();
+        assert_eq!(
+            row_groups.len(),
+            1,
+            "access plan should have exactly 1 row group entry"
+        );
+
+        assert!(
+            matches!(&row_groups[0], RowGroupAccess::Selection(_)),
+            "expected RowGroupAccess::Selection for sparse bitmap, got {:?}",
+            row_groups[0]
+        );
     }
 }

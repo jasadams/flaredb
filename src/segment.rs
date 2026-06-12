@@ -45,8 +45,10 @@ pub(crate) fn build_writer_properties(
     sorted_column: Option<&str>,
     no_dictionary_columns: Option<&[String]>,
 ) -> WriterProperties {
-    let mut builder =
-        WriterProperties::builder().set_max_row_group_row_count(Some(parquet_row_group_size()));
+    let mut builder = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(parquet_row_group_size()))
+        .set_data_page_row_count_limit(2_000)
+        .set_data_page_size_limit(64 * 1024);
 
     if let Some(configs) = bloom_configs {
         for config in configs {
@@ -334,6 +336,8 @@ pub async fn write_segment(
 
             let mut parquet_opts = TableParquetOptions::default();
             parquet_opts.global.max_row_group_size = parquet_row_group_size();
+            parquet_opts.global.data_page_row_count_limit = 2_000;
+            parquet_opts.global.data_pagesize_limit = 64 * 1024;
 
             df.write_parquet(
                 parquet_path

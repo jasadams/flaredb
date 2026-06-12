@@ -15,6 +15,7 @@ pub mod index_filter;
 pub mod indexer;
 pub mod ingestion;
 pub mod inverted_index;
+pub mod parquet_metadata_cache;
 pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;
@@ -35,6 +36,8 @@ pub fn default_session_config() -> datafusion::prelude::SessionConfig {
     datafusion::prelude::SessionConfig::new()
         .set_bool("datafusion.execution.parquet.pushdown_filters", true)
         .set_bool("datafusion.execution.parquet.reorder_filters", true)
+        .set_bool("datafusion.execution.parquet.enable_page_index", true)
+        .set_bool("datafusion.execution.parquet.bloom_filter_on_read", false)
 }
 
 #[cfg(test)]

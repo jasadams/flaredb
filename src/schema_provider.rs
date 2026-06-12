@@ -11,6 +11,7 @@ use crate::catalog::Catalog;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
+use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::table_provider::SegmentTable;
 
@@ -36,6 +37,7 @@ pub struct OlapSchema {
     bloom_cache: Arc<BloomFilterCache>,
     /// LRU cache for range indexes.
     range_cache: Option<Arc<RangeIndexCache>>,
+    parquet_metadata_cache: Arc<ParquetMetadataCache>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -54,6 +56,7 @@ impl OlapSchema {
         inverted_cache: Arc<InvertedIndexCache>,
         bloom_cache: Arc<BloomFilterCache>,
         range_cache: Option<Arc<RangeIndexCache>>,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
         Self {
             catalog,
@@ -61,6 +64,7 @@ impl OlapSchema {
             inverted_cache,
             bloom_cache,
             range_cache,
+            parquet_metadata_cache,
         }
     }
 }
@@ -142,7 +146,11 @@ impl SchemaProvider for OlapSchema {
             })
             .collect();
 
-        Ok(Some(Arc::new(SegmentTable::new(schema, segments))))
+        Ok(Some(Arc::new(SegmentTable::new(
+            schema,
+            segments,
+            Arc::clone(&self.parquet_metadata_cache),
+        ))))
     }
 
     fn register_table(
@@ -195,6 +203,7 @@ mod tests {
     use super::*;
     use crate::catalog::SegmentMetadata;
     use crate::index_cache::{BloomFilterCache, InvertedIndexCache};
+    use crate::parquet_metadata_cache::ParquetMetadataCache;
     use crate::segment::write_segment;
     use chrono::{TimeZone, Utc};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -210,6 +219,10 @@ mod tests {
     /// Default bloom filter cache for tests (64 MB budget).
     fn test_bloom_cache() -> Arc<BloomFilterCache> {
         Arc::new(BloomFilterCache::new(64 * 1024 * 1024))
+    }
+
+    fn no_cache() -> Arc<ParquetMetadataCache> {
+        Arc::new(ParquetMetadataCache::new(0))
     }
 
     /// Helper: create a simple Arrow schema for testing.
@@ -254,6 +267,7 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
+            no_cache(),
         );
 
         assert!(
@@ -278,6 +292,7 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
+            no_cache(),
         );
         let mut names = schema.table_names();
         names.sort();
@@ -297,6 +312,7 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
+            no_cache(),
         );
         assert!(schema.table_exist("events"), "existing table should exist");
         assert!(
@@ -314,6 +330,7 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
+            no_cache(),
         );
 
         let result = schema
@@ -339,6 +356,7 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
+            no_cache(),
         );
 
         let result = schema
@@ -405,8 +423,9 @@ mod tests {
             test_inverted_cache(),
             test_bloom_cache(),
             None,
+            no_cache(),
         );
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
 
         let catalog_provider = ctx
             .catalog("datafusion")

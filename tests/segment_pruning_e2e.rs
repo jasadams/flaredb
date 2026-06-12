@@ -234,7 +234,11 @@ async fn bloom_filter_prunes_absent_segment() {
             rc2,
         )),
     ];
-    let segment_table = SegmentTable::new(schema1, segments);
+    let segment_table = SegmentTable::new(
+        schema1,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -313,7 +317,11 @@ async fn bloom_filter_safe_fallback_without_bloom_data() {
         None,
         rc,
     ))];
-    let segment_table = SegmentTable::new(schema, segments);
+    let segment_table = SegmentTable::new(
+        schema,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -392,7 +400,11 @@ async fn inverted_index_prunes_segments() {
             rc2,
         )),
     ];
-    let segment_table = SegmentTable::new(schema1, segments);
+    let segment_table = SegmentTable::new(
+        schema1,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -526,7 +538,11 @@ async fn inverted_index_row_group_pruning() {
         None,
         num_rows,
     ))];
-    let segment_table = SegmentTable::new(schema, segments);
+    let segment_table = SegmentTable::new(
+        schema,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(segment_table)).unwrap();
 
@@ -655,7 +671,11 @@ async fn correctness_regression_results_identical() {
             rc2,
         )),
     ];
-    let pruning_table = SegmentTable::new(Arc::clone(&schema1), pruning_segments);
+    let pruning_table = SegmentTable::new(
+        Arc::clone(&schema1),
+        pruning_segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx_pruning = SessionContext::new();
     ctx_pruning
         .register_table("t", Arc::new(pruning_table))
@@ -686,7 +706,11 @@ async fn correctness_regression_results_identical() {
             rc2b,
         )),
     ];
-    let no_pruning_table = SegmentTable::new(schema1b, no_pruning_segments);
+    let no_pruning_table = SegmentTable::new(
+        schema1b,
+        no_pruning_segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx_no_pruning = SessionContext::new();
     ctx_no_pruning
         .register_table("t", Arc::new(no_pruning_table))

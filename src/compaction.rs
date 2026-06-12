@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::Catalog;
 use crate::ingestion::mutable_table_provider::TableProviderRegistry;
+use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment::build_writer_properties;
 use crate::segment_query::filter_batches_by_bitmap;
@@ -75,6 +76,7 @@ pub struct BackgroundCompactionTask {
     bitmap_registry: BitmapRegistry,
     pk_index_registry: PkIndexRegistry,
     provider_registry: TableProviderRegistry,
+    parquet_metadata_cache: Arc<ParquetMetadataCache>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     policy: CompactionPolicy,
@@ -100,6 +102,7 @@ impl BackgroundCompactionTask {
         bitmap_registry: BitmapRegistry,
         pk_index_registry: PkIndexRegistry,
         provider_registry: TableProviderRegistry,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
         Self {
             catalog,
@@ -107,6 +110,7 @@ impl BackgroundCompactionTask {
             bitmap_registry,
             pk_index_registry,
             provider_registry,
+            parquet_metadata_cache,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             policy: CompactionPolicy::default(),
@@ -129,6 +133,7 @@ impl BackgroundCompactionTask {
         let bitmap_registry = Arc::clone(&self.bitmap_registry);
         let pk_index_registry = Arc::clone(&self.pk_index_registry);
         let provider_registry = Arc::clone(&self.provider_registry);
+        let parquet_metadata_cache = Arc::clone(&self.parquet_metadata_cache);
         let shutdown = Arc::clone(&self.shutdown);
         let scan_interval_secs = self.policy.scan_interval.as_secs();
         let policy = self.policy.clone();
@@ -146,6 +151,7 @@ impl BackgroundCompactionTask {
                     let bitmap_registry_c = Arc::clone(&bitmap_registry);
                     let pk_index_registry_c = Arc::clone(&pk_index_registry);
                     let provider_registry_c = Arc::clone(&provider_registry);
+                    let cache_c = Arc::clone(&parquet_metadata_cache);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         scan_and_compact(
                             &catalog_c,
@@ -154,6 +160,7 @@ impl BackgroundCompactionTask {
                             &bitmap_registry_c,
                             &pk_index_registry_c,
                             &provider_registry_c,
+                            &cache_c,
                         );
                     })
                     .await
@@ -386,6 +393,7 @@ fn scan_and_compact(
     bitmap_registry: &BitmapRegistry,
     pk_index_registry: &PkIndexRegistry,
     provider_registry: &TableProviderRegistry,
+    parquet_metadata_cache: &ParquetMetadataCache,
 ) {
     // Recover from any incomplete compaction operations before scanning.
     recover_incomplete_compactions(data_dir);
@@ -393,7 +401,12 @@ fn scan_and_compact(
     // Sweep segment directories that were logically deleted on an earlier
     // pass (or orphaned by a crash). The age guard gives in-flight queries
     // time to drain and protects mid-flush directories.
-    if let Err(e) = remove_orphan_segment_dirs(catalog, data_dir, ORPHAN_DIR_MIN_AGE) {
+    if let Err(e) = remove_orphan_segment_dirs(
+        catalog,
+        data_dir,
+        ORPHAN_DIR_MIN_AGE,
+        parquet_metadata_cache,
+    ) {
         tracing::warn!("compaction: orphan directory sweep failed: {e:#}");
     }
 
@@ -434,6 +447,7 @@ fn scan_and_compact(
             bitmap_registry,
             pk_index_registry,
             provider_registry,
+            parquet_metadata_cache,
         ) {
             tracing::warn!(
                 "compaction: failed to compact segment {segment_id} from {table_name}: {e:#}"
@@ -574,6 +588,7 @@ fn remove_orphan_segment_dirs(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     min_age: Duration,
+    parquet_metadata_cache: &ParquetMetadataCache,
 ) -> Result<()> {
     // Snapshot the referenced segment ids per table under a read lock.
     let referenced: Vec<(String, std::collections::HashSet<String>)> = {
@@ -636,6 +651,7 @@ fn remove_orphan_segment_dirs(
                     path.display()
                 );
             } else {
+                parquet_metadata_cache.invalidate(&path.join("data.parquet"));
                 tracing::info!(
                     "compaction: removed orphan segment dir {} (not referenced by catalog)",
                     path.display()
@@ -805,6 +821,7 @@ fn write_compacted_files(
 /// The directory swap itself is the same crash-safe sequence as before
 /// (backup rename → promote rename), repaired on restart by
 /// [`recover_incomplete_compactions`].
+#[allow(clippy::too_many_arguments)]
 fn compact_segment(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
@@ -813,6 +830,7 @@ fn compact_segment(
     bitmap_registry: &BitmapRegistry,
     pk_index_registry: &PkIndexRegistry,
     provider_registry: &TableProviderRegistry,
+    parquet_metadata_cache: &ParquetMetadataCache,
 ) -> Result<()> {
     let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
     let staging_dir = segment_dir.with_file_name(format!("{segment_id}.compacting"));
@@ -890,6 +908,11 @@ fn compact_segment(
         );
         return Ok(());
     }
+
+    // The Parquet file at segment_dir/data.parquet was just atomically
+    // replaced by the compacted version — evict the stale footer from the
+    // metadata cache so the next query loads the new file.
+    parquet_metadata_cache.invalidate(&segment_dir.join("data.parquet"));
 
     // Still under the manager lock: repoint the PK index at the new doc_id
     // space by re-scanning the compacted file — the same correction the
@@ -1540,6 +1563,7 @@ mod tests {
             &crate::bitmap_registry::new_bitmap_registry(),
             &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -1651,6 +1675,7 @@ mod tests {
             &crate::bitmap_registry::new_bitmap_registry(),
             &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -1670,8 +1695,13 @@ mod tests {
             seg_dir.exists(),
             "segment directory should survive until the orphan sweep"
         );
-        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
-            .expect("orphan sweep should succeed");
+        remove_orphan_segment_dirs(
+            &catalog_arc,
+            data_dir,
+            Duration::ZERO,
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+        )
+        .expect("orphan sweep should succeed");
         assert!(
             !seg_dir.exists(),
             "segment directory should be swept once unreferenced"
@@ -1726,8 +1756,13 @@ mod tests {
             seg_dir.exists(),
             "segment directory should survive until the orphan sweep"
         );
-        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
-            .expect("orphan sweep should succeed");
+        remove_orphan_segment_dirs(
+            &catalog_arc,
+            data_dir,
+            Duration::ZERO,
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+        )
+        .expect("orphan sweep should succeed");
         assert!(
             !seg_dir.exists(),
             "segment directory should be deleted by the orphan sweep"
@@ -2015,6 +2050,7 @@ mod tests {
             &crate::bitmap_registry::new_bitmap_registry(),
             &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -2142,14 +2178,24 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // With a large min_age nothing is old enough — the orphan survives.
-        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::from_secs(3600))
-            .expect("sweep should succeed");
+        remove_orphan_segment_dirs(
+            &catalog_arc,
+            data_dir,
+            Duration::from_secs(3600),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+        )
+        .expect("sweep should succeed");
         assert!(orphan.exists(), "young orphan must survive the age guard");
 
         // With zero min_age the orphan is swept; referenced and
         // staging/backup dirs are untouched.
-        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
-            .expect("sweep should succeed");
+        remove_orphan_segment_dirs(
+            &catalog_arc,
+            data_dir,
+            Duration::ZERO,
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+        )
+        .expect("sweep should succeed");
         assert!(!orphan.exists(), "old orphan dir should be swept");
         assert!(referenced.exists(), "referenced dir must never be swept");
         assert!(
@@ -2299,8 +2345,11 @@ mod tests {
                 4,
             )),
         ];
-        let immutable: Arc<dyn datafusion::catalog::TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), segments));
+        let immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
         let mutable_segments = Arc::new(RwLock::new(vec![Arc::new(MutableSegment::new(
             Arc::clone(&schema),
             0,
@@ -2310,9 +2359,10 @@ mod tests {
             Arc::clone(&schema),
             immutable,
             mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         ));
 
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("events", Arc::clone(&provider) as _)
             .expect("register provider");
 
@@ -2333,8 +2383,13 @@ mod tests {
         // removes the now-unreferenced directory. If the provider snapshot
         // was not refreshed it would still reference the deleted files and
         // the query below would fail.
-        remove_orphan_segment_dirs(&catalog_arc, data_dir, Duration::ZERO)
-            .expect("orphan sweep should succeed");
+        remove_orphan_segment_dirs(
+            &catalog_arc,
+            data_dir,
+            Duration::ZERO,
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+        )
+        .expect("orphan sweep should succeed");
         let dead_dir = data_dir.join("tables").join("events").join("dead-seg");
         assert!(
             !dead_dir.exists(),
@@ -2447,6 +2502,7 @@ mod tests {
             &registry,
             &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -2485,6 +2541,7 @@ mod tests {
             &registry,
             &crate::upsert::new_pk_index_registry(),
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -2540,6 +2597,7 @@ mod tests {
             &registry,
             &pk_registry,
             &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -2623,8 +2681,11 @@ mod tests {
             None,
             5,
         ))];
-        let immutable: Arc<dyn datafusion::catalog::TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), segments));
+        let immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
         let mutable_segments = Arc::new(RwLock::new(vec![Arc::new(MutableSegment::new(
             Arc::clone(&schema),
             0,
@@ -2634,9 +2695,10 @@ mod tests {
             Arc::clone(&schema),
             immutable,
             mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         ));
 
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("users", Arc::clone(&provider) as _)
             .expect("register provider");
 
@@ -2656,6 +2718,7 @@ mod tests {
             &registry,
             &crate::upsert::new_pk_index_registry(),
             &providers,
+            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
         .expect("compact should succeed");
 
@@ -2690,6 +2753,7 @@ mod tests {
             crate::bitmap_registry::new_bitmap_registry(),
             crate::upsert::new_pk_index_registry(),
             crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
         // Should not panic or hang.
@@ -2707,6 +2771,7 @@ mod tests {
             crate::bitmap_registry::new_bitmap_registry(),
             crate::upsert::new_pk_index_registry(),
             crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
         task.start();
@@ -2732,6 +2797,7 @@ mod tests {
             crate::bitmap_registry::new_bitmap_registry(),
             crate::upsert::new_pk_index_registry(),
             crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
 
         task.start();

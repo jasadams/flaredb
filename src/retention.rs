@@ -7,6 +7,7 @@ use chrono::Utc;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
+use crate::parquet_metadata_cache::ParquetMetadataCache;
 
 // ---------------------------------------------------------------------------
 // BackgroundRetentionTask
@@ -26,6 +27,7 @@ use crate::catalog::Catalog;
 pub struct BackgroundRetentionTask {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
+    parquet_metadata_cache: Arc<ParquetMetadataCache>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -34,10 +36,15 @@ impl BackgroundRetentionTask {
     /// Create a new `BackgroundRetentionTask` that is not yet running.
     ///
     /// Call [`start`] to spawn the background scanning loop.
-    pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
+    pub fn new(
+        catalog: Arc<RwLock<Catalog>>,
+        data_dir: PathBuf,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    ) -> Self {
         Self {
             catalog,
             data_dir,
+            parquet_metadata_cache,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
         }
@@ -56,6 +63,7 @@ impl BackgroundRetentionTask {
 
         let catalog = Arc::clone(&self.catalog);
         let data_dir = self.data_dir.clone();
+        let parquet_metadata_cache = Arc::clone(&self.parquet_metadata_cache);
         let shutdown = Arc::clone(&self.shutdown);
 
         let handle = tokio::spawn(async move {
@@ -67,8 +75,9 @@ impl BackgroundRetentionTask {
                 {
                     let catalog_c = Arc::clone(&catalog);
                     let data_dir_c = data_dir.clone();
+                    let cache_c = Arc::clone(&parquet_metadata_cache);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        scan_and_delete_expired(&catalog_c, &data_dir_c);
+                        scan_and_delete_expired(&catalog_c, &data_dir_c, &cache_c);
                     })
                     .await
                     {
@@ -118,7 +127,11 @@ impl BackgroundRetentionTask {
 
 /// Collect expired segments (read lock), then delete each one individually
 /// (write lock per deletion).
-fn scan_and_delete_expired(catalog: &Arc<RwLock<Catalog>>, data_dir: &std::path::Path) {
+fn scan_and_delete_expired(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &std::path::Path,
+    parquet_metadata_cache: &ParquetMetadataCache,
+) {
     // Phase 1: Collect expired segments under a read lock.
     let expired = match collect_expired_segments(catalog) {
         Ok(expired) => expired,
@@ -154,6 +167,10 @@ fn scan_and_delete_expired(catalog: &Arc<RwLock<Catalog>>, data_dir: &std::path:
             );
             continue;
         }
+        // Evict the segment's Parquet footer from the metadata cache so any
+        // in-flight reader that still holds a path reference does not see
+        // stale metadata after the file is gone.
+        parquet_metadata_cache.invalidate(&segment_dir.join("data.parquet"));
         // If the directory doesn't exist, treat as already cleaned up and
         // proceed to remove the stale catalog entry.
 
@@ -222,9 +239,14 @@ fn collect_expired_segments(
 mod tests {
     use super::*;
     use crate::catalog::{Catalog, SegmentMetadata};
+    use crate::parquet_metadata_cache::ParquetMetadataCache;
     use chrono::TimeZone;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use tempfile::TempDir;
+
+    fn no_cache() -> Arc<ParquetMetadataCache> {
+        Arc::new(ParquetMetadataCache::new(0))
+    }
 
     /// Helper: create a simple schema for testing.
     fn test_schema() -> SchemaRef {
@@ -381,7 +403,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run the scan-and-delete.
-        scan_and_delete_expired(&catalog_arc, data_dir);
+        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0));
 
         // Verify: expired segment removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -431,7 +453,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Should not panic even if the directory doesn't exist.
-        scan_and_delete_expired(&catalog_arc, data_dir);
+        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0));
 
         // Segment should still be removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -484,7 +506,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run the scan-and-delete — directory deletion should fail.
-        scan_and_delete_expired(&catalog_arc, data_dir);
+        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0));
 
         // Restore permissions so TempDir cleanup works.
         std::fs::set_permissions(&table_dir, original_perms).expect("restore permissions");
@@ -514,7 +536,8 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut task = BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf());
+        let mut task =
+            BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf(), no_cache());
 
         // Should not panic or hang.
         task.shutdown().await;
@@ -525,7 +548,8 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut task = BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf());
+        let mut task =
+            BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf(), no_cache());
 
         task.start();
         // Give the loop a moment to start.
@@ -544,7 +568,8 @@ mod tests {
         let tmp = TempDir::new().expect("should create temp dir");
         let catalog = Catalog::load(tmp.path()).expect("should load");
         let catalog_arc = Arc::new(RwLock::new(catalog));
-        let mut task = BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf());
+        let mut task =
+            BackgroundRetentionTask::new(catalog_arc, tmp.path().to_path_buf(), no_cache());
 
         task.start();
         task.start(); // Should be a no-op since handle already exists.

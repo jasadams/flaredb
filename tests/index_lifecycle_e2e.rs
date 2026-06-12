@@ -1002,7 +1002,11 @@ async fn inverted_index_prunes_segments_during_query() {
             meta2.row_count,
         )),
     ];
-    let segment_table = SegmentTable::new(schema1, segments);
+    let segment_table = SegmentTable::new(
+        schema1,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1085,7 +1089,11 @@ async fn inverted_index_handles_compound_equality_predicates() {
         None,
         meta.row_count,
     ))];
-    let segment_table = SegmentTable::new(schema, segments);
+    let segment_table = SegmentTable::new(
+        schema,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1146,7 +1154,11 @@ async fn query_works_without_inverted_index() {
         None,
         meta.row_count,
     ))];
-    let segment_table = SegmentTable::new(schema, segments);
+    let segment_table = SegmentTable::new(
+        schema,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");
@@ -1260,7 +1272,11 @@ async fn flush_with_inverted_index_then_query() {
             meta2.row_count,
         )),
     ];
-    let segment_table = SegmentTable::new(schema, segments);
+    let segment_table = SegmentTable::new(
+        schema,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
     let ctx = SessionContext::new();
     ctx.register_table("cities", Arc::new(segment_table))
         .expect("register_table should succeed");

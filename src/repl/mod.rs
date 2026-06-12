@@ -15,6 +15,7 @@ use rust_olap::health::{BackgroundTaskHealth, HealthRegistry, TaskHealthRegistry
 use rust_olap::indexer::BackgroundIndexer;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::task::IngestionTask;
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::retention::BackgroundRetentionTask;
 
 use crate::table_config_loader::apply_table_config;
@@ -76,6 +77,10 @@ pub struct ReplState {
     /// can refresh the immutable segment snapshot after deleting segments.
     pub table_provider_registry:
         rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+    /// Process-wide LRU cache for Parquet footer metadata. Shared with
+    /// background retention/compaction tasks so file replacements and
+    /// deletions can invalidate stale entries.
+    pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
 }
 
 impl ReplState {
@@ -84,6 +89,7 @@ impl ReplState {
         data_dir: PathBuf,
         health_registry: HealthRegistry,
         task_health: TaskHealthRegistry,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
         let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
         let pk_index_registry = rust_olap::upsert::new_pk_index_registry();
@@ -92,13 +98,18 @@ impl ReplState {
         Self {
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
-            retention_task: BackgroundRetentionTask::new(Arc::clone(&catalog), data_dir.clone()),
+            retention_task: BackgroundRetentionTask::new(
+                Arc::clone(&catalog),
+                data_dir.clone(),
+                Arc::clone(&parquet_metadata_cache),
+            ),
             compaction_task: BackgroundCompactionTask::new(
                 catalog,
                 data_dir,
                 Arc::clone(&bitmap_registry),
                 Arc::clone(&pk_index_registry),
                 Arc::clone(&table_provider_registry),
+                Arc::clone(&parquet_metadata_cache),
             ),
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
@@ -108,6 +119,7 @@ impl ReplState {
             pk_index_registry,
             bitmap_registry,
             table_provider_registry,
+            parquet_metadata_cache,
         }
     }
 }

@@ -3176,6 +3176,7 @@ dependencies = [
  "lz4_flex",
  "metrics",
  "metrics-exporter-prometheus",
+ "object_store",
  "parquet",
  "prost",
  "rand",
