@@ -6,7 +6,13 @@ use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
+use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::*;
+use parquet::file::metadata::ParquetMetaDataReader;
 use roaring::RoaringBitmap;
 
 use crate::cube_index::CUBE_INDEX_FILENAME;
@@ -20,8 +26,7 @@ use crate::index_filter::{
 use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
-    build_empty_result_schema, compute_hll_sketches_for_scan, filter_batches_by_bitmap,
-    hll_column_names,
+    build_empty_result_schema, compute_hll_sketches_for_scan, hll_column_names,
 };
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
@@ -29,6 +34,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use crate::star_tree::query::{
     DimensionExclusionPredicate, DimensionPredicate, DimensionRangePredicate, StarTreeQuerier,
 };
+use crate::table_provider::build_access_plan_from_bitmap;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -395,6 +401,67 @@ impl ParquetSegment {
         result
     }
 
+    /// Build a [`ParquetAccessPlan`] restricting the Parquet read to rows
+    /// whose bit is set in this segment's validity bitmap.
+    ///
+    /// Returns `Ok(None)` when no read-time filtering is needed: the segment
+    /// has no validity bitmap (append-only), or the bitmap covers every row
+    /// in the file (no rows have been invalidated yet).
+    ///
+    /// The plan selects rows by their position IN THE FILE, so downstream
+    /// consumers are correct regardless of the order in which a parallel
+    /// scan delivers batches — unlike positional post-filtering of collected
+    /// batches, which silently mis-filters when batches arrive out of file
+    /// order (FLA-105).
+    fn build_validity_access_plan(&self, parquet_path: &Path) -> Result<Option<ParquetAccessPlan>> {
+        let Some(ref bitmap_lock) = self.valid_doc_ids else {
+            return Ok(None);
+        };
+        let bitmap = bitmap_lock
+            .read()
+            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?
+            .clone();
+
+        // Footer-only metadata read — row-group row counts are all the plan
+        // builder needs (no page indexes).
+        let file = std::fs::File::open(parquet_path)
+            .with_context(|| format!("failed to open Parquet file: {}", parquet_path.display()))?;
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .with_context(|| {
+                format!(
+                    "failed to load Parquet metadata: {}",
+                    parquet_path.display()
+                )
+            })?;
+
+        let total_rows = u64::try_from(metadata.file_metadata().num_rows())
+            .context("Parquet file reports a negative row count")?;
+        // RoaringBitmap addresses rows as u32. A segment beyond u32::MAX rows
+        // cannot be represented by the validity bitmap at all, and the access
+        // plan builder would conservatively over-scan — which is an
+        // optimization concession for index pruning but a correctness bug for
+        // validity filtering. Fail loudly instead.
+        anyhow::ensure!(
+            u32::try_from(total_rows).is_ok(),
+            "upsert segment {} has {total_rows} rows, exceeding the u32 validity bitmap address space",
+            parquet_path.display()
+        );
+
+        if bitmap.len() >= total_rows {
+            // Every row is live — a plain scan needs no filtering.
+            return Ok(None);
+        }
+
+        let plan = build_access_plan_from_bitmap(&metadata, &bitmap).ok_or_else(|| {
+            anyhow::anyhow!(
+                "failed to build validity access plan for {} (malformed row-group metadata)",
+                parquet_path.display()
+            )
+        })?;
+        Ok(Some(plan))
+    }
+
     /// Query by scanning the raw Parquet data via `DataFusion`.
     ///
     /// `DataFusion`'s `read_parquet` and `collect` are async, so we bridge to
@@ -423,54 +490,69 @@ impl ParquetSegment {
             .aggregates
             .iter()
             .any(|a| a.function == AggFunction::DistinctCountHll);
-        let has_bitmap = self.valid_doc_ids.is_some();
 
         let t0 = std::time::Instant::now();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         let ctx_us = t0.elapsed().as_micros();
 
+        // For upsert segments with a partial validity bitmap, the bitmap is
+        // pushed INTO the Parquet read as a ParquetAccessPlan (row-group
+        // skips + per-row selections), so dead rows are excluded by file
+        // position inside the reader. Filtering collected batches
+        // positionally after the fact is incorrect here: a multi-partition
+        // scan's batch arrival order is not the file's row order, so a
+        // positional filter attributes validity bits to the wrong rows
+        // (FLA-105: per-group counts drifted run-to-run on upsert tables).
+        let validity_plan = self.build_validity_access_plan(&parquet_path)?;
+
         // Two paths:
-        // - No bitmap: register parquet as external table so DataFusion
-        //   pushes column projection + predicates into the parquet reader.
-        //   Only reads the columns needed for the query.
-        // - Bitmap present: register parquet, select only needed columns,
-        //   collect those, filter by bitmap, then register as MemTable.
+        // - No filtering needed (no bitmap, or bitmap covers every row):
+        //   register parquet as external table so DataFusion pushes column
+        //   projection + predicates into the parquet reader.
+        // - Partial bitmap: read via a FileScanConfig carrying the validity
+        //   access plan (projected to needed columns), then register the
+        //   already-filtered batches as a MemTable for the aggregation.
         let t0 = std::time::Instant::now();
-        let (mut df, read_rows) = if has_bitmap {
-            // Register parquet so DataFusion prunes columns during read.
-            ctx.register_parquet("raw_parquet", parquet_str, ParquetReadOptions::default())
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to register Parquet file: {}",
-                        parquet_path.display()
-                    )
-                })?;
-
-            // Select only the columns the query needs.
+        let (mut df, read_rows) = if let Some(access_plan) = validity_plan {
+            // Project to only the columns the query needs, by file-schema
+            // index, mirroring the projection pushdown of the no-bitmap path.
             let needed = needed_columns(request);
-            let select_exprs: Vec<Expr> = needed.iter().map(|c| col(c.as_str())).collect();
+            let projection_indices = needed
+                .iter()
+                .map(|c| {
+                    self.schema
+                        .index_of(c)
+                        .with_context(|| format!("column '{c}' not in segment schema"))
+                })
+                .collect::<Result<Vec<usize>>>()?;
 
-            let raw_batches = ctx
-                .table("raw_parquet")
-                .await?
-                .select(select_exprs)?
-                .collect()
+            let file_size = std::fs::metadata(&parquet_path)
+                .with_context(|| {
+                    format!("failed to stat Parquet file: {}", parquet_path.display())
+                })?
+                .len();
+            let file =
+                PartitionedFile::new(parquet_str, file_size).with_extensions(Arc::new(access_plan));
+
+            let source = ParquetSource::new(Arc::clone(&self.schema));
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file(file)
+                    .with_projection_indices(Some(projection_indices))
+                    .context("failed to apply projection to validity-filtered scan")?
+                    .build();
+            let plan = DataSourceExec::from_data_source(config);
+
+            // Batch arrival order is irrelevant from here on: every batch
+            // already contains only live rows.
+            let filtered_batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
                 .await
-                .context("failed to collect projected Parquet batches")?;
-            let rows: usize = raw_batches
+                .context("failed to collect validity-filtered Parquet batches")?;
+            // Live rows read (the access plan filters dead rows in-reader).
+            let rows: usize = filtered_batches
                 .iter()
                 .map(datafusion::arrow::array::RecordBatch::num_rows)
                 .sum();
-
-            let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
-                let bitmap = bitmap_lock
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?;
-                filter_batches_by_bitmap(&raw_batches, &bitmap)?
-            } else {
-                raw_batches
-            };
 
             if filtered_batches.is_empty() {
                 let schema = build_empty_result_schema(request, &self.schema)?;

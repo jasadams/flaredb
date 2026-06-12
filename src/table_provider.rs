@@ -390,15 +390,24 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
     }
 }
 
-/// Build a [`ParquetAccessPlan`] from an inverted index match bitmap.
+/// Build a [`ParquetAccessPlan`] from a bitmap of global row positions
+/// (inverted-index matches, or upsert validity bits).
 ///
 /// Uses pre-loaded Parquet metadata to determine row group boundaries, then
 /// checks whether any bitmap positions fall within each row group. Row groups
-/// with zero matching rows are marked as skipped.
+/// with zero matching rows are marked as skipped; partially-matching row
+/// groups get a `RowSelection` so the reader emits exactly the bitmap's rows.
 ///
-/// Returns `None` when no plan is needed (zero row groups, or no rows were
-/// actually skipped or selected differently from a full scan).
-fn build_access_plan_from_bitmap(
+/// For well-formed metadata where every row offset fits in `u32`, the
+/// returned plan selects exactly the bitmap positions, so it is safe to use
+/// as a correctness filter (upsert validity), not just as a pruning
+/// optimization. Callers relying on exactness must ensure the file's total
+/// row count fits in `u32` — row groups past `u32::MAX` rows are
+/// conservatively scanned in full.
+///
+/// Returns `None` when no plan can be built (zero row groups, or malformed
+/// metadata reporting a negative row count).
+pub(crate) fn build_access_plan_from_bitmap(
     metadata: &ParquetMetaData,
     bitmap: &RoaringBitmap,
 ) -> Option<ParquetAccessPlan> {
