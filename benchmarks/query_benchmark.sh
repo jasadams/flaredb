@@ -120,7 +120,7 @@ compare_result() {
   echo "$sql" | grep -qi "DISTINCTCOUNTHLL" && is_hll=1
 
   local result
-  result=$(jq -n \
+  result=$(jq -rn \
     --arg pb "$(cat "$_PBODY")" \
     --arg fb "$(cat "$_FBODY")" \
     --argjson hll "$is_hll" \
