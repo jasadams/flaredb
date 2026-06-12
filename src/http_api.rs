@@ -815,7 +815,7 @@ mod tests {
             64 * 1024 * 1024,
         ));
         let olap_schema =
-            OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache, None);
+            OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache, None, Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)));
 
         let config = SessionConfig::new().with_information_schema(true);
         let session_state = SessionStateBuilder::new()

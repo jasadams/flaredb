@@ -950,6 +950,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         None,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -1182,6 +1183,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         None,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(

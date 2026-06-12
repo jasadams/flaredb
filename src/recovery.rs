@@ -358,12 +358,17 @@ pub fn start_ingestion_pipeline(
         })
         .collect();
     let immutable_table: Arc<dyn datafusion::catalog::TableProvider> =
-        Arc::new(SegmentTable::new(Arc::clone(&schema), segments));
+        Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            segments,
+            Arc::clone(&repl_state.parquet_metadata_cache),
+        ));
 
     let mutable_provider = Arc::new(MutableTableProvider::new(
         Arc::clone(&schema),
         immutable_table,
         Arc::clone(&mutable_segments),
+        Arc::clone(&repl_state.parquet_metadata_cache),
     ));
     let table_ref = format!("public.{table_name}");
     if let Err(e) = ctx.deregister_table(&table_ref) {

@@ -148,7 +148,11 @@ pub async fn handle_stop(
             ))
         })
         .collect();
-    let segment_table = SegmentTable::new(table_schema, segments);
+    let segment_table = SegmentTable::new(
+        table_schema,
+        segments,
+        Arc::clone(&repl_state.parquet_metadata_cache),
+    );
     ctx.register_table(table_ref, Arc::new(segment_table))
         .context("failed to re-register SegmentTable after ingestion stop")?;
 

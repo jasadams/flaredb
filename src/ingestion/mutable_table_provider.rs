@@ -24,6 +24,7 @@ use datafusion::physical_plan::union::UnionExec;
 
 use super::mutable_segment::MutableSegment;
 use crate::catalog::Catalog;
+use crate::parquet_metadata_cache::ParquetMetadataCache;
 
 /// Shared registry mapping `table_name → live MutableTableProvider`.
 ///
@@ -88,6 +89,7 @@ pub struct MutableTableProvider {
     schema: SchemaRef,
     immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+    parquet_metadata_cache: Arc<ParquetMetadataCache>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -108,11 +110,13 @@ impl MutableTableProvider {
         schema: SchemaRef,
         immutable_table: Arc<dyn TableProvider>,
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+        parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
         Self {
             schema,
             immutable_table: RwLock::new(immutable_table),
             mutable_segments,
+            parquet_metadata_cache,
         }
     }
 
@@ -164,6 +168,7 @@ impl MutableTableProvider {
         let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
             Arc::clone(&self.schema),
             segments,
+            Arc::clone(&self.parquet_metadata_cache),
         ));
         self.swap_immutable(new_immutable);
         Ok(())
@@ -372,7 +377,11 @@ mod tests {
             meta.row_count,
         ));
         let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![seg]));
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                vec![seg],
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            ));
 
         // Create a mutable segment with different data.
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -391,8 +400,13 @@ mod tests {
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
 
         // Create the MutableTableProvider and register it with DataFusion.
-        let provider = MutableTableProvider::new(schema, immutable_table, mutable_segments);
-        let ctx = SessionContext::new();
+        let provider = MutableTableProvider::new(
+            schema,
+            immutable_table,
+            mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("hybrid_test", Arc::new(provider))
             .expect("register_table should succeed");
 
@@ -452,7 +466,11 @@ mod tests {
             meta.row_count,
         ));
         let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![seg]));
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                vec![seg],
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            ));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -463,8 +481,13 @@ mod tests {
             .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
-        let provider = MutableTableProvider::new(schema, immutable_table, mutable_segments);
-        let ctx = SessionContext::new();
+        let provider = MutableTableProvider::new(
+            schema,
+            immutable_table,
+            mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("filter_hybrid", Arc::new(provider))
             .expect("register_table should succeed");
 
@@ -486,7 +509,11 @@ mod tests {
 
         // Empty immutable table (no Parquet segments).
         let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![]));
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                vec![],
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            ));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -497,8 +524,13 @@ mod tests {
             .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![mutable_seg]));
-        let provider = MutableTableProvider::new(schema, immutable_table, mutable_segments);
-        let ctx = SessionContext::new();
+        let provider = MutableTableProvider::new(
+            schema,
+            immutable_table,
+            mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("mutable_only", Arc::new(provider))
             .expect("register_table should succeed");
 
@@ -517,11 +549,20 @@ mod tests {
         let schema = test_schema();
 
         let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![]));
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                vec![],
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            ));
         let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
-        let provider = MutableTableProvider::new(schema, immutable_table, mutable_segments);
-        let ctx = SessionContext::new();
+        let provider = MutableTableProvider::new(
+            schema,
+            immutable_table,
+            mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("empty_hybrid", Arc::new(provider))
             .expect("register_table should succeed");
 
@@ -549,7 +590,11 @@ mod tests {
         let schema = test_schema();
 
         let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(Arc::clone(&schema), vec![]));
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                vec![],
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            ));
 
         // Create two mutable segments (simulating two Kafka partitions).
         let seg1 = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -569,8 +614,13 @@ mod tests {
         .expect("append should succeed");
 
         let mutable_segments = Arc::new(RwLock::new(vec![seg1, seg2]));
-        let provider = MutableTableProvider::new(schema, immutable_table, mutable_segments);
-        let ctx = SessionContext::new();
+        let provider = MutableTableProvider::new(
+            schema,
+            immutable_table,
+            mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("multi_mutable", Arc::new(provider))
             .expect("register_table should succeed");
 

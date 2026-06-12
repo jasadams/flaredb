@@ -2072,7 +2072,11 @@ mod tests {
             .collect();
         drop(cat);
 
-        let table = crate::table_provider::SegmentTable::new(schema, segments);
+        let table = crate::table_provider::SegmentTable::new(
+            schema,
+            segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
         ctx.register_table("cities", Arc::new(table))
             .expect("register table");
 
@@ -2553,7 +2557,11 @@ mod tests {
             })
             .collect();
         drop(cat);
-        let table = crate::table_provider::SegmentTable::new(schema, segments);
+        let table = crate::table_provider::SegmentTable::new(
+            schema,
+            segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
         ctx.register_table(table_name, Arc::new(table))
             .expect("register table");
 

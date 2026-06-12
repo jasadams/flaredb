@@ -505,6 +505,7 @@ fn create_session_with_range_cache(
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
         range_cache.as_ref().map(Arc::clone),
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
