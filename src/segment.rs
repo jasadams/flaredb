@@ -166,7 +166,13 @@ fn write_batches_to_parquet(
     let file = std::fs::File::create(parquet_path)
         .with_context(|| format!("failed to create Parquet file: {}", parquet_path.display()))?;
     let sorting = resolve_sorting_columns(schema, sorted_column);
-    let props = build_writer_properties(bloom_filter_columns, sorting, schema, sorted_column, no_dictionary_columns);
+    let props = build_writer_properties(
+        bloom_filter_columns,
+        sorting,
+        schema,
+        sorted_column,
+        no_dictionary_columns,
+    );
     let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), Some(props))
         .context("failed to create ArrowWriter")?;
 
@@ -520,9 +526,10 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) = write_segment(&source, "cities", data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, metadata) =
+            write_segment(&source, "cities", data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         // Verify the Parquet file was created.
         let parquet_path = data_dir

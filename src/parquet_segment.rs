@@ -2776,10 +2776,18 @@ mod tests {
 
         let csv_path = write_test_csv_alt(&csv_dir);
 
-        let (schema, seg_meta) =
-            write_segment(&csv_path, "countries", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, seg_meta) = write_segment(
+            &csv_path,
+            "countries",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("countries").join(&seg_meta.id);
 
@@ -3334,8 +3342,7 @@ mod tests {
         valid_bitmap.remove(1);
         valid_bitmap.remove(2);
 
-        let segment =
-            ParquetSegment::new(segment_dir, schema, None, Some(valid_bitmap), 6);
+        let segment = ParquetSegment::new(segment_dir, schema, None, Some(valid_bitmap), 6);
 
         // "US" rows exist in the inverted index but are all dead.
         // can_prune should return false — the segment scan will

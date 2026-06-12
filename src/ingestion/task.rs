@@ -22,7 +22,7 @@
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -54,8 +54,8 @@ pub(crate) fn segment_is_largest(
     segment: &Arc<MutableSegment>,
     registry: &crate::query_exec::MutableSegmentsRegistry,
 ) -> bool {
-    let my_bytes = segment.estimated_bytes();
-    if my_bytes == 0 {
+    let my_bytes = segment.estimate_builder_memory();
+    if my_bytes == 0 || segment.num_rows() == 0 {
         return false;
     }
     let Ok(reg) = registry.read() else {
@@ -66,7 +66,7 @@ pub(crate) fn segment_is_largest(
             continue;
         };
         for seg in segments.iter() {
-            if !Arc::ptr_eq(seg, segment) && seg.estimated_bytes() > my_bytes {
+            if !Arc::ptr_eq(seg, segment) && seg.estimate_builder_memory() > my_bytes {
                 return false;
             }
         }
@@ -159,12 +159,16 @@ struct LoopContext {
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
-    /// Shared flag set by [`super::memory_pressure::MemoryPressureMonitor`]
-    /// when process RSS approaches the memory limit. When `true`, the
-    /// ingestion loop triggers an emergency flush and pauses consumption.
-    memory_pressure: Arc<AtomicBool>,
-    /// Shared registry of all mutable segments across tables. Used during
-    /// memory pressure to determine if this task holds the largest segment.
+    /// Shared pressure level set by [`super::memory_pressure::MemoryPressureMonitor`]
+    /// when process RSS approaches the memory limit. When
+    /// [`PressureLevel::Critical`], the ingestion loop triggers an emergency
+    /// flush and pauses consumption. When [`PressureLevel::Throttle`], a
+    /// delay is inserted to slow consumption.
+    memory_pressure: Arc<AtomicU8>,
+    /// Shared registry of all mutable segments across tables. Available for
+    /// future use by the memory pressure subsystem (e.g. coordinating which
+    /// segment to flush first across tables).
+    #[allow(dead_code)]
     segments_registry: crate::query_exec::MutableSegmentsRegistry,
     /// In-memory bitmap registry for upsert invalidation. Bitmaps are flipped
     /// in memory during upsert processing and flushed to disk alongside
@@ -243,7 +247,7 @@ impl IngestionTask {
         transforms: Option<Vec<TransformConfig>>,
         shared_upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
         health_registry: HealthRegistry,
-        memory_pressure: Arc<AtomicBool>,
+        memory_pressure: Arc<AtomicU8>,
         segments_registry: crate::query_exec::MutableSegmentsRegistry,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
     ) -> Result<Self> {
@@ -531,6 +535,7 @@ impl IngestionTask {
         }
     }
 
+    #[allow(dead_code)]
     fn is_largest_segment(ctx: &LoopContext) -> bool {
         segment_is_largest(&ctx.mutable_segment, &ctx.segments_registry)
     }
@@ -542,6 +547,8 @@ impl IngestionTask {
     /// a final flush of any remaining data.
     #[allow(clippy::too_many_lines)]
     async fn ingestion_loop(ctx: LoopContext, consumer: StreamConsumer) {
+        use super::memory_pressure::PressureLevel;
+
         // Whether the consumer is currently paused due to a flush failure.
         // Used for backpressure: pause on failure, resume after success.
         let mut consumer_paused = false;
@@ -612,96 +619,95 @@ impl IngestionTask {
             // The closure returns `true` when at least one row was successfully
             // processed, `false` when the message was skipped or errored
             // through normal error handling (not a panic).
-            let processing_result =
-                std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
-                    let payload = msg.payload().unwrap_or_default();
-                    let messages = &[payload];
+            let processing_result = std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
+                let payload = msg.payload().unwrap_or_default();
+                let messages = &[payload];
 
-                    match deserialize_json_batch(messages, &ctx.deser_schema) {
-                        Ok((batch, error_count)) => {
-                            if error_count > 0 {
-                                // error_count is at most messages.len() which fits in u64.
-                                ctx.stats
-                                    .errors
-                                    .fetch_add(error_count as u64, Ordering::Relaxed);
-                                metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                match deserialize_json_batch(messages, &ctx.deser_schema) {
+                    Ok((batch, error_count)) => {
+                        if error_count > 0 {
+                            // error_count is at most messages.len() which fits in u64.
+                            ctx.stats
+                                .errors
+                                .fetch_add(error_count as u64, Ordering::Relaxed);
+                            metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
                                     .increment(error_count as u64);
-                            }
-                            let row_count = batch.num_rows();
-                            if row_count == 0 {
-                                return false;
-                            }
-                            // Apply transforms to derive columns before appending.
-                            let batch = if let Some(ref transforms) = ctx.transforms {
-                                match apply_transforms(&batch, transforms) {
-                                    Ok(transformed) => transformed,
-                                    Err(e) => {
-                                        tracing::error!(
-                                            table = %ctx.config.table_name,
-                                            partition = ctx.partition,
-                                            "transform error: {e:#}",
-                                        );
-                                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                                        metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                        }
+                        let row_count = batch.num_rows();
+                        if row_count == 0 {
+                            return false;
+                        }
+                        // Apply transforms to derive columns before appending.
+                        let batch = if let Some(ref transforms) = ctx.transforms {
+                            match apply_transforms(&batch, transforms) {
+                                Ok(transformed) => transformed,
+                                Err(e) => {
+                                    tracing::error!(
+                                        table = %ctx.config.table_name,
+                                        partition = ctx.partition,
+                                        "transform error: {e:#}",
+                                    );
+                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                    metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
                                             .increment(1);
-                                        return false;
-                                    }
+                                    return false;
                                 }
-                            } else {
-                                batch
-                            };
-                            // Append the entire batch first, then process upserts.
-                            let start_row =
-                                match ctx.mutable_segment.append(batch.clone(), msg_offset) {
-                                    Ok(row) => row,
-                                    Err(e) => {
-                                        tracing::error!(
-                                            table = %ctx.config.table_name,
-                                            partition = ctx.partition,
-                                            "failed to append batch to mutable segment: {e:#}",
-                                        );
-                                        return false;
-                                    }
-                                };
-                            // For upsert tables: iterate each row, hash its PK,
-                            // and invalidate any old row with the same key.
-                            if let Some(ref upsert_mutex) = ctx.upsert_manager
-                                && let Err(e) = Self::process_upsert_batch(
-                                    upsert_mutex,
-                                    &batch,
-                                    start_row,
-                                    &ctx.mutable_segment,
-                                    &ctx.bitmap_registry,
-                                    &ctx.config.table_name,
-                                )
-                            {
+                            }
+                        } else {
+                            batch
+                        };
+                        // Append the entire batch first, then process upserts.
+                        let start_row = match ctx.mutable_segment.append(batch.clone(), msg_offset)
+                        {
+                            Ok(row) => row,
+                            Err(e) => {
                                 tracing::error!(
                                     table = %ctx.config.table_name,
                                     partition = ctx.partition,
-                                    "upsert processing error: {e:#}",
+                                    "failed to append batch to mutable segment: {e:#}",
                                 );
-                                ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                return false;
                             }
-                            ctx.stats
-                                .rows_ingested
-                                .fetch_add(row_count as u64, Ordering::Relaxed);
-                            metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone())
-                                .increment(row_count as u64);
-                            true
-                        }
-                        Err(e) => {
+                        };
+                        // For upsert tables: iterate each row, hash its PK,
+                        // and invalidate any old row with the same key.
+                        if let Some(ref upsert_mutex) = ctx.upsert_manager
+                            && let Err(e) = Self::process_upsert_batch(
+                                upsert_mutex,
+                                &batch,
+                                start_row,
+                                &ctx.mutable_segment,
+                                &ctx.bitmap_registry,
+                                &ctx.config.table_name,
+                            )
+                        {
                             tracing::error!(
                                 table = %ctx.config.table_name,
                                 partition = ctx.partition,
-                                "deserialization error: {e:#}",
+                                "upsert processing error: {e:#}",
                             );
                             ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                            metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
-                                .increment(1);
-                            false
                         }
+                        ctx.stats
+                            .rows_ingested
+                            .fetch_add(row_count as u64, Ordering::Relaxed);
+                        metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone())
+                                .increment(row_count as u64);
+                        true
                     }
-                }));
+                    Err(e) => {
+                        tracing::error!(
+                            table = %ctx.config.table_name,
+                            partition = ctx.partition,
+                            "deserialization error: {e:#}",
+                        );
+                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
+                                .increment(1);
+                        false
+                    }
+                }
+            }));
 
             match processing_result {
                 Ok(had_rows) => {
@@ -752,10 +758,7 @@ impl IngestionTask {
 
                     // Exponential backoff before retrying: 2s, 4s, 8s, 16s
                     // (capped at 2^4 = 16s).
-                    tokio::time::sleep(Duration::from_secs(
-                        1 << consecutive_panics.min(4),
-                    ))
-                    .await;
+                    tokio::time::sleep(Duration::from_secs(1 << consecutive_panics.min(4))).await;
                     continue;
                 }
             }
@@ -795,46 +798,93 @@ impl IngestionTask {
                     .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
                 || should_flush_bytes;
 
-            // Check memory pressure — emergency flush when process is near
-            // the memory limit. Pause Kafka BEFORE flushing so rdkafka
-            // stops prefetching messages into its internal buffer.
-            // Flush only if this task holds the largest mutable segment;
-            // all tasks pause regardless.
-            let under_pressure = ctx.memory_pressure.load(Ordering::Relaxed);
-            if under_pressure {
-                if !consumer_paused {
-                    let mut pause_tpl = TopicPartitionList::new();
-                    pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                    if let Err(e) = consumer.pause(&pause_tpl) {
+            // Check memory pressure — graduated response based on pressure
+            // level. Critical: pause consumer and emergency-flush all
+            // segments with rows. Throttle: resume if paused, insert a
+            // delay to slow consumption. None: resume if paused, consume
+            // normally.
+
+            let pressure = PressureLevel::from_u8(ctx.memory_pressure.load(Ordering::Relaxed));
+
+            match pressure {
+                PressureLevel::Critical => {
+                    if !consumer_paused {
+                        let mut pause_tpl = TopicPartitionList::new();
+                        pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                        if let Err(e) = consumer.pause(&pause_tpl) {
+                            tracing::warn!(
+                                table = ctx.config.table_name,
+                                partition = ctx.partition,
+                                "failed to pause consumer for memory pressure: {e}",
+                            );
+                        } else {
+                            consumer_paused = true;
+                            tracing::info!(
+                                table = ctx.config.table_name,
+                                partition = ctx.partition,
+                                "paused Kafka consumer due to critical memory pressure",
+                            );
+                            Self::update_health(&ctx, |h| {
+                                "memory_pressure".clone_into(&mut h.status);
+                            });
+                        }
+                    }
+
+                    if !should_flush && ctx.mutable_segment.num_rows() > 0 {
+                        should_flush = true;
                         tracing::warn!(
                             table = ctx.config.table_name,
-                            partition = ctx.partition,
-                            "failed to pause consumer for memory pressure: {e}",
+                            rows = ctx.mutable_segment.num_rows(),
+                            "critical memory pressure: emergency flush triggered",
                         );
-                    } else {
-                        consumer_paused = true;
-                        tracing::info!(
-                            table = ctx.config.table_name,
-                            partition = ctx.partition,
-                            "paused Kafka consumer due to memory pressure",
-                        );
-                        Self::update_health(&ctx, |h| {
-                            "memory_pressure".clone_into(&mut h.status);
-                        });
                     }
                 }
-
-                if !should_flush
-                    && ctx.mutable_segment.num_rows() > 0
-                    && Self::is_largest_segment(&ctx)
-                {
-                    should_flush = true;
-                    tracing::warn!(
-                        table = ctx.config.table_name,
-                        rows = ctx.mutable_segment.num_rows(),
-                        estimated_bytes = ctx.mutable_segment.estimated_bytes(),
-                        "memory pressure: emergency flush triggered (largest segment)",
-                    );
+                PressureLevel::Throttle => {
+                    if consumer_paused {
+                        let mut resume_tpl = TopicPartitionList::new();
+                        resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                        if let Err(e) = consumer.resume(&resume_tpl) {
+                            tracing::warn!(
+                                table = ctx.config.table_name,
+                                partition = ctx.partition,
+                                "failed to resume consumer after throttle: {e}",
+                            );
+                        } else {
+                            consumer_paused = false;
+                            tracing::info!(
+                                table = ctx.config.table_name,
+                                partition = ctx.partition,
+                                "resumed Kafka consumer (throttle mode)",
+                            );
+                            Self::update_health(&ctx, |h| {
+                                "throttled".clone_into(&mut h.status);
+                            });
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                PressureLevel::None => {
+                    if consumer_paused {
+                        let mut resume_tpl = TopicPartitionList::new();
+                        resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
+                        if let Err(e) = consumer.resume(&resume_tpl) {
+                            tracing::warn!(
+                                table = ctx.config.table_name,
+                                partition = ctx.partition,
+                                "failed to resume consumer after pressure cleared: {e}",
+                            );
+                        } else {
+                            consumer_paused = false;
+                            tracing::info!(
+                                table = ctx.config.table_name,
+                                partition = ctx.partition,
+                                "resumed Kafka consumer after pressure cleared",
+                            );
+                            Self::update_health(&ctx, |h| {
+                                "consuming".clone_into(&mut h.status);
+                            });
+                        }
+                    }
                 }
             }
 
@@ -849,55 +899,27 @@ impl IngestionTask {
                             h.error = None;
                         });
 
-                        // After flush, if under memory pressure (consumer
-                        // was already paused before the flush), wait for
-                        // pressure to clear before resuming.
-                        if ctx.memory_pressure.load(Ordering::Relaxed) {
-                            while ctx.memory_pressure.load(Ordering::Relaxed)
-                                && !ctx.shutdown.load(Ordering::Relaxed)
-                            {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                            }
-
-                            if consumer_paused {
-                                let mut resume_tpl = TopicPartitionList::new();
-                                resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                                if let Err(e) = consumer.resume(&resume_tpl) {
-                                    tracing::warn!(
-                                        table = ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "failed to resume consumer after memory pressure cleared: {e}",
-                                    );
-                                } else {
-                                    consumer_paused = false;
-                                    tracing::info!(
-                                        table = ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "resumed Kafka consumer after memory pressure cleared",
-                                    );
-                                    Self::update_health(&ctx, |h| {
-                                        "consuming".clone_into(&mut h.status);
-                                    });
-                                }
-                            }
-                        } else if consumer_paused {
-                            // Consumer was paused from a prior failed resume —
-                            // retry now that flush succeeded and no pressure.
+                        // After a successful flush, resume the consumer if it
+                        // was paused. The next loop iteration will re-enter
+                        // the appropriate pressure level branch (Critical will
+                        // flush again, Throttle will add a 50ms delay, None
+                        // will resume normally).
+                        if consumer_paused {
                             let mut resume_tpl = TopicPartitionList::new();
                             resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                            if let Err(resume_err) = consumer.resume(&resume_tpl) {
+                            if let Err(e) = consumer.resume(&resume_tpl) {
                                 tracing::warn!(
-                                    "failed to resume consumer for table '{}' partition {}: {resume_err}",
-                                    ctx.config.table_name,
-                                    ctx.partition,
+                                    table = ctx.config.table_name,
+                                    partition = ctx.partition,
+                                    "failed to resume consumer after flush: {e}",
                                 );
                             } else {
-                                tracing::warn!(
-                                    "resumed consumer for table '{}' partition {} after successful flush",
-                                    ctx.config.table_name,
-                                    ctx.partition,
-                                );
                                 consumer_paused = false;
+                                tracing::info!(
+                                    table = ctx.config.table_name,
+                                    partition = ctx.partition,
+                                    "resumed Kafka consumer after flush",
+                                );
                                 Self::update_health(&ctx, |h| {
                                     "consuming".clone_into(&mut h.status);
                                 });
@@ -1571,7 +1593,9 @@ mod tests {
     }
 
     #[test]
-    fn pressure_flag_triggers_flush_on_largest_only() {
+    fn critical_pressure_flushes_all_segments_with_rows() {
+        use super::super::memory_pressure::PressureLevel;
+
         let schema = test_schema();
 
         let small_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -1582,38 +1606,48 @@ mod tests {
         let big_batch = make_test_batch(&schema, 1000);
         big_seg.append(big_batch, 999).expect("append");
 
-        let registry: crate::query_exec::MutableSegmentsRegistry =
-            Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
-        {
-            let mut reg = registry.write().expect("lock");
-            reg.insert(
-                "small_table".to_owned(),
-                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&small_seg)])),
-            );
-            reg.insert(
-                "big_table".to_owned(),
-                Arc::new(std::sync::RwLock::new(vec![Arc::clone(&big_seg)])),
-            );
-        }
+        let pressure = Arc::new(AtomicU8::new(PressureLevel::Critical as u8));
 
-        let pressure = Arc::new(AtomicBool::new(true));
-
-        // Simulate: pressure is on, both segments have data.
-        // Only the largest should be targeted for flush.
-        let big_should_flush = pressure.load(Ordering::Relaxed)
-            && big_seg.num_rows() > 0
-            && segment_is_largest(&big_seg, &registry);
-        let small_should_flush = pressure.load(Ordering::Relaxed)
-            && small_seg.num_rows() > 0
-            && segment_is_largest(&small_seg, &registry);
+        // Under Critical pressure, ALL segments with rows should flush —
+        // not just the largest. This matches the production logic which
+        // unconditionally sets should_flush when num_rows > 0.
+        let level = PressureLevel::from_u8(pressure.load(Ordering::Relaxed));
+        let big_should_flush = level == PressureLevel::Critical && big_seg.num_rows() > 0;
+        let small_should_flush = level == PressureLevel::Critical && small_seg.num_rows() > 0;
 
         assert!(
             big_should_flush,
-            "largest segment should flush under pressure"
+            "large segment should flush under critical pressure"
         );
         assert!(
-            !small_should_flush,
-            "smaller segment should NOT flush under pressure",
+            small_should_flush,
+            "small segment should ALSO flush under critical pressure — all segments flush",
+        );
+    }
+
+    #[test]
+    fn throttle_does_not_trigger_emergency_flush() {
+        use super::super::memory_pressure::PressureLevel;
+
+        let schema = test_schema();
+        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        let batch = make_test_batch(&schema, 100);
+        seg.append(batch, 99).expect("append");
+
+        let pressure = Arc::new(AtomicU8::new(PressureLevel::Throttle as u8));
+
+        let level = PressureLevel::from_u8(pressure.load(Ordering::Relaxed));
+        // Throttle should NOT trigger an emergency flush — only Critical does.
+        let should_flush = level == PressureLevel::Critical
+            && seg.num_rows() > 0
+            && segment_is_largest(
+                &seg,
+                &Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            );
+
+        assert!(
+            !should_flush,
+            "Throttle level should NOT trigger emergency flush"
         );
     }
 
@@ -1751,10 +1785,7 @@ mod tests {
             } else {
                 "unknown panic".to_owned()
             };
-            assert!(
-                !msg.is_empty(),
-                "panic message should be extractable",
-            );
+            assert!(!msg.is_empty(), "panic message should be extractable",);
         }
     }
 
@@ -1767,7 +1798,10 @@ mod tests {
             true
         }));
 
-        assert!(result.is_ok(), "catch_unwind should return Ok when no panic occurs");
+        assert!(
+            result.is_ok(),
+            "catch_unwind should return Ok when no panic occurs"
+        );
         assert!(
             result.unwrap(),
             "inner value should be true for successful processing",

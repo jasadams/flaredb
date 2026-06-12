@@ -1270,8 +1270,7 @@ impl Segment for MutableSegment {
         };
 
         // 2. Empty buffer or stats prove no match → prune.
-        if buffer.is_empty()
-            || crate::segment_indexes::stats_prove_no_match(&buffer.stats, request)
+        if buffer.is_empty() || crate::segment_indexes::stats_prove_no_match(&buffer.stats, request)
         {
             return true;
         }

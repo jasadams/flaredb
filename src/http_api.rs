@@ -527,14 +527,13 @@ async fn query_sql(
     match result {
         Ok(mut response) => {
             if include_stats {
-                let mut qs =
-                    captured_stats.unwrap_or_else(|| rust_olap::query_exec::QueryStats {
-                        elapsed_ms: 0,
-                        path: "DATAFUSION".to_owned(),
-                        segments_total: 0,
-                        segments_indexed: 0,
-                        rows_scanned: 0,
-                    });
+                let mut qs = captured_stats.unwrap_or_else(|| rust_olap::query_exec::QueryStats {
+                    elapsed_ms: 0,
+                    path: "DATAFUSION".to_owned(),
+                    segments_total: 0,
+                    segments_indexed: 0,
+                    rows_scanned: 0,
+                });
                 qs.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 response.query_stats = Some(qs);
             }
@@ -1359,9 +1358,7 @@ mod tests {
             "path should be DATAFUSION for non-segment queries"
         );
         assert!(
-            qs.get("elapsed_ms")
-                .and_then(|v| v.as_u64())
-                .is_some(),
+            qs.get("elapsed_ms").and_then(|v| v.as_u64()).is_some(),
             "elapsed_ms must be present and numeric"
         );
         assert_eq!(

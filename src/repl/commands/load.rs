@@ -19,7 +19,13 @@ pub async fn handle_load(
         bail!("File not found: {path}");
     }
 
-    let (transforms, inverted_index_columns, bloom_filter_columns, sorted_column, no_dictionary_columns) = {
+    let (
+        transforms,
+        inverted_index_columns,
+        bloom_filter_columns,
+        sorted_column,
+        no_dictionary_columns,
+    ) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;

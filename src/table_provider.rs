@@ -560,9 +560,10 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "proj_test", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, meta) =
+            write_segment(&csv, "proj_test", &data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let seg_dir = data_dir.join("tables").join("proj_test").join(&meta.id);
 
@@ -615,9 +616,10 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\nShanghai,China,24870000\n",
         );
 
-        let (schema, meta) = write_segment(&csv, "filter_test", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, meta) =
+            write_segment(&csv, "filter_test", &data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
 
         let seg_dir = data_dir.join("tables").join("filter_test").join(&meta.id);
 
@@ -697,9 +699,10 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\n",
         );
 
-        let (schema, meta1) = write_segment(&csv1, "multi_test", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment should succeed");
+        let (schema, meta1) =
+            write_segment(&csv1, "multi_test", &data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
         let (_schema2, meta2) =
             write_segment(&csv2, "multi_test", &data_dir, None, None, None, None, None)
                 .await

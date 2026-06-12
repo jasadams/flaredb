@@ -738,11 +738,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
 
     // ── Step 3: Ingest batch 1 into a MutableSegment ─────────────────
-    let seg1 = Arc::new(MutableSegment::new_with_upsert(
-        Arc::clone(&schema),
-        0,
-        0,
-    ));
+    let seg1 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
 
     let batch1 = make_batch(&[1, 2, 3], &["alice", "bob", "carol"], &[100, 200, 300]);
     seg1.append(batch1, 10)
@@ -817,9 +813,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     // file is written to disk — the registry is the sole source of truth.
     let bitmap1_lock = {
         let reg = bitmap_registry.read().expect("registry read lock");
-        let table_bitmaps = reg
-            .get(table_name)
-            .expect("table should exist in registry");
+        let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
         Arc::clone(
             table_bitmaps
                 .get(&seg1_id)
@@ -835,10 +829,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     {
         let bm = bitmap1_lock.read().expect("bitmap read lock");
         assert!(bm.contains(0), "alice (doc_id 0) should still be valid");
-        assert!(
-            !bm.contains(1),
-            "bob (doc_id 1) should be invalidated"
-        );
+        assert!(!bm.contains(1), "bob (doc_id 1) should be invalidated");
         assert!(bm.contains(2), "carol (doc_id 2) should still be valid");
         assert_eq!(
             bm.len(),
@@ -855,11 +846,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     );
 
     // ── Step 10: Ingest batch 2, freeze, and flush to segment 2 ──────
-    let seg2 = Arc::new(MutableSegment::new_with_upsert(
-        Arc::clone(&schema),
-        0,
-        0,
-    ));
+    let seg2 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
     let batch2 = make_batch(&[2], &["bob_updated"], &[999]);
     seg2.append(batch2, 20)
         .expect("append batch 2 should succeed");
@@ -913,9 +900,7 @@ async fn bitmap_registry_invalidation_across_segments() {
     let seg2_batches = read_parquet_batches(&seg2_dir.join("data.parquet"));
     let seg2_bitmap_lock = {
         let reg = bitmap_registry.read().expect("registry read lock");
-        let table_bitmaps = reg
-            .get(table_name)
-            .expect("table should exist in registry");
+        let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
         Arc::clone(
             table_bitmaps
                 .get(&seg2_id)
@@ -1065,11 +1050,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
 
     // ── Step 3: Ingest batch 1 — three rows with two distinct names ──
-    let seg1 = Arc::new(MutableSegment::new_with_upsert(
-        Arc::clone(&schema),
-        0,
-        0,
-    ));
+    let seg1 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
     // id=1 "alice", id=2 "bob", id=3 "alice" — two "alice" rows, one "bob".
     let batch1 = make_batch(&[1, 2, 3], &["alice", "bob", "alice"], &[100, 200, 300]);
     seg1.append(batch1, 10)
@@ -1117,11 +1098,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         .expect("rebuild from segments should succeed");
 
     // ── Step 5: Ingest batch 2 — supersedes id=1 ("alice" → "carol") ─
-    let seg2 = Arc::new(MutableSegment::new_with_upsert(
-        Arc::clone(&schema),
-        0,
-        0,
-    ));
+    let seg2 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
     let batch2 = make_batch(&[1], &["carol"], &[999]);
     seg2.append(batch2, 20)
         .expect("append batch 2 should succeed");
@@ -1164,19 +1141,14 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     // id=1 is row 0 in segment 1. Flip its bit to mark it dead.
     let bitmap1_lock = {
         let reg = bitmap_registry.read().expect("registry read lock");
-        let table_bitmaps = reg
-            .get(table_name)
-            .expect("table should exist in registry");
+        let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
         Arc::clone(
             table_bitmaps
                 .get(&seg1_id)
                 .expect("segment bitmap should exist in registry"),
         )
     };
-    bitmap1_lock
-        .write()
-        .expect("bitmap write lock")
-        .remove(0); // Remove id=1 (row 0) from validity bitmap.
+    bitmap1_lock.write().expect("bitmap write lock").remove(0); // Remove id=1 (row 0) from validity bitmap.
 
     // Verify bitmap state: rows 1 and 2 valid, row 0 dead.
     {
@@ -1313,9 +1285,8 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     // include tests that assert the query path." The GROUP BY query must be
     // rewritten by try_upsert_aggregate to SegmentQueryExec, proving the
     // optimizer routes upsert aggregates through the bitmap-aware path.
-    let group_sql = format!(
-        "SELECT name, COUNT(*) AS cnt FROM {table_name} GROUP BY name ORDER BY name"
-    );
+    let group_sql =
+        format!("SELECT name, COUNT(*) AS cnt FROM {table_name} GROUP BY name ORDER BY name");
     let group_df2 = ctx
         .sql(&group_sql)
         .await

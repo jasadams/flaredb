@@ -60,9 +60,10 @@ pub struct ReplState {
     /// `memory_pressure_flag` is what ingestion tasks poll.
     pub memory_pressure_monitor:
         Option<rust_olap::ingestion::memory_pressure::MemoryPressureMonitor>,
-    /// Shared flag set by the memory pressure monitor. Ingestion tasks poll
-    /// this to decide whether to trigger emergency flushes.
-    pub memory_pressure_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared pressure level set by the memory pressure monitor. Ingestion
+    /// tasks poll this to decide whether to throttle or trigger emergency
+    /// flushes.
+    pub memory_pressure_flag: Arc<std::sync::atomic::AtomicU8>,
     /// Shared PK index registry for upsert tables. Ingestion tasks register
     /// their `PartitionUpsertManager` here; the PK optimizer reads from it.
     pub pk_index_registry: rust_olap::upsert::PkIndexRegistry,
@@ -103,7 +104,7 @@ impl ReplState {
             health_registry,
             task_health,
             memory_pressure_monitor: None,
-            memory_pressure_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            memory_pressure_flag: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             pk_index_registry,
             bitmap_registry,
             table_provider_registry,
