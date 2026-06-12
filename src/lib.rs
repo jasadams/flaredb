@@ -18,6 +18,7 @@ pub mod inverted_index;
 pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;
+pub mod range_bitmap;
 pub mod retention;
 pub mod schema_provider;
 pub mod segment;

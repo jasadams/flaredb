@@ -247,6 +247,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         }
     }
 

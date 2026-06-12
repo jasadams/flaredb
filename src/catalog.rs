@@ -83,6 +83,17 @@ pub fn compute_bloom_filter_hash(configs: &[BloomFilterColumnConfig]) -> String 
     sha256_hex(canonical.as_bytes())
 }
 
+/// Compute a deterministic SHA-256 hash of a range index column list.
+///
+/// Sorts the column names to produce a stable hash regardless of the order
+/// the user specified them. Returns the full 64-char hex digest.
+pub fn compute_range_index_hash(columns: &[String]) -> String {
+    let mut sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let canonical = sorted.join(",");
+    sha256_hex(canonical.as_bytes())
+}
+
 /// Hex-encode a SHA-256 digest of the given bytes.
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -313,6 +324,10 @@ struct TableMetadataDef {
     /// integer columns where dictionary overhead exceeds the benefit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_dictionary_columns: Option<Vec<String>>,
+    /// Optional list of columns on which to build range (bit-sliced) indexes
+    /// for fast range filtering during Parquet scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    range_index_columns: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +370,10 @@ pub struct SegmentMetadata {
     /// a Parquet rewrite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bloom_filter_hash: Option<String>,
+    /// Hash of the range index column config used to build this segment's
+    /// range index. Used to detect config changes that require a rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_index_hash: Option<String>,
 }
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
@@ -371,6 +390,7 @@ pub struct TableMetadata {
     upsert_config: Option<UpsertConfig>,
     sorted_column: Option<String>,
     no_dictionary_columns: Option<Vec<String>>,
+    range_index_columns: Option<Vec<String>>,
 }
 
 impl TableMetadata {
@@ -433,6 +453,11 @@ impl TableMetadata {
     /// The columns configured for inverted (bitmap) indexes, if any.
     pub fn inverted_index_columns(&self) -> Option<&[String]> {
         self.inverted_index_columns.as_deref()
+    }
+
+    /// The columns configured for range (bit-sliced) indexes, if any.
+    pub fn range_index_columns(&self) -> Option<&[String]> {
+        self.range_index_columns.as_deref()
     }
 
     /// The per-column bloom filter configs, if any.
@@ -580,6 +605,7 @@ impl Catalog {
                     upsert_config: def.upsert_config,
                     sorted_column: def.sorted_column,
                     no_dictionary_columns: def.no_dictionary_columns,
+                    range_index_columns: def.range_index_columns,
                 },
             );
         }
@@ -851,6 +877,7 @@ impl Catalog {
                     upsert_config: meta.upsert_config.clone(),
                     sorted_column: meta.sorted_column.clone(),
                     no_dictionary_columns: meta.no_dictionary_columns.clone(),
+                    range_index_columns: meta.range_index_columns.clone(),
                 },
             );
         }
@@ -937,6 +964,7 @@ impl Catalog {
                 upsert_config,
                 sorted_column: None,
                 no_dictionary_columns: None,
+                range_index_columns: None,
             },
         );
 
@@ -1323,6 +1351,31 @@ impl Catalog {
         Ok(())
     }
 
+    /// Update the range index hash for a specific segment after building
+    /// its range index in the background.
+    ///
+    /// Returns an error if the table or segment does not exist.
+    pub fn update_segment_range_index(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let segment = table
+            .segments
+            .iter_mut()
+            .find(|s| s.id == segment_id)
+            .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+
+        segment.range_index_hash = Some(hash.to_owned());
+        Ok(())
+    }
+
     /// Clear the star-tree index configuration for a table (e.g. when running
     /// `.index drop`).
     ///
@@ -1422,6 +1475,35 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
         table.inverted_index_columns = None;
+        Ok(())
+    }
+
+    /// Set the columns on which to build range (bit-sliced) indexes.
+    ///
+    /// Validates that all specified columns exist in the table schema.
+    /// Returns an error if the table does not exist or any column is missing.
+    pub fn set_range_index_columns(
+        &mut self,
+        table_name: &str,
+        columns: Vec<String>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get(table_name)
+            .with_context(|| format!("table '{table_name}' not found"))?;
+
+        let schema = table.schema();
+        for col in &columns {
+            if schema.field_with_name(col).is_err() {
+                bail!("column '{col}' not found in table '{table_name}' schema");
+            }
+        }
+
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .context("table disappeared during set_range_index_columns")?;
+        table.range_index_columns = Some(columns);
         Ok(())
     }
 
@@ -1564,6 +1646,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         }
     }
 
@@ -2775,6 +2858,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         };
 
         let json = serde_json::to_string(&segment).expect("should serialize");

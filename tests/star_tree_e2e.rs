@@ -66,7 +66,7 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         64 * 1024 * 1024,
     ));
-    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache);
+    let olap_schema = OlapSchema::new(Arc::clone(catalog), inverted_cache, bloom_cache, None);
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         256 * 1024 * 1024,
@@ -75,6 +75,7 @@ fn create_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionCon
         Arc::clone(catalog),
         data_dir.to_path_buf(),
         index_cache,
+        None,
         None,
         None,
     );
@@ -1975,7 +1976,7 @@ event_time,event_type,value
         let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
             64 * 1024 * 1024,
         ));
-        let olap_schema = OlapSchema::new(Arc::clone(&catalog), inverted_cache, bloom_cache);
+        let olap_schema = OlapSchema::new(Arc::clone(&catalog), inverted_cache, bloom_cache, None);
         let state = SessionStateBuilder::new().with_default_features().build();
         let ctx = SessionContext::new_with_state(state);
         ctx.catalog("datafusion")

@@ -1356,6 +1356,7 @@ impl IngestionTask {
                 star_tree_config,
                 inverted_index_columns,
                 bloom_filter_columns,
+                None,
                 sorted_column,
                 no_dictionary_columns,
                 partition,

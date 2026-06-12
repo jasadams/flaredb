@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 
 use crate::bloom_filter::BloomFilterSet;
 use crate::inverted_index::InvertedIndex;
+use crate::range_bitmap::RangeBitmap;
 use crate::star_tree::builder::StarTreeIndex;
 
 // ─── CacheableIndex trait ──────────────────────────────────────────────
@@ -51,6 +52,22 @@ impl CacheableIndex for InvertedIndex {
 
     fn cache_name() -> &'static str {
         "inverted"
+    }
+}
+
+impl CacheableIndex for RangeBitmap {
+    fn load_from_path(path: &Path) -> Result<Self> {
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open range index: {}", path.display()))?;
+        Self::deserialize(&mut file)
+    }
+
+    fn estimated_byte_size(&self) -> usize {
+        self.estimated_byte_size()
+    }
+
+    fn cache_name() -> &'static str {
+        "range"
     }
 }
 
@@ -280,6 +297,9 @@ pub type InvertedIndexCache = IndexLruCache<InvertedIndex>;
 
 /// Shared LRU cache for bloom filters across all segments.
 pub type BloomFilterCache = IndexLruCache<BloomFilterSet>;
+
+/// Shared LRU cache for range indexes across all segments.
+pub type RangeIndexCache = IndexLruCache<RangeBitmap>;
 
 // ─── Tests ──────────────────────────────────────────────────────────────
 
@@ -634,6 +654,7 @@ mod tests {
             None,
             0,
             Arc::clone(&cache),
+            None,
             None,
             None,
         );

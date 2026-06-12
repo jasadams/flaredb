@@ -21,8 +21,11 @@ use anyhow::{Context, Result};
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::bloom_filter::BloomFilterSet;
-use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use crate::index_cache::{
+    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+};
 use crate::inverted_index::InvertedIndex;
+use crate::range_bitmap::RangeBitmap;
 use crate::star_tree::builder::StarTreeIndex;
 
 // ─── Column statistics types ───────────────────────────────────────────
@@ -173,6 +176,7 @@ pub struct SegmentIndexes {
     star_tree_cache: Option<Arc<StarTreeIndexCache>>,
     inverted_cache: Option<Arc<InvertedIndexCache>>,
     bloom_cache: Option<Arc<BloomFilterCache>>,
+    range_cache: Option<Arc<RangeIndexCache>>,
     column_stats: Option<HashMap<String, ColumnStats>>,
 }
 
@@ -187,6 +191,7 @@ impl SegmentIndexes {
         star_tree_cache: Option<Arc<StarTreeIndexCache>>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
+        range_cache: Option<Arc<RangeIndexCache>>,
         column_stats: Option<HashMap<String, ColumnStats>>,
     ) -> Self {
         Self {
@@ -194,6 +199,7 @@ impl SegmentIndexes {
             star_tree_cache,
             inverted_cache,
             bloom_cache,
+            range_cache,
             column_stats,
         }
     }
@@ -276,6 +282,32 @@ impl SegmentIndexes {
             .context("failed to load bloom filters through cache")?;
 
         Ok(Some(filters))
+    }
+
+    /// Return the range index for a specific column, loading it through the
+    /// shared cache on first access.
+    ///
+    /// Range index files are stored as `range_{column}.idx` in the segment
+    /// directory.
+    ///
+    /// Returns `Ok(None)` when no range cache is configured or the range
+    /// index file does not exist on disk.
+    pub fn range(&self, column: &str) -> Result<Option<Arc<RangeBitmap>>> {
+        let Some(cache) = &self.range_cache else {
+            return Ok(None);
+        };
+
+        let idx_path = self.segment_dir.join(format!("range_{column}.idx"));
+
+        if !idx_path.exists() {
+            return Ok(None);
+        }
+
+        let bitmap = cache
+            .get_or_load(&idx_path)
+            .with_context(|| format!("failed to load range index for column '{column}'"))?;
+
+        Ok(Some(bitmap))
     }
 
     /// Load per-column min/max statistics from the Parquet file in the given
@@ -498,6 +530,10 @@ impl fmt::Debug for SegmentIndexes {
                 &self.bloom_cache.as_ref().map(|_| "configured"),
             )
             .field(
+                "range_cache",
+                &self.range_cache.as_ref().map(|_| "configured"),
+            )
+            .field(
                 "column_stats",
                 &self
                     .column_stats
@@ -625,6 +661,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let result = indexes.star_tree().expect("should not error");
         assert!(
@@ -637,6 +674,7 @@ mod tests {
     fn inverted_returns_none_when_cache_is_none() {
         let indexes = SegmentIndexes::new(
             PathBuf::from("/nonexistent/segment"),
+            None,
             None,
             None,
             None,
@@ -657,6 +695,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let result = indexes.bloom().expect("should not error");
         assert!(
@@ -671,7 +710,14 @@ mod tests {
     fn star_tree_returns_none_when_file_missing() {
         let tmp = TempDir::new().expect("create temp dir");
         let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(tmp.path().to_path_buf(), Some(cache), None, None, None);
+        let indexes = SegmentIndexes::new(
+            tmp.path().to_path_buf(),
+            Some(cache),
+            None,
+            None,
+            None,
+            None,
+        );
         let result = indexes.star_tree().expect("should not error");
         assert!(
             result.is_none(),
@@ -683,7 +729,14 @@ mod tests {
     fn inverted_returns_none_when_file_missing() {
         let tmp = TempDir::new().expect("create temp dir");
         let cache = Arc::new(InvertedIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(tmp.path().to_path_buf(), None, Some(cache), None, None);
+        let indexes = SegmentIndexes::new(
+            tmp.path().to_path_buf(),
+            None,
+            Some(cache),
+            None,
+            None,
+            None,
+        );
         let result = indexes.inverted().expect("should not error");
         assert!(
             result.is_none(),
@@ -695,7 +748,14 @@ mod tests {
     fn bloom_returns_none_when_file_missing() {
         let tmp = TempDir::new().expect("create temp dir");
         let cache = Arc::new(BloomFilterCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(tmp.path().to_path_buf(), None, None, Some(cache), None);
+        let indexes = SegmentIndexes::new(
+            tmp.path().to_path_buf(),
+            None,
+            None,
+            Some(cache),
+            None,
+            None,
+        );
         let result = indexes.bloom().expect("should not error");
         assert!(
             result.is_none(),
@@ -710,7 +770,14 @@ mod tests {
         let (_tmp, segment_dir) = setup_indexed_segment().await;
 
         let cache = Arc::new(StarTreeIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(segment_dir, Some(Arc::clone(&cache)), None, None, None);
+        let indexes = SegmentIndexes::new(
+            segment_dir,
+            Some(Arc::clone(&cache)),
+            None,
+            None,
+            None,
+            None,
+        );
 
         let result = indexes.star_tree().expect("should not error");
         assert!(
@@ -736,7 +803,14 @@ mod tests {
         let (_tmp, segment_dir) = setup_inverted_indexed_segment().await;
 
         let cache = Arc::new(InvertedIndexCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(segment_dir, None, Some(Arc::clone(&cache)), None, None);
+        let indexes = SegmentIndexes::new(
+            segment_dir,
+            None,
+            Some(Arc::clone(&cache)),
+            None,
+            None,
+            None,
+        );
 
         let result = indexes.inverted().expect("should not error");
         assert!(
@@ -763,7 +837,14 @@ mod tests {
 
         // The segment has a data.parquet file, so bloom filters should load.
         let cache = Arc::new(BloomFilterCache::new(100 * 1024 * 1024));
-        let indexes = SegmentIndexes::new(segment_dir, None, None, Some(Arc::clone(&cache)), None);
+        let indexes = SegmentIndexes::new(
+            segment_dir,
+            None,
+            None,
+            Some(Arc::clone(&cache)),
+            None,
+            None,
+        );
 
         let result = indexes.bloom().expect("should not error");
         assert!(
@@ -787,6 +868,7 @@ mod tests {
             Some(Arc::new(StarTreeIndexCache::new(1024))),
             None,
             Some(Arc::new(BloomFilterCache::new(1024))),
+            None,
             None,
         );
         let debug = format!("{indexes:?}");

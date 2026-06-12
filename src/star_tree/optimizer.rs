@@ -937,6 +937,9 @@ impl StarTreeOptimizer {
             return Some(plan);
         }
         self.try_inverted_count_star(table_name, agg_funcs, group_by, extracted, schema)
+            .or_else(|| {
+                self.try_range_count_star(table_name, agg_funcs, group_by, extracted, schema)
+            })
     }
 
     /// Upsert tables without star-tree config can still use the
@@ -1116,6 +1119,97 @@ impl StarTreeOptimizer {
                 })
                 .collect(),
             range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        Some(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        }))
+    }
+
+    /// Filtered `COUNT(*)` via the range index.
+    ///
+    /// When a table has range index columns configured and the query is a
+    /// filtered `COUNT(*)` with range predicates on range-indexed columns
+    /// (optionally combined with equality predicates on inverted-indexed
+    /// columns), this rewrites to a `SegmentQueryNode` so the
+    /// `RangeIndexFilter` can answer the count without scanning Parquet.
+    fn try_range_count_star(
+        &self,
+        table_name: &str,
+        agg_funcs: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+        schema: &datafusion::common::DFSchemaRef,
+    ) -> Option<LogicalPlan> {
+        // Must be COUNT(*) with no GROUP BY.
+        let is_count_star = agg_funcs.len() == 1
+            && agg_funcs[0].column == "*"
+            && matches!(agg_funcs[0].function, AggregationFunction::Count)
+            && group_by.is_empty();
+
+        if !is_count_star {
+            return None;
+        }
+
+        // Must have at least one range predicate.
+        if extracted.range.is_empty() {
+            return None;
+        }
+
+        // Check that all range predicate columns have range indexes.
+        let catalog = self.catalog.read().ok()?;
+        let table_meta = catalog.get_table(table_name)?;
+        let range_cols = table_meta.range_index_columns()?;
+
+        for range_expr in &extracted.range {
+            let rp = extract_range_predicate(range_expr)?;
+            if !range_cols.iter().any(|c| c == &rp.column) {
+                return None;
+            }
+        }
+
+        // If there are equality predicates, check that they have inverted indexes.
+        if !extracted.equality.is_empty() {
+            let inverted_cols = table_meta.inverted_index_columns().unwrap_or(&[]);
+            for pred in &extracted.equality {
+                if !inverted_cols.iter().any(|c| c == &pred.column) {
+                    return None;
+                }
+            }
+        }
+        drop(catalog);
+
+        // Convert range expressions to RangePredicate objects.
+        let mut range_predicates = Vec::new();
+        for range_expr in &extracted.range {
+            let rp = extract_range_predicate(range_expr)?;
+            range_predicates.push(rp);
+        }
+
+        tracing::debug!(
+            table = table_name,
+            range_predicates = range_predicates.len(),
+            equality_predicates = extracted.equality.len(),
+            "filtered COUNT(*) rewritten to range index path"
+        );
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: extracted
+                .equality
+                .iter()
+                .map(|p| EqualityPredicate {
+                    column: p.column.clone(),
+                    value: p.value.clone(),
+                })
+                .collect(),
+            range_predicates,
             exclusion_predicates: vec![],
         };
 
@@ -1943,6 +2037,7 @@ mod tests {
             index_cache,
             None,
             None,
+            None,
         );
 
         let query_planner = StarTreeQueryPlanner {
@@ -2403,6 +2498,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         };
 
         let mut catalog = Catalog::load(&data_dir).expect("load catalog");
@@ -2424,6 +2520,7 @@ mod tests {
             Arc::clone(&catalog),
             data_dir.clone(),
             index_cache,
+            None,
             None,
             None,
         );

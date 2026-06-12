@@ -656,6 +656,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
         None,
         None,
         None,
+        None,
         0,
         0,
     )
@@ -722,6 +723,7 @@ async fn flush_without_star_tree_config_skips_index() {
         "cities",
         data_dir,
         Arc::clone(&schema),
+        None,
         None,
         None,
         None,
@@ -1208,6 +1210,7 @@ async fn flush_with_inverted_index_then_query() {
         None,
         None,
         None,
+        None,
         0,
         0,
     )
@@ -1223,6 +1226,7 @@ async fn flush_with_inverted_index_then_query() {
         Arc::clone(&schema),
         None,
         Some(&inv_cols),
+        None,
         None,
         None,
         None,

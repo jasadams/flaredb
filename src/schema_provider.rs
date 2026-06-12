@@ -8,7 +8,9 @@ use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
 
 use crate::catalog::Catalog;
-use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use crate::index_cache::{
+    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+};
 use crate::parquet_segment::ParquetSegment;
 use crate::table_provider::SegmentTable;
 
@@ -32,6 +34,8 @@ pub struct OlapSchema {
     inverted_cache: Arc<InvertedIndexCache>,
     /// LRU cache for bloom filters loaded from Parquet metadata.
     bloom_cache: Arc<BloomFilterCache>,
+    /// LRU cache for range indexes.
+    range_cache: Option<Arc<RangeIndexCache>>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -49,12 +53,14 @@ impl OlapSchema {
         catalog: Arc<RwLock<Catalog>>,
         inverted_cache: Arc<InvertedIndexCache>,
         bloom_cache: Arc<BloomFilterCache>,
+        range_cache: Option<Arc<RangeIndexCache>>,
     ) -> Self {
         Self {
             catalog,
             overrides: RwLock::new(HashMap::new()),
             inverted_cache,
             bloom_cache,
+            range_cache,
         }
     }
 }
@@ -131,6 +137,7 @@ impl SchemaProvider for OlapSchema {
                     Arc::new(StarTreeIndexCache::new(0)),
                     Some(Arc::clone(&self.inverted_cache)),
                     Some(Arc::clone(&self.bloom_cache)),
+                    self.range_cache.as_ref().map(Arc::clone),
                 ))
             })
             .collect();
@@ -227,6 +234,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         }
     }
 
@@ -245,6 +253,7 @@ mod tests {
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
             test_bloom_cache(),
+            None,
         );
 
         assert!(
@@ -268,6 +277,7 @@ mod tests {
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
             test_bloom_cache(),
+            None,
         );
         let mut names = schema.table_names();
         names.sort();
@@ -286,6 +296,7 @@ mod tests {
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
             test_bloom_cache(),
+            None,
         );
         assert!(schema.table_exist("events"), "existing table should exist");
         assert!(
@@ -302,6 +313,7 @@ mod tests {
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
             test_bloom_cache(),
+            None,
         );
 
         let result = schema
@@ -326,6 +338,7 @@ mod tests {
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
             test_bloom_cache(),
+            None,
         );
 
         let result = schema
@@ -391,6 +404,7 @@ mod tests {
             Arc::new(RwLock::new(catalog)),
             test_inverted_cache(),
             test_bloom_cache(),
+            None,
         );
         let ctx = SessionContext::new();
 

@@ -50,6 +50,8 @@ pub struct IndexConfig {
     #[serde(default)]
     pub bloom_filter_columns: Option<Vec<String>>,
     #[serde(default)]
+    pub range_index_columns: Option<Vec<String>>,
+    #[serde(default)]
     pub star_tree_config: Option<StarTreeConfig>,
     #[serde(default)]
     pub sorted_column: Option<String>,

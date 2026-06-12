@@ -183,8 +183,7 @@ pub fn is_metadata_count_star(request: &AggregationRequest) -> bool {
 /// shape can be answered from an inverted index without scanning Parquet data.
 pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
     request.group_by.is_empty()
-        && !request.predicates.is_empty()
-        && request.range_predicates.is_empty()
+        && (!request.predicates.is_empty() || !request.range_predicates.is_empty())
         && request.exclusion_predicates.is_empty()
         && request.aggregates.len() == 1
         && request.aggregates[0].function == AggFunction::Count

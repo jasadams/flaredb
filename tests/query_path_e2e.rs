@@ -43,6 +43,7 @@ impl OptimizationTestHarness {
             extra_csv: None,
             index_second_segment: true,
             inverted_index_columns: None,
+            range_index_columns: None,
             mutable_segment_csv: None,
         }
     }
@@ -202,6 +203,7 @@ struct HarnessBuilder {
     extra_csv: Option<String>,
     index_second_segment: bool,
     inverted_index_columns: Option<Vec<String>>,
+    range_index_columns: Option<Vec<String>>,
     /// `Some` registers a live mutable segment for the table (mirrors a
     /// table with active streaming ingestion). The CSV rows are appended
     /// to the segment; an empty string registers an empty segment (the
@@ -245,6 +247,11 @@ impl HarnessBuilder {
 
     fn inverted_index_columns(mut self, columns: Vec<String>) -> Self {
         self.inverted_index_columns = Some(columns);
+        self
+    }
+
+    fn range_index_columns(mut self, columns: Vec<String>) -> Self {
+        self.range_index_columns = Some(columns);
         self
     }
 
@@ -295,6 +302,22 @@ impl HarnessBuilder {
             cat.save().expect("save catalog");
         }
 
+        // Build range indexes for segments that have range index columns configured.
+        if let Some(ri_cols) = &self.range_index_columns {
+            {
+                let mut cat = catalog.write().unwrap();
+                cat.set_range_index_columns(&self.table_name, ri_cols.clone())
+                    .expect("set range index columns");
+                cat.save().expect("save catalog");
+            }
+            for seg_id in &seg_ids {
+                let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
+                let parquet_path = seg_dir.join("data.parquet");
+                rust_olap::ingestion::flush::build_range_indexes(&parquet_path, &seg_dir, ri_cols)
+                    .expect("build_range_indexes should succeed");
+            }
+        }
+
         if let Some(config) = &self.star_tree_config {
             {
                 let mut cat = catalog.write().unwrap();
@@ -342,7 +365,22 @@ impl HarnessBuilder {
             registry
         });
 
-        let ctx = create_session(&catalog, &data_dir, mutable_registry);
+        let range_cache = self.range_index_columns.as_ref().map(|_| {
+            Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+                256 * 1024 * 1024,
+            ))
+        });
+
+        let ctx = if let Some(ref rc) = range_cache {
+            create_session_with_range_cache(
+                &catalog,
+                &data_dir,
+                mutable_registry,
+                Some(Arc::clone(rc)),
+            )
+        } else {
+            create_session(&catalog, &data_dir, mutable_registry)
+        };
 
         OptimizationTestHarness { ctx, _tmp: tmp }
     }
@@ -447,6 +485,15 @@ fn create_session(
     data_dir: &Path,
     mutable_registry: Option<MutableSegmentsRegistry>,
 ) -> SessionContext {
+    create_session_with_range_cache(catalog, data_dir, mutable_registry, None)
+}
+
+fn create_session_with_range_cache(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    mutable_registry: Option<MutableSegmentsRegistry>,
+    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+) -> SessionContext {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
@@ -457,6 +504,7 @@ fn create_session(
         Arc::clone(catalog),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
+        range_cache.as_ref().map(Arc::clone),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -468,6 +516,7 @@ fn create_session(
         index_cache,
         Some(inverted_cache),
         Some(bloom_cache),
+        range_cache,
     );
     if let Some(registry) = mutable_registry {
         segment_query_planner = segment_query_planner.with_mutable_segments(registry);
@@ -2631,4 +2680,123 @@ async fn fla93_day_granularity_misaligned_bound_is_exact() {
         .await,
     );
     assert_eq!(sum, 2100, "600 + 700 + 800");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-81 — range index query path assertion tests
+// ---------------------------------------------------------------------------
+
+const RANGE_INDEX_CSV: &str = "\
+tenant_id,event_type,value
+acme,click,100
+acme,view,200
+acme,click,300
+globex,view,400
+globex,purchase,500
+initech,click,600
+";
+
+/// Build a harness with range index on `value` but NO star-tree config.
+async fn build_range_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("ri", RANGE_INDEX_CSV)
+        .range_index_columns(vec!["value".to_owned()])
+        .build()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_index_count_star_with_range_filter_uses_inverted_count_path() {
+    let h = build_range_index_harness().await;
+
+    // Filtered COUNT(*) WHERE value >= 300 should use the INVERTED_COUNT
+    // path because: no star-tree config, range index covers the predicate
+    // column, and the query shape is SELECT COUNT(*) WHERE col >= val.
+    // The range index filter supports can_optimize_count().
+    let sql = "SELECT COUNT(*) FROM ri WHERE value >= 300";
+    h.assert_inverted_count(sql).await;
+
+    // Also verify the result is correct: values >= 300 are 300, 400, 500, 600 → 4 rows.
+    let batches = h.execute_sql(sql).await;
+    assert_eq!(batches.len(), 1, "should produce one batch");
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 4,
+        "COUNT(*) WHERE value >= 300 should be 4, got {count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_index_count_star_with_upper_bound_uses_inverted_count_path() {
+    let h = build_range_index_harness().await;
+
+    let sql = "SELECT COUNT(*) FROM ri WHERE value <= 200";
+    h.assert_inverted_count(sql).await;
+
+    let batches = h.execute_sql(sql).await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 2,
+        "COUNT(*) WHERE value <= 200 should be 2, got {count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_index_count_star_with_between_uses_inverted_count_path() {
+    let h = build_range_index_harness().await;
+
+    let sql = "SELECT COUNT(*) FROM ri WHERE value >= 200 AND value <= 400";
+    h.assert_inverted_count(sql).await;
+
+    let batches = h.execute_sql(sql).await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 3,
+        "COUNT(*) WHERE value BETWEEN 200 AND 400 should be 3, got {count}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_index_with_equality_filter_composes_both_indexes() {
+    // Build a harness with BOTH inverted index on tenant_id AND range index on value.
+    let h = OptimizationTestHarness::builder()
+        .table("ri", RANGE_INDEX_CSV)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .range_index_columns(vec!["value".to_owned()])
+        .build()
+        .await;
+
+    // Filtered COUNT(*) WHERE tenant_id = 'acme' AND value >= 200 should use
+    // the INVERTED_COUNT path because both inverted index (equality) and range
+    // index (range) filters are composed via AND.
+    let sql = "SELECT COUNT(*) FROM ri WHERE tenant_id = 'acme' AND value >= 200";
+    h.assert_inverted_count(sql).await;
+
+    // Verify correct result: acme rows with value >= 200 are 200 and 300 → 2 rows.
+    let batches = h.execute_sql(sql).await;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+        .expect("COUNT(*) should be Int64")
+        .value(0);
+    assert_eq!(
+        count, 2,
+        "COUNT(*) WHERE tenant_id='acme' AND value >= 200 should be 2, got {count}"
+    );
 }
