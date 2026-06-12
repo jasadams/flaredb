@@ -7,8 +7,8 @@
 //!
 //! Pure Rust, no external dependencies. Uses `std::hash::DefaultHasher` for
 //! hashing string values. Precision is controlled by `log2m` (the number of
-//! register index bits); the default `log2m=8` gives 256 registers and ~2%
-//! standard error.
+//! register index bits); the default `log2m=8` gives 256 registers and ~6.5%
+//! standard error (σ = 1.04/√256).
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -19,7 +19,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::DataType;
 
-/// Default HLL precision: `log2m=8` gives 256 registers, ~2% error.
+/// Default HLL precision: `log2m=8` gives 256 registers, ~6.5% error (σ = 1.04/√256).
 pub const DEFAULT_LOG2M: u8 = 8;
 
 /// A `HyperLogLog` sketch for approximate cardinality estimation.
@@ -36,8 +36,8 @@ pub struct HyperLogLog {
 impl HyperLogLog {
     /// Create a new empty `HyperLogLog` with `2^log2m` registers.
     ///
-    /// Common values: `log2m=8` (256 registers, ~2% error),
-    /// `log2m=10` (1024 registers, ~1% error).
+    /// Common values: `log2m=8` (256 registers, ~6.5% error),
+    /// `log2m=10` (1024 registers, ~3.25% error).
     pub fn new(log2m: u8) -> Self {
         let m = 1usize << log2m;
         Self {

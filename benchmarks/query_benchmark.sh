@@ -105,11 +105,12 @@ check_query() {
 # Must be called directly (not in a subshell) to update globals.
 #
 # HLL tolerance rationale: DISTINCTCOUNTHLL is approximate by design on both
-# sides (Pinot and FlareDB both use HyperLogLog++).  Typical error for
-# HLL++ at the sketch sizes these systems use is <2%, so a 5% relative
-# tolerance — floored at 5 absolute to avoid false positives near zero —
-# lets legitimate approximation pass while flagging gross divergences like
-# the FLA-90 bug class (0 vs 17188: diff 17188 >> tol 859).
+# sides (Pinot and FlareDB both use HyperLogLog++).  For log2m=8 (256
+# registers) the true standard error is σ = 1.04/√256 ≈ 6.5% — two
+# independent estimates can diverge by up to ~9.2% (6.5%×√2) in the normal
+# case, and a 2σ tail reach ~13%.  A 15% relative tolerance (2σ + margin)
+# floored at 5 absolute catches gross divergences like the FLA-90 bug class
+# (0 vs 17188: diff 17188 >> tol 2578) while passing legitimate approximation.
 compare_result() {
   local num="$1"
   local sql="$2"
@@ -127,7 +128,7 @@ compare_result() {
      def hll_ok(p;f): (safe_num(p)) as $p|(safe_num(f)) as $f|
        (if $p>$f then $p-$f else $f-$p end) as $diff|
        ([$p,$f]|max) as $bigger|
-       (if $bigger*0.05<5 then 5 else $bigger*0.05 end) as $tol|
+       (if $bigger*0.15<5 then 5 else $bigger*0.15 end) as $tol|
        $diff<=$tol;
      ($pb|try fromjson catch {}) as $pj|
      ($fb|try fromjson catch {}) as $fj|
