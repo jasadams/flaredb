@@ -299,6 +299,14 @@ enum ColSource {
 }
 
 /// Describes how to emit each output column in the aggregation path.
+///
+/// A `Vec<AggColEmit>` (the "emit plan") fully determines the shape of the
+/// batches produced by [`SegmentBuffer::aggregation_batches`]: each variant
+/// carries the source column index (which uniquely identifies one schema
+/// column), the variant selects the output encoding, and the vec order is the
+/// output column order. The emit plan therefore doubles as the cache key for
+/// memoized aggregation snapshots (see [`SnapshotCache`]).
+#[derive(Clone, PartialEq, Eq)]
 enum AggColEmit {
     /// Non-string column at this index in `ns_frozen` / `ns_builders`.
     Primitive(usize),
@@ -762,15 +770,72 @@ impl SegmentBuffer {
     }
 }
 
-/// Cached full-schema snapshot tied to a specific segment generation.
+/// Maximum number of aggregation-shaped snapshot variants cached per
+/// generation.
 ///
-/// The generation is incremented on every mutation (append, invalidate, or
-/// mark-valid). A snapshot is valid as long as the generation it was built
-/// for matches the current generation. When they diverge the cache is stale
-/// and the next caller rebuilds it.
-struct CachedSnapshot {
+/// The shape is the query's emit plan (which columns are read, and whether
+/// each dict column is emitted as Int32 keys or Utf8). A table sees a
+/// handful of distinct shapes — one per dashboard query family — not an
+/// unbounded set. When the cap is reached the oldest-inserted shape is
+/// evicted.
+const MAX_AGG_SNAPSHOT_SHAPES: usize = 8;
+
+/// A memoized aggregation-shaped snapshot: validity-filtered batches in the
+/// emit-plan shape, plus the dict-values map for Int32-emitted columns.
+struct AggSnapshot {
+    batches: Vec<RecordBatch>,
+    values_map: HashMap<String, ArrayRef>,
+}
+
+/// Cached snapshots tied to a specific segment generation.
+///
+/// The generation is incremented on every mutation (append, invalidate,
+/// mark-valid, or freeze) and is the **single invalidation authority** for
+/// every variant stored here. A cached variant is valid as long as the
+/// generation it was built for matches the current generation; when they
+/// diverge the whole entry is stale and the next caller rebuilds.
+///
+/// Two variants share the one generation key:
+/// - `full`: the full-schema snapshot served by `snapshot_projected()`
+///   (the `TableProvider::scan` path, FLA-97).
+/// - `agg`: aggregation-shaped snapshots served by `aggregation_snapshot()`
+///   (the `SegmentQueryExec` fan-out path, FLA-103), keyed by emit plan.
+struct SnapshotCache {
     generation: u64,
-    batches: Arc<Vec<RecordBatch>>,
+    full: Option<Arc<Vec<RecordBatch>>>,
+    /// Insertion-ordered shape → snapshot pairs; linear scan is faster than
+    /// hashing at this size (≤ `MAX_AGG_SNAPSHOT_SHAPES` entries).
+    agg: Vec<(Vec<AggColEmit>, Arc<AggSnapshot>)>,
+}
+
+impl SnapshotCache {
+    const fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            full: None,
+            agg: Vec::new(),
+        }
+    }
+
+    /// Insert (or replace) the snapshot for one emit-plan shape, evicting the
+    /// oldest-inserted shape when at capacity.
+    fn insert_agg(&mut self, key: Vec<AggColEmit>, snapshot: Arc<AggSnapshot>) {
+        if let Some(slot) = self.agg.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = snapshot;
+            return;
+        }
+        if self.agg.len() >= MAX_AGG_SNAPSHOT_SHAPES {
+            self.agg.remove(0);
+        }
+        self.agg.push((key, snapshot));
+    }
+
+    /// Look up the cached snapshot for one emit-plan shape.
+    fn get_agg(&self, key: &[AggColEmit]) -> Option<Arc<AggSnapshot>> {
+        self.agg
+            .iter()
+            .find_map(|(k, v)| (k == key).then(|| Arc::clone(v)))
+    }
 }
 
 /// An in-memory write buffer for a single Kafka partition's real-time data.
@@ -794,7 +859,11 @@ pub struct MutableSegment {
     valid_doc_ids: Option<RwLock<RoaringBitmap>>,
     query_ctx: std::sync::OnceLock<SessionContext>,
     snapshot_generation: AtomicU64,
-    snapshot_cache: RwLock<Option<CachedSnapshot>>,
+    snapshot_cache: RwLock<Option<SnapshotCache>>,
+    /// Counts from-scratch builds of aggregation-shaped snapshots (fan-out
+    /// query path). Always compiled: it is one relaxed atomic increment per
+    /// segment query, and integration tests use it to assert the cache path.
+    agg_snapshot_build_counter: AtomicU64,
     #[cfg(test)]
     snapshot_build_counter: AtomicU64,
 }
@@ -826,6 +895,7 @@ impl MutableSegment {
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
+            agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
         }
@@ -847,6 +917,7 @@ impl MutableSegment {
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
+            agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
         }
@@ -1007,8 +1078,8 @@ impl MutableSegment {
                 .read()
                 .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on read: {e}"))?;
             if let Some(ref cached) = *cache
-                && let Some(batches) =
-                    (cached.generation == gen_before).then(|| Arc::clone(&cached.batches))
+                && cached.generation == gen_before
+                && let Some(batches) = cached.full.as_ref().map(Arc::clone)
             {
                 drop(cache);
                 return Self::project_from_full_schema(&batches, projection, &self.schema);
@@ -1028,17 +1099,9 @@ impl MutableSegment {
         };
 
         if raw_batches.is_empty() {
-            let arc_batches: Arc<Vec<RecordBatch>> = Arc::new(Vec::new());
-            {
-                let mut cache = self
-                    .snapshot_cache
-                    .write()
-                    .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on write: {e}"))?;
-                *cache = Some(CachedSnapshot {
-                    generation: gen_before,
-                    batches: Arc::clone(&arc_batches),
-                });
-            }
+            self.with_cache_entry(gen_before, |entry| {
+                entry.full = Some(Arc::new(Vec::new()));
+            })?;
             return Ok(vec![]);
         }
 
@@ -1065,18 +1128,40 @@ impl MutableSegment {
         // Store with the generation read BEFORE the build — a concurrent
         // mutation during build makes this entry immediately stale, and the
         // next caller will correctly miss and rebuild.
-        {
-            let mut cache = self
-                .snapshot_cache
-                .write()
-                .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on write: {e}"))?;
-            *cache = Some(CachedSnapshot {
-                generation: gen_before,
-                batches: Arc::clone(&arc_batches),
-            });
-        }
+        self.with_cache_entry(gen_before, |entry| {
+            entry.full = Some(Arc::clone(&arc_batches));
+        })?;
 
         Self::project_from_full_schema(&arc_batches, projection, &self.schema)
+    }
+
+    /// Run `store` against the cache entry for `gen_before`, creating or
+    /// replacing the entry as needed.
+    ///
+    /// - Same generation: merge into the existing entry (full-schema and
+    ///   aggregation-shaped variants coexist under one generation key).
+    /// - Existing entry older than `gen_before`: replace it wholesale.
+    /// - Existing entry newer than `gen_before`: leave it — our build raced
+    ///   a mutation and is already stale; storing it would discard fresher
+    ///   variants.
+    fn with_cache_entry(
+        &self,
+        gen_before: u64,
+        store: impl FnOnce(&mut SnapshotCache),
+    ) -> Result<()> {
+        let mut cache = self
+            .snapshot_cache
+            .write()
+            .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on write: {e}"))?;
+        let entry = cache.get_or_insert_with(|| SnapshotCache::new(gen_before));
+        if entry.generation < gen_before {
+            *entry = SnapshotCache::new(gen_before);
+        }
+        if entry.generation == gen_before {
+            store(entry);
+        }
+        drop(cache);
+        Ok(())
     }
 
     /// Project columns from a pre-built full-schema snapshot. Arrow projection
@@ -1247,6 +1332,15 @@ impl MutableSegment {
     #[cfg(test)]
     pub fn snapshot_build_count(&self) -> u64 {
         self.snapshot_build_counter.load(Ordering::Relaxed)
+    }
+
+    /// Number of times an aggregation-shaped snapshot (fan-out query path)
+    /// was rebuilt from scratch. A cache hit leaves this counter unchanged.
+    ///
+    /// Observability instrumentation; tests use it to assert that repeat
+    /// queries reuse the memoized snapshot instead of re-casting columns.
+    pub fn agg_snapshot_build_count(&self) -> u64 {
+        self.agg_snapshot_build_counter.load(Ordering::Relaxed)
     }
 }
 
@@ -1458,10 +1552,23 @@ impl MutableSegment {
     ///
     /// IDs are consistent across batches because the segment uses one
     /// dictionary per column (the forward-index model).
+    ///
+    /// Results are memoized per emit-plan shape, keyed by the same
+    /// `snapshot_generation` counter as `snapshot_projected()` — one
+    /// invalidation authority for every cached variant. Repeat queries with
+    /// the same shape (the steady state for dashboard aggregations fanned out
+    /// via `SegmentQueryExec`) get Arc-cheap clones of the cached batches
+    /// instead of re-running the dict→Utf8 casts and bitmap filtering.
     fn aggregation_snapshot(
         &self,
         request: &AggregationRequest,
     ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
+        // Read the generation BEFORE any other work. If a concurrent mutation
+        // increments it during our build, we store under the stale gen_before
+        // — the next caller sees a mismatch and rebuilds. We never serve a
+        // snapshot newer-keyed than its content.
+        let gen_before = self.snapshot_generation.load(Ordering::Acquire);
+
         // Range and exclusion predicate columns must stay Utf8: dict IDs are
         // not value-ordered (so range bounds are meaningless on them), and
         // exclusion filters compare the literal string values.
@@ -1482,8 +1589,9 @@ impl MutableSegment {
         let needed = crate::parquet_segment::needed_columns(request);
 
         // Build the emit plan and output schema by consulting `sources` in the
-        // buffer. We only need a read lock briefly to inspect the schema/sources.
-        let (batches, values_map) = {
+        // buffer. We only need a read lock briefly to inspect the schema/sources
+        // (no data work) — `sources` and the schema are fixed at construction.
+        let (emit_plan, out_schema) = {
             let guard = self
                 .buffer
                 .read()
@@ -1520,8 +1628,34 @@ impl MutableSegment {
                     }
                 }
             }
-            let out_schema = Arc::new(Schema::new(out_fields));
+            (emit_plan, Arc::new(Schema::new(out_fields)))
+        };
 
+        // Fast path: a snapshot with this exact shape, built at this exact
+        // generation, is served from the cache without touching the buffer.
+        {
+            let cache = self
+                .snapshot_cache
+                .read()
+                .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on read: {e}"))?;
+            if let Some(ref cached) = *cache
+                && cached.generation == gen_before
+                && let Some(snapshot) = cached.get_agg(&emit_plan)
+            {
+                drop(cache);
+                return Ok((snapshot.batches.clone(), snapshot.values_map.clone()));
+            }
+        }
+
+        // Cache miss: build the aggregation-shaped batches.
+        self.agg_snapshot_build_counter
+            .fetch_add(1, Ordering::Relaxed);
+
+        let (batches, values_map) = {
+            let guard = self
+                .buffer
+                .read()
+                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
             guard.aggregation_batches(&emit_plan, &out_schema)?
         };
 
@@ -1534,11 +1668,26 @@ impl MutableSegment {
         } else {
             batches
         };
-        if filtered.is_empty() {
-            return Ok((Vec::new(), HashMap::new()));
-        }
 
-        Ok((filtered, values_map))
+        let snapshot = if filtered.is_empty() {
+            Arc::new(AggSnapshot {
+                batches: Vec::new(),
+                values_map: HashMap::new(),
+            })
+        } else {
+            Arc::new(AggSnapshot {
+                batches: filtered,
+                values_map,
+            })
+        };
+
+        // Store under gen_before — a concurrent mutation during the build
+        // makes this entry immediately stale (see `with_cache_entry`).
+        self.with_cache_entry(gen_before, |entry| {
+            entry.insert_agg(emit_plan, Arc::clone(&snapshot));
+        })?;
+
+        Ok((snapshot.batches.clone(), snapshot.values_map.clone()))
     }
 
     /// Map `Int32` dict-ID group columns in an aggregation result back to their
@@ -3987,5 +4136,241 @@ mod tests {
         );
         let rows3: usize = b3.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows3, 0);
+    }
+
+    // ─── Aggregation snapshot cache tests (FLA-103, fan-out path) ─────────
+
+    fn group_by_count_request(column: &str) -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec![column.to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    /// Total row count across the batches of an aggregation snapshot.
+    fn agg_rows(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// Two consecutive fan-out-path snapshot requests with no writes between
+    /// must reuse the cached batches: build counter stays at 1 and the column
+    /// arrays are the SAME Arc allocations, with identical content.
+    #[test]
+    fn agg_snapshot_cache_hit_no_writes_between_queries() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA"],
+                &["US", "US"],
+                &[8_000_000, 4_000_000],
+            ),
+            1,
+        )
+        .unwrap();
+
+        let request = group_by_count_request("country");
+        let (b1, vm1) = seg.aggregation_snapshot(&request).unwrap();
+        let (b2, vm2) = seg.aggregation_snapshot(&request).unwrap();
+
+        assert_eq!(seg.agg_snapshot_build_count(), 1, "should build only once");
+        assert_eq!(b1.len(), b2.len());
+        assert_eq!(agg_rows(&b1), 2);
+        assert!(
+            Arc::ptr_eq(b1[0].column(0), b2[0].column(0)),
+            "cache hit must return the same Arc'd column arrays"
+        );
+        assert!(
+            Arc::ptr_eq(&vm1["country"], &vm2["country"]),
+            "cache hit must return the same Arc'd values map"
+        );
+    }
+
+    /// An append between two fan-out snapshot requests must force a rebuild
+    /// reflecting the new rows; results stay correct either way.
+    #[test]
+    fn agg_snapshot_cache_invalidated_by_append() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]), 1)
+            .unwrap();
+
+        let request = group_by_count_request("country");
+        let (b1, _) = seg.aggregation_snapshot(&request).unwrap();
+        assert_eq!(seg.agg_snapshot_build_count(), 1);
+        assert_eq!(agg_rows(&b1), 1);
+
+        seg.append(make_city_batch(&schema, &["LA"], &["US"], &[4_000_000]), 2)
+            .unwrap();
+
+        let (b2, _) = seg.aggregation_snapshot(&request).unwrap();
+        assert_eq!(
+            seg.agg_snapshot_build_count(),
+            2,
+            "append must invalidate the aggregation snapshot cache"
+        );
+        assert_eq!(agg_rows(&b2), 2, "rebuilt snapshot must include new row");
+    }
+
+    /// A bitmap invalidation (upsert row removal) must force a rebuild so
+    /// dead rows are excluded from the next fan-out snapshot.
+    #[test]
+    fn agg_snapshot_cache_invalidated_by_bitmap_write() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "CHI"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
+            1,
+        )
+        .unwrap();
+
+        let request = group_by_count_request("city");
+        let (b1, _) = seg.aggregation_snapshot(&request).unwrap();
+        assert_eq!(seg.agg_snapshot_build_count(), 1);
+        assert_eq!(agg_rows(&b1), 3);
+
+        seg.invalidate_row(1).unwrap(); // invalidate LA
+
+        let (b2, _) = seg.aggregation_snapshot(&request).unwrap();
+        assert_eq!(
+            seg.agg_snapshot_build_count(),
+            2,
+            "bitmap invalidation must invalidate the aggregation snapshot cache"
+        );
+        assert_eq!(agg_rows(&b2), 2, "dead row must be excluded after rebuild");
+    }
+
+    /// Two DIFFERENT shapes (different group-by columns → different emit
+    /// plans) are cached independently, and ONE generation bump invalidates
+    /// both.
+    #[test]
+    fn agg_snapshot_two_shapes_cached_independently() {
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA"],
+                &["US", "US"],
+                &[8_000_000, 4_000_000],
+            ),
+            1,
+        )
+        .unwrap();
+
+        let req_country = group_by_count_request("country");
+        let req_city = group_by_count_request("city");
+
+        seg.aggregation_snapshot(&req_country).unwrap();
+        seg.aggregation_snapshot(&req_city).unwrap();
+        assert_eq!(
+            seg.agg_snapshot_build_count(),
+            2,
+            "each distinct shape builds once"
+        );
+
+        seg.aggregation_snapshot(&req_country).unwrap();
+        seg.aggregation_snapshot(&req_city).unwrap();
+        assert_eq!(
+            seg.agg_snapshot_build_count(),
+            2,
+            "both shapes must hit their independent cache entries"
+        );
+
+        seg.append(make_city_batch(&schema, &["CHI"], &["US"], &[2_700_000]), 2)
+            .unwrap();
+
+        let (bc, _) = seg.aggregation_snapshot(&req_country).unwrap();
+        let (bt, _) = seg.aggregation_snapshot(&req_city).unwrap();
+        assert_eq!(
+            seg.agg_snapshot_build_count(),
+            4,
+            "one generation bump must invalidate BOTH cached shapes"
+        );
+        assert_eq!(agg_rows(&bc), 3);
+        assert_eq!(agg_rows(&bt), 3);
+    }
+
+    /// The per-shape map is bounded: inserting one shape beyond the cap
+    /// evicts the oldest-inserted shape, never grows unbounded.
+    #[test]
+    fn agg_shape_cache_evicts_oldest_at_capacity() {
+        let mut cache = SnapshotCache::new(0);
+        let empty_snapshot = || {
+            Arc::new(AggSnapshot {
+                batches: Vec::new(),
+                values_map: HashMap::new(),
+            })
+        };
+        for i in 0..=MAX_AGG_SNAPSHOT_SHAPES {
+            cache.insert_agg(vec![AggColEmit::Primitive(i)], empty_snapshot());
+        }
+        assert_eq!(
+            cache.agg.len(),
+            MAX_AGG_SNAPSHOT_SHAPES,
+            "shape map must stay bounded at capacity"
+        );
+        assert!(
+            cache.get_agg(&[AggColEmit::Primitive(0)]).is_none(),
+            "oldest-inserted shape must be evicted"
+        );
+        assert!(
+            cache
+                .get_agg(&[AggColEmit::Primitive(MAX_AGG_SNAPSHOT_SHAPES)])
+                .is_some(),
+            "newest shape must be present"
+        );
+    }
+
+    /// Concurrent fan-out readers and a writer must not panic, and every
+    /// snapshot must be internally consistent (RecordBatch construction
+    /// enforces equal column lengths; we additionally check column count).
+    #[test]
+    fn agg_snapshot_concurrent_reads_and_writes_no_panic() {
+        use std::thread;
+
+        let schema = segment_test_schema();
+        let seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        seg.append(make_city_batch(&schema, &["NYC"], &["US"], &[8_000_000]), 1)
+            .unwrap();
+
+        let reader_seg = Arc::clone(&seg);
+        let reader = thread::spawn(move || {
+            let request = group_by_count_request("country");
+            for _ in 0..100 {
+                let (batches, _) = reader_seg
+                    .aggregation_snapshot(&request)
+                    .expect("aggregation snapshot should not fail");
+                for batch in &batches {
+                    assert_eq!(
+                        batch.num_columns(),
+                        1,
+                        "group-by-country snapshot must have exactly one column"
+                    );
+                }
+            }
+        });
+
+        for i in 0..20_i64 {
+            seg.append(
+                make_city_batch(&schema, &["CHI"], &["US"], &[i * 1_000]),
+                i + 2,
+            )
+            .unwrap();
+        }
+
+        reader.join().expect("reader thread should not panic");
     }
 }

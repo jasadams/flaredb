@@ -30,6 +30,9 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
 struct OptimizationTestHarness {
     ctx: SessionContext,
+    /// Handle to the registered live mutable segment (when the harness was
+    /// built with one), so tests can assert fan-out snapshot cache behavior.
+    mutable_segment: Option<Arc<MutableSegment>>,
     _tmp: TempDir,
 }
 
@@ -341,6 +344,7 @@ impl HarnessBuilder {
         // with active streaming ingestion (the ingestion task registers one
         // mutable segment per table at startup and it stays registered even
         // when empty after a flush).
+        let mut mutable_segment_handle: Option<Arc<MutableSegment>> = None;
         let mutable_registry = self.mutable_segment_csv.as_ref().map(|csv| {
             let full_schema = {
                 let cat = catalog.read().unwrap();
@@ -357,6 +361,7 @@ impl HarnessBuilder {
                 let batch = batch_from_csv(&full_schema, csv);
                 segment.append(batch, 0).expect("append to mutable segment");
             }
+            mutable_segment_handle = Some(Arc::clone(&segment));
             let registry: MutableSegmentsRegistry =
                 Arc::new(RwLock::new(std::collections::HashMap::from([(
                     self.table_name.clone(),
@@ -382,7 +387,11 @@ impl HarnessBuilder {
             create_session(&catalog, &data_dir, mutable_registry)
         };
 
-        OptimizationTestHarness { ctx, _tmp: tmp }
+        OptimizationTestHarness {
+            ctx,
+            mutable_segment: mutable_segment_handle,
+            _tmp: tmp,
+        }
     }
 }
 
@@ -2653,6 +2662,75 @@ async fn fla93_misaligned_bound_filters_mutable_segment_rows_exactly() {
         .await,
     );
     assert_eq!(sum, 64, "only the 09:40 mutable row (duration 64) matches");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla103_fanout_agg_snapshot_built_at_most_once_across_repeat_queries() {
+    // FLA-103: the SegmentQueryExec fan-out path memoizes the mutable
+    // segment's aggregation-shaped snapshot, keyed by the same generation
+    // counter as the FLA-97 full-schema snapshot cache. Running the same
+    // aggregation twice through a production-configured SessionContext must
+    // build the fan-out snapshot at most once, with identical results.
+    let h = OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .mutable_segment(FLA93_MUTABLE_ROWS)
+        .build()
+        .await;
+    let seg = h
+        .mutable_segment
+        .as_ref()
+        .expect("harness was built with a mutable segment");
+
+    let sql =
+        "SELECT event_type, COUNT(*) AS c FROM events GROUP BY event_type ORDER BY event_type";
+
+    // The query must route through SegmentQuery — the fan-out path under test.
+    let info = h.query_path(sql).await;
+    assert_eq!(
+        info.path,
+        QueryPath::SegmentQuery,
+        "query must route through the SegmentQuery fan-out: {info:?}"
+    );
+
+    let r1 = h.execute_sql(sql).await;
+    let builds_after_first = seg.agg_snapshot_build_count();
+    assert!(
+        builds_after_first >= 1,
+        "first execution must reach the mutable-segment fan-out snapshot \
+         (0 builds means the query never hit the path under test)"
+    );
+    assert_eq!(
+        builds_after_first, 1,
+        "first execution must build the fan-out snapshot exactly once"
+    );
+
+    let r2 = h.execute_sql(sql).await;
+    assert_eq!(
+        seg.agg_snapshot_build_count(),
+        builds_after_first,
+        "second identical query must reuse the cached fan-out snapshot"
+    );
+
+    // Results must be identical content either way (cache hit vs build).
+    let fmt = |batches: &[datafusion::arrow::record_batch::RecordBatch]| {
+        datafusion::arrow::util::pretty::pretty_format_batches(batches)
+            .expect("format batches")
+            .to_string()
+    };
+    let formatted = fmt(&r1);
+    assert_eq!(
+        formatted,
+        fmt(&r2),
+        "cached snapshot must not change results"
+    );
+    // Ground truth: immutable (click ×3, view ×2) + mutable (click ×1, view ×1).
+    let collapsed: String = formatted.chars().filter(|c| *c != ' ').collect();
+    assert!(
+        collapsed.contains("|click|4|") && collapsed.contains("|view|3|"),
+        "expected click=4 and view=3 (immutable + mutable rows merged):\n{formatted}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
