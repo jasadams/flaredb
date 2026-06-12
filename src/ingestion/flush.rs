@@ -25,6 +25,7 @@ use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::builder::CubeIndexBuilder;
 use crate::inverted_index;
+use crate::range_bitmap::RangeBitmapBuilder;
 use crate::segment::build_writer_properties;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
@@ -48,6 +49,7 @@ pub async fn flush_batches(
     star_tree_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    range_index_columns: Option<&[String]>,
     sorted_column: Option<&str>,
     no_dictionary_columns: Option<&[String]>,
     partition: i32,
@@ -62,6 +64,7 @@ pub async fn flush_batches(
         None,
         inverted_index_columns,
         bloom_filter_columns,
+        range_index_columns,
         sorted_column,
         no_dictionary_columns,
         partition,
@@ -87,6 +90,7 @@ pub async fn flush_batches_with_cube(
     cube_index_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    range_index_columns: Option<&[String]>,
     sorted_column: Option<&str>,
     no_dictionary_columns: Option<&[String]>,
     partition: i32,
@@ -160,6 +164,7 @@ pub async fn flush_batches_with_cube(
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         }));
     }
 
@@ -338,6 +343,21 @@ pub async fn flush_batches_with_cube(
         .context("inverted index build failed during flush")?;
     }
 
+    // Build range index if columns are configured.
+    if let Some(ri_cols) = range_index_columns.filter(|c| !c.is_empty()) {
+        let seg_dir = segment_dir.clone();
+        let ri_cols = ri_cols.to_vec();
+        // Read the merged batch values from the Parquet file we just wrote.
+        // This avoids keeping the full batch in memory for range index build.
+        let parquet_path = segment_dir.join("data.parquet");
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            build_range_indexes(&parquet_path, &seg_dir, &ri_cols)
+        })
+        .await
+        .context("range index build task panicked")?
+        .context("range index build failed during flush")?;
+    }
+
     Ok(Some(SegmentMetadata {
         id: segment_id,
         row_count,
@@ -349,6 +369,7 @@ pub async fn flush_batches_with_cube(
         invalid_row_count: None,
         inverted_index_hash: None,
         bloom_filter_hash: None,
+        range_index_hash: None,
     }))
 }
 
@@ -517,6 +538,118 @@ fn sort_batch_by_column(batch: &RecordBatch, column_name: &str) -> Result<Record
         .context("failed to construct sorted RecordBatch")
 }
 
+/// Build range indexes for the specified columns from a Parquet file.
+///
+/// Reads each column's Int64 values from the Parquet file, constructs a
+/// `RangeBitmap` for each, and writes `{column}.idx` atomically (tmp + fsync +
+/// rename).
+pub fn build_range_indexes(
+    parquet_path: &std::path::Path,
+    segment_dir: &std::path::Path,
+    columns: &[String],
+) -> Result<()> {
+    use datafusion::arrow::array::{Array, Int64Array};
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::io::Write as _;
+
+    let file = std::fs::File::open(parquet_path).with_context(|| {
+        format!(
+            "failed to open Parquet for range index: {}",
+            parquet_path.display()
+        )
+    })?;
+    let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .context("failed to create Parquet reader for range index")?;
+    let reader = reader_builder
+        .build()
+        .context("failed to build Parquet reader for range index")?;
+
+    // Collect all batches and find max values per column.
+    let mut all_batches = Vec::new();
+    for batch_result in reader {
+        let batch = batch_result.context("failed to read batch for range index")?;
+        all_batches.push(batch);
+    }
+
+    if all_batches.is_empty() {
+        return Ok(());
+    }
+
+    for col_name in columns {
+        let col_idx = all_batches[0]
+            .schema()
+            .index_of(col_name)
+            .with_context(|| format!("range index column '{col_name}' not in batch schema"))?;
+
+        // Find the max value to determine slice count.
+        let mut max_value: u64 = 0;
+        for batch in &all_batches {
+            let array = batch.column(col_idx);
+            let i64_array = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .with_context(|| format!("range index column '{col_name}' is not Int64"))?;
+            for i in 0..i64_array.len() {
+                if !i64_array.is_null(i) {
+                    let v = i64_array.value(i).cast_unsigned();
+                    if v > max_value {
+                        max_value = v;
+                    }
+                }
+            }
+        }
+
+        // Build the range bitmap.
+        let mut builder = RangeBitmapBuilder::new(max_value);
+        for batch in &all_batches {
+            let array = batch.column(col_idx);
+            let i64_array = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .context("range index column is not Int64")?;
+            for i in 0..i64_array.len() {
+                if i64_array.is_null(i) {
+                    builder.add_null();
+                } else {
+                    builder.add(i64_array.value(i).cast_unsigned());
+                }
+            }
+        }
+        let bitmap = builder.build();
+
+        // Write atomically: tmp + fsync + rename.
+        let filename = format!("range_{col_name}.idx");
+        let tmp_path = segment_dir.join(format!("{filename}.tmp"));
+        let final_path = segment_dir.join(&filename);
+
+        {
+            let tmp_file = std::fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp range index: {}", tmp_path.display())
+            })?;
+            let mut writer = std::io::BufWriter::new(tmp_file);
+            bitmap
+                .serialize(&mut writer)
+                .context("failed to serialize range index")?;
+            writer
+                .flush()
+                .context("failed to flush range index writer")?;
+            let file = writer.into_inner().context("failed to unwrap BufWriter")?;
+            file.sync_all()
+                .context("failed to fsync range index temp file")?;
+        }
+
+        std::fs::rename(&tmp_path, &final_path).with_context(|| {
+            format!(
+                "failed to rename range index: {} -> {}",
+                tmp_path.display(),
+                final_path.display()
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -577,6 +710,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             100,
         )
@@ -626,6 +760,7 @@ mod tests {
             "scores",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -695,6 +830,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             0,
         )
@@ -709,6 +845,7 @@ mod tests {
             "empty_table",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -746,6 +883,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             0,
         )
@@ -771,6 +909,7 @@ mod tests {
             "single",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -818,6 +957,7 @@ mod tests {
             "sorted_test",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -892,6 +1032,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             3,
             42,
         )
@@ -927,6 +1068,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             0,
             100,
         )
@@ -944,6 +1086,7 @@ mod tests {
             "events",
             tmp.path(),
             Arc::clone(&schema),
+            None,
             None,
             None,
             None,
@@ -987,6 +1130,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         };
 
         // Add once.
@@ -1032,6 +1176,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         };
         catalog
             .add_segment("events", registered)

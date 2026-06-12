@@ -50,6 +50,11 @@ pub enum IndexAction {
         configs: Vec<BloomFilterColumnConfig>,
         config_hash: String,
     },
+    /// Build or rebuild a range index for the given columns.
+    RangeIndex {
+        columns: Vec<String>,
+        config_hash: String,
+    },
 }
 
 /// Snapshot of the indexer's progress.
@@ -300,6 +305,19 @@ async fn process_job(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, job: &Inde
             {
                 eprintln!(
                     "Error: failed to rebuild bloom filter for segment '{}' in table '{}': {e:#}",
+                    job.segment_id, job.table_name,
+                );
+            }
+        }
+        IndexAction::RangeIndex {
+            columns,
+            config_hash,
+        } => {
+            if let Err(e) =
+                process_range_index(catalog, &segment_dir, job, columns, config_hash).await
+            {
+                eprintln!(
+                    "Error: failed to build range index for segment '{}' in table '{}': {e:#}",
                     job.segment_id, job.table_name,
                 );
             }
@@ -579,6 +597,55 @@ async fn process_bloom_filter(
 
     println!(
         "Rebuilt Parquet with bloom filters for segment '{}' in table '{}'",
+        job.segment_id, job.table_name,
+    );
+
+    Ok(())
+}
+
+/// Build or rebuild a range index for a segment.
+///
+/// Reads the segment's `data.parquet` into `RecordBatch`es, builds a
+/// `RangeBitmap` for each specified column, and writes
+/// `range_{column}.idx` atomically (write to `.tmp`, fsync, rename).
+async fn process_range_index(
+    catalog: &Arc<RwLock<Catalog>>,
+    segment_dir: &Path,
+    job: &IndexJob,
+    columns: &[String],
+    config_hash: &str,
+) -> anyhow::Result<()> {
+    let parquet_path = segment_dir.join("data.parquet");
+
+    let cols = columns.to_vec();
+    let seg_dir = segment_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::ingestion::flush::build_range_indexes(&parquet_path, &seg_dir, &cols)
+    })
+    .await
+    .context("range index build task panicked")?
+    .with_context(|| format!("range index build failed for segment '{}'", job.segment_id))?;
+
+    // Update the catalog with the new range index hash.
+    {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+
+        cat.update_segment_range_index(&job.table_name, &job.segment_id, config_hash)
+            .with_context(|| {
+                format!(
+                    "failed to update catalog range index for segment '{}'",
+                    job.segment_id
+                )
+            })?;
+
+        cat.save()
+            .context("failed to save catalog after range index build")?;
+    }
+
+    println!(
+        "Built range index for segment '{}' in table '{}' (columns: {columns:?})",
         job.segment_id, job.table_name,
     );
 
@@ -869,6 +936,7 @@ mod tests {
                     invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1005,6 +1073,7 @@ mod tests {
                     invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1114,6 +1183,7 @@ mod tests {
                     invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1236,6 +1306,7 @@ mod tests {
                     invalid_row_count: None,
                     inverted_index_hash: Some(config_hash.clone()),
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");

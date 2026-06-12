@@ -483,6 +483,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         None,
         None,
         None,
+        None,
         0,
         0,
     )
@@ -497,6 +498,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         "profiles",
         data_dir,
         Arc::clone(&schema),
+        None,
         None,
         None,
         None,
@@ -756,6 +758,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         None,
         None,
         None,
+        None,
         0,
         10,
     )
@@ -862,6 +865,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         None,
         None,
         None,
+        None,
         0,
         20,
     )
@@ -945,6 +949,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         Arc::clone(&catalog),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
+        None,
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -956,6 +961,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         index_cache,
         Some(inverted_cache),
         Some(bloom_cache),
+        None,
     )
     .with_bitmap_registry(bitmap_registry.clone());
 
@@ -1068,6 +1074,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         None,
         None,
         None,
+        None,
         0,
         10,
     )
@@ -1109,6 +1116,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         table_name,
         data_dir,
         Arc::clone(&schema),
+        None,
         None,
         None,
         None,
@@ -1173,6 +1181,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         Arc::clone(&catalog),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
+        None,
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -1184,6 +1193,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         index_cache,
         Some(inverted_cache),
         Some(bloom_cache),
+        None,
     )
     .with_bitmap_registry(bitmap_registry.clone());
 

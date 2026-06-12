@@ -225,6 +225,7 @@ pub async fn handle_flush(
             star_tree_config.as_ref(),
             inverted_index_columns.as_deref(),
             bloom_filter_columns.as_deref(),
+            None,
             sorted_column.as_deref(),
             no_dictionary_columns.as_deref(),
             seg.partition(),

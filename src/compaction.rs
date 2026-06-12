@@ -1152,6 +1152,7 @@ mod tests {
             invalid_row_count: invalid_count,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         }
     }
 
@@ -1522,6 +1523,7 @@ mod tests {
                     invalid_row_count: Some(2),
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1632,6 +1634,7 @@ mod tests {
                     invalid_row_count: Some(3),
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1806,6 +1809,7 @@ mod tests {
                     invalid_row_count: Some(2),
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1995,6 +1999,7 @@ mod tests {
                     invalid_row_count: Some(2),
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -2408,6 +2413,7 @@ mod tests {
                     invalid_row_count: Some(invalid_count),
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");

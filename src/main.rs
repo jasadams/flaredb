@@ -103,10 +103,15 @@ async fn main() -> Result<()> {
         "Bloom filter LRU cache configured"
     );
 
+    let range_cache = Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog_arc),
         Arc::clone(&inverted_cache),
         Arc::clone(&bloom_cache),
+        Some(Arc::clone(&range_cache)),
     );
 
     let mut repl_state = ReplState::new(
@@ -137,6 +142,7 @@ async fn main() -> Result<()> {
         index_cache,
         Some(Arc::clone(&inverted_cache)),
         Some(Arc::clone(&bloom_cache)),
+        Some(Arc::clone(&range_cache)),
     )
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
@@ -542,6 +548,7 @@ mod tests {
             Arc::clone(catalog),
             Arc::clone(&inverted_cache),
             Arc::clone(&bloom_cache),
+            None,
         );
 
         let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
@@ -554,6 +561,7 @@ mod tests {
             index_cache,
             Some(inverted_cache),
             Some(bloom_cache),
+            None,
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
@@ -900,6 +908,7 @@ mod tests {
             index_cache,
             None,
             None,
+            None,
         );
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(segment_query_planner)],
@@ -1082,6 +1091,7 @@ mod tests {
             index_config: Some(rust_olap::table_config::IndexConfig {
                 inverted_index_columns: None,
                 bloom_filter_columns: None,
+                range_index_columns: None,
                 star_tree_config: Some(new_stc.clone()),
                 sorted_column: None,
             }),
@@ -1167,6 +1177,7 @@ mod tests {
                     invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("add segment");
@@ -1191,6 +1202,7 @@ mod tests {
             index_config: Some(rust_olap::table_config::IndexConfig {
                 inverted_index_columns: None,
                 bloom_filter_columns: None,
+                range_index_columns: None,
                 star_tree_config: Some(new_stc.clone()),
                 sorted_column: None,
             }),

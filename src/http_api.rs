@@ -814,7 +814,8 @@ mod tests {
         let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
             64 * 1024 * 1024,
         ));
-        let olap_schema = OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache);
+        let olap_schema =
+            OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache, None);
 
         let config = SessionConfig::new().with_information_schema(true);
         let session_state = SessionStateBuilder::new()

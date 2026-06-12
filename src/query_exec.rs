@@ -21,7 +21,9 @@ use datafusion::physical_plan::{
 use rayon::prelude::*;
 
 use crate::catalog::Catalog;
-use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+use crate::index_cache::{
+    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+};
 use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
@@ -562,7 +564,7 @@ impl ExecutionPlan for SegmentQueryExec {
 
                 let elapsed = query_start.elapsed();
                 tracing::info!(
-                    "INVERTED  | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
+                    "IDX_COUNT | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
                     table = self.table_name,
                     seg_count = self.segments.len(),
                 );
@@ -570,7 +572,7 @@ impl ExecutionPlan for SegmentQueryExec {
                 let _ = QUERY_STATS.try_with(|slot| {
                     *slot.borrow_mut() = Some(QueryStats {
                         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                        path: "INVERTED_COUNT".to_owned(),
+                        path: "INDEX_COUNT".to_owned(),
                         segments_total: self.segments.len(),
                         segments_indexed: self.segments.len(),
                         rows_scanned: 0,
@@ -999,6 +1001,8 @@ pub struct SegmentQueryPlanner {
     inverted_cache: Option<Arc<InvertedIndexCache>>,
     /// Shared LRU cache for bloom filters.
     bloom_cache: Option<Arc<BloomFilterCache>>,
+    /// Shared LRU cache for range indexes.
+    range_cache: Option<Arc<RangeIndexCache>>,
 }
 
 impl SegmentQueryPlanner {
@@ -1009,6 +1013,7 @@ impl SegmentQueryPlanner {
         index_cache: Arc<StarTreeIndexCache>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
+        range_cache: Option<Arc<RangeIndexCache>>,
     ) -> Self {
         Self {
             catalog,
@@ -1019,6 +1024,7 @@ impl SegmentQueryPlanner {
             index_cache,
             inverted_cache,
             bloom_cache,
+            range_cache,
         }
     }
 
@@ -1172,6 +1178,7 @@ impl SegmentQueryPlanner {
                         Arc::clone(index_cache),
                         inverted_cache.as_ref().map(Arc::clone),
                         bloom_cache.as_ref().map(Arc::clone),
+                        self.range_cache.as_ref().map(Arc::clone),
                     ))
                 });
                 Arc::clone(entry) as Arc<dyn Segment>
@@ -1647,6 +1654,7 @@ mod tests {
                     invalid_row_count: None,
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
+                    range_index_hash: None,
                 },
             )
             .expect("should add segment");
@@ -1663,7 +1671,7 @@ mod tests {
         let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(
             256 * 1024 * 1024,
         ));
-        let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None);
+        let planner = SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None);
 
         // Verify cache starts empty.
         assert!(
@@ -1683,6 +1691,7 @@ mod tests {
             invalid_row_count: None,
             inverted_index_hash: None,
             bloom_filter_hash: None,
+            range_index_hash: None,
         }];
         let first_segments = planner
             .build_cached_segments("test_table", &segment_metas, &schema, None)

@@ -466,6 +466,7 @@ async fn main() {
                 None,
                 None,
                 None,
+                None,
                 0,
                 total_ingested as i64,
             )
@@ -561,6 +562,7 @@ async fn main() {
                 Arc::clone(&schema),
                 None,
                 Some(&cube_config),
+                None,
                 None,
                 None,
                 None,

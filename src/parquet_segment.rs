@@ -11,8 +11,12 @@ use roaring::RoaringBitmap;
 
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
-use crate::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
-use crate::index_filter::{AndFilter, IndexFilter, InvertedIndexFilter, ValidDocIdsFilter};
+use crate::index_cache::{
+    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+};
+use crate::index_filter::{
+    AndFilter, IndexFilter, InvertedIndexFilter, RangeIndexFilter, ValidDocIdsFilter,
+};
 use crate::segment_indexes::SegmentIndexes;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
@@ -138,6 +142,7 @@ impl ParquetSegment {
         };
         let inv_cache = Some(Arc::new(InvertedIndexCache::new(usize::MAX)));
         let bloom_cache = Some(Arc::new(BloomFilterCache::new(usize::MAX)));
+        let range_cache = Some(Arc::new(RangeIndexCache::new(usize::MAX)));
 
         let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
 
@@ -146,6 +151,7 @@ impl ParquetSegment {
             st_cache,
             inv_cache,
             bloom_cache,
+            range_cache,
             column_stats,
         );
 
@@ -181,6 +187,7 @@ impl ParquetSegment {
         star_tree_cache: Arc<StarTreeIndexCache>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
         bloom_cache: Option<Arc<BloomFilterCache>>,
+        range_cache: Option<Arc<RangeIndexCache>>,
     ) -> Self {
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
@@ -195,6 +202,7 @@ impl ParquetSegment {
             Some(star_tree_cache),
             inverted_cache,
             bloom_cache,
+            range_cache,
             column_stats,
         );
 
@@ -811,23 +819,42 @@ impl Segment for ParquetSegment {
             }
         }
 
-        // 3. Inverted index — only for pure equality predicates (no range
-        //    or exclusion). If the inverted index is available, produce a
-        //    bitmap of matching row IDs.
-        if request.predicates.is_empty() {
+        // 3. Collect available index filters into a composable set.
+        let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
+
+        // 3a. Inverted index — for equality predicates regardless of
+        //     other predicate types (range, exclusion). The inverted index
+        //     contributes its bitmap; range/exclusion contribute theirs.
+        //     All are composed via AND.
+        if !request.predicates.is_empty()
+            && let Some(matching_bitmap) = self.inverted_match_internal(&request.predicates)
+        {
+            filters.push(Box::new(InvertedIndexFilter::new(matching_bitmap)));
+        }
+
+        // 3b. Range index — for range predicates where the column has a
+        //     range index on disk.
+        for rp in &request.range_predicates {
+            if let Some(range_bitmap) = self.range_match_internal(&rp.column) {
+                let lower = rp.lower.as_ref().and_then(|v| v.parse::<i64>().ok());
+                let upper = rp.upper.as_ref().and_then(|v| v.parse::<i64>().ok());
+                filters.push(Box::new(RangeIndexFilter::new(
+                    range_bitmap,
+                    lower,
+                    rp.lower_inclusive,
+                    upper,
+                    rp.upper_inclusive,
+                )));
+            }
+        }
+
+        // If no index filters were collected, signal no optimization.
+        if filters.is_empty() {
             return None;
         }
-        if !request.range_predicates.is_empty() || !request.exclusion_predicates.is_empty() {
-            return None;
-        }
 
-        let matching_bitmap = self.inverted_match_internal(&request.predicates)?;
-
-        let inverted_filter: Box<dyn IndexFilter> =
-            Box::new(InvertedIndexFilter::new(matching_bitmap));
-
-        // If this segment has a validity bitmap (upsert table), compose with
-        // an AndFilter to intersect the posting list with valid doc IDs.
+        // 4. If this segment has a validity bitmap (upsert table), add it
+        //    to the AND composition.
         if let Some(ref bitmap_lock) = self.valid_doc_ids {
             let valid_bitmap = match bitmap_lock.read() {
                 Ok(guard) => guard.clone(),
@@ -836,13 +863,14 @@ impl Segment for ParquetSegment {
                     return None;
                 }
             };
-            let valid_filter: Box<dyn IndexFilter> = Box::new(ValidDocIdsFilter::new(valid_bitmap));
-            Some(Box::new(AndFilter::new(vec![
-                inverted_filter,
-                valid_filter,
-            ])))
+            filters.push(Box::new(ValidDocIdsFilter::new(valid_bitmap)));
+        }
+
+        // Compose all filters with AND.
+        if filters.len() == 1 {
+            filters.into_iter().next()
         } else {
-            Some(inverted_filter)
+            Some(Box::new(AndFilter::new(filters)))
         }
     }
 
@@ -864,13 +892,13 @@ impl Segment for ParquetSegment {
             }
         }
 
-        // 3. Inverted index — only for pure equality predicates (no range
-        //    or exclusion). If the bitmap is empty, no rows match.
+        // 3. Inverted index — for equality predicates. If the bitmap is
+        //    empty, no rows match the equality part. Since all filters are
+        //    composed via AND, the final result is zero regardless of any
+        //    range or exclusion predicates.
         //    Does NOT intersect with the validity bitmap — intentionally
         //    less precise than build_filter() but avoids O(dead-rows) cost.
         if !request.predicates.is_empty()
-            && request.range_predicates.is_empty()
-            && request.exclusion_predicates.is_empty()
             && let Some(bitmap) = self.inverted_match_internal(&request.predicates)
             && bitmap.is_empty()
         {
@@ -926,6 +954,13 @@ impl ParquetSegment {
             .map(|p| (p.column.as_str(), p.value.as_str()))
             .collect();
         idx.matching_rows(&pred_refs)
+    }
+
+    /// Query the range index for a specific column. Returns `None` if the
+    /// range index is unavailable for this column. Called inside
+    /// `build_filter()` for range predicate evaluation.
+    fn range_match_internal(&self, column: &str) -> Option<Arc<crate::range_bitmap::RangeBitmap>> {
+        self.indexes.range(column).ok().flatten()
     }
 
     fn can_use_star_tree(&self, request: &AggregationRequest) -> bool {
@@ -2643,6 +2678,7 @@ mod tests {
             Arc::clone(&cache),
             None,
             None,
+            None,
         );
 
         let request = AggregationRequest {
@@ -2710,6 +2746,7 @@ mod tests {
             None,
             0,
             Arc::clone(&cache),
+            None,
             None,
             None,
         );
@@ -2836,6 +2873,7 @@ mod tests {
             None,
             0,
             Arc::clone(&cache),
+            None,
             None,
             None,
         );
