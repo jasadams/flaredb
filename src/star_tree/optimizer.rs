@@ -1238,12 +1238,23 @@ impl OptimizerRule for StarTreeOptimizer {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        if let LogicalPlan::Aggregate(ref aggregate) = plan
+        let t_rewrite = std::time::Instant::now();
+        let result = if let LogicalPlan::Aggregate(ref aggregate) = plan
             && let Some(rewritten) = self.try_rewrite_aggregate(aggregate)?
         {
-            return Ok(Transformed::yes(rewritten));
+            Ok(Transformed::yes(rewritten))
+        } else {
+            Ok(Transformed::no(plan))
+        };
+        let rewrite_us = t_rewrite.elapsed().as_micros();
+        if rewrite_us > 1000 {
+            tracing::debug!(
+                target: "query_profile",
+                rewrite_us,
+                "StarTreeOptimizer::rewrite",
+            );
         }
-        Ok(Transformed::no(plan))
+        result
     }
 }
 

@@ -20,8 +20,8 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
 use roaring::RoaringBitmap;
 
-use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::file::metadata::ParquetMetaData;
 
 use crate::parquet_metadata_cache::{CachedParquetFileReaderFactory, ParquetMetadataCache};
 use crate::parquet_segment::ParquetSegment;
@@ -217,12 +217,15 @@ impl TableProvider for SegmentTable {
 
         // Wire the metadata cache as the file reader factory so footer reads
         // are served from the in-process LRU on all queries after the first.
+        // Clone the store so it is available both for the factory and for the
+        // access-plan builder below — planning pre-warms the cache so that
+        // execution's get_metadata call always gets a hit.
         let store = state
             .runtime_env()
             .object_store(ObjectStoreUrl::local_filesystem())?;
         let factory = CachedParquetFileReaderFactory::new(
             Arc::clone(&self.parquet_metadata_cache),
-            store,
+            Arc::clone(&store),
         );
         source = source.with_parquet_file_reader_factory(Arc::new(factory));
 
@@ -251,12 +254,22 @@ impl TableProvider for SegmentTable {
             let mut file = PartitionedFile::new(path_str, file_size);
 
             // If the inverted index produced a match bitmap for this segment,
-            // use it to build a ParquetAccessPlan that skips row groups with
-            // zero matching rows.
-            if let Some(bm) = bitmap
-                && let Some(access_plan) = build_access_plan_from_bitmap(path, bm)
-            {
-                file = file.with_extensions(Arc::new(access_plan));
+            // load metadata from the cache (pre-warming it for execution) and
+            // build a ParquetAccessPlan that skips row groups with zero matches.
+            if let Some(bm) = bitmap {
+                let metadata = self
+                    .parquet_metadata_cache
+                    .get_or_load(&store, path)
+                    .await
+                    .map_err(|e| {
+                        datafusion::common::DataFusionError::Execution(format!(
+                            "load parquet metadata for {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                if let Some(access_plan) = build_access_plan_from_bitmap(&metadata, bm) {
+                    file = file.with_extensions(Arc::new(access_plan));
+                }
             }
 
             builder = builder.with_file(file);
@@ -379,39 +392,16 @@ fn scalar_to_string(scalar: &ScalarValue) -> Option<String> {
 
 /// Build a [`ParquetAccessPlan`] from an inverted index match bitmap.
 ///
-/// Reads the Parquet file's metadata to determine row group boundaries, then
+/// Uses pre-loaded Parquet metadata to determine row group boundaries, then
 /// checks whether any bitmap positions fall within each row group. Row groups
 /// with zero matching rows are marked as skipped.
 ///
-/// Returns `None` if the Parquet metadata cannot be read (safe fallback — the
-/// segment will be scanned in full).
+/// Returns `None` when no plan is needed (zero row groups, or no rows were
+/// actually skipped or selected differently from a full scan).
 fn build_access_plan_from_bitmap(
-    path: &std::path::Path,
+    metadata: &ParquetMetaData,
     bitmap: &RoaringBitmap,
 ) -> Option<ParquetAccessPlan> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::debug!(
-                "access plan: failed to open {} for row group metadata — scanning all row groups: {e}",
-                path.display()
-            );
-            return None;
-        }
-    };
-
-    let reader = match SerializedFileReader::new(file) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(
-                "access plan: failed to read Parquet metadata for {} — scanning all row groups: {e}",
-                path.display()
-            );
-            return None;
-        }
-    };
-
-    let metadata = reader.metadata();
     let num_row_groups = metadata.num_row_groups();
 
     if num_row_groups == 0 {
@@ -430,9 +420,8 @@ fn build_access_plan_from_bitmap(
         let rg_num_rows_i64 = rg_meta.num_rows();
         if rg_num_rows_i64 < 0 {
             tracing::debug!(
-                "access plan: unexpected negative row count {} in {} row group {} — scanning all row groups",
+                "access plan: unexpected negative row count {} in row group {} — skipping access plan",
                 rg_num_rows_i64,
-                path.display(),
                 rg_idx
             );
             return None;
@@ -483,9 +472,6 @@ fn build_access_plan_from_bitmap(
     }
 
     if skipped_count > 0 || selection_count > 0 {
-        let segment_dir = path
-            .parent()
-            .map_or_else(|| path.display().to_string(), |d| d.display().to_string());
         tracing::debug!(
             target: "query_profile",
             skipped_rgs = skipped_count,
@@ -493,8 +479,7 @@ fn build_access_plan_from_bitmap(
             total_rgs = num_row_groups,
             selected_rows = total_selected_rows,
             total_rows = total_rg_rows,
-            "inverted index access plan for segment {}",
-            segment_dir
+            "inverted index access plan",
         );
     }
 
@@ -1049,6 +1034,7 @@ mod tests {
         use datafusion::arrow::record_batch::RecordBatch;
         use datafusion::datasource::physical_plan::parquet::RowGroupAccess;
         use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 
         let tmp = TempDir::new().expect("create temp dir");
         let parquet_path = tmp.path().join("test.parquet");
@@ -1076,13 +1062,22 @@ mod tests {
         writer.write(&batch).expect("write batch");
         writer.close().expect("close writer");
 
+        // Load ParquetMetaData directly — no path in build_access_plan_from_bitmap.
+        let metadata = {
+            let f = std::fs::File::open(&parquet_path).expect("open parquet file");
+            ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Optional)
+                .parse_and_finish(&f)
+                .expect("load parquet metadata")
+        };
+
         // Build a bitmap selecting rows 2, 5, 6 out of 10.
         let mut bitmap = RoaringBitmap::new();
         bitmap.insert(2);
         bitmap.insert(5);
         bitmap.insert(6);
 
-        let access_plan = build_access_plan_from_bitmap(&parquet_path, &bitmap)
+        let access_plan = build_access_plan_from_bitmap(&metadata, &bitmap)
             .expect("should produce an access plan");
 
         // The file has 1 row group. With only 3 of 10 rows matching,

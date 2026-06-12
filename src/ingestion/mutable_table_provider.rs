@@ -203,15 +203,15 @@ impl TableProvider for MutableTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        eprintln!(
-            "MutableTableProvider::scan filters={} limit={:?} projection={:?}",
-            filters.len(),
-            limit,
-            projection.map(std::vec::Vec::len),
+        let t_scan = std::time::Instant::now();
+
+        tracing::debug!(
+            target: "query_profile",
+            filters = filters.len(),
+            ?limit,
+            projection = projection.map(std::vec::Vec::len),
+            "MutableTableProvider::scan",
         );
-        for (i, f) in filters.iter().enumerate() {
-            eprintln!("  filter[{i}]: {f}");
-        }
         // Clone the immutable table Arc under a brief read lock, then scan
         // outside the lock to avoid holding it across async work.
         let immutable = {
@@ -275,7 +275,7 @@ impl TableProvider for MutableTableProvider {
             .as_any()
             .downcast_ref::<EmptyExec>()
             .is_some();
-        match (immutable_is_empty, mutable_plans.is_empty()) {
+        let plan = match (immutable_is_empty, mutable_plans.is_empty()) {
             // No mutable data — return the immutable plan as-is (may be
             // EmptyExec if there are no Parquet segments either).
             (_, true) => Ok(immutable_plan),
@@ -290,7 +290,15 @@ impl TableProvider for MutableTableProvider {
                 all_plans.extend(mutable_plans);
                 UnionExec::try_new(all_plans)
             }
-        }
+        };
+
+        tracing::debug!(
+            target: "query_profile",
+            total_us = t_scan.elapsed().as_micros(),
+            "MutableTableProvider::scan complete",
+        );
+
+        plan
     }
 }
 
@@ -376,12 +384,11 @@ mod tests {
             None,
             meta.row_count,
         ));
-        let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                vec![seg],
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![seg],
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
 
         // Create a mutable segment with different data.
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
@@ -465,12 +472,11 @@ mod tests {
             None,
             meta.row_count,
         ));
-        let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                vec![seg],
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![seg],
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -508,12 +514,11 @@ mod tests {
         let schema = test_schema();
 
         // Empty immutable table (no Parquet segments).
-        let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                vec![],
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
 
         let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
         mutable_seg
@@ -548,12 +553,11 @@ mod tests {
     async fn scan_both_empty_returns_empty() {
         let schema = test_schema();
 
-        let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                vec![],
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
         let mutable_segments = Arc::new(RwLock::new(Vec::<Arc<MutableSegment>>::new()));
 
         let provider = MutableTableProvider::new(
@@ -589,12 +593,11 @@ mod tests {
     async fn scan_multiple_mutable_segments() {
         let schema = test_schema();
 
-        let immutable_table: Arc<dyn TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                vec![],
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
 
         // Create two mutable segments (simulating two Kafka partitions).
         let seg1 = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));

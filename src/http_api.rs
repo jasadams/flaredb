@@ -564,8 +564,32 @@ async fn query_sql(
 }
 
 async fn execute_query(ctx: &SessionContext, sql: &str) -> Result<QueryResponse, QueryError> {
+    let t_parse = Instant::now();
     let df = ctx.sql(sql).await.map_err(QueryError::Planning)?;
-    let batches = df.collect().await.map_err(QueryError::Execution)?;
+    let sql_parse_us = t_parse.elapsed().as_micros();
+
+    let t_physical = Instant::now();
+    let physical_plan = df
+        .create_physical_plan()
+        .await
+        .map_err(QueryError::Planning)?;
+    let physical_plan_us = t_physical.elapsed().as_micros();
+
+    let t_execute = Instant::now();
+    let task_ctx = ctx.task_ctx();
+    let batches = datafusion::physical_plan::collect(physical_plan, task_ctx)
+        .await
+        .map_err(QueryError::Execution)?;
+    let execute_us = t_execute.elapsed().as_micros();
+
+    tracing::debug!(
+        target: "query_profile",
+        sql_parse_us,
+        physical_plan_us,
+        execute_us,
+        "query phases",
+    );
+
     Ok(record_batches_to_response(&batches))
 }
 
@@ -814,8 +838,13 @@ mod tests {
         let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
             64 * 1024 * 1024,
         ));
-        let olap_schema =
-            OlapSchema::new(Arc::clone(&catalog_arc), inverted_cache, bloom_cache, None, Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)));
+        let olap_schema = OlapSchema::new(
+            Arc::clone(&catalog_arc),
+            inverted_cache,
+            bloom_cache,
+            None,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
 
         let config = SessionConfig::new().with_information_schema(true);
         let session_state = SessionStateBuilder::new()

@@ -401,9 +401,12 @@ fn scan_and_compact(
     // Sweep segment directories that were logically deleted on an earlier
     // pass (or orphaned by a crash). The age guard gives in-flight queries
     // time to drain and protects mid-flush directories.
-    if let Err(e) =
-        remove_orphan_segment_dirs(catalog, data_dir, ORPHAN_DIR_MIN_AGE, parquet_metadata_cache)
-    {
+    if let Err(e) = remove_orphan_segment_dirs(
+        catalog,
+        data_dir,
+        ORPHAN_DIR_MIN_AGE,
+        parquet_metadata_cache,
+    ) {
         tracing::warn!("compaction: orphan directory sweep failed: {e:#}");
     }
 
@@ -1698,7 +1701,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
-            .expect("orphan sweep should succeed");
+        .expect("orphan sweep should succeed");
         assert!(
             !seg_dir.exists(),
             "segment directory should be swept once unreferenced"
@@ -1759,7 +1762,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
-            .expect("orphan sweep should succeed");
+        .expect("orphan sweep should succeed");
         assert!(
             !seg_dir.exists(),
             "segment directory should be deleted by the orphan sweep"
@@ -2181,7 +2184,7 @@ mod tests {
             Duration::from_secs(3600),
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
-            .expect("sweep should succeed");
+        .expect("sweep should succeed");
         assert!(orphan.exists(), "young orphan must survive the age guard");
 
         // With zero min_age the orphan is swept; referenced and
@@ -2192,7 +2195,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
-            .expect("sweep should succeed");
+        .expect("sweep should succeed");
         assert!(!orphan.exists(), "old orphan dir should be swept");
         assert!(referenced.exists(), "referenced dir must never be swept");
         assert!(
@@ -2342,12 +2345,11 @@ mod tests {
                 4,
             )),
         ];
-        let immutable: Arc<dyn datafusion::catalog::TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                segments,
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
         let mutable_segments = Arc::new(RwLock::new(vec![Arc::new(MutableSegment::new(
             Arc::clone(&schema),
             0,
@@ -2387,7 +2389,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
         )
-            .expect("orphan sweep should succeed");
+        .expect("orphan sweep should succeed");
         let dead_dir = data_dir.join("tables").join("events").join("dead-seg");
         assert!(
             !dead_dir.exists(),
@@ -2679,12 +2681,11 @@ mod tests {
             None,
             5,
         ))];
-        let immutable: Arc<dyn datafusion::catalog::TableProvider> =
-            Arc::new(SegmentTable::new(
-                Arc::clone(&schema),
-                segments,
-                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-            ));
+        let immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
         let mutable_segments = Arc::new(RwLock::new(vec![Arc::new(MutableSegment::new(
             Arc::clone(&schema),
             0,

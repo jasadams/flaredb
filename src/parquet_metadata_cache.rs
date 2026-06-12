@@ -108,13 +108,7 @@ impl ParquetMetadataCache {
 
     /// Insert or replace the entry for `path`.  Evicts the LRU entry when
     /// `max_entries` is reached.  No-ops if `max_entries == 0`.
-    fn put(
-        &self,
-        path: &Path,
-        metadata: Arc<ParquetMetaData>,
-        file_size: u64,
-        mtime: SystemTime,
-    ) {
+    fn put(&self, path: &Path, metadata: Arc<ParquetMetaData>, file_size: u64, mtime: SystemTime) {
         let Ok(mut inner) = self.inner.lock().map_err(|e| {
             tracing::warn!("parquet metadata cache lock poisoned on put: {e}");
         }) else {
@@ -152,6 +146,56 @@ impl ParquetMetadataCache {
             },
         );
         inner.access_order.push_back(path.to_path_buf());
+    }
+
+    /// Load [`ParquetMetaData`] for `path`, serving from the cache when the
+    /// file's size and mtime still match the stored entry.
+    ///
+    /// On a miss the footer and page indexes are read via `store` and the
+    /// result is inserted into the cache before returning.  Error propagates;
+    /// there is no fall-back to an unpruned scan (CLAUDE.md: no fallback code).
+    ///
+    /// This is the single implementation of the stat → validate → load → put
+    /// dance.  Both the planning-time access-plan builder and
+    /// `CachedParquetReader::get_metadata` (execution time) call this method
+    /// so there is no duplicated footer-load logic anywhere.
+    pub async fn get_or_load(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        let fs_meta = std::fs::metadata(path)
+            .map_err(|e| ParquetError::General(format!("stat {}: {e}", path.display())))?;
+        let current_size = fs_meta.len();
+        let mtime = fs_meta.modified().map_err(|e| {
+            ParquetError::General(format!("mtime unavailable for {}: {e}", path.display()))
+        })?;
+
+        if let Some(cached) = self.get_if_valid(path, current_size, mtime) {
+            return Ok(cached);
+        }
+
+        self.miss_count.fetch_add(1, Ordering::Relaxed);
+
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| ParquetError::General(format!("non-UTF-8 path: {}", path.display())))?;
+        let obj_path = object_store::path::Path::from(path_str.trim_start_matches('/'));
+        let mut reader =
+            ParquetObjectReader::new(Arc::clone(store), obj_path).with_file_size(current_size);
+
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .load_and_finish(&mut reader, current_size)
+            .await
+            .map_err(|e| {
+                ParquetError::General(format!("load parquet metadata for {}: {e}", path.display()))
+            })?;
+        let arc = Arc::new(metadata);
+
+        self.put(path, Arc::clone(&arc), current_size, mtime);
+
+        Ok(arc)
     }
 
     /// Remove the cached entry for `path`, forcing a fresh load on the next
@@ -226,8 +270,10 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         // Reconstruct the absolute local-filesystem path.  The
         // LocalFileSystem ObjectStore normalises paths by stripping the
         // leading `/`, so we prepend it back for stat() and cache keying.
-        let abs_path =
-            PathBuf::from(format!("/{}", partitioned_file.object_meta.location.as_ref()));
+        let abs_path = PathBuf::from(format!(
+            "/{}",
+            partitioned_file.object_meta.location.as_ref()
+        ));
 
         let mut inner = ParquetObjectReader::new(
             Arc::clone(&self.store),
@@ -245,6 +291,7 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             partitioned_file,
             path: abs_path,
             cache: Arc::clone(&self.cache),
+            store: Arc::clone(&self.store),
             file_size,
         }))
     }
@@ -261,6 +308,7 @@ pub struct CachedParquetReader {
     partitioned_file: PartitionedFile,
     path: PathBuf,
     cache: Arc<ParquetMetadataCache>,
+    store: Arc<dyn ObjectStore>,
     file_size: u64,
 }
 
@@ -298,46 +346,12 @@ impl AsyncFileReader for CachedParquetReader {
         &'a mut self,
         _options: Option<&'a ArrowReaderOptions>,
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
-        async move {
-            // Stat the file to get current size + mtime for cache validation.
-            // This is a local syscall (~1 µs) — far cheaper than the 29 ms
-            // footer read it replaces.
-            let fs_meta = std::fs::metadata(&self.path).map_err(|e| {
-                ParquetError::General(format!("stat {}: {e}", self.path.display()))
-            })?;
-            let current_size = fs_meta.len();
-            let mtime = fs_meta.modified().map_err(|e| {
-                ParquetError::General(format!(
-                    "mtime unavailable for {}: {e}",
-                    self.path.display()
-                ))
-            })?;
-
-            // Cache hit — return without any I/O.
-            if let Some(cached) = self.cache.get_if_valid(&self.path, current_size, mtime) {
-                return Ok(cached);
-            }
-
-            // Cache miss — load footer + page indexes in one async pass.
-            self.cache.miss_count.fetch_add(1, Ordering::Relaxed);
-            let metadata = ParquetMetaDataReader::new()
-                .with_page_index_policy(PageIndexPolicy::Optional)
-                .load_and_finish(&mut self.inner, self.file_size)
-                .await
-                .map_err(|e| {
-                    ParquetError::General(format!(
-                        "load parquet metadata for {}: {e}",
-                        self.path.display()
-                    ))
-                })?;
-            let arc = Arc::new(metadata);
-
-            self.cache
-                .put(&self.path, Arc::clone(&arc), current_size, mtime);
-
-            Ok(arc)
-        }
-        .boxed()
+        // Clone the cheap handles so the async block owns its data and does
+        // not borrow `self` across the await point.
+        let cache = Arc::clone(&self.cache);
+        let store = Arc::clone(&self.store);
+        let path = self.path.clone();
+        async move { cache.get_or_load(&store, &path).await }.boxed()
     }
 }
 
@@ -349,7 +363,9 @@ impl Drop for CachedParquetReader {
         // File sizes fit in usize on all 64-bit targets this database supports.
         #[allow(clippy::cast_possible_truncation)]
         let total_bytes = self.partitioned_file.object_meta.size as usize;
-        self.file_metrics.scan_efficiency_ratio.set_total(total_bytes);
+        self.file_metrics
+            .scan_efficiency_ratio
+            .set_total(total_bytes);
     }
 }
 
@@ -365,8 +381,8 @@ mod tests {
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::prelude::*;
     use parquet::arrow::ArrowWriter;
-    use parquet::file::reader::FileReader;
     use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::FileReader;
     use tempfile::TempDir;
 
     use super::*;
@@ -384,11 +400,8 @@ mod tests {
         ]));
         let ids = Int64Array::from(vec![1_i64, 2, 3, 4, 5]);
         let names = StringArray::from(vec!["a", "b", "c", "d", "e"]);
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(ids), Arc::new(names)],
-        )
-        .expect("build RecordBatch");
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(names)])
+            .expect("build RecordBatch");
 
         let props = WriterProperties::builder()
             .set_write_batch_size(1) // one value per data page → forces page index entries
@@ -452,9 +465,7 @@ mod tests {
         cache.put(&path, Arc::clone(&pq_meta), size, mtime);
         assert_eq!(cache.entry_count(), 1);
 
-        let first = cache
-            .get_if_valid(&path, size, mtime)
-            .expect("should hit");
+        let first = cache.get_if_valid(&path, size, mtime).expect("should hit");
         let second = cache
             .get_if_valid(&path, size, mtime)
             .expect("should hit again");
@@ -518,9 +529,7 @@ mod tests {
         cache.put(&path, pq_meta, size, mtime);
 
         assert!(
-            cache
-                .get_if_valid(&path, size, different_mtime)
-                .is_none(),
+            cache.get_if_valid(&path, size, different_mtime).is_none(),
             "mtime mismatch must not return cached entry"
         );
     }
@@ -554,11 +563,9 @@ mod tests {
             ]));
             let ids = Int64Array::from(vec![10_i64]);
             let names = StringArray::from(vec!["x"]);
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(ids), Arc::new(names)],
-            )
-            .expect("batch");
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(names)])
+                    .expect("batch");
             // Sleep briefly to ensure mtime changes on filesystems with 1-second
             // granularity.  Most test runners use tmpfs/ext4 with nanosecond
             // precision so the write itself changes mtime, but be safe.
@@ -733,6 +740,71 @@ mod tests {
         );
     }
 
+    // ── Unit tests: get_or_load ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn get_or_load_miss_then_hit() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = write_test_parquet(tmp.path(), "test.parquet");
+
+        let cache = Arc::new(ParquetMetadataCache::new(1024));
+
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        let store = ctx
+            .runtime_env()
+            .object_store(ObjectStoreUrl::local_filesystem())
+            .expect("local store");
+
+        // First call — cache miss.
+        let meta1 = cache.get_or_load(&store, &path).await.expect("first load");
+        assert_eq!(cache.miss_count(), 1, "first load must be a miss");
+        assert_eq!(cache.entry_count(), 1, "entry stored after first load");
+
+        // Second call — cache hit (same Arc, miss_count stays 1).
+        let meta2 = cache.get_or_load(&store, &path).await.expect("second load");
+        assert_eq!(
+            cache.miss_count(),
+            1,
+            "second load must be a cache hit (miss_count stays 1)"
+        );
+        assert!(
+            Arc::ptr_eq(&meta1, &meta2),
+            "same Arc must be returned on cache hit"
+        );
+
+        // Rewrite the file so size/mtime change.
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, false),
+            ]));
+            let ids = Int64Array::from(vec![99_i64, 100]);
+            let names = StringArray::from(vec!["x", "y"]);
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(names)])
+                    .expect("batch");
+            let file = std::fs::File::create(&path).expect("create v2");
+            let mut writer = ArrowWriter::try_new(file, schema, None).expect("writer v2");
+            writer.write(&batch).expect("write v2");
+            writer.close().expect("close v2");
+        }
+
+        // Third call — the file changed, so this is a miss; miss_count becomes 2.
+        let meta3 = cache
+            .get_or_load(&store, &path)
+            .await
+            .expect("third load after file rewrite");
+        assert_eq!(
+            cache.miss_count(),
+            2,
+            "third load after file rewrite must be a miss"
+        );
+        assert!(
+            !Arc::ptr_eq(&meta1, &meta3),
+            "new Arc must be returned after reload"
+        );
+    }
+
     // ── E2E tests: query path ────────────────────────────────────────────
 
     #[tokio::test]
@@ -758,10 +830,9 @@ mod tests {
             write_segment(&csv1, "cities", &data_dir, None, None, None, None, None)
                 .await
                 .expect("write_segment 1");
-        let (_s, meta2) =
-            write_segment(&csv2, "cities", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment 2");
+        let (_s, meta2) = write_segment(&csv2, "cities", &data_dir, None, None, None, None, None)
+            .await
+            .expect("write_segment 2");
 
         let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
         let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
@@ -783,7 +854,8 @@ mod tests {
             meta2.row_count,
         ));
 
-        let table = crate::table_provider::SegmentTable::new(schema, vec![seg1, seg2], Arc::clone(&cache));
+        let table =
+            crate::table_provider::SegmentTable::new(schema, vec![seg1, seg2], Arc::clone(&cache));
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("cities", Arc::new(table))
             .expect("register_table");
@@ -817,14 +889,94 @@ mod tests {
             .iter()
             .map(|b| b.num_rows())
             .sum();
-        assert_eq!(
-            rows1, rows2,
-            "second query must return the same results"
-        );
+        assert_eq!(rows1, rows2, "second query must return the same results");
         let misses_after_second = cache.miss_count();
         assert_eq!(
             misses_after_second, misses_after_first,
             "second query must be served from cache (no new misses)"
+        );
+    }
+
+    // ── E2E tests: planning + execution cache hit on filtered query ───────
+
+    /// Verify that a filtered point-lookup (which triggers the inverted-index
+    /// bitmap path and therefore calls `get_or_load` during planning) does not
+    /// increase `miss_count` on the second query. Both the planning-time
+    /// access-plan build AND the execution-time `get_metadata` call must be
+    /// served from the cache.
+    #[tokio::test]
+    async fn e2e_planning_and_execution_hit_cache_on_filtered_query() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create dirs");
+
+        let csv = write_segment_csv(&csv_dir, "cities.csv");
+
+        // Write segment with an inverted index on "country" so that a filter
+        // on country produces a bitmap → get_or_load is called during planning.
+        let (schema, meta) = write_segment(
+            &csv,
+            "cities",
+            &data_dir,
+            None,
+            Some(&["country".to_owned()]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment");
+        let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
+
+        let cache = Arc::new(ParquetMetadataCache::new(1024));
+
+        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            meta.row_count,
+        ));
+        let table = crate::table_provider::SegmentTable::new(
+            Arc::clone(&schema),
+            vec![seg],
+            Arc::clone(&cache),
+        );
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        ctx.register_table("cities", Arc::new(table))
+            .expect("register_table");
+
+        let sql = "SELECT city FROM cities WHERE country = 'JP'";
+
+        // First query: loads metadata (both planning and execution paths fire).
+        let results1 = ctx
+            .sql(sql)
+            .await
+            .expect("sql1")
+            .collect()
+            .await
+            .expect("collect1");
+        let count1: usize = results1.iter().map(|b| b.num_rows()).sum();
+        assert!(count1 > 0, "first query must return rows");
+        let misses_after_q1 = cache.miss_count();
+        assert!(misses_after_q1 >= 1, "first query must load metadata");
+
+        // Second query: both planning get_or_load and execution get_metadata
+        // must be cache hits — miss_count must not increase.
+        let results2 = ctx
+            .sql(sql)
+            .await
+            .expect("sql2")
+            .collect()
+            .await
+            .expect("collect2");
+        let count2: usize = results2.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(count1, count2, "results must be identical across queries");
+        assert_eq!(
+            cache.miss_count(),
+            misses_after_q1,
+            "second query must not cause new cache misses"
         );
     }
 
@@ -838,10 +990,9 @@ mod tests {
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
         let csv = write_segment_csv(&csv_dir, "data.csv");
-        let (schema, meta) =
-            write_segment(&csv, "cities", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment");
+        let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None, None)
+            .await
+            .expect("write_segment");
         let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
         let parquet_path = seg_dir.join("data.parquet");
 
@@ -895,8 +1046,7 @@ mod tests {
         let new_parquet = new_seg_dir.join("data.parquet");
 
         // Copy the new parquet file over the old one (simulates in-place swap).
-        std::fs::copy(&new_parquet, &parquet_path)
-            .expect("copy new parquet over old");
+        std::fs::copy(&new_parquet, &parquet_path).expect("copy new parquet over old");
 
         // Invalidate the cache entry so the next query reloads.
         cache.invalidate(&parquet_path);
