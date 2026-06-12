@@ -365,12 +365,14 @@ mod tests {
         );
 
         // Write segments to disk using the segment writer.
-        let (schema, meta1) = write_segment(&csv1, "cities", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment for batch1 should succeed");
-        let (_schema2, meta2) = write_segment(&csv2, "cities", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment for batch2 should succeed");
+        let (schema, meta1) =
+            write_segment(&csv1, "cities", &data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment for batch1 should succeed");
+        let (_schema2, meta2) =
+            write_segment(&csv2, "cities", &data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment for batch2 should succeed");
 
         // Build a catalog with the table and both segments.
         let mut catalog = Catalog::load(&data_dir).expect("should load catalog");

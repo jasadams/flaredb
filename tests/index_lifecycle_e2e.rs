@@ -104,9 +104,10 @@ async fn load_csv_segment(
     csv_path: &Path,
     table_name: &str,
 ) -> String {
-    let (schema, metadata) = write_segment(csv_path, table_name, data_dir, None, None, None, None, None)
-        .await
-        .expect("write_segment should succeed");
+    let (schema, metadata) =
+        write_segment(csv_path, table_name, data_dir, None, None, None, None, None)
+            .await
+            .expect("write_segment should succeed");
     let segment_id = metadata.id.clone();
 
     let mut cat = catalog.write().expect("catalog lock");
@@ -1056,10 +1057,18 @@ async fn inverted_index_handles_compound_equality_predicates() {
 
     let inv_cols = vec!["city".to_owned(), "country".to_owned()];
 
-    let (schema, meta) =
-        write_segment(&csv, "cities", &data_dir, None, Some(&inv_cols), None, None, None)
-            .await
-            .expect("write_segment should succeed");
+    let (schema, meta) = write_segment(
+        &csv,
+        "cities",
+        &data_dir,
+        None,
+        Some(&inv_cols),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("write_segment should succeed");
 
     let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
     assert!(

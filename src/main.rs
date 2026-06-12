@@ -206,7 +206,7 @@ async fn main() -> Result<()> {
     if memory_limit_bytes > 0 {
         let mut monitor =
             rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(memory_limit_bytes);
-        repl_state.memory_pressure_flag = monitor.pressure_flag();
+        repl_state.memory_pressure_flag = monitor.pressure_level();
         monitor.start();
         if let Some(h) = monitor.take_handle() {
             spawn_task_monitor("memory_pressure", h, &task_health);

@@ -1565,11 +1565,7 @@ mod tests {
 
     /// Helper: build a single-column Int64 batch with the given values.
     fn make_bitmap_test_batch(values: &[i64]) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "val",
-            DataType::Int64,
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int64, false)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values.to_vec()))])
             .expect("test batch construction should not fail")
     }
@@ -1585,32 +1581,23 @@ mod tests {
             bitmap.insert(i);
         }
 
-        let result = filter_batches_by_bitmap(&batches, &bitmap)
-            .expect("filter should succeed");
+        let result = filter_batches_by_bitmap(&batches, &bitmap).expect("filter should succeed");
 
         assert_eq!(
             result.len(),
             2,
             "all-valid bitmap should return same number of batches"
         );
-        assert_eq!(
-            result[0].num_rows(),
-            3,
-            "first batch should have 3 rows"
-        );
-        assert_eq!(
-            result[1].num_rows(),
-            3,
-            "second batch should have 3 rows"
-        );
+        assert_eq!(result[0].num_rows(), 3, "first batch should have 3 rows");
+        assert_eq!(result[1].num_rows(), 3, "second batch should have 3 rows");
     }
 
     #[test]
     fn filter_batches_by_bitmap_per_batch_skip() {
         let batches = vec![
-            make_bitmap_test_batch(&[1, 2, 3]),   // rows 0,1,2
-            make_bitmap_test_batch(&[4, 5, 6]),   // rows 3,4,5
-            make_bitmap_test_batch(&[7, 8, 9]),   // rows 6,7,8
+            make_bitmap_test_batch(&[1, 2, 3]), // rows 0,1,2
+            make_bitmap_test_batch(&[4, 5, 6]), // rows 3,4,5
+            make_bitmap_test_batch(&[7, 8, 9]), // rows 6,7,8
         ];
         let mut bitmap = roaring::RoaringBitmap::new();
         // Batch 0: fully valid (0,1,2)
@@ -1622,8 +1609,7 @@ mod tests {
         bitmap.insert(5);
         // Batch 2: fully invalid (none of 6,7,8)
 
-        let result = filter_batches_by_bitmap(&batches, &bitmap)
-            .expect("filter should succeed");
+        let result = filter_batches_by_bitmap(&batches, &bitmap).expect("filter should succeed");
 
         assert_eq!(
             result.len(),
@@ -1656,8 +1642,7 @@ mod tests {
         let batches = vec![make_bitmap_test_batch(&[1, 2, 3])];
         let bitmap = roaring::RoaringBitmap::new();
 
-        let result = filter_batches_by_bitmap(&batches, &bitmap)
-            .expect("filter should succeed");
+        let result = filter_batches_by_bitmap(&batches, &bitmap).expect("filter should succeed");
 
         assert!(
             result.is_empty(),
