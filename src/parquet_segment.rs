@@ -879,6 +879,10 @@ impl Segment for ParquetSegment {
 
         false
     }
+
+    fn has_validity_bitmap(&self) -> bool {
+        self.valid_doc_ids.is_some()
+    }
 }
 
 impl ParquetSegment {

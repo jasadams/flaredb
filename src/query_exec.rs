@@ -250,6 +250,7 @@ impl SegmentQueryExec {
                 // Star-tree indexed — handled via rayon in execute(), no setup needed.
             } else if let Some(path) = seg.parquet_path()
                 && let Some(s) = path.to_str()
+                && !seg.has_validity_bitmap()
             {
                 scan_paths.push(s.to_owned());
             }
@@ -627,7 +628,7 @@ impl ExecutionPlan for SegmentQueryExec {
                     .aggregates
                     .iter()
                     .any(|a| a.function == crate::segment_query::AggFunction::DistinctCountHll);
-                if self.scan_ctx.is_some() && !has_hll {
+                if self.scan_ctx.is_some() && !has_hll && !seg.has_validity_bitmap() {
                     scan_parquet_paths.push(path.to_string_lossy().to_string());
                 } else {
                     individual_segments.push(seg);

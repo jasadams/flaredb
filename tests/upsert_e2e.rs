@@ -1009,3 +1009,330 @@ async fn bitmap_registry_invalidation_across_segments() {
         "COUNT(*) should be 3 (alice + bob_updated + carol) — bob's old row excluded by BitmapRegistry"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 8: GROUP BY on upsert table excludes dead rows via batched scan path
+// ---------------------------------------------------------------------------
+
+/// Regression test for FLA-96: two fix layers ensure GROUP BY queries on
+/// upsert tables exclude dead/superseded rows:
+///
+/// 1. **Optimizer routing**: `try_upsert_aggregate` in `StarTreeOptimizer`
+///    rewrites aggregate queries on upsert tables to `SegmentQueryExec`,
+///    ensuring they go through the segment query path (not DataFusion's
+///    native scan which is unaware of validity bitmaps).
+///
+/// 2. **Bitmap filtering in scan path**: within `SegmentQueryExec`, segments
+///    with validity bitmaps are excluded from the batched scan path and
+///    instead routed to the individual query path, which correctly applies
+///    bitmap filtering to exclude dead rows.
+///
+/// This test creates an upsert table with two segments where the second
+/// segment supersedes a row in the first, then runs a `GROUP BY name,
+/// COUNT(*)` query through the full DataFusion pipeline. It asserts both
+/// result correctness (GROUP BY totals match COUNT(*)) and query path
+/// correctness (the query uses `SegmentQuery` path, not `DataFusionScan`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_by_on_upsert_table_excludes_dead_rows() {
+    let tmp = TempDir::new().expect("should create temp dir");
+    let data_dir = tmp.path();
+    let schema = upsert_test_schema();
+    let table_name = "group_by_upsert";
+
+    // ── Step 1: Create catalog with an upsert-enabled table ──────────
+    let catalog = Arc::new(RwLock::new(
+        Catalog::load(data_dir).expect("should load catalog"),
+    ));
+    {
+        let mut cat = catalog.write().expect("catalog write lock");
+        cat.create_table_with_config(
+            table_name,
+            Arc::clone(&schema),
+            None,
+            Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+        )
+        .expect("should create upsert table");
+        cat.save().expect("should save catalog");
+    }
+
+    // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
+    let bitmap_registry = bitmap_registry::new_bitmap_registry();
+    let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
+
+    // ── Step 3: Ingest batch 1 — three rows with two distinct names ──
+    let seg1 = Arc::new(MutableSegment::new_with_upsert(
+        Arc::clone(&schema),
+        0,
+        0,
+    ));
+    // id=1 "alice", id=2 "bob", id=3 "alice" — two "alice" rows, one "bob".
+    let batch1 = make_batch(&[1, 2, 3], &["alice", "bob", "alice"], &[100, 200, 300]);
+    seg1.append(batch1, 10)
+        .expect("append batch 1 should succeed");
+
+    // ── Step 4: Freeze and flush batch 1 to immutable segment ────────
+    let (frozen1, _offset1) = seg1.freeze().expect("freeze should succeed");
+    let meta1 = flush_batches(
+        frozen1,
+        table_name,
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        10,
+    )
+    .await
+    .expect("flush batch 1 should succeed")
+    .expect("should return Some for non-empty batch");
+
+    let seg1_id = meta1.id.clone();
+    let seg1_dir = data_dir.join("tables").join(table_name).join(&seg1_id);
+
+    // Register segment 1 in catalog.
+    {
+        let mut cat = catalog.write().expect("catalog write lock");
+        cat.add_segment(table_name, meta1)
+            .expect("should add segment 1");
+        cat.save().expect("should save catalog");
+    }
+
+    // Register all-valid bitmap for segment 1.
+    let mut bitmap1 = roaring::RoaringBitmap::new();
+    bitmap1.insert_range(0..3); // All 3 rows valid.
+    bitmap_registry::register_bitmap(&bitmap_registry, table_name, &seg1_id, bitmap1)
+        .expect("register bitmap should succeed");
+
+    // Build upsert manager's PK index from segment 1.
+    upsert_mgr
+        .rebuild_from_segments(&[(seg1_id.clone(), seg1_dir.clone())])
+        .expect("rebuild from segments should succeed");
+
+    // ── Step 5: Ingest batch 2 — supersedes id=1 ("alice" → "carol") ─
+    let seg2 = Arc::new(MutableSegment::new_with_upsert(
+        Arc::clone(&schema),
+        0,
+        0,
+    ));
+    let batch2 = make_batch(&[1], &["carol"], &[999]);
+    seg2.append(batch2, 20)
+        .expect("append batch 2 should succeed");
+
+    let (frozen2, _offset2) = seg2.freeze().expect("freeze seg2 should succeed");
+    let meta2 = flush_batches(
+        frozen2,
+        table_name,
+        data_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        20,
+    )
+    .await
+    .expect("flush batch 2 should succeed")
+    .expect("should return Some for non-empty batch");
+
+    let seg2_id = meta2.id.clone();
+
+    // Register segment 2 in catalog.
+    {
+        let mut cat = catalog.write().expect("catalog write lock");
+        cat.add_segment(table_name, meta2)
+            .expect("should add segment 2");
+        cat.save().expect("should save catalog");
+    }
+
+    // Register all-valid bitmap for segment 2 (single row).
+    let mut bitmap2 = roaring::RoaringBitmap::new();
+    bitmap2.insert(0);
+    bitmap_registry::register_bitmap(&bitmap_registry, table_name, &seg2_id, bitmap2)
+        .expect("register bitmap for seg2 should succeed");
+
+    // ── Step 6: Invalidate id=1 in segment 1's bitmap ────────────────
+    // id=1 is row 0 in segment 1. Flip its bit to mark it dead.
+    let bitmap1_lock = {
+        let reg = bitmap_registry.read().expect("registry read lock");
+        let table_bitmaps = reg
+            .get(table_name)
+            .expect("table should exist in registry");
+        Arc::clone(
+            table_bitmaps
+                .get(&seg1_id)
+                .expect("segment bitmap should exist in registry"),
+        )
+    };
+    bitmap1_lock
+        .write()
+        .expect("bitmap write lock")
+        .remove(0); // Remove id=1 (row 0) from validity bitmap.
+
+    // Verify bitmap state: rows 1 and 2 valid, row 0 dead.
+    {
+        let bm = bitmap1_lock.read().expect("bitmap read lock");
+        assert!(
+            !bm.contains(0),
+            "id=1 (row 0) should be invalidated in segment 1"
+        );
+        assert!(bm.contains(1), "id=2 (row 1) should still be valid");
+        assert!(bm.contains(2), "id=3 (row 2) should still be valid");
+        assert_eq!(bm.len(), 2, "segment 1 should have 2 valid rows");
+    }
+
+    // ── Step 7: Build DataFusion session with segment query pipeline ─
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    let olap_schema = OlapSchema::new(
+        Arc::clone(&catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+    );
+    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog),
+        data_dir.to_path_buf(),
+        index_cache,
+        Some(inverted_cache),
+        Some(bloom_cache),
+    )
+    .with_bitmap_registry(bitmap_registry.clone());
+
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+
+    // ── Step 8: Run COUNT(*) via metadata path ───────────────────────
+    // Expected: 3 live rows (id=1/carol from seg2, id=2/bob from seg1,
+    // id=3/alice from seg1).
+    let count_df = ctx
+        .sql(&format!("SELECT COUNT(*) FROM {table_name}"))
+        .await
+        .expect("COUNT(*) SQL should parse");
+    let count_batches = count_df.collect().await.expect("COUNT(*) should execute");
+    let count_array = count_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT(*) should return Int64Array");
+    let metadata_count = count_array.value(0);
+
+    assert_eq!(
+        metadata_count, 3,
+        "COUNT(*) should be 3 (id=2/bob + id=3/alice from seg1 + id=1/carol from seg2)"
+    );
+
+    // ── Step 9: Run GROUP BY name, COUNT(*) ──────────────────────────
+    // Before FLA-96 fix: batched scan path would include the dead row
+    // (id=1/alice from seg1), inflating the "alice" count and total.
+    //
+    // After fix: segments with validity bitmaps route to the individual
+    // path, which applies bitmap filtering correctly.
+    //
+    // Expected groups:
+    //   alice → 1 (only id=3 from seg1; id=1 was superseded)
+    //   bob   → 1 (id=2 from seg1)
+    //   carol → 1 (id=1 from seg2)
+    let group_df = ctx
+        .sql(&format!(
+            "SELECT name, COUNT(*) AS cnt FROM {table_name} GROUP BY name ORDER BY name"
+        ))
+        .await
+        .expect("GROUP BY SQL should parse");
+    let group_batches = group_df
+        .collect()
+        .await
+        .expect("GROUP BY query should execute");
+
+    // Collect results into (name, count) pairs.
+    let mut group_results: Vec<(String, i64)> = Vec::new();
+    for batch in &group_batches {
+        let name_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("name column should be StringArray");
+        let cnt_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt column should be Int64Array");
+        for i in 0..batch.num_rows() {
+            group_results.push((name_col.value(i).to_owned(), cnt_col.value(i)));
+        }
+    }
+    group_results.sort_by(|a, b| a.0.cmp(&b.0));
+
+    assert_eq!(
+        group_results,
+        vec![
+            ("alice".to_owned(), 1),
+            ("bob".to_owned(), 1),
+            ("carol".to_owned(), 1),
+        ],
+        "GROUP BY should only count live rows — dead row (id=1/alice in seg1) must be excluded"
+    );
+
+    // ── Step 10: Verify GROUP BY total matches COUNT(*) ──────────────
+    let group_by_total: i64 = group_results.iter().map(|(_, cnt)| cnt).sum();
+    assert_eq!(
+        group_by_total, metadata_count,
+        "GROUP BY total ({group_by_total}) must match COUNT(*) ({metadata_count}) — both must agree on live-row semantics"
+    );
+
+    // ── Step 11: Assert query path is SegmentQuery (not DataFusionScan) ─
+    // Per CLAUDE.md: "Every ticket that adds or modifies index behavior MUST
+    // include tests that assert the query path." The GROUP BY query must be
+    // rewritten by try_upsert_aggregate to SegmentQueryExec, proving the
+    // optimizer routes upsert aggregates through the bitmap-aware path.
+    let group_sql = format!(
+        "SELECT name, COUNT(*) AS cnt FROM {table_name} GROUP BY name ORDER BY name"
+    );
+    let group_df2 = ctx
+        .sql(&group_sql)
+        .await
+        .expect("GROUP BY SQL should parse for path check");
+    let group_plan = group_df2
+        .create_physical_plan()
+        .await
+        .expect("physical plan should succeed for GROUP BY");
+    let path_info = rust_olap::query_path::extract_query_path(&group_plan);
+    assert_eq!(
+        path_info.path,
+        rust_olap::query_path::QueryPath::SegmentQuery,
+        "GROUP BY on upsert table must use SegmentQuery path (not DataFusionScan) — \
+         try_upsert_aggregate should rewrite the query to SegmentQueryExec. Got: {path_info:?}"
+    );
+    assert!(
+        path_info.total_segments > 0,
+        "SegmentQuery path should involve at least one segment, got: {path_info:?}"
+    );
+}

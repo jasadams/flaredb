@@ -926,6 +926,16 @@ impl StarTreeOptimizer {
         {
             return Some(plan);
         }
+        // Upsert tables must route ALL aggregate queries through
+        // SegmentQueryExec so that per-segment validity bitmap filtering
+        // is applied. Without this, the default DataFusion scan path
+        // includes dead/superseded rows in aggregation results (FLA-96).
+        if is_upsert
+            && let Some(plan) =
+                Self::try_upsert_aggregate(table_name, agg_funcs, group_by, extracted, schema)
+        {
+            return Some(plan);
+        }
         self.try_inverted_count_star(table_name, agg_funcs, group_by, extracted, schema)
     }
 
@@ -966,6 +976,75 @@ impl StarTreeOptimizer {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+        };
+
+        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        Some(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        }))
+    }
+
+    /// Upsert tables without star-tree config route ALL aggregate queries
+    /// through `SegmentQueryExec` so that per-segment validity bitmap
+    /// filtering is applied. Without this rewrite, the default `DataFusion`
+    /// scan path reads raw Parquet files and includes dead/superseded rows
+    /// in aggregation results (FLA-96).
+    ///
+    /// This is a catch-all for any aggregate query shape (GROUP BY, SUM,
+    /// COUNT, etc.) on upsert tables that was not handled by the more
+    /// specific `try_upsert_count_star` path.
+    fn try_upsert_aggregate(
+        table_name: &str,
+        agg_funcs: &[ExtractedAgg],
+        group_by: &[String],
+        extracted: &ExtractedPredicates,
+        schema: &datafusion::common::DFSchemaRef,
+    ) -> Option<LogicalPlan> {
+        if agg_funcs.is_empty() {
+            return None;
+        }
+
+        // Convert range `Expr`s to `RangePredicate` structs. If any range
+        // expression cannot be parsed, bail and let DataFusion handle it.
+        let range_predicates: Vec<RangePredicate> = extracted
+            .range
+            .iter()
+            .map(extract_range_predicate)
+            .collect::<Option<Vec<_>>>()?;
+
+        tracing::debug!(
+            table = table_name,
+            group_by_cols = group_by.len(),
+            agg_count = agg_funcs.len(),
+            "upsert aggregate rewritten to SegmentQueryExec for bitmap filtering"
+        );
+
+        let request = AggregationRequest {
+            group_by: group_by.to_vec(),
+            aggregates: agg_funcs
+                .iter()
+                .map(|a| AggregateExpr {
+                    column: a.column.clone(),
+                    function: a.function.into(),
+                })
+                .collect(),
+            predicates: extracted
+                .equality
+                .iter()
+                .map(|p| EqualityPredicate {
+                    column: p.column.clone(),
+                    value: p.value.clone(),
+                })
+                .collect(),
+            range_predicates,
+            exclusion_predicates: extracted
+                .exclusion
+                .iter()
+                .map(|e| ExclusionPredicate {
+                    column: e.column.clone(),
+                    values: e.values.clone(),
+                })
+                .collect(),
         };
 
         let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
