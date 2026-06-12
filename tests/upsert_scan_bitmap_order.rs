@@ -3,7 +3,7 @@
 //!
 //! Root cause being tested: `ParquetSegment::query_via_scan_async` (the
 //! validity-bitmap branch) used to collect projected batches via a
-//! multi-partition DataFusion `collect()` — which gives NO ordering guarantee
+//! multi-partition `DataFusion` `collect()` — which gives NO ordering guarantee
 //! relative to file row order — and then applied the validity bitmap
 //! POSITIONALLY (bit N == global row N in arrival order). With multiple row
 //! groups read in parallel, batch arrival order varies run-to-run, so the
@@ -13,7 +13,7 @@
 //!
 //! Reproduction mechanics:
 //! - The fixture Parquet file has 40 row groups (small row-group limit) and
-//!   an incompressible payload column that pushes the file past DataFusion's
+//!   an incompressible payload column that pushes the file past `DataFusion`'s
 //!   `repartition_file_min_size` (10 MB) — matching production segments —
 //!   so `repartition_file_scans` splits the file into `target_partitions`
 //!   (= CPU count, >1 on any dev/CI machine) byte ranges that are scanned
@@ -28,6 +28,7 @@
 //! - 20 query iterations make it overwhelmingly unlikely that every run's
 //!   arrival order happens to match file order.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray};
@@ -46,7 +47,7 @@ const ROWS_PER_GROUP: u32 = 2_000;
 const TOTAL_ROWS: u32 = NUM_ROW_GROUPS * ROWS_PER_GROUP;
 
 /// Tenant for a given row group: first half "acme", second half "globex".
-fn tenant_for_group(group: u32) -> &'static str {
+const fn tenant_for_group(group: u32) -> &'static str {
     if group < NUM_ROW_GROUPS / 2 {
         "acme"
     } else {
@@ -59,7 +60,7 @@ fn tenant_for_group(group: u32) -> &'static str {
 /// and the "acme" groups (1000..1190) and "globex" groups (1200..1390) have
 /// disjoint cardinality ranges — any cross-group misattribution changes the
 /// per-tenant totals.
-fn valid_rows_in_group(group: u32) -> u32 {
+const fn valid_rows_in_group(group: u32) -> u32 {
     1_000 + 10 * group
 }
 
@@ -73,7 +74,7 @@ fn fixture_schema() -> SchemaRef {
 
 /// Deterministic pseudo-random hex payload (~192 chars). High-entropy so
 /// neither dictionary encoding nor RLE shrinks it — this is what pushes the
-/// fixture file past DataFusion's 10 MB `repartition_file_min_size`, the
+/// fixture file past `DataFusion`'s 10 MB `repartition_file_min_size`, the
 /// precondition for the multi-partition (out-of-order) scan that production
 /// segments always hit.
 fn payload_for_row(row: u32) -> String {
@@ -84,7 +85,7 @@ fn payload_for_row(row: u32) -> String {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        out.push_str(&format!("{state:016x}"));
+        write!(out, "{state:016x}").expect("write to String cannot fail");
     }
     out
 }
@@ -149,7 +150,7 @@ fn expected_counts() -> (u64, u64) {
 }
 
 /// Extract (tenant, count) pairs from a GROUP BY result batch, normalizing
-/// Utf8 vs Utf8View string columns.
+/// `Utf8` vs `Utf8View` string columns.
 fn extract_counts(batch: &RecordBatch) -> Vec<(String, u64)> {
     let tenant_col = batch.column(0);
     let tenants: Vec<String> = match tenant_col.data_type() {
@@ -201,13 +202,7 @@ async fn upsert_scan_group_by_counts_are_exact_and_stable() {
 
     // No star-tree, no cube index — Segment::query falls through to the
     // Parquet scan path (query_via_scan_async), the path under test.
-    let segment = ParquetSegment::new(
-        segment_dir,
-        schema,
-        None,
-        Some(bitmap),
-        TOTAL_ROWS as usize,
-    );
+    let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap), TOTAL_ROWS as usize);
 
     let request = AggregationRequest {
         group_by: vec!["tenant_id".to_owned()],

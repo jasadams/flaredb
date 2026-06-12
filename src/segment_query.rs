@@ -1023,8 +1023,20 @@ impl From<AggregationFunction> for AggFunction {
 /// batches (batch 0 rows 0..N, batch 1 rows N..N+M, etc.). Only rows
 /// whose bit is set are retained. Empty batches are dropped.
 ///
-/// Shared by both `MutableSegment` and `ParquetSegment` for upsert
-/// validity filtering.
+/// # Positional precondition (FLA-105)
+///
+/// This filter is POSITIONAL: callers MUST pass `batches` in exactly the
+/// row order the bitmap was built against (doc-id order). Batches collected
+/// from a multi-partition `DataFusion` scan have NO ordering guarantee and
+/// must never be fed to this function — doing so attributes validity bits
+/// to the wrong rows and silently corrupts results. `ParquetSegment`
+/// instead pushes its validity bitmap into the Parquet reader as a
+/// `ParquetAccessPlan`, which selects rows by file position and is immune
+/// to batch arrival order.
+///
+/// Used by `MutableSegment` (batches assembled in strict doc-id order under
+/// one buffer read lock) and compaction (batches read in doc-id order from
+/// a sequential reader).
 pub fn filter_batches_by_bitmap(
     batches: &[RecordBatch],
     bitmap: &roaring::RoaringBitmap,
