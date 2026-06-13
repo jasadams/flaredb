@@ -212,10 +212,26 @@ pub trait Segment: Send + Sync {
         None
     }
 
-    /// Path to the backing parquet file, if this segment supports being
-    /// included in a batched `DataFusion` scan plan. Returns `None` for
-    /// in-memory segments (e.g. `MutableSegment`).
-    fn parquet_path(&self) -> Option<std::path::PathBuf> {
+    /// URL or path to the backing Parquet file, if this segment supports
+    /// being included in a batched `DataFusion` scan plan.
+    ///
+    /// Returns `None` for in-memory segments (e.g. `MutableSegment`).
+    ///
+    /// The returned string is either:
+    /// - A local path string (e.g. `/data/tables/foo/seg-1/data.parquet`)
+    ///   for local segments, OR
+    /// - An S3 URL (e.g. `s3://bucket/tables/foo/seg-1/data.parquet`)
+    ///   for segments stored in object storage.
+    fn parquet_path(&self) -> Option<String> {
+        None
+    }
+
+    /// Size of the Parquet file in bytes, if known.
+    ///
+    /// For local segments this is read from the filesystem at construction.
+    /// For S3 segments it is read from the catalog metadata (set at upload
+    /// time). Returns `None` when the size is unavailable.
+    fn parquet_size_bytes(&self) -> Option<u64> {
         None
     }
 

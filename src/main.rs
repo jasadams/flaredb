@@ -118,12 +118,48 @@ async fn main() -> Result<()> {
         Arc::clone(&parquet_metadata_cache),
     );
 
+    // Build the S3 config early so it can be shared with both the compaction
+    // task and the SessionContext object-store registry below.
+    let object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>> = if let (
+        Some(endpoint),
+        Some(bucket),
+    ) =
+        (&cli.s3_endpoint, &cli.s3_bucket)
+    {
+        // Validate credentials upfront: empty strings are accepted by the
+        // S3 builder but deferred to the first I/O call with an opaque
+        // auth error. Fail fast with a clear message instead.
+        anyhow::ensure!(
+            cli.s3_access_key_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "S3 credentials are required: set --s3-access-key-id (or FLAREDB_S3_ACCESS_KEY_ID)"
+        );
+        anyhow::ensure!(
+            cli.s3_secret_access_key
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "S3 credentials are required: set --s3-secret-access-key (or FLAREDB_S3_SECRET_ACCESS_KEY)"
+        );
+        Some(Arc::new(rust_olap::object_storage::ObjectStorageConfig {
+            endpoint: endpoint.clone(),
+            bucket: bucket.clone(),
+            access_key_id: cli.s3_access_key_id.clone().expect("validated above"),
+            secret_access_key: cli.s3_secret_access_key.clone().expect("validated above"),
+            region: cli.s3_region.clone(),
+            allow_http: cli.s3_allow_http,
+        }))
+    } else {
+        None
+    };
+
     let mut repl_state = ReplState::new(
-        Arc::clone(&catalog_arc),
-        data_dir.clone(),
+        &catalog_arc,
+        &data_dir,
         Arc::clone(&health_registry),
         Arc::clone(&task_health),
         Arc::clone(&parquet_metadata_cache),
+        object_store_config.clone(),
     );
 
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
@@ -141,7 +177,7 @@ async fn main() -> Result<()> {
     );
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
-    let segment_query_planner = SegmentQueryPlanner::new(
+    let mut segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog_arc),
         data_dir.clone(),
         index_cache,
@@ -151,6 +187,10 @@ async fn main() -> Result<()> {
     )
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
+    if let Some(ref s3_config) = object_store_config {
+        segment_query_planner =
+            segment_query_planner.with_object_store_config(std::sync::Arc::clone(s3_config));
+    }
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -195,6 +235,18 @@ async fn main() -> Result<()> {
     let ctx = SessionContext::new_with_state(state);
 
     ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    // Register S3/MinIO object store when --s3-endpoint and --s3-bucket are set.
+    // All subsequent Parquet reads for S3-backed segments resolve through this store.
+    if let Some(ref s3_config) = object_store_config {
+        rust_olap::register_s3_object_store(&ctx, s3_config)
+            .context("failed to register S3 object store")?;
+        tracing::info!(
+            endpoint = %s3_config.endpoint,
+            bucket = %s3_config.bucket,
+            "S3 object storage configured"
+        );
+    }
 
     ctx.catalog("datafusion")
         .context("default catalog not found")?
@@ -445,12 +497,14 @@ mod tests {
     }
 
     fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
+        let data_dir_buf = data_dir.to_path_buf();
         let mut state = ReplState::new(
-            Arc::clone(catalog),
-            data_dir.to_path_buf(),
+            catalog,
+            &data_dir_buf,
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            None, // no S3 config in tests
         );
         state.indexer.start();
         state
@@ -485,6 +539,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.indexer,
+            None,
         )
         .await
         .expect("first load should succeed");
@@ -505,6 +560,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.indexer,
+            None,
         )
         .await;
         assert!(
@@ -613,6 +669,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.indexer,
+            None,
         )
         .await
         .expect("first load should succeed");
@@ -679,6 +736,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.indexer,
+            None,
         )
         .await
         .expect("second load should succeed");
@@ -788,6 +846,7 @@ mod tests {
             csv.to_str().unwrap(),
             "t",
             &repl_state.indexer,
+            None,
         )
         .await
         .expect("load should succeed");
@@ -861,6 +920,7 @@ mod tests {
             csv_a.to_str().unwrap(),
             "cities",
             &repl_state.indexer,
+            None,
         )
         .await
         .expect("load seg1");
@@ -879,6 +939,7 @@ mod tests {
             csv_b.to_str().unwrap(),
             "cities",
             &repl_state.indexer,
+            None,
         )
         .await
         .expect("load seg2");
@@ -1189,6 +1250,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");

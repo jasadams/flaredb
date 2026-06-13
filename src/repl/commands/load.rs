@@ -13,6 +13,7 @@ pub async fn handle_load(
     path: &str,
     table_name: &str,
     indexer: &BackgroundIndexer,
+    object_store_config: Option<&rust_olap::object_storage::ObjectStorageConfig>,
 ) -> Result<()> {
     let source_path = Path::new(path);
     if !source_path.exists() {
@@ -48,6 +49,7 @@ pub async fn handle_load(
         bloom_filter_columns.as_deref(),
         sorted_column.as_deref(),
         no_dictionary_columns.as_deref(),
+        object_store_config,
     )
     .await?;
     let row_count = metadata.row_count;

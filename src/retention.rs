@@ -270,6 +270,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         }
     }
 

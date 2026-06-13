@@ -374,6 +374,13 @@ pub struct SegmentMetadata {
     /// range index. Used to detect config changes that require a rebuild.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_index_hash: Option<String>,
+    /// Object-store URL for the Parquet file (e.g. `s3://bucket/tables/…`).
+    ///
+    /// `None` means the file lives at the canonical local path
+    /// `{data_dir}/tables/{table}/{segment_id}/data.parquet` (backward
+    /// compatible with all existing segments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parquet_location: Option<String>,
 }
 
 /// Metadata for a table: its Arrow schema plus the list of segments.
@@ -684,6 +691,20 @@ impl Catalog {
             total_segments += initial_count;
 
             table_meta.segments.retain(|segment| {
+                // Remote segments (S3/object-store) cannot be validated
+                // locally. Trust the catalog entry: if the segment was
+                // persisted with a `parquet_location`, it was successfully
+                // uploaded before the catalog write. We rely on `size_bytes`
+                // being correct (set from the Parquet file before upload).
+                if segment.parquet_location.is_some() {
+                    tracing::debug!(
+                        segment = %segment.id,
+                        table = %table_name,
+                        "skipping local validation for remote segment"
+                    );
+                    return true;
+                }
+
                 let parquet_path = tables_dir
                     .join(table_name)
                     .join(&segment.id)
@@ -1647,6 +1668,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         }
     }
 
@@ -2859,6 +2881,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         };
 
         let json = serde_json::to_string(&segment).expect("should serialize");

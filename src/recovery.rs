@@ -460,6 +460,7 @@ pub fn start_ingestion_pipeline(
             Arc::clone(&repl_state.memory_pressure_flag),
             Arc::clone(&repl_state.mutable_segments_registry),
             Arc::clone(&repl_state.bitmap_registry),
+            repl_state.object_store_config.clone(),
         )
         .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
         tasks.push(task);

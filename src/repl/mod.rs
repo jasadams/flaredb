@@ -1,7 +1,7 @@
 pub mod commands;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -81,36 +81,51 @@ pub struct ReplState {
     /// background retention/compaction tasks so file replacements and
     /// deletions can invalidate stale entries.
     pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// S3 object storage configuration. When set, newly flushed segments from
+    /// Kafka ingestion are uploaded to S3 so the catalog remains in a
+    /// consistent all-local or all-remote state.
+    pub object_store_config: Option<std::sync::Arc<rust_olap::object_storage::ObjectStorageConfig>>,
 }
 
 impl ReplState {
     pub(crate) fn new(
-        catalog: Arc<RwLock<Catalog>>,
-        data_dir: PathBuf,
+        catalog: &Arc<RwLock<Catalog>>,
+        data_dir: &std::path::Path,
         health_registry: HealthRegistry,
         task_health: TaskHealthRegistry,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
+        object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
     ) -> Self {
         let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
         let pk_index_registry = rust_olap::upsert::new_pk_index_registry();
         let table_provider_registry =
             rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
-        Self {
-            active_ingestions: HashMap::new(),
-            indexer: BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone()),
-            retention_task: BackgroundRetentionTask::new(
-                Arc::clone(&catalog),
-                data_dir.clone(),
-                Arc::clone(&parquet_metadata_cache),
-            ),
-            compaction_task: BackgroundCompactionTask::new(
-                catalog,
-                data_dir,
+
+        let compaction_task = {
+            let task = BackgroundCompactionTask::new(
+                Arc::clone(catalog),
+                data_dir.to_path_buf(),
                 Arc::clone(&bitmap_registry),
                 Arc::clone(&pk_index_registry),
                 Arc::clone(&table_provider_registry),
                 Arc::clone(&parquet_metadata_cache),
+            );
+            if let Some(ref config) = object_store_config {
+                task.with_object_store_config(Arc::clone(config))
+            } else {
+                task
+            }
+        };
+
+        Self {
+            active_ingestions: HashMap::new(),
+            indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf()),
+            retention_task: BackgroundRetentionTask::new(
+                Arc::clone(catalog),
+                data_dir.to_path_buf(),
+                Arc::clone(&parquet_metadata_cache),
             ),
+            compaction_task,
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),
             health_registry,
             task_health,
@@ -120,6 +135,7 @@ impl ReplState {
             bitmap_registry,
             table_provider_registry,
             parquet_metadata_cache,
+            object_store_config,
         }
     }
 }
@@ -311,7 +327,15 @@ async fn handle_input(
         }
         let path = parts[0];
         let table_name = parts[1];
-        handle_load(catalog, data_dir, path, table_name, &repl_state.indexer).await?;
+        handle_load(
+            catalog,
+            data_dir,
+            path,
+            table_name,
+            &repl_state.indexer,
+            repl_state.object_store_config.as_deref(),
+        )
+        .await?;
         return Ok(false);
     }
 

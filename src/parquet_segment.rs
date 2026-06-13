@@ -81,6 +81,23 @@ pub struct ParquetSegment {
     /// Row count from the catalog metadata. Used by the metadata-only
     /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
     catalog_row_count: usize,
+    /// S3/object-store URL for the Parquet file, when stored remotely.
+    ///
+    /// `None` means the file is on local disk at the canonical path
+    /// `segment_dir/data.parquet`. When `Some`, `has_parquet_file` is always
+    /// `false` (no local file exists) and queries go through the S3 path.
+    parquet_location: Option<String>,
+    /// Size of the Parquet file in bytes, from the catalog metadata.
+    ///
+    /// For local segments this is populated at construction from `SegmentMetadata`.
+    /// Used by `table_provider.rs` to avoid `std::fs::metadata` calls, which
+    /// don't work for remote files.
+    parquet_size_bytes_cached: u64,
+    /// S3 object storage configuration. When `parquet_location` is `Some`, this
+    /// must also be `Some` so that `query_via_scan_async` can register the S3
+    /// object store on the ephemeral `SessionContext` it creates. `None` for
+    /// all local segments.
+    object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -96,6 +113,12 @@ impl std::fmt::Debug for ParquetSegment {
             .field("has_parquet_file", &self.has_parquet_file)
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .field("catalog_row_count", &self.catalog_row_count)
+            .field("parquet_location", &self.parquet_location)
+            .field("parquet_size_bytes_cached", &self.parquet_size_bytes_cached)
+            .field(
+                "has_object_store_config",
+                &self.object_store_config.is_some(),
+            )
             .finish()
     }
 }
@@ -161,6 +184,15 @@ impl ParquetSegment {
             column_stats,
         );
 
+        // For local segments, derive size from the filesystem. For S3 segments
+        // there is no local file so we cannot stat it here; callers that need
+        // the size must pass it through `with_index_cache` instead.
+        let parquet_size_bytes_cached = if has_parquet_file {
+            std::fs::metadata(segment_dir.join("data.parquet")).map_or(0, |m| m.len())
+        } else {
+            0
+        };
+
         Self {
             segment_dir,
             schema,
@@ -172,6 +204,9 @@ impl ParquetSegment {
             has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
             catalog_row_count,
+            parquet_location: None,
+            parquet_size_bytes_cached,
+            object_store_config: None,
         }
     }
 
@@ -195,11 +230,64 @@ impl ParquetSegment {
         bloom_cache: Option<Arc<BloomFilterCache>>,
         range_cache: Option<Arc<RangeIndexCache>>,
     ) -> Self {
+        Self::with_index_cache_and_location(
+            segment_dir,
+            schema,
+            star_tree_config,
+            cube_index_config,
+            valid_doc_ids,
+            catalog_row_count,
+            star_tree_cache,
+            inverted_cache,
+            bloom_cache,
+            range_cache,
+            None,
+            0,
+        )
+    }
+
+    /// Like [`with_index_cache`] but also accepts a remote Parquet location
+    /// and the file size from the catalog (needed for S3-backed segments).
+    ///
+    /// `parquet_location` is `Some(s3_url)` for remote segments and `None`
+    /// for local segments. `size_bytes` is used directly for S3 segments
+    /// (where `std::fs::metadata` would fail); for local segments it is
+    /// ignored and the filesystem is consulted instead.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "S3 segments need location + size alongside all existing cache params"
+    )]
+    pub fn with_index_cache_and_location(
+        segment_dir: PathBuf,
+        schema: SchemaRef,
+        star_tree_config: Option<StarTreeConfig>,
+        cube_index_config: Option<StarTreeConfig>,
+        valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
+        catalog_row_count: usize,
+        star_tree_cache: Arc<StarTreeIndexCache>,
+        inverted_cache: Option<Arc<InvertedIndexCache>>,
+        bloom_cache: Option<Arc<BloomFilterCache>>,
+        range_cache: Option<Arc<RangeIndexCache>>,
+        parquet_location: Option<String>,
+        size_bytes: u64,
+    ) -> Self {
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
         let has_cube_index_file =
             cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
-        let has_parquet_file = segment_dir.join("data.parquet").exists();
+        // Remote segments have no local Parquet file.
+        let has_parquet_file =
+            parquet_location.is_none() && segment_dir.join("data.parquet").exists();
+
+        let parquet_size_bytes_cached = if parquet_location.is_some() {
+            // Use catalog-recorded size — no local file to stat.
+            size_bytes
+        } else if has_parquet_file {
+            std::fs::metadata(segment_dir.join("data.parquet")).map_or(size_bytes, |m| m.len())
+        } else {
+            0
+        };
 
         let column_stats = SegmentIndexes::load_column_stats(&segment_dir);
 
@@ -223,7 +311,24 @@ impl ParquetSegment {
             has_parquet_file,
             valid_doc_ids,
             catalog_row_count,
+            parquet_location,
+            parquet_size_bytes_cached,
+            object_store_config: None,
         }
+    }
+
+    /// Set the S3 object storage configuration for this segment.
+    ///
+    /// Must be called when `parquet_location` is `Some` so that
+    /// `query_via_scan_async` can register the S3 object store on the
+    /// ephemeral `SessionContext` it creates.
+    #[must_use]
+    pub fn with_object_store_config(
+        mut self,
+        config: std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
+    ) -> Self {
+        self.object_store_config = Some(config);
+        self
     }
 
     /// Whether the segment has any invalidated rows (bitmap exists and has
@@ -478,13 +583,37 @@ impl ParquetSegment {
     ///
     /// When a validity bitmap is present, the raw Parquet data is first
     /// filtered to exclude invalidated rows before aggregation.
+    ///
+    /// For S3-backed segments the Parquet file is accessed via the URL in
+    /// `parquet_location`. `DataFusion` resolves the URL through the registered
+    /// S3 object store. Validity-bitmap filtering is not supported for
+    /// S3-backed segments — upsert compaction must have run (producing a new
+    /// local segment) before a segment can be uploaded to S3.
     #[allow(clippy::too_many_lines)]
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = std::time::Instant::now();
+
+        // Determine the Parquet URL/path string to query.
+        // - S3-backed segment: parquet_str is an "s3://…" URL.
+        // - Local segment: parquet_str is an absolute filesystem path.
+        let parquet_str: String = if let Some(ref url) = self.parquet_location {
+            anyhow::ensure!(
+                self.valid_doc_ids.is_none(),
+                "S3-backed segment has a validity bitmap — upsert compaction must \
+                 complete before a segment is uploaded to object storage"
+            );
+            url.clone()
+        } else {
+            self.segment_dir
+                .join("data.parquet")
+                .to_str()
+                .context("segment parquet path is not valid UTF-8")?
+                .to_owned()
+        };
+        // For code paths that still work with a local PathBuf (validity access
+        // plan, file size stat), derive it from segment_dir. For S3 segments
+        // those code paths are skipped.
         let parquet_path = self.segment_dir.join("data.parquet");
-        let parquet_str = parquet_path
-            .to_str()
-            .context("segment parquet path is not valid UTF-8")?;
 
         let has_hll = request
             .aggregates
@@ -493,6 +622,21 @@ impl ParquetSegment {
 
         let t0 = std::time::Instant::now();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
+        // Register the S3 object store when this segment's Parquet file is
+        // stored remotely. The ephemeral SessionContext has its own RuntimeEnv
+        // with no stores pre-registered, so DataFusion would fail with "No
+        // object store for scheme s3" without this call.
+        if self.parquet_location.is_some() {
+            if let Some(ref s3_config) = self.object_store_config {
+                crate::register_s3_object_store(&ctx, s3_config)
+                    .context("failed to register S3 object store on scan context")?;
+            } else {
+                anyhow::bail!(
+                    "segment has a remote parquet_location but no object_store_config — \
+                     call with_object_store_config() when constructing S3-backed segments"
+                );
+            }
+        }
         let ctx_us = t0.elapsed().as_micros();
 
         // For upsert segments with a partial validity bitmap, the bitmap is
@@ -531,8 +675,8 @@ impl ParquetSegment {
                     format!("failed to stat Parquet file: {}", parquet_path.display())
                 })?
                 .len();
-            let file =
-                PartitionedFile::new(parquet_str, file_size).with_extensions(Arc::new(access_plan));
+            let file = PartitionedFile::new(parquet_str.clone(), file_size)
+                .with_extensions(Arc::new(access_plan));
 
             let source = ParquetSource::new(Arc::clone(&self.schema));
             let config =
@@ -572,14 +716,15 @@ impl ParquetSegment {
         } else {
             // Register parquet directly — DataFusion handles column pruning
             // and predicate pushdown. Reads only the columns the query needs.
-            ctx.register_parquet("segment_data", parquet_str, ParquetReadOptions::default())
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to register Parquet file: {}",
-                        parquet_path.display()
-                    )
-                })?;
+            // For S3-backed segments, parquet_str is an "s3://…" URL that
+            // DataFusion resolves via the registered S3 object store.
+            ctx.register_parquet(
+                "segment_data",
+                parquet_str.as_str(),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .with_context(|| format!("failed to register Parquet file: {parquet_str}"))?;
 
             let df = ctx
                 .table("segment_data")
@@ -870,9 +1015,27 @@ impl Segment for ParquetSegment {
         }
     }
 
-    fn parquet_path(&self) -> Option<std::path::PathBuf> {
-        if self.has_parquet_file {
-            Some(self.segment_dir.join("data.parquet"))
+    fn parquet_path(&self) -> Option<String> {
+        // Remote segment: return the S3 URL string.
+        // Local segment: return the absolute path string (or None if no file).
+        self.parquet_location.as_ref().map_or_else(
+            || {
+                if self.has_parquet_file {
+                    self.segment_dir
+                        .join("data.parquet")
+                        .to_str()
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            },
+            |url| Some(url.clone()),
+        )
+    }
+
+    fn parquet_size_bytes(&self) -> Option<u64> {
+        if self.parquet_location.is_some() || self.has_parquet_file {
+            Some(self.parquet_size_bytes_cached)
         } else {
             None
         }
@@ -1344,10 +1507,11 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (schema, seg_meta) =
-            write_segment(&csv_path, "cities", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, seg_meta) = write_segment(
+            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
 
@@ -2682,10 +2846,11 @@ mod tests {
 
         let csv_path = write_test_csv(&csv_dir);
 
-        let (schema, seg_meta) =
-            write_segment(&csv_path, "cities", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, seg_meta) = write_segment(
+            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
         let config = test_star_tree_config();
@@ -3200,6 +3365,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("write_segment should succeed");
@@ -3655,6 +3821,7 @@ mod tests {
             None,
             Some(&inv_cols),
             Some(&bloom_cols),
+            None,
             None,
             None,
         )

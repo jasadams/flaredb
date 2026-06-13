@@ -192,8 +192,13 @@ mod tests {
             Arc::new(StubSegment { has_index: true }),
             Arc::new(StubSegment { has_index: true }),
         ];
-        let exec =
-            SegmentQueryExec::new("test".to_owned(), segments, test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            segments,
+            test_request(),
+            test_schema(),
+            None,
+        );
         let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         let info = extract_query_path(&plan);
 
@@ -209,8 +214,13 @@ mod tests {
             Arc::new(StubSegment { has_index: true }),
             Arc::new(StubSegment { has_index: false }),
         ];
-        let exec =
-            SegmentQueryExec::new("test".to_owned(), segments, test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            segments,
+            test_request(),
+            test_schema(),
+            None,
+        );
         let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         let info = extract_query_path(&plan);
 

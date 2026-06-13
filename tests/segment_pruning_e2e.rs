@@ -60,6 +60,7 @@ async fn write_test_segment(
         bloom_configs,
         None,
         None,
+        None,
     )
     .await
     .expect("write_segment should succeed");

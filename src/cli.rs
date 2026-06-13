@@ -62,6 +62,36 @@ pub struct Cli {
     /// Compose vs k8s) without duplication.
     #[arg(long, env = "FLAREDB_BROKERS")]
     pub brokers: Option<String>,
+
+    /// S3/`MinIO` endpoint URL (e.g. `<http://192.168.1.100:9000>`).
+    /// When set together with --s3-bucket, S3 mode is active: flushed Parquet
+    /// files are uploaded to S3 and the local copy is removed. Index files
+    /// always remain on local disk.
+    #[arg(long, env = "FLAREDB_S3_ENDPOINT")]
+    pub s3_endpoint: Option<String>,
+
+    /// S3 bucket name for segment Parquet files.
+    /// Required when --s3-endpoint is set.
+    #[arg(long, env = "FLAREDB_S3_BUCKET")]
+    pub s3_bucket: Option<String>,
+
+    /// S3 / `MinIO` access key ID.
+    #[arg(long, env = "FLAREDB_S3_ACCESS_KEY_ID")]
+    pub s3_access_key_id: Option<String>,
+
+    /// S3 / `MinIO` secret access key.
+    #[arg(long, env = "FLAREDB_S3_SECRET_ACCESS_KEY")]
+    pub s3_secret_access_key: Option<String>,
+
+    /// S3 region (default: us-east-1). For `MinIO` the value is ignored by the
+    /// server but must be a non-empty string.
+    #[arg(long, env = "FLAREDB_S3_REGION", default_value = "us-east-1")]
+    pub s3_region: String,
+
+    /// Allow plain HTTP connections to the S3 endpoint. Required for local
+    /// `MinIO` without TLS. Do NOT set in production.
+    #[arg(long, env = "FLAREDB_S3_ALLOW_HTTP")]
+    pub s3_allow_http: bool,
 }
 
 /// Parse a human-readable memory size string into bytes.

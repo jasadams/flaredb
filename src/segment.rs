@@ -229,6 +229,12 @@ async fn read_source_file(source_path: &Path) -> Result<DataFrame> {
 /// If `transforms` is provided, derived columns are computed and appended to
 /// each batch before writing to Parquet. The returned schema includes the
 /// derived columns.
+///
+/// When `object_store_config` is `Some`, after writing and indexing locally the
+/// Parquet file is uploaded to S3 and the local copy is removed. The returned
+/// `SegmentMetadata` will have `parquet_location` set to the S3 URL. All index
+/// files remain on local disk. If the upload fails, an error is returned — no
+/// fallback to keeping the local file.
 #[allow(clippy::too_many_lines)]
 #[expect(
     clippy::too_many_arguments,
@@ -243,6 +249,7 @@ pub async fn write_segment(
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     sorted_column: Option<&str>,
     no_dictionary_columns: Option<&[String]>,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
 ) -> Result<(SchemaRef, SegmentMetadata)> {
     let df = read_source_file(source_path).await?;
 
@@ -376,7 +383,7 @@ pub async fn write_segment(
         })?
         .len();
 
-    let metadata = SegmentMetadata {
+    let mut metadata = SegmentMetadata {
         id: segment_id,
         row_count,
         size_bytes,
@@ -388,7 +395,39 @@ pub async fn write_segment(
         inverted_index_hash: None,
         bloom_filter_hash: None,
         range_index_hash: None,
+        parquet_location: None,
     };
+
+    // When S3 is configured, upload the Parquet file and remove the local copy.
+    // All index files remain on disk. No fallback: if the upload fails we
+    // return an error and the segment is not registered in the catalog.
+    if let Some(config) = object_store_config {
+        let store = crate::object_storage::build_object_store(config)?;
+        let key = config.segment_key(table_name, &metadata.id);
+        let s3_url = config.segment_url(table_name, &metadata.id);
+        crate::object_storage::upload_to_object_store(&store, &parquet_path, &key)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to upload segment '{}' to S3 (key: {key})",
+                    metadata.id
+                )
+            })?;
+        std::fs::remove_file(&parquet_path).with_context(|| {
+            format!(
+                "uploaded segment '{}' to S3 but failed to remove local copy: {}",
+                metadata.id,
+                parquet_path.display()
+            )
+        })?;
+        metadata.parquet_location = Some(s3_url);
+        tracing::info!(
+            segment_id = %metadata.id,
+            key = %key,
+            size_bytes = metadata.size_bytes,
+            "segment Parquet uploaded to S3, local copy removed"
+        );
+    }
 
     Ok((schema, metadata))
 }
@@ -531,10 +570,11 @@ mod tests {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.csv");
         assert!(source.exists(), "data/sample.csv must exist for this test");
 
-        let (schema, metadata) =
-            write_segment(&source, "cities", data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, metadata) = write_segment(
+            &source, "cities", data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         // Verify the Parquet file was created.
         let parquet_path = data_dir
@@ -604,10 +644,11 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) =
-            write_segment(&csv_path, "cities", data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (_schema, metadata) = write_segment(
+            &csv_path, "cities", data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -657,10 +698,11 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) =
-            write_segment(&csv_path, "cities", data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (_schema, metadata) = write_segment(
+            &csv_path, "cities", data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let segment_dir = data_dir.join("tables").join("cities").join(&metadata.id);
 
@@ -758,6 +800,7 @@ mod tests {
             None,
             None,
             Some(&bloom_configs),
+            None,
             None,
             None,
         )
@@ -859,6 +902,7 @@ mod tests {
             Some(&bloom_configs),
             None,
             None,
+            None,
         )
         .await
         .expect("write_segment with bloom filters should succeed");
@@ -954,10 +998,11 @@ mod tests {
         )
         .expect("write CSV");
 
-        let (_schema, metadata) =
-            write_segment(&csv_path, "cities", data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (_schema, metadata) = write_segment(
+            &csv_path, "cities", data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let parquet_path = data_dir
             .join("tables")

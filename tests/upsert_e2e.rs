@@ -486,6 +486,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         None,
         0,
         0,
+        None,
     )
     .await
     .expect("flush should succeed")
@@ -506,6 +507,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         None,
         0,
         1,
+        None,
     )
     .await
     .expect("flush should succeed")
@@ -761,6 +763,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         None,
         0,
         10,
+        None,
     )
     .await
     .expect("flush batch 1 should succeed")
@@ -868,6 +871,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         None,
         0,
         20,
+        None,
     )
     .await
     .expect("flush batch 2 should succeed")
@@ -1078,6 +1082,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         None,
         0,
         10,
+        None,
     )
     .await
     .expect("flush batch 1 should succeed")
@@ -1125,6 +1130,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         None,
         0,
         20,
+        None,
     )
     .await
     .expect("flush batch 2 should succeed")

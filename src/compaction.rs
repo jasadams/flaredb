@@ -10,9 +10,12 @@ use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use roaring::RoaringBitmap;
 use tokio::task::JoinHandle;
 
+use object_store::ObjectStoreExt as _;
+
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::Catalog;
 use crate::ingestion::mutable_table_provider::TableProviderRegistry;
+use crate::object_storage::ObjectStorageConfig;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment::build_writer_properties;
@@ -21,6 +24,23 @@ use crate::upsert::PkIndexRegistry;
 
 /// A list of `(table_name, segment_id)` pairs identifying segments.
 type SegmentList = Vec<(String, String)>;
+
+/// Shared infrastructure parameters threaded through compaction functions.
+///
+/// Bundles the catalog, directories, registries, and object storage config
+/// that every stage of the compaction pipeline needs. Passing a single
+/// `&CompactionContext` instead of eight individual arguments keeps function
+/// signatures below the `clippy::too_many_arguments` threshold without
+/// artificially grouping unrelated concerns.
+struct CompactionContext<'a> {
+    catalog: &'a Arc<RwLock<Catalog>>,
+    data_dir: &'a std::path::Path,
+    bitmap_registry: &'a BitmapRegistry,
+    pk_index_registry: &'a PkIndexRegistry,
+    provider_registry: &'a TableProviderRegistry,
+    parquet_metadata_cache: &'a ParquetMetadataCache,
+    object_store_config: Option<&'a ObjectStorageConfig>,
+}
 
 /// Minimum age of an unreferenced segment directory before the orphan
 /// sweep deletes it. The grace period lets in-flight queries that hold a
@@ -80,6 +100,10 @@ pub struct BackgroundCompactionTask {
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     policy: CompactionPolicy,
+    /// Optional S3/MinIO configuration for segments stored in object storage.
+    /// When set, compaction downloads remote Parquet files, compacts them locally,
+    /// re-uploads the result, and deletes the old S3 objects.
+    object_store_config: Option<Arc<ObjectStorageConfig>>,
 }
 
 impl BackgroundCompactionTask {
@@ -114,7 +138,18 @@ impl BackgroundCompactionTask {
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             policy: CompactionPolicy::default(),
+            object_store_config: None,
         }
+    }
+
+    /// Configure object storage so compaction can handle remote (S3-backed)
+    /// segments. When set, compaction will download remote Parquet files,
+    /// rewrite them locally, re-upload the compacted result, and update the
+    /// catalog's `parquet_location`.
+    #[must_use]
+    pub fn with_object_store_config(mut self, config: Arc<ObjectStorageConfig>) -> Self {
+        self.object_store_config = Some(config);
+        self
     }
 
     /// Spawn the background scanning loop if it is not already running.
@@ -137,6 +172,7 @@ impl BackgroundCompactionTask {
         let shutdown = Arc::clone(&self.shutdown);
         let scan_interval_secs = self.policy.scan_interval.as_secs();
         let policy = self.policy.clone();
+        let object_store_config = self.object_store_config.clone();
 
         let handle = tokio::spawn(async move {
             loop {
@@ -152,16 +188,18 @@ impl BackgroundCompactionTask {
                     let pk_index_registry_c = Arc::clone(&pk_index_registry);
                     let provider_registry_c = Arc::clone(&provider_registry);
                     let cache_c = Arc::clone(&parquet_metadata_cache);
+                    let osc_c = object_store_config.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        scan_and_compact(
-                            &catalog_c,
-                            &data_dir_c,
-                            &policy_c,
-                            &bitmap_registry_c,
-                            &pk_index_registry_c,
-                            &provider_registry_c,
-                            &cache_c,
-                        );
+                        let ctx = CompactionContext {
+                            catalog: &catalog_c,
+                            data_dir: &data_dir_c,
+                            bitmap_registry: &bitmap_registry_c,
+                            pk_index_registry: &pk_index_registry_c,
+                            provider_registry: &provider_registry_c,
+                            parquet_metadata_cache: &cache_c,
+                            object_store_config: osc_c.as_deref(),
+                        };
+                        scan_and_compact(&ctx, &policy_c);
                     })
                     .await
                     {
@@ -386,31 +424,23 @@ fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
 }
 
 /// Scan upsert tables for compaction candidates, then compact or delete each.
-fn scan_and_compact(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &std::path::Path,
-    policy: &CompactionPolicy,
-    bitmap_registry: &BitmapRegistry,
-    pk_index_registry: &PkIndexRegistry,
-    provider_registry: &TableProviderRegistry,
-    parquet_metadata_cache: &ParquetMetadataCache,
-) {
+fn scan_and_compact(ctx: &CompactionContext<'_>, policy: &CompactionPolicy) {
     // Recover from any incomplete compaction operations before scanning.
-    recover_incomplete_compactions(data_dir);
+    recover_incomplete_compactions(ctx.data_dir);
 
     // Sweep segment directories that were logically deleted on an earlier
     // pass (or orphaned by a crash). The age guard gives in-flight queries
     // time to drain and protects mid-flush directories.
     if let Err(e) = remove_orphan_segment_dirs(
-        catalog,
-        data_dir,
+        ctx.catalog,
+        ctx.data_dir,
         ORPHAN_DIR_MIN_AGE,
-        parquet_metadata_cache,
+        ctx.parquet_metadata_cache,
     ) {
         tracing::warn!("compaction: orphan directory sweep failed: {e:#}");
     }
 
-    let (to_compact, to_delete) = match collect_compaction_candidates(catalog, policy) {
+    let (to_compact, to_delete) = match collect_compaction_candidates(ctx.catalog, policy) {
         Ok(result) => result,
         Err(e) => {
             tracing::warn!("compaction: failed to scan for candidates: {e:#}");
@@ -424,12 +454,31 @@ fn scan_and_compact(
 
     // Process full deletions first (cheaper).
     for (table_name, segment_id) in to_delete {
+        // Read parquet_location before taking the catalog write lock inside
+        // delete_dead_segment so we know whether to also delete an S3 object.
+        let parquet_location: Option<String> = {
+            let cat = match ctx.catalog.read() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        "compaction: catalog lock poisoned, skipping delete of segment \
+                         {segment_id}: {e}"
+                    );
+                    continue;
+                }
+            };
+            cat.get_table(&table_name)
+                .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
+                .and_then(|s| s.parquet_location.clone())
+        };
         if let Err(e) = delete_dead_segment(
-            catalog,
+            ctx.catalog,
             &table_name,
             &segment_id,
-            bitmap_registry,
-            provider_registry,
+            ctx.bitmap_registry,
+            ctx.provider_registry,
+            parquet_location.as_deref(),
+            ctx.object_store_config,
         ) {
             tracing::warn!(
                 "compaction: failed to delete dead segment {segment_id} from {table_name}: {e:#}"
@@ -439,16 +488,7 @@ fn scan_and_compact(
 
     // Process compactions.
     for (table_name, segment_id) in to_compact {
-        if let Err(e) = compact_segment(
-            catalog,
-            data_dir,
-            &table_name,
-            &segment_id,
-            bitmap_registry,
-            pk_index_registry,
-            provider_registry,
-            parquet_metadata_cache,
-        ) {
+        if let Err(e) = compact_segment(ctx, &table_name, &segment_id) {
             tracing::warn!(
                 "compaction: failed to compact segment {segment_id} from {table_name}: {e:#}"
             );
@@ -544,6 +584,8 @@ fn delete_dead_segment(
     segment_id: &str,
     bitmap_registry: &BitmapRegistry,
     provider_registry: &TableProviderRegistry,
+    parquet_location: Option<&str>,
+    object_store_config: Option<&ObjectStorageConfig>,
 ) -> Result<()> {
     {
         let mut cat = catalog
@@ -551,6 +593,47 @@ fn delete_dead_segment(
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         cat.remove_segment(table_name, segment_id)?;
         cat.save()?;
+    }
+
+    // Delete the S3 object when the segment was stored remotely. This is
+    // non-fatal (log a warning on failure) — the catalog entry is already
+    // removed so the orphaned object is no longer reachable, and can be
+    // cleaned up manually.
+    if let Some(url) = parquet_location
+        && url.starts_with("s3://")
+    {
+        if let Some(config) = object_store_config {
+            if let Some(key) = crate::object_storage::key_from_s3_url(url, &config.bucket) {
+                match crate::object_storage::build_object_store(config) {
+                    Ok(store) => {
+                        let obj_path = object_store::path::Path::from(key);
+                        let handle = tokio::runtime::Handle::current();
+                        if let Err(e) = handle.block_on(store.delete(&obj_path)) {
+                            tracing::warn!(
+                                "compaction: failed to delete S3 object '{url}' \
+                                 for dead segment '{segment_id}': {e:#}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "compaction: failed to build S3 store to delete dead segment \
+                             '{segment_id}' object '{url}': {e:#}"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    "compaction: malformed S3 URL '{url}' for dead segment '{segment_id}', \
+                     skipping S3 object deletion"
+                );
+            }
+        } else {
+            tracing::warn!(
+                "compaction: dead segment '{segment_id}' has S3 parquet_location '{url}' \
+                 but no object storage config — S3 object will not be deleted"
+            );
+        }
     }
 
     crate::bitmap_registry::remove_segment_bitmap(bitmap_registry, table_name, segment_id)
@@ -821,49 +904,111 @@ fn write_compacted_files(
 /// The directory swap itself is the same crash-safe sequence as before
 /// (backup rename → promote rename), repaired on restart by
 /// [`recover_incomplete_compactions`].
-#[allow(clippy::too_many_arguments)]
-fn compact_segment(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &std::path::Path,
-    table_name: &str,
-    segment_id: &str,
-    bitmap_registry: &BitmapRegistry,
-    pk_index_registry: &PkIndexRegistry,
-    provider_registry: &TableProviderRegistry,
-    parquet_metadata_cache: &ParquetMetadataCache,
-) -> Result<()> {
-    let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
+fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &str) -> Result<()> {
+    let segment_dir = ctx
+        .data_dir
+        .join("tables")
+        .join(table_name)
+        .join(segment_id);
     let staging_dir = segment_dir.with_file_name(format!("{segment_id}.compacting"));
     let backup_dir = segment_dir.with_file_name(format!("{segment_id}.old"));
 
+    // Look up the original parquet_location before any modifications —
+    // we need it after the swap to delete the old S3 object.
+    let original_parquet_location: Option<String> = {
+        let cat = ctx
+            .catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
+            .and_then(|s| s.parquet_location.clone())
+    };
+
     // ---- Phase 1: snapshot, filter, and stage (no locks held) ----
 
-    let Some((bitmap_snapshot, live_row_count, new_size)) = stage_live_rows(
-        catalog,
-        table_name,
-        segment_id,
-        &segment_dir,
-        &staging_dir,
-        bitmap_registry,
-    )?
+    let Some((bitmap_snapshot, live_row_count, new_size)) =
+        stage_live_rows(ctx, table_name, segment_id, &segment_dir, &staging_dir)?
     else {
         // No live rows remain — delete the segment entirely. A fully-dead
         // segment has no PK index entries pointing at it (upserts repoint
         // entries as they invalidate rows), so no PK coordination is needed.
         return delete_dead_segment(
-            catalog,
+            ctx.catalog,
             table_name,
             segment_id,
-            bitmap_registry,
-            provider_registry,
+            ctx.bitmap_registry,
+            ctx.provider_registry,
+            original_parquet_location.as_deref(),
+            ctx.object_store_config,
         );
     };
 
     // ---- Phase 2: critical section ----
 
+    let committed = commit_segment_rewrite(
+        ctx,
+        table_name,
+        segment_id,
+        &StagedRewrite {
+            segment_dir: &segment_dir,
+            staging_dir: &staging_dir,
+            backup_dir: &backup_dir,
+            bitmap_snapshot: &bitmap_snapshot,
+            live_row_count,
+            new_size,
+        },
+    )?;
+
+    if !committed {
+        return Ok(());
+    }
+
+    // If the original segment was stored in S3, upload the newly compacted
+    // local Parquet file, delete the old S3 object, remove the local copy,
+    // and update the catalog entry's parquet_location.
+    if let Some(ref old_s3_url) = original_parquet_location {
+        upload_compacted_segment_to_s3(ctx, table_name, segment_id, old_s3_url, &segment_dir)?;
+    }
+
+    // Refresh the live provider so queries stop using the stale snapshot
+    // (pre-compaction row_count and segment metadata). Done after releasing
+    // the catalog write lock — the refresh takes a catalog read lock.
+    if let Some(provider) = crate::ingestion::mutable_table_provider::get_table_provider(
+        ctx.provider_registry,
+        table_name,
+    ) {
+        provider
+            .refresh_immutable_from_catalog(ctx.catalog, table_name)
+            .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
+    }
+
+    tracing::info!(
+        "compaction: compacted segment {segment_id} in table {table_name}: \
+         {live_row_count} live rows, {new_size} bytes"
+    );
+
+    Ok(())
+}
+
+/// Phase 2 of [`compact_segment`]: acquire the upsert manager lock, atomically
+/// swap the segment directory and live bitmap state, evict the metadata cache
+/// entry, and rebuild the PK index in the new `doc_id` space.
+///
+/// Returns `true` when the swap succeeded (the bitmap snapshot matched the
+/// live registry) and `false` when the snapshot was stale (upserts invalidated
+/// more rows while staging was in progress). On `false` the aborted staging
+/// directory is cleaned up and the caller should return `Ok(())`.
+fn commit_segment_rewrite(
+    ctx: &CompactionContext<'_>,
+    table_name: &str,
+    segment_id: &str,
+    staged: &StagedRewrite<'_>,
+) -> Result<bool> {
     // Freeze upsert processing for the table. Multi-partition tables share
     // one manager, so this blocks every partition's upsert path at once.
-    let manager_arc = pk_index_registry
+    let manager_arc = ctx
+        .pk_index_registry
         .read()
         .map_err(|e| anyhow::anyhow!("PK index registry lock poisoned: {e}"))?
         .get(table_name)
@@ -878,47 +1023,41 @@ fn compact_segment(
     };
 
     let swapped = swap_segment_and_live_state(
-        catalog,
+        ctx.catalog,
         table_name,
         segment_id,
-        bitmap_registry,
-        &StagedRewrite {
-            segment_dir: &segment_dir,
-            staging_dir: &staging_dir,
-            backup_dir: &backup_dir,
-            bitmap_snapshot: &bitmap_snapshot,
-            live_row_count,
-            new_size,
-        },
+        ctx.bitmap_registry,
+        staged,
     )?;
     if !swapped {
         // Upserts invalidated more rows while the staging files were being
         // written — the rewrite is stale. Abort; the segment remains a
         // candidate and the next scan retries against the newer bitmap.
         drop(manager_guard);
-        std::fs::remove_dir_all(&staging_dir).with_context(|| {
+        std::fs::remove_dir_all(staged.staging_dir).with_context(|| {
             format!(
                 "failed to remove aborted staging dir: {}",
-                staging_dir.display()
+                staged.staging_dir.display()
             )
         })?;
         tracing::info!(
             "compaction: live bitmap for segment {segment_id} in table {table_name} \
              changed during rewrite; retrying on next scan"
         );
-        return Ok(());
+        return Ok(false);
     }
 
     // The Parquet file at segment_dir/data.parquet was just atomically
     // replaced by the compacted version — evict the stale footer from the
     // metadata cache so the next query loads the new file.
-    parquet_metadata_cache.invalidate(&segment_dir.join("data.parquet"));
+    ctx.parquet_metadata_cache
+        .invalidate(&staged.segment_dir.join("data.parquet"));
 
     // Still under the manager lock: repoint the PK index at the new doc_id
     // space by re-scanning the compacted file — the same correction the
     // flush path performs after freeze() compacts out invalidated rows.
     if let Some(mgr) = manager_guard.as_deref_mut() {
-        mgr.rebuild_segment_index(segment_id, &segment_dir)
+        mgr.rebuild_segment_index(segment_id, staged.segment_dir)
             .with_context(|| {
                 format!("failed to rebuild PK index for compacted segment '{segment_id}'")
             })?;
@@ -926,27 +1065,149 @@ fn compact_segment(
     drop(manager_guard);
 
     // Clean up the backup directory.
-    if backup_dir.exists() {
-        std::fs::remove_dir_all(&backup_dir)
-            .with_context(|| format!("failed to remove backup dir: {}", backup_dir.display()))?;
+    if staged.backup_dir.exists() {
+        std::fs::remove_dir_all(staged.backup_dir).with_context(|| {
+            format!(
+                "failed to remove backup dir: {}",
+                staged.backup_dir.display()
+            )
+        })?;
     }
 
-    // Refresh the live provider so queries stop using the stale snapshot
-    // (pre-compaction row_count and segment metadata). Done after releasing
-    // the catalog write lock — the refresh takes a catalog read lock.
-    if let Some(provider) =
-        crate::ingestion::mutable_table_provider::get_table_provider(provider_registry, table_name)
+    Ok(true)
+}
+
+/// Upload the newly compacted local Parquet file to S3, delete the old S3
+/// object if its URL changed, remove the local copy, and update the catalog
+/// entry's `parquet_location` to the new S3 URL.
+///
+/// This is the post-compaction S3 half of [`compact_segment`].
+///
+/// # Errors
+///
+/// Returns an error when `object_store_config` is `None` (operator error —
+/// S3 credentials missing while the segment was remote) or when the upload,
+/// local-copy removal, or catalog update fail.
+fn upload_compacted_segment_to_s3(
+    ctx: &CompactionContext<'_>,
+    table_name: &str,
+    segment_id: &str,
+    old_s3_url: &str,
+    segment_dir: &std::path::Path,
+) -> Result<()> {
+    let Some(config) = ctx.object_store_config else {
+        // Object store config not available but segment was remote — this
+        // is an operator error (FlareDB restarted without S3 config after
+        // segments were already uploaded). Return an error rather than
+        // leaving the catalog in an inconsistent state.
+        anyhow::bail!(
+            "compaction: segment '{segment_id}' in table '{table_name}' has a remote \
+             parquet_location ({old_s3_url}) but no object storage config is available; \
+             restart FlareDB with S3 credentials to compact this segment"
+        );
+    };
+
+    let local_parquet = segment_dir.join("data.parquet");
+    let new_key = config.segment_key(table_name, segment_id);
+    let new_s3_url = config.segment_url(table_name, segment_id);
+
+    let handle = tokio::runtime::Handle::current();
+
+    // Build the store once, reuse for upload + delete.
+    let store = crate::object_storage::build_object_store(config)
+        .context("compaction: failed to build S3 object store")?;
+
+    // Upload the compacted Parquet file. No fallback — upload error = error.
+    handle
+        .block_on(crate::object_storage::upload_to_object_store(
+            &store,
+            &local_parquet,
+            &new_key,
+        ))
+        .with_context(|| {
+            format!("compaction: failed to upload compacted segment '{segment_id}' to S3")
+        })?;
+
+    // Delete the old S3 object if the URL changed (the upload above already
+    // replaced it when segment_id is unchanged, but delete defensively if
+    // the URL somehow differs from the new one).
+    if old_s3_url != new_s3_url {
+        let Some(old_key) = crate::object_storage::key_from_s3_url(old_s3_url, &config.bucket)
+        else {
+            tracing::warn!(
+                "compaction: malformed S3 URL '{old_s3_url}', skipping old-object deletion"
+            );
+            return finish_s3_upload(
+                ctx.catalog,
+                table_name,
+                segment_id,
+                &local_parquet,
+                &new_s3_url,
+            );
+        };
+        let old_key = old_key.to_owned();
+        if let Err(e) =
+            handle.block_on(store.delete(&object_store::path::Path::from(old_key.as_str())))
+        {
+            // Non-fatal: the new object is already uploaded and the catalog
+            // will point to the new URL. Log a warning and continue — the old
+            // object becomes an orphan that can be cleaned up manually.
+            tracing::warn!("compaction: failed to delete old S3 object '{old_s3_url}': {e:#}");
+        }
+    }
+
+    finish_s3_upload(
+        ctx.catalog,
+        table_name,
+        segment_id,
+        &local_parquet,
+        &new_s3_url,
+    )
+}
+
+/// Remove the local Parquet copy and update the catalog's `parquet_location`
+/// after a successful S3 upload. Shared by the normal and warn-and-skip paths
+/// in [`upload_compacted_segment_to_s3`].
+fn finish_s3_upload(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    segment_id: &str,
+    local_parquet: &std::path::Path,
+    new_s3_url: &str,
+) -> Result<()> {
+    // Remove the local copy — it now lives in S3.
+    std::fs::remove_file(local_parquet).with_context(|| {
+        format!(
+            "compaction: failed to remove local Parquet after S3 upload: {}",
+            local_parquet.display()
+        )
+    })?;
+
+    // Update the catalog entry so parquet_location reflects the new S3 URL
+    // (same value as before when segment_id is unchanged, but written
+    // explicitly to keep catalog state authoritative).
     {
-        provider
-            .refresh_immutable_from_catalog(catalog, table_name)
-            .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table = cat
+            .get_table(table_name)
+            .context("table disappeared during S3 parquet_location update")?;
+        let seg = table
+            .segments()
+            .iter()
+            .find(|s| s.id == segment_id)
+            .with_context(|| {
+                format!("segment '{segment_id}' not found during S3 parquet_location update")
+            })?;
+        let mut updated = seg.clone();
+        updated.parquet_location = Some(new_s3_url.to_owned());
+        cat.remove_segment(table_name, segment_id)?;
+        cat.add_segment(table_name, updated)?;
+        cat.save()?;
     }
 
-    tracing::info!(
-        "compaction: compacted segment {segment_id} in table {table_name}: \
-         {live_row_count} live rows, {new_size} bytes"
-    );
-
+    tracing::info!("compaction: uploaded compacted segment '{segment_id}' to {new_s3_url}");
     Ok(())
 }
 
@@ -959,16 +1220,20 @@ fn compact_segment(
 /// ever registered in-memory state for the segment, in which case disk is
 /// the only source and no concurrent upserts are possible.
 ///
+/// For S3-backed segments (`parquet_location` is set in the catalog), the
+/// Parquet file is downloaded to a temporary location under `segment_dir`
+/// before reading. The temporary file is removed after reading (regardless
+/// of success or failure) so no local copy persists after staging completes.
+///
 /// Returns `None` when no rows are live (the caller deletes the segment
 /// instead of rewriting it), otherwise the bitmap snapshot the staged files
 /// were filtered by, the live row count, and the staged Parquet file size.
 fn stage_live_rows(
-    catalog: &Arc<RwLock<Catalog>>,
+    ctx: &CompactionContext<'_>,
     table_name: &str,
     segment_id: &str,
     segment_dir: &std::path::Path,
     staging_dir: &std::path::Path,
-    bitmap_registry: &BitmapRegistry,
 ) -> Result<Option<(RoaringBitmap, usize, u64)>> {
     // Clean up any leftover staging directory from a previous interrupted attempt.
     if staging_dir.exists() {
@@ -980,10 +1245,78 @@ fn stage_live_rows(
         })?;
     }
 
-    let (schema, batches) = read_parquet_batches(&segment_dir.join("data.parquet"))?;
+    // Determine the local Parquet path, downloading from S3 if needed.
+    // For remote segments we write to a temp path so we don't clobber
+    // the permanent segment directory (which has no data.parquet for S3
+    // segments). The temp file is cleaned up below unconditionally.
+    let parquet_location: Option<String> = {
+        let cat = ctx
+            .catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
+            .and_then(|s| s.parquet_location.clone())
+    };
+
+    // Returns (temp_path_to_cleanup, parquet_path_to_read).
+    // For remote segments we download to a temp file and return Some(tmp) for cleanup.
+    let (temp_parquet, parquet_path): (Option<PathBuf>, PathBuf) =
+        if let Some(ref s3_url) = parquet_location {
+            // Remote segment — download to a temp file.
+            let config = ctx.object_store_config.with_context(|| {
+                format!(
+                    "compaction: segment '{segment_id}' in table '{table_name}' is stored in S3 \
+                     ({s3_url}) but no object storage config is available"
+                )
+            })?;
+            let key = crate::object_storage::key_from_s3_url(s3_url, &config.bucket)
+                .with_context(|| format!("compaction: cannot parse S3 key from URL '{s3_url}'"))?
+                .to_owned();
+
+            std::fs::create_dir_all(segment_dir).with_context(|| {
+                format!(
+                    "compaction: failed to create segment dir for S3 download: {}",
+                    segment_dir.display()
+                )
+            })?;
+
+            let tmp_path = segment_dir.join("data.parquet.compaction_tmp");
+            let store = crate::object_storage::build_object_store(config)
+                .context("compaction: failed to build S3 object store for download")?;
+
+            tokio::runtime::Handle::current()
+            .block_on(crate::object_storage::download_from_object_store(
+                &store, &key, &tmp_path,
+            ))
+            .with_context(|| {
+                format!(
+                    "compaction: failed to download segment '{segment_id}' from S3 URL '{s3_url}'"
+                )
+            })?;
+
+            let tmp = tmp_path.clone();
+            (Some(tmp_path), tmp)
+        } else {
+            (None, segment_dir.join("data.parquet"))
+        };
+
+    let read_result = read_parquet_batches(&parquet_path);
+
+    // Clean up the temp download file regardless of read success/failure.
+    if let Some(ref tmp) = temp_parquet
+        && let Err(e) = std::fs::remove_file(tmp)
+    {
+        tracing::warn!(
+            "compaction: failed to remove temp download file {}: {e}",
+            tmp.display()
+        );
+    }
+
+    let (schema, batches) = read_result?;
 
     let bitmap_snapshot: RoaringBitmap =
-        match crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id) {
+        match crate::bitmap_registry::get_bitmap(ctx.bitmap_registry, table_name, segment_id) {
             Some(bitmap_lock) => bitmap_lock
                 .read()
                 .map_err(|e| {
@@ -1001,7 +1334,7 @@ fn stage_live_rows(
         return Ok(None);
     }
 
-    let writer_config = table_compaction_config(catalog, table_name)?;
+    let writer_config = table_compaction_config(ctx.catalog, table_name)?;
 
     write_compacted_files(
         staging_dir,
@@ -1176,6 +1509,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         }
     }
 
@@ -1547,6 +1881,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -1555,17 +1890,17 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run compaction.
-        compact_segment(
-            &catalog_arc,
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-compact",
-            &crate::bitmap_registry::new_bitmap_registry(),
-            &crate::upsert::new_pk_index_registry(),
-            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &crate::bitmap_registry::new_bitmap_registry(),
+            pk_index_registry: &crate::upsert::new_pk_index_registry(),
+            provider_registry:
+                &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&ctx, "users", "seg-compact").expect("compact should succeed");
 
         // Verify catalog was updated.
         let cat = catalog_arc.read().expect("read lock");
@@ -1659,6 +1994,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -1667,17 +2003,17 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run compaction — should delete the segment.
-        compact_segment(
-            &catalog_arc,
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-dead",
-            &crate::bitmap_registry::new_bitmap_registry(),
-            &crate::upsert::new_pk_index_registry(),
-            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &crate::bitmap_registry::new_bitmap_registry(),
+            pk_index_registry: &crate::upsert::new_pk_index_registry(),
+            provider_registry:
+                &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&ctx, "users", "seg-dead").expect("compact should succeed");
 
         // Segment should be removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -1736,8 +2072,16 @@ mod tests {
         let registry = crate::bitmap_registry::new_bitmap_registry();
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        delete_dead_segment(&catalog_arc, "events", "dead-seg", &registry, &providers)
-            .expect("delete should succeed");
+        delete_dead_segment(
+            &catalog_arc,
+            "events",
+            "dead-seg",
+            &registry,
+            &providers,
+            None,
+            None,
+        )
+        .expect("delete should succeed");
 
         // Verify removal from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -1793,8 +2137,16 @@ mod tests {
         let registry = crate::bitmap_registry::new_bitmap_registry();
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        delete_dead_segment(&catalog_arc, "events", "ghost-seg", &registry, &providers)
-            .expect("delete should succeed even if dir is missing");
+        delete_dead_segment(
+            &catalog_arc,
+            "events",
+            "ghost-seg",
+            &registry,
+            &providers,
+            None,
+            None,
+        )
+        .expect("delete should succeed even if dir is missing");
 
         let cat = catalog_arc.read().expect("read lock");
         assert!(
@@ -1845,6 +2197,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -2035,6 +2388,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -2042,17 +2396,17 @@ mod tests {
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
-        compact_segment(
-            &catalog_arc,
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-idx",
-            &crate::bitmap_registry::new_bitmap_registry(),
-            &crate::upsert::new_pk_index_registry(),
-            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &crate::bitmap_registry::new_bitmap_registry(),
+            pk_index_registry: &crate::upsert::new_pk_index_registry(),
+            provider_registry:
+                &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&ctx, "users", "seg-idx").expect("compact should succeed");
 
         // Verify index fields were cleared.
         let cat = catalog_arc.read().expect("read lock");
@@ -2115,6 +2469,8 @@ mod tests {
             "deferred-seg",
             &registry,
             &providers,
+            None,
+            None,
         )
         .expect("delete should succeed");
 
@@ -2263,8 +2619,16 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
 
-        delete_dead_segment(&catalog_arc, "events", "dead-seg", &registry, &providers)
-            .expect("delete should succeed");
+        delete_dead_segment(
+            &catalog_arc,
+            "events",
+            "dead-seg",
+            &registry,
+            &providers,
+            None,
+            None,
+        )
+        .expect("delete should succeed");
 
         // The deleted segment's bitmap must be gone from the registry so the
         // next flush does not try to write into the deleted directory.
@@ -2376,8 +2740,16 @@ mod tests {
         )
         .expect("register provider in registry");
 
-        delete_dead_segment(&catalog_arc, "events", "dead-seg", &registry, &providers)
-            .expect("delete should succeed");
+        delete_dead_segment(
+            &catalog_arc,
+            "events",
+            "dead-seg",
+            &registry,
+            &providers,
+            None,
+            None,
+        )
+        .expect("delete should succeed");
 
         // Simulate the post-grace-period state: the orphan sweep physically
         // removes the now-unreferenced directory. If the provider snapshot
@@ -2469,6 +2841,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -2494,17 +2867,17 @@ mod tests {
         crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
             .expect("register live bitmap");
 
-        compact_segment(
-            &catalog_arc,
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-live",
-            &registry,
-            &crate::upsert::new_pk_index_registry(),
-            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &registry,
+            pk_index_registry: &crate::upsert::new_pk_index_registry(),
+            provider_registry:
+                &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
         let seg_dir = data_dir.join("tables").join("users").join("seg-live");
         let ids = read_segment_ids(&seg_dir);
@@ -2533,17 +2906,17 @@ mod tests {
         crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
             .expect("register live bitmap");
 
-        compact_segment(
-            &catalog_arc,
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-live",
-            &registry,
-            &crate::upsert::new_pk_index_registry(),
-            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &registry,
+            pk_index_registry: &crate::upsert::new_pk_index_registry(),
+            provider_registry:
+                &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
         // The next bitmap flush must not clobber the rewritten segment.
         crate::bitmap_registry::flush_dirty_bitmaps(&registry, &catalog_arc, data_dir, "users")
@@ -2589,17 +2962,17 @@ mod tests {
             .expect("pk registry lock")
             .insert("users".to_owned(), Arc::clone(&mgr_arc));
 
-        compact_segment(
-            &catalog_arc,
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-live",
-            &registry,
-            &pk_registry,
-            &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &registry,
+            pk_index_registry: &pk_registry,
+            provider_registry:
+                &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
         // Locate the surviving row for id=5 in the rewritten file.
         let new_ids = read_segment_ids(&seg_dir);
@@ -2710,17 +3083,16 @@ mod tests {
         )
         .expect("register provider in registry");
 
-        compact_segment(
-            &catalog_arc,
+        let cctx = CompactionContext {
+            catalog: &catalog_arc,
             data_dir,
-            "users",
-            "seg-live",
-            &registry,
-            &crate::upsert::new_pk_index_registry(),
-            &providers,
-            &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
-        )
-        .expect("compact should succeed");
+            bitmap_registry: &registry,
+            pk_index_registry: &crate::upsert::new_pk_index_registry(),
+            provider_registry: &providers,
+            parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            object_store_config: None,
+        };
+        compact_segment(&cctx, "users", "seg-live").expect("compact should succeed");
 
         let df = ctx
             .sql("SELECT COUNT(*) AS cnt FROM users")
