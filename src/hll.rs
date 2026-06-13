@@ -15,7 +15,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use anyhow::{Result, bail, ensure};
 use datafusion::arrow::array::{
     Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, StringArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::DataType;
 
@@ -77,6 +77,114 @@ impl HyperLogLog {
     /// Hash a string value using `DefaultHasher` and insert into the sketch.
     pub fn insert_value(&mut self, value: &str) {
         let hash = hash_value(value);
+        self.insert_hash(hash);
+    }
+
+    /// Insert a value directly from an Arrow array at the given row index,
+    /// hashing without allocating a String on the heap.
+    ///
+    /// For `Utf8`/`Utf8View` arrays, the string slice is hashed in place.
+    /// For numeric types, the value is formatted to a stack buffer.
+    /// Null values are skipped.
+    ///
+    /// This produces the same hash as calling
+    /// `value_at_as_string(array, row)` followed by `insert_value(&s)`,
+    /// but avoids the per-row heap allocation.
+    pub fn insert_array_value(&mut self, array: &dyn Array, row: usize) {
+        if array.is_null(row) {
+            return;
+        }
+        let hash = match array.data_type() {
+            DataType::Utf8 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("Utf8 array should downcast to StringArray");
+                hash_value(arr.value(row))
+            }
+            DataType::Utf8View => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("Utf8View array should downcast to StringViewArray");
+                hash_value(arr.value(row))
+            }
+            DataType::Int8 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Int8Array>()
+                    .expect("Int8 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::Int16 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Int16Array>()
+                    .expect("Int16 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::Int32 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("Int32 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::Int64 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::UInt8 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<UInt8Array>()
+                    .expect("UInt8 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::UInt16 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<UInt16Array>()
+                    .expect("UInt16 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::UInt32 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .expect("UInt32 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::UInt64 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .expect("UInt64 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::Float32 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .expect("Float32 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            DataType::Float64 => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("Float64 array should downcast");
+                hash_via_stack_buf(arr.value(row))
+            }
+            _ => {
+                // Fallback: allocate a string for exotic types.
+                let s = value_at_as_string(array, row);
+                hash_value(&s)
+            }
+        };
         self.insert_hash(hash);
     }
 
@@ -186,10 +294,30 @@ impl HyperLogLog {
 }
 
 /// Hash a string value using `std::hash::DefaultHasher`.
-fn hash_value(value: &str) -> u64 {
+pub(crate) fn hash_value(value: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Hash a displayable value by formatting to a stack buffer, producing the
+/// same hash as `hash_value(&value.to_string())` without heap allocation.
+///
+/// The `Display` output is written to a 64-byte stack buffer, which is
+/// sufficient for any primitive type's string representation.
+#[allow(clippy::cast_possible_truncation)] // position <= 64 bytes, always fits in usize
+fn hash_via_stack_buf<T: std::fmt::Display>(value: T) -> u64 {
+    use std::io::Write;
+    let mut buf = [0u8; 64];
+    let mut cursor = std::io::Cursor::new(buf.as_mut());
+    // Formatting a primitive to a 64-byte buffer is infallible.
+    cursor
+        .write_fmt(format_args!("{value}"))
+        .expect("primitive formatting to 64-byte buffer is infallible");
+    let len = cursor.position() as usize;
+    hash_value(
+        std::str::from_utf8(&buf[..len]).expect("primitive Display always produces valid UTF-8"),
+    )
 }
 
 /// Convert an Arrow array value at a given row index to a string
@@ -570,6 +698,132 @@ mod tests {
         assert!(
             (lower..=upper).contains(&merged_count),
             "serialized-merge-deserialized count {merged_count} should be between {lower} and {upper}"
+        );
+    }
+
+    // ─── insert_array_value ─────────────────────────────────────────────
+
+    #[test]
+    fn insert_array_value_utf8_matches_insert_value() {
+        let values = ["alpha", "beta", "gamma", "alpha", "delta"];
+        let array = StringArray::from(values.to_vec());
+
+        let mut hll_via_string = HyperLogLog::new(8);
+        let mut hll_via_array = HyperLogLog::new(8);
+
+        for row in 0..array.len() {
+            let s = value_at_as_string(&array, row);
+            hll_via_string.insert_value(&s);
+            hll_via_array.insert_array_value(&array, row);
+        }
+
+        assert_eq!(
+            hll_via_string.registers, hll_via_array.registers,
+            "insert_array_value for Utf8 must produce identical registers as insert_value"
+        );
+    }
+
+    #[test]
+    fn insert_array_value_int32_matches_insert_value() {
+        let values: Vec<i32> = vec![10, 20, 30, 10, 42];
+        let array = Int32Array::from(values.clone());
+
+        let mut hll_via_string = HyperLogLog::new(8);
+        let mut hll_via_array = HyperLogLog::new(8);
+
+        for row in 0..array.len() {
+            let s = value_at_as_string(&array, row);
+            hll_via_string.insert_value(&s);
+            hll_via_array.insert_array_value(&array, row);
+        }
+
+        assert_eq!(
+            hll_via_string.registers, hll_via_array.registers,
+            "insert_array_value for Int32 must produce identical registers as insert_value"
+        );
+    }
+
+    #[test]
+    fn insert_array_value_int64_matches_insert_value() {
+        let values: Vec<i64> = vec![100, 200, 300, 100, 42];
+        let array = Int64Array::from(values.clone());
+
+        let mut hll_via_string = HyperLogLog::new(8);
+        let mut hll_via_array = HyperLogLog::new(8);
+
+        for row in 0..array.len() {
+            let s = value_at_as_string(&array, row);
+            hll_via_string.insert_value(&s);
+            hll_via_array.insert_array_value(&array, row);
+        }
+
+        assert_eq!(
+            hll_via_string.registers, hll_via_array.registers,
+            "insert_array_value for Int64 must produce identical registers as insert_value"
+        );
+    }
+
+    #[test]
+    fn insert_array_value_skips_nulls() {
+        let values: Vec<Option<i32>> = vec![Some(10), None, Some(20), None, Some(30)];
+        let array = Int32Array::from(values);
+
+        let mut hll = HyperLogLog::new(8);
+        for row in 0..array.len() {
+            hll.insert_array_value(&array, row);
+        }
+
+        // Only 3 non-null values should be hashed.
+        assert!(hll.count() > 0, "non-null values should be inserted");
+
+        // Compare with manually inserting only non-null values.
+        let mut hll_manual = HyperLogLog::new(8);
+        hll_manual.insert_value("10");
+        hll_manual.insert_value("20");
+        hll_manual.insert_value("30");
+
+        assert_eq!(
+            hll.registers, hll_manual.registers,
+            "null rows must be skipped — registers should match manual insert of non-null values"
+        );
+    }
+
+    #[test]
+    fn insert_array_value_merge_compatible_with_insert_value() {
+        // Sketches built via insert_array_value must merge with sketches
+        // built via insert_value, producing the same result.
+        let values_a = ["alice", "bob", "charlie"];
+        let values_b = ["diana", "eve", "alice"]; // overlapping with a
+        let array_a = StringArray::from(values_a.to_vec());
+        let array_b = StringArray::from(values_b.to_vec());
+
+        // Build via insert_value (star-tree path).
+        let mut hll_string = HyperLogLog::new(8);
+        for v in &values_a {
+            hll_string.insert_value(v);
+        }
+        let mut hll_string_b = HyperLogLog::new(8);
+        for v in &values_b {
+            hll_string_b.insert_value(v);
+        }
+        hll_string
+            .merge(&hll_string_b)
+            .expect("merge should succeed");
+
+        // Build via insert_array_value (scan path).
+        let mut hll_array = HyperLogLog::new(8);
+        for row in 0..array_a.len() {
+            hll_array.insert_array_value(&array_a, row);
+        }
+        let mut hll_array_b = HyperLogLog::new(8);
+        for row in 0..array_b.len() {
+            hll_array_b.insert_array_value(&array_b, row);
+        }
+        hll_array.merge(&hll_array_b).expect("merge should succeed");
+
+        assert_eq!(
+            hll_string.registers, hll_array.registers,
+            "merged sketches from insert_array_value and insert_value must be identical"
         );
     }
 }
