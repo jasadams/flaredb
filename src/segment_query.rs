@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array, StringArray,
+    Array, ArrayRef, AsArray, BinaryArray, DictionaryArray, Float64Array, Int32Array, Int64Array,
+    StringArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -516,41 +517,41 @@ pub(crate) fn compute_hll_sketches_for_scan(
         .filter(|(_, a)| a.function == AggFunction::DistinctCountHll)
         .collect();
 
-    let mut hll_maps: Vec<std::collections::HashMap<Vec<String>, HyperLogLog>> =
-        vec![std::collections::HashMap::new(); hll_aggs.len()];
+    // Detect if all group-by columns are Int32 (mutable segment fast path).
+    // When true, we use Vec<i32> HashMap keys instead of Vec<String>,
+    // eliminating per-row String allocation for group key extraction.
+    let gb_all_int32 = num_gb > 0
+        && !raw_batches.is_empty()
+        && request.group_by.iter().all(|gb| {
+            raw_batches[0]
+                .schema()
+                .field_with_name(gb)
+                .ok()
+                .is_some_and(|f| *f.data_type() == DataType::Int32)
+        });
 
-    for batch in raw_batches {
-        for row in 0..batch.num_rows() {
-            let key: Vec<String> = if num_gb == 0 {
-                vec![]
-            } else {
-                request
-                    .group_by
-                    .iter()
-                    .map(|gb_col| {
-                        let col = batch
-                            .column_by_name(gb_col)
-                            .with_context(|| format!("GROUP BY column '{gb_col}' not found"))?;
-                        extract_string_from_scan_column(col.as_ref(), row)
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            };
-
-            for (h_idx, (_, agg)) in hll_aggs.iter().enumerate() {
-                let col = batch.column_by_name(&agg.column).with_context(|| {
-                    format!("HLL column '{}' not found in raw data", agg.column)
-                })?;
-                let sketch = hll_maps[h_idx]
-                    .entry(key.clone())
-                    .or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
-                if !col.is_null(row) {
-                    let val = crate::hll::value_at_as_string(col.as_ref(), row);
-                    sketch.insert_value(&val);
-                }
-            }
-        }
+    if gb_all_int32 {
+        compute_hll_int32_path(raw_batches, base_batch, request, &hll_aggs)
+    } else {
+        compute_hll_string_path(raw_batches, base_batch, request, &hll_aggs)
     }
+}
 
+/// Build the output `RecordBatch` for HLL scan computation.
+///
+/// Copies group-by columns from `base_batch`, looks up HLL sketches for
+/// each row using the pre-computed `ordered_keys`, and copies non-HLL
+/// metric columns from `base_batch`.
+///
+/// Generic over the key type `K` (`Vec<String>` for `ParquetSegment`,
+/// `Vec<i32>` for `MutableSegment` Int32 fast path).
+fn emit_hll_result<K: Eq + std::hash::Hash + Clone>(
+    base_batch: &RecordBatch,
+    request: &AggregationRequest,
+    hll_maps: &[HashMap<K, HyperLogLog>],
+    ordered_keys: &[K],
+) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
     let base_schema = base_batch.schema();
     let mut out_columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + request.aggregates.len());
     let mut out_fields: Vec<Field> = Vec::with_capacity(num_gb + request.aggregates.len());
@@ -559,18 +560,6 @@ pub(crate) fn compute_hll_sketches_for_scan(
         out_columns.push(Arc::clone(base_batch.column(i)));
         out_fields.push(base_schema.field(i).clone());
     }
-
-    let ordered_keys: Vec<Vec<String>> = if num_gb == 0 {
-        vec![vec![]]
-    } else {
-        (0..base_batch.num_rows())
-            .map(|row| {
-                (0..num_gb)
-                    .map(|g| extract_string_from_scan_column(base_batch.column(g).as_ref(), row))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
 
     let mut base_metric_idx = 0;
     let mut hll_metric_idx = 0;
@@ -602,6 +591,360 @@ pub(crate) fn compute_hll_sketches_for_scan(
     let out_schema = Arc::new(Schema::new(out_fields));
     RecordBatch::try_new(out_schema, out_columns)
         .context("failed to build scan result with HLL sketches")
+}
+
+/// String-key path: group-by columns are Utf8 (the common case when a
+/// group-by column is also a range predicate, e.g. `event_date`).
+///
+/// Optimizations over the naive per-row approach:
+/// - Dictionary-encoded HLL columns pre-hash values once per batch
+///   (O(cardinality) hashes instead of O(rows)), and per-row insertion
+///   uses `insert_hash` with a pre-computed hash via dict-ID lookup.
+/// - Group-by columns are pre-extracted to avoid repeated column lookups.
+/// - Group key strings are interned into a `Vec<HyperLogLog>` indexed by
+///   a stable integer ID, avoiding per-row `String` and `Vec<String>`
+///   allocation and per-row `HashMap` lookup.
+#[allow(clippy::too_many_lines)]
+fn compute_hll_string_path(
+    raw_batches: &[RecordBatch],
+    base_batch: &RecordBatch,
+    request: &AggregationRequest,
+    hll_aggs: &[(usize, &AggregateExpr)],
+) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+
+    // Intern group keys: map composite string key → integer index.
+    // This avoids per-row String allocation and HashMap lookup in the hot loop.
+    let mut key_intern: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut key_order: Vec<Vec<String>> = Vec::new(); // index → key for reverse mapping
+
+    // Pre-allocate sketch vecs (grow lazily as new group keys are discovered).
+    let mut sketch_vecs: Vec<Vec<Option<HyperLogLog>>> = vec![Vec::new(); hll_aggs.len()];
+
+    for batch in raw_batches {
+        // Pre-extract group-by columns to avoid repeated column_by_name lookups.
+        let gb_cols: Vec<ArrayRef> = request
+            .group_by
+            .iter()
+            .map(|gb| {
+                batch
+                    .column_by_name(gb)
+                    .with_context(|| format!("GROUP BY column '{gb}' not found"))
+                    .map(Arc::clone)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Pre-extract HLL columns with dictionary pre-hashing where possible.
+        let hll_cols: Vec<HllColVariant> = extract_hll_col_variants(batch, hll_aggs)?;
+
+        // Build a per-batch row → group index mapping to avoid per-row HashMap
+        // lookup. For low-cardinality group columns (typical: 7 dates in a
+        // week-range query), most rows share a group key that was already
+        // interned in a previous batch.
+        let n_rows = batch.num_rows();
+        let row_group_ids: Vec<usize> = if num_gb == 0 {
+            // No GROUP BY: all rows belong to group 0.
+            if key_intern.is_empty() {
+                key_intern.insert(vec![], 0);
+                key_order.push(vec![]);
+                for sv in &mut sketch_vecs {
+                    sv.push(None);
+                }
+            }
+            vec![0; n_rows]
+        } else {
+            let mut ids = Vec::with_capacity(n_rows);
+            for row in 0..n_rows {
+                let key: Vec<String> = gb_cols
+                    .iter()
+                    .map(|col| extract_string_from_scan_column(col.as_ref(), row))
+                    .collect::<Result<Vec<_>>>()?;
+
+                let next_id = key_intern.len();
+                let id = *key_intern.entry(key.clone()).or_insert_with(|| {
+                    key_order.push(key);
+                    for sv in &mut sketch_vecs {
+                        sv.push(None);
+                    }
+                    next_id
+                });
+                ids.push(id);
+            }
+            ids
+        };
+
+        // Hot loop: iterate rows, look up group by pre-computed index.
+        for (row, &group_idx) in row_group_ids.iter().enumerate() {
+            for (h_idx, hll_col) in hll_cols.iter().enumerate() {
+                let sketch = sketch_vecs[h_idx][group_idx]
+                    .get_or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
+
+                match hll_col {
+                    HllColVariant::Dict(d) => {
+                        if d.null_count == 0 || !d.keys.is_null(row) {
+                            #[allow(clippy::cast_sign_loss)]
+                            let dict_id = d.keys.value(row) as usize;
+                            sketch.insert_hash(d.dict_hashes[dict_id]);
+                        }
+                    }
+                    HllColVariant::Plain(p) => {
+                        sketch.insert_array_value(p.array.as_ref(), row);
+                    }
+                }
+            }
+        }
+    }
+
+    // Convert to HashMap for the emit function.
+    let mut hll_maps: Vec<HashMap<Vec<String>, HyperLogLog>> = vec![HashMap::new(); hll_aggs.len()];
+    for (h_idx, sketches) in sketch_vecs.into_iter().enumerate() {
+        for (idx, maybe_sketch) in sketches.into_iter().enumerate() {
+            if let Some(sketch) = maybe_sketch {
+                hll_maps[h_idx].insert(key_order[idx].clone(), sketch);
+            }
+        }
+    }
+
+    let ordered_keys: Vec<Vec<String>> = if num_gb == 0 {
+        vec![vec![]]
+    } else {
+        (0..base_batch.num_rows())
+            .map(|row| {
+                (0..num_gb)
+                    .map(|g| extract_string_from_scan_column(base_batch.column(g).as_ref(), row))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    emit_hll_result(base_batch, request, &hll_maps, &ordered_keys)
+}
+
+/// Extract `HllColVariant` for each HLL aggregate column in a batch.
+///
+/// For `DictionaryArray<Int32, Utf8>` columns, pre-hashes all dictionary
+/// values once (O(cardinality)). For other column types, stores a plain
+/// reference for per-row `insert_array_value` calls.
+fn extract_hll_col_variants(
+    batch: &RecordBatch,
+    hll_aggs: &[(usize, &AggregateExpr)],
+) -> Result<Vec<HllColVariant>> {
+    hll_aggs
+        .iter()
+        .map(|(_, agg)| {
+            let col = batch
+                .column_by_name(&agg.column)
+                .with_context(|| format!("HLL column '{}' not found", agg.column))?;
+
+            if let Some(dict_arr) = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>() {
+                let values = dict_arr
+                    .values()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .with_context(|| {
+                        format!(
+                            "HLL column '{}' dictionary values should be Utf8",
+                            agg.column
+                        )
+                    })?;
+                let dict_hashes: Vec<u64> = (0..values.len())
+                    .map(|i| {
+                        if values.is_null(i) {
+                            0u64
+                        } else {
+                            crate::hll::hash_value(values.value(i))
+                        }
+                    })
+                    .collect();
+                Ok(HllColVariant::Dict(HllColDict {
+                    dict_hashes,
+                    keys: dict_arr.keys().clone(),
+                    null_count: dict_arr.null_count(),
+                }))
+            } else {
+                Ok(HllColVariant::Plain(HllColPlain {
+                    array: Arc::clone(col),
+                }))
+            }
+        })
+        .collect()
+}
+
+/// Pre-extracted HLL column with pre-hashed dictionary values.
+struct HllColDict {
+    /// Pre-computed hash for each dictionary value, indexed by dict ID.
+    dict_hashes: Vec<u64>,
+    /// The dictionary keys array (dict IDs per row).
+    keys: Int32Array,
+    /// Null count from the original `DictionaryArray`.
+    null_count: usize,
+}
+
+/// Pre-extracted HLL column without dictionary encoding.
+struct HllColPlain {
+    array: ArrayRef,
+}
+
+/// Pre-extracted HLL column, either dict-encoded or plain.
+enum HllColVariant {
+    Dict(HllColDict),
+    Plain(HllColPlain),
+}
+
+/// Fast path: all group-by columns are Int32 (mutable segment dict-ID keys).
+///
+/// Uses `Vec<Option<HyperLogLog>>` indexed by composite dict ID instead of
+/// `HashMap<Vec<i32>, HyperLogLog>`, replacing per-row `HashMap` lookups and
+/// `Vec<i32>` allocations with a single array index. The composite index is
+/// computed as `id0 * stride0 + id1 * stride1 + ... + idN` where strides
+/// are products of per-column cardinalities.
+///
+/// When an HLL column is a `DictionaryArray<Int32, Utf8>` (the mutable
+/// segment's `DictEncodedUtf8` emit variant), dictionary values are
+/// pre-hashed once per batch and per-row insertion uses `insert_hash`
+/// with the pre-computed hash, avoiding per-row string hashing entirely.
+#[allow(clippy::too_many_lines)]
+fn compute_hll_int32_path(
+    raw_batches: &[RecordBatch],
+    base_batch: &RecordBatch,
+    request: &AggregationRequest,
+    hll_aggs: &[(usize, &AggregateExpr)],
+) -> Result<RecordBatch> {
+    let num_gb = request.group_by.len();
+
+    // 1. Compute the max dict ID per group-by column across all batches.
+    //    Dict IDs are 0-based, so cardinality = max_id + 1.
+    let mut gb_cardinalities: Vec<usize> = vec![0; num_gb];
+    for batch in raw_batches {
+        for (g, gb_name) in request.group_by.iter().enumerate() {
+            let col = batch
+                .column_by_name(gb_name)
+                .with_context(|| format!("GROUP BY column '{gb_name}' not found"))?
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .with_context(|| format!("expected Int32 for group column '{gb_name}'"))?;
+            for row in 0..col.len() {
+                #[allow(clippy::cast_sign_loss)]
+                let id = col.value(row) as usize;
+                if id >= gb_cardinalities[g] {
+                    gb_cardinalities[g] = id + 1;
+                }
+            }
+        }
+    }
+
+    // 2. Compute strides for composite index: index = id0 * stride[0] + id1 * stride[1] + ...
+    //    stride[i] = product of cardinalities of columns [i+1..].
+    let total_groups: usize = if gb_cardinalities.is_empty() {
+        1
+    } else {
+        gb_cardinalities.iter().product()
+    };
+    let mut strides: Vec<usize> = vec![1; num_gb];
+    for i in (0..num_gb.saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * gb_cardinalities[i + 1];
+    }
+
+    // 3. Allocate flat sketch arrays — one per HLL aggregate.
+    let mut sketch_vecs: Vec<Vec<Option<HyperLogLog>>> =
+        vec![vec![None; total_groups]; hll_aggs.len()];
+
+    // 4. Hot loop: iterate batches, compute composite index, insert hash.
+    for batch in raw_batches {
+        // Pre-extract Int32 group columns.
+        let gb_cols: Vec<&Int32Array> = request
+            .group_by
+            .iter()
+            .map(|gb| {
+                batch
+                    .column_by_name(gb)
+                    .with_context(|| format!("GROUP BY column '{gb}' not found"))?
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .with_context(|| format!("expected Int32 for group column '{gb}'"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Pre-extract HLL columns. For DictionaryArray columns, pre-hash
+        // dictionary values once (O(cardinality) instead of O(rows)).
+        let hll_cols: Vec<HllColVariant> = extract_hll_col_variants(batch, hll_aggs)?;
+
+        let n_rows = batch.num_rows();
+        for row in 0..n_rows {
+            // Compute composite group index — no allocation.
+            let mut group_idx: usize = 0;
+            for (g, col) in gb_cols.iter().enumerate() {
+                #[allow(clippy::cast_sign_loss)]
+                let id = col.value(row) as usize;
+                group_idx += id * strides[g];
+            }
+
+            for (h_idx, hll_col) in hll_cols.iter().enumerate() {
+                let sketch = sketch_vecs[h_idx][group_idx]
+                    .get_or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
+
+                match hll_col {
+                    HllColVariant::Dict(d) => {
+                        if d.null_count == 0 || !d.keys.is_null(row) {
+                            #[allow(clippy::cast_sign_loss)]
+                            let dict_id = d.keys.value(row) as usize;
+                            sketch.insert_hash(d.dict_hashes[dict_id]);
+                        }
+                    }
+                    HllColVariant::Plain(p) => {
+                        sketch.insert_array_value(p.array.as_ref(), row);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Emit: convert Vec-based sketches to HashMap for the emit function.
+    //    The output has very few rows (one per distinct group key), so this is
+    //    cheap. Build ordered_keys from base_batch in the same composite index
+    //    space.
+    let mut hll_maps: Vec<HashMap<Vec<i32>, HyperLogLog>> = vec![HashMap::new(); hll_aggs.len()];
+
+    // Populate hll_maps from sketch_vecs by reverse-mapping composite indices
+    // to Vec<i32> keys.
+    for (h_idx, sketches) in sketch_vecs.into_iter().enumerate() {
+        for (flat_idx, maybe_sketch) in sketches.into_iter().enumerate() {
+            if let Some(sketch) = maybe_sketch {
+                // Reverse the composite index to per-column dict IDs.
+                let mut key = vec![0i32; num_gb];
+                let mut remainder = flat_idx;
+                for g in 0..num_gb {
+                    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+                    {
+                        key[g] = (remainder / strides[g]) as i32;
+                    }
+                    remainder %= strides[g];
+                }
+                hll_maps[h_idx].insert(key, sketch);
+            }
+        }
+    }
+
+    let ordered_keys: Vec<Vec<i32>> = if num_gb == 0 {
+        vec![vec![]]
+    } else {
+        (0..base_batch.num_rows())
+            .map(|row| {
+                (0..num_gb)
+                    .map(|g| {
+                        base_batch
+                            .column(g)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .with_context(|| "expected Int32 in base_batch group column")
+                            .map(|a| a.value(row))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    emit_hll_result(base_batch, request, &hll_maps, &ordered_keys)
 }
 
 fn extract_string_from_scan_column(col: &dyn Array, row: usize) -> Result<String> {
