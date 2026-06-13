@@ -694,6 +694,12 @@ impl ParquetSegment {
         let agg_us = t0.elapsed().as_micros();
 
         tracing::debug!(
+            target: "query_profile",
+            segment = %self
+                .segment_dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
             ctx_us,
             read_us,
             read_rows,
