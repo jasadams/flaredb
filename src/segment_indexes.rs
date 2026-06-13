@@ -73,6 +73,20 @@ impl ColumnStatValue {
 pub struct ColumnStats {
     pub min: ColumnStatValue,
     pub max: ColumnStatValue,
+    /// Number of NULL values in the column across the whole segment.
+    ///
+    /// `Some(n)` is a PROOF: every row group contributed statistics for the
+    /// column AND reported a null count, so `min`/`max` are known to cover
+    /// every row in the file and exactly `n` rows are NULL. `None` means
+    /// unknown (a row group lacked statistics or a null count, or the
+    /// source doesn't track nulls — e.g. the mutable segment).
+    ///
+    /// Consumers that promote stats from a pruning hint to a row-filter
+    /// substitute (vacuous-predicate elision, FLA-106) must require
+    /// `Some(0)`: NULL values never satisfy a range bound, but min/max
+    /// statistics ignore them, so eliding a predicate over a column with
+    /// NULLs (or unknown null counts) would silently include those rows.
+    pub null_count: Option<u64>,
 }
 
 /// Returns `true` if the column statistics prove that no rows can match the
@@ -163,6 +177,104 @@ pub fn stats_prove_no_match<S: std::hash::BuildHasher>(
     }
 
     false
+}
+
+/// Returns `true` if the column statistics PROVE that every row in the
+/// segment satisfies the range predicate.
+///
+/// A proven-vacuous predicate may be dropped from a per-segment request
+/// (FLA-106 vacuous-predicate elision).
+///
+/// Mirror image of [`stats_prove_no_match`], with a stricter posture:
+/// elision promotes stats from a pruning hint (wrong ⇒ slow) to a
+/// row-filter substitute (wrong ⇒ wrong results). Any doubt returns
+/// `false` (keep the raw predicate — status quo):
+/// - no stats for the column,
+/// - the column has NULLs or an unknown null count (NULLs never satisfy a
+///   range bound but are invisible to min/max stats; `Some(0)` also proves
+///   every row group contributed stats, per [`ColumnStats::null_count`]),
+/// - a bound does not parse as the column's stat type (logged loudly,
+///   matching the [`stats_prove_no_match`] refusal posture),
+/// - the values are incomparable (e.g. NaN).
+///
+/// Vacuity per bound (timestamp bounds and stats are both normalized to
+/// epoch milliseconds; stat widening — floored min / ceiled max — can only
+/// make vacuity HARDER to prove, which is the safe direction):
+/// - `>= L` vacuous iff `seg.min >= L`; `> L` iff `seg.min > L`
+/// - `<= U` vacuous iff `seg.max <= U`; `< U` iff `seg.max < U`
+///
+/// A predicate with no bounds at all is trivially vacuous.
+pub fn stats_prove_all_match<S: std::hash::BuildHasher>(
+    stats: &HashMap<String, ColumnStats, S>,
+    rp: &crate::segment_query::RangePredicate,
+) -> bool {
+    use std::cmp::Ordering;
+
+    let Some(col_stats) = stats.get(&rp.column) else {
+        return false;
+    };
+
+    if col_stats.null_count != Some(0) {
+        return false;
+    }
+
+    if let Some(ref lower) = rp.lower {
+        let Some(lower_val) = col_stats.min.parse_predicate(lower) else {
+            tracing::warn!(
+                column = %rp.column,
+                value = %lower,
+                stat_type = col_stats.min.type_name(),
+                "vacuity check skipped: range lower bound does not parse \
+                 as the column's stat type — stats/predicate mismatch"
+            );
+            return false;
+        };
+        let vacuous = match col_stats.min.partial_cmp(&lower_val) {
+            Some(Ordering::Greater) => true,
+            Some(Ordering::Equal) => rp.lower_inclusive,
+            _ => false,
+        };
+        if !vacuous {
+            return false;
+        }
+    }
+
+    if let Some(ref upper) = rp.upper {
+        let Some(upper_val) = col_stats.max.parse_predicate(upper) else {
+            tracing::warn!(
+                column = %rp.column,
+                value = %upper,
+                stat_type = col_stats.max.type_name(),
+                "vacuity check skipped: range upper bound does not parse \
+                 as the column's stat type — stats/predicate mismatch"
+            );
+            return false;
+        };
+        let vacuous = match col_stats.max.partial_cmp(&upper_val) {
+            Some(Ordering::Less) => true,
+            Some(Ordering::Equal) => rp.upper_inclusive,
+            _ => false,
+        };
+        if !vacuous {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Per-column accumulator across row groups for
+/// [`SegmentIndexes::load_column_stats`].
+struct StatsAccumulator {
+    min: Option<ColumnStatValue>,
+    max: Option<ColumnStatValue>,
+    /// Sum of per-row-group null counts; `None` once any row group fails to
+    /// report one.
+    null_count: Option<u64>,
+    /// Row groups that contributed statistics for this column. Only when
+    /// this equals the file's row-group count are min/max (and the null
+    /// count) proven to cover every row — see [`ColumnStats::null_count`].
+    row_groups_with_stats: usize,
 }
 
 // ─── SegmentIndexes ────────────────────────────────────────────────────
@@ -328,8 +440,7 @@ impl SegmentIndexes {
             return None;
         }
 
-        let mut stats_map: HashMap<String, (Option<ColumnStatValue>, Option<ColumnStatValue>)> =
-            HashMap::new();
+        let mut stats_map: HashMap<String, StatsAccumulator> = HashMap::new();
 
         // The embedded Arrow schema resolves timestamp units that parquet's
         // logical types cannot represent: second-granularity Arrow timestamps
@@ -366,11 +477,21 @@ impl SegmentIndexes {
                 let (rg_min, rg_max) =
                     extract_min_max(statistics, logical_type, arrow_types.get(&col_name));
 
-                let entry = stats_map.entry(col_name).or_insert((None, None));
+                let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
+                    min: None,
+                    max: None,
+                    null_count: Some(0),
+                    row_groups_with_stats: 0,
+                });
+                entry.row_groups_with_stats += 1;
+                entry.null_count = match (entry.null_count, statistics.null_count_opt()) {
+                    (Some(acc), Some(n)) => acc.checked_add(n),
+                    _ => None,
+                };
 
                 // Merge: global min = min(all rg mins)
                 if let Some(new_min) = rg_min {
-                    entry.0 = Some(match entry.0.take() {
+                    entry.min = Some(match entry.min.take() {
                         Some(existing)
                             if existing.partial_cmp(&new_min) == Some(std::cmp::Ordering::Less) =>
                         {
@@ -383,7 +504,7 @@ impl SegmentIndexes {
 
                 // Merge: global max = max(all rg maxes)
                 if let Some(new_max) = rg_max {
-                    entry.1 = Some(match entry.1.take() {
+                    entry.max = Some(match entry.max.take() {
                         Some(existing)
                             if existing.partial_cmp(&new_max)
                                 == Some(std::cmp::Ordering::Greater) =>
@@ -397,16 +518,23 @@ impl SegmentIndexes {
             }
         }
 
-        // Convert merged (min, max) pairs into ColumnStats, dropping columns
-        // that have no valid statistics.
+        // Convert accumulators into ColumnStats, dropping columns that have
+        // no valid statistics. The null count is only kept when every row
+        // group contributed statistics, per the ColumnStats contract.
         let result: HashMap<String, ColumnStats> = stats_map
             .into_iter()
-            .filter_map(|(name, (min, max))| {
+            .filter_map(|(name, acc)| {
+                let null_count = if acc.row_groups_with_stats == num_row_groups {
+                    acc.null_count
+                } else {
+                    None
+                };
                 Some((
                     name,
                     ColumnStats {
-                        min: min?,
-                        max: max?,
+                        min: acc.min?,
+                        max: acc.max?,
+                        null_count,
                     },
                 ))
             })
@@ -985,5 +1113,259 @@ mod tests {
             ColumnStatValue::Int64(14_000_000),
             "population max should be 14,000,000 (Tokyo)"
         );
+        assert_eq!(
+            pop_stats.null_count,
+            Some(0),
+            "population has no NULLs; the loader must prove it (Some(0)), \
+             not report unknown — elision (FLA-106) depends on this proof"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_column_stats_counts_nulls() {
+        // CSV with two empty population cells → 2 NULLs in the Int64 column.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+        let csv_path = csv_dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\n\
+             NYC,US,8000000\n\
+             LA,US,\n\
+             Berlin,DE,\n\
+             Tokyo,JP,14000000\n",
+        )
+        .expect("write CSV");
+
+        let (_schema, seg_meta) =
+            write_segment(&csv_path, "cities", &data_dir, None, None, None, None, None)
+                .await
+                .expect("write_segment should succeed");
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+
+        let stats = SegmentIndexes::load_column_stats(&segment_dir)
+            .expect("should load column stats from data.parquet");
+        let pop_stats = &stats["population"];
+        assert_eq!(
+            pop_stats.null_count,
+            Some(2),
+            "two empty CSV cells must surface as a proven null count of 2"
+        );
+        // And the vacuity check must refuse to elide on a column with NULLs
+        // even when the bounds are otherwise vacuous.
+        let rp = range_pred(Some(("0", true)), None);
+        assert!(
+            !stats_prove_all_match(&stats, &rp),
+            "elision must be refused when the column has NULLs"
+        );
+    }
+
+    // ─── stats_prove_all_match (FLA-106 vacuity) ────────────────────────
+
+    /// Stats map with a single Int64 column `ts` covering [100, 200] and a
+    /// proven-zero null count.
+    fn int_stats(min: i64, max: i64) -> HashMap<String, ColumnStats> {
+        HashMap::from([(
+            "ts".to_owned(),
+            ColumnStats {
+                min: ColumnStatValue::Int64(min),
+                max: ColumnStatValue::Int64(max),
+                null_count: Some(0),
+            },
+        )])
+    }
+
+    fn range_pred(
+        lower: Option<(&str, bool)>,
+        upper: Option<(&str, bool)>,
+    ) -> crate::segment_query::RangePredicate {
+        crate::segment_query::RangePredicate {
+            column: "ts".to_owned(),
+            lower: lower.map(|(v, _)| v.to_owned()),
+            lower_inclusive: lower.is_some_and(|(_, inc)| inc),
+            upper: upper.map(|(v, _)| v.to_owned()),
+            upper_inclusive: upper.is_some_and(|(_, inc)| inc),
+        }
+    }
+
+    /// Inclusivity boundary matrix at exact stat values — the off-by-one
+    /// surface called out as risk #1 in the FLA-106 design. Stats: [100, 200].
+    #[test]
+    fn vacuity_lower_bound_inclusive_boundary_matrix() {
+        let stats = int_stats(100, 200);
+        // >= L: vacuous iff min >= L
+        assert!(stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("99", true)), None)
+        ));
+        assert!(
+            stats_prove_all_match(&stats, &range_pred(Some(("100", true)), None)),
+            ">= min is satisfied by the row AT min — vacuous"
+        );
+        assert!(
+            !stats_prove_all_match(&stats, &range_pred(Some(("101", true)), None)),
+            ">= min+1 excludes the row at min — NOT vacuous"
+        );
+    }
+
+    #[test]
+    fn vacuity_lower_bound_exclusive_boundary_matrix() {
+        let stats = int_stats(100, 200);
+        // > L: vacuous iff min > L
+        assert!(stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("99", false)), None)
+        ));
+        assert!(
+            !stats_prove_all_match(&stats, &range_pred(Some(("100", false)), None)),
+            "> min excludes the row AT min — NOT vacuous"
+        );
+        assert!(!stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("101", false)), None)
+        ));
+    }
+
+    #[test]
+    fn vacuity_upper_bound_inclusive_boundary_matrix() {
+        let stats = int_stats(100, 200);
+        // <= U: vacuous iff max <= U
+        assert!(stats_prove_all_match(
+            &stats,
+            &range_pred(None, Some(("201", true)))
+        ));
+        assert!(
+            stats_prove_all_match(&stats, &range_pred(None, Some(("200", true)))),
+            "<= max is satisfied by the row AT max — vacuous"
+        );
+        assert!(
+            !stats_prove_all_match(&stats, &range_pred(None, Some(("199", true)))),
+            "<= max-1 excludes the row at max — NOT vacuous"
+        );
+    }
+
+    #[test]
+    fn vacuity_upper_bound_exclusive_boundary_matrix() {
+        let stats = int_stats(100, 200);
+        // < U: vacuous iff max < U
+        assert!(stats_prove_all_match(
+            &stats,
+            &range_pred(None, Some(("201", false)))
+        ));
+        assert!(
+            !stats_prove_all_match(&stats, &range_pred(None, Some(("200", false)))),
+            "< max excludes the row AT max — NOT vacuous"
+        );
+        assert!(!stats_prove_all_match(
+            &stats,
+            &range_pred(None, Some(("199", false)))
+        ));
+    }
+
+    #[test]
+    fn vacuity_between_requires_both_bounds_vacuous() {
+        let stats = int_stats(100, 200);
+        // Both vacuous → vacuous.
+        assert!(stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("100", true)), Some(("200", true)))
+        ));
+        // Lower vacuous, upper not → NOT vacuous.
+        assert!(!stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("100", true)), Some(("150", true)))
+        ));
+        // Upper vacuous, lower not → NOT vacuous.
+        assert!(!stats_prove_all_match(
+            &stats,
+            &range_pred(Some(("150", true)), Some(("200", true)))
+        ));
+    }
+
+    #[test]
+    fn vacuity_no_bounds_is_trivially_vacuous() {
+        let stats = int_stats(100, 200);
+        assert!(stats_prove_all_match(&stats, &range_pred(None, None)));
+    }
+
+    #[test]
+    fn vacuity_refused_without_column_stats() {
+        let stats: HashMap<String, ColumnStats> = HashMap::new();
+        assert!(
+            !stats_prove_all_match(&stats, &range_pred(Some(("0", true)), None)),
+            "no stats for the column → never elide"
+        );
+    }
+
+    #[test]
+    fn vacuity_refused_with_nonzero_or_unknown_null_count() {
+        for null_count in [Some(1), None] {
+            let stats = HashMap::from([(
+                "ts".to_owned(),
+                ColumnStats {
+                    min: ColumnStatValue::Int64(100),
+                    max: ColumnStatValue::Int64(200),
+                    null_count,
+                },
+            )]);
+            assert!(
+                !stats_prove_all_match(&stats, &range_pred(Some(("0", true)), None)),
+                "null_count={null_count:?} must refuse elision even with a \
+                 vacuous bound — NULL rows fail the raw predicate but would \
+                 be included by the star-tree"
+            );
+        }
+    }
+
+    #[test]
+    fn vacuity_refused_for_unparseable_bound() {
+        let stats = int_stats(100, 200);
+        assert!(
+            !stats_prove_all_match(&stats, &range_pred(Some(("not-a-number", true)), None)),
+            "stats/predicate type mismatch → never elide"
+        );
+        assert!(!stats_prove_all_match(
+            &stats,
+            &range_pred(None, Some(("2026-06-05 13:30:00", true)))
+        ));
+    }
+
+    #[test]
+    fn vacuity_double_and_bytes_stat_types() {
+        let dstats = HashMap::from([(
+            "ts".to_owned(),
+            ColumnStats {
+                min: ColumnStatValue::Double(1.5),
+                max: ColumnStatValue::Double(9.5),
+                null_count: Some(0),
+            },
+        )]);
+        assert!(stats_prove_all_match(
+            &dstats,
+            &range_pred(Some(("1.5", true)), None)
+        ));
+        assert!(!stats_prove_all_match(
+            &dstats,
+            &range_pred(Some(("1.5", false)), None)
+        ));
+
+        let bstats = HashMap::from([(
+            "ts".to_owned(),
+            ColumnStats {
+                min: ColumnStatValue::Bytes(b"bbb".to_vec()),
+                max: ColumnStatValue::Bytes(b"yyy".to_vec()),
+                null_count: Some(0),
+            },
+        )]);
+        assert!(stats_prove_all_match(
+            &bstats,
+            &range_pred(Some(("aaa", false)), None)
+        ));
+        assert!(!stats_prove_all_match(
+            &bstats,
+            &range_pred(None, Some(("xxx", true)))
+        ));
     }
 }

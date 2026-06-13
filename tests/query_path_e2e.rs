@@ -43,7 +43,7 @@ impl OptimizationTestHarness {
             table_name: "t".to_owned(),
             star_tree_config: None,
             transform_configs: None,
-            extra_csv: None,
+            extra_csvs: Vec::new(),
             index_second_segment: true,
             inverted_index_columns: None,
             range_index_columns: None,
@@ -203,7 +203,8 @@ struct HarnessBuilder {
     table_name: String,
     star_tree_config: Option<StarTreeConfig>,
     transform_configs: Option<Vec<TransformConfig>>,
-    extra_csv: Option<String>,
+    /// Additional segments beyond the first, one per CSV, in order.
+    extra_csvs: Vec<String>,
     index_second_segment: bool,
     inverted_index_columns: Option<Vec<String>>,
     range_index_columns: Option<Vec<String>>,
@@ -239,7 +240,7 @@ impl HarnessBuilder {
     }
 
     fn extra_segment(mut self, csv: &str) -> Self {
-        self.extra_csv = Some(csv.to_owned());
+        self.extra_csvs.push(csv.to_owned());
         self
     }
 
@@ -282,18 +283,18 @@ impl HarnessBuilder {
 
         let mut seg_ids = vec![seg1_id];
 
-        if let Some(extra) = &self.extra_csv {
-            let csv2_path = write_csv(&csv_dir, "data2.csv", extra);
-            let seg2_id = load_csv_segment_with_transforms(
+        for (i, extra) in self.extra_csvs.iter().enumerate() {
+            let extra_path = write_csv(&csv_dir, &format!("data{}.csv", i + 2), extra);
+            let extra_seg_id = load_csv_segment_with_transforms(
                 &catalog,
                 &data_dir,
-                &csv2_path,
+                &extra_path,
                 &self.table_name,
                 transforms_ref,
                 inverted_ref,
             )
             .await;
-            seg_ids.push(seg2_id);
+            seg_ids.push(extra_seg_id);
         }
 
         // Configure inverted index columns on the catalog so the optimizer
@@ -345,6 +346,7 @@ impl HarnessBuilder {
         // mutable segment per table at startup and it stays registered even
         // when empty after a flush).
         let mut mutable_segment_handle: Option<Arc<MutableSegment>> = None;
+        let mut mutable_table_list: Option<Arc<RwLock<Vec<Arc<MutableSegment>>>>> = None;
         let mutable_registry = self.mutable_segment_csv.as_ref().map(|csv| {
             let full_schema = {
                 let cat = catalog.read().unwrap();
@@ -362,11 +364,11 @@ impl HarnessBuilder {
                 segment.append(batch, 0).expect("append to mutable segment");
             }
             mutable_segment_handle = Some(Arc::clone(&segment));
-            let registry: MutableSegmentsRegistry =
-                Arc::new(RwLock::new(std::collections::HashMap::from([(
-                    self.table_name.clone(),
-                    Arc::new(RwLock::new(vec![segment])),
-                )])));
+            let list = Arc::new(RwLock::new(vec![segment]));
+            mutable_table_list = Some(Arc::clone(&list));
+            let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
+                std::collections::HashMap::from([(self.table_name.clone(), list)]),
+            ));
             registry
         });
 
@@ -386,6 +388,44 @@ impl HarnessBuilder {
         } else {
             create_session(&catalog, &data_dir, mutable_registry)
         };
+
+        // Mirror production (recovery.rs): register a MutableTableProvider
+        // override for the table so optimizer-BYPASSED queries
+        // (COUNT(DISTINCT), AVG, SELECT *) also see mutable rows. The
+        // SegmentQueryPlanner wiring inside create_session only covers the
+        // rewritten SegmentQuery path.
+        if let Some(list) = mutable_table_list {
+            use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+            use rust_olap::table_provider::SegmentTable;
+
+            let full_schema = {
+                let cat = catalog.read().unwrap();
+                Arc::clone(
+                    cat.get_table(&self.table_name)
+                        .expect("table must exist in catalog")
+                        .schema(),
+                )
+            };
+            let pq_cache =
+                Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
+            let empty_immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
+                SegmentTable::new(Arc::clone(&full_schema), Vec::new(), Arc::clone(&pq_cache)),
+            );
+            let provider = Arc::new(MutableTableProvider::new(
+                full_schema,
+                empty_immutable,
+                list,
+                pq_cache,
+            ));
+            provider
+                .refresh_immutable_from_catalog(&catalog, &self.table_name)
+                .expect("refresh immutable snapshot from catalog");
+            ctx.register_table(
+                format!("public.{}", self.table_name),
+                provider as Arc<dyn datafusion::catalog::TableProvider>,
+            )
+            .expect("register mutable table provider override");
+        }
 
         OptimizationTestHarness {
             ctx,
@@ -2878,4 +2918,499 @@ async fn range_index_with_equality_filter_composes_both_indexes() {
         count, 2,
         "COUNT(*) WHERE tenant_id='acme' AND value >= 200 should be 2, got {count}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-106 — per-segment vacuous-predicate elision for misaligned
+// timestamp ranges
+// ---------------------------------------------------------------------------
+//
+// A raw (misaligned) `event_time` range bound keeps the raw predicate
+// (FLA-93) and used to disqualify EVERY segment from the star-tree. With
+// elision, a segment whose column stats PROVE every row satisfies the bound
+// (e.g. seg.min >= T for `>= T`) drops that bound for itself and serves the
+// query from the star-tree; only boundary segments raw-scan.
+//
+// Ground truth for every test is hand-computed from the three segment CSVs
+// below — NOT derived from the path under test. Timestamps carry explicit
+// milliseconds so the boundary matrix can probe exact-ms inclusivity:
+// SEG1.max == 2026-06-02 11:59:59.999 and SEG2.min == 2026-06-02 12:00:00.000
+// are 1 ms apart.
+
+/// Segment 1: 2026-06-01 00:10:00.000 → 2026-06-02 11:59:59.999.
+/// durations 10, 20, 40 (sum 70). Users u1, u2, u3.
+const FLA106_SEG1_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-01 00:10:00.000,click,u1,10
+2026-06-01 09:00:00.500,view,u2,20
+2026-06-02 11:59:59.999,click,u3,40
+";
+
+/// Segment 2: 2026-06-02 12:00:00.000 → 2026-06-02 23:00:00.000.
+/// durations 80, 160, 320 (sum 560). Users u3, u4, u5 (u3 also in SEG1).
+const FLA106_SEG2_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-02 12:00:00.000,view,u3,80
+2026-06-02 15:30:00.250,click,u4,160
+2026-06-02 23:00:00.000,view,u5,320
+";
+
+/// Segment 3: 2026-06-03 01:00:00.000 → 2026-06-03 21:00:00.000.
+/// durations 640, 1280, 2560 (sum 4480). Users u1, u6, u7.
+const FLA106_SEG3_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-03 01:00:00.000,click,u1,640
+2026-06-03 08:45:10.123,view,u6,1280
+2026-06-03 21:00:00.000,click,u7,2560
+";
+
+/// Mutable-segment rows (FULL schema: base + derived `event_date`), the
+/// most recent data. durations 5120, 10240. Users u1 (repeat), u8.
+const FLA106_MUTABLE_ROWS: &str = "\
+event_time,event_type,user_id,duration_ms,event_date
+2026-06-03 22:00:00.000,click,u1,5120,2026-06-03
+2026-06-03 22:30:00.500,view,u8,10240,2026-06-03
+";
+
+fn fla106_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_date",
+        TransformFunction::DateFromTimestamp,
+    )]
+}
+
+fn fla106_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Count,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "user_id".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Three immutable segments with disjoint `event_time` ranges, day-granule
+/// transform, star-tree on every segment.
+async fn build_fla106_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA106_SEG1_CSV)
+        .extra_segment(FLA106_SEG2_CSV)
+        .extra_segment(FLA106_SEG3_CSV)
+        .transform_configs(fla106_transform_configs())
+        .star_tree_config(fla106_star_tree_config())
+        .build()
+        .await
+}
+
+/// Same harness plus a live mutable segment with in-window rows.
+async fn build_fla106_harness_with_mutable() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA106_SEG1_CSV)
+        .extra_segment(FLA106_SEG2_CSV)
+        .extra_segment(FLA106_SEG3_CSV)
+        .transform_configs(fla106_transform_configs())
+        .star_tree_config(fla106_star_tree_config())
+        .mutable_segment(FLA106_MUTABLE_ROWS)
+        .build()
+        .await
+}
+
+/// `COUNT(*)` and `SUM(duration_ms)` for the WHERE clause, asserted exactly
+/// against hand-computed ground truth. COUNT is the sharp tool: it detects
+/// any per-segment drop/double-count with zero tolerance.
+async fn fla106_assert_exact(
+    h: &OptimizationTestHarness,
+    where_clause: &str,
+    expected_count: i64,
+    expected_sum: i64,
+) {
+    let count = fla90_scalar_i64(
+        &h.execute_sql(&format!("SELECT COUNT(*) FROM events WHERE {where_clause}"))
+            .await,
+    );
+    assert_eq!(
+        count, expected_count,
+        "COUNT(*) wrong for `{where_clause}`: expected {expected_count}, got {count}"
+    );
+    let sum = fla90_scalar_i64(
+        &h.execute_sql(&format!(
+            "SELECT SUM(duration_ms) FROM events WHERE {where_clause}"
+        ))
+        .await,
+    );
+    assert_eq!(
+        sum, expected_sum,
+        "SUM(duration_ms) wrong for `{where_clause}`: expected {expected_sum}, got {sum}"
+    );
+}
+
+/// THE feature's existence proof: a misaligned `event_time >=` bound landing
+/// inside segment 1 must route segment 1 to the scan path and segments 2+3
+/// (whose stats prove the bound vacuous) to the star-tree — PARTIAL path.
+/// Pre-FLA-106 this query was `FULL_SCAN` with 0 segments indexed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_misaligned_lower_bound_elides_interior_segments() {
+    let h = build_fla106_harness().await;
+    let sql = "SELECT SUM(duration_ms) FROM events \
+               WHERE event_time >= '2026-06-01 09:00:00.500'";
+
+    let info = h.query_path(sql).await;
+    assert_eq!(
+        info.path,
+        QueryPath::SegmentQuery,
+        "expected SegmentQuery path: {info:?}"
+    );
+    assert_eq!(
+        info.indexed_segments, 2,
+        "segments 2 and 3 must elide the vacuous bound and use the star-tree: {info:?}"
+    );
+    assert_eq!(
+        info.scan_segments, 1,
+        "only boundary segment 1 may scan: {info:?}"
+    );
+
+    // Boundary inclusivity: the row AT the bound (09:00:00.500, inclusive)
+    // counts; 00:10:00.000 does not. seg1 contributes 2 rows (20+40),
+    // seg2+seg3 contribute all 6 rows (560+4480).
+    fla106_assert_exact(&h, "event_time >= '2026-06-01 09:00:00.500'", 8, 5100).await;
+}
+
+/// Inclusive lower bound exactly AT a segment minimum: `>= SEG2.min` is
+/// vacuous for segment 2 (the row at the bound satisfies `>=`), segment 1
+/// (max == T − 1 ms) is stats-pruned → fully indexed path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_inclusive_lower_at_segment_min_elides() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-02 12:00:00'",
+    )
+    .await;
+    // seg2 (3 rows, 560) + seg3 (3 rows, 4480); the 12:00:00.000 row counts.
+    fla106_assert_exact(&h, "event_time >= '2026-06-02 12:00:00'", 6, 5040).await;
+}
+
+/// Exclusive lower bound exactly AT a segment minimum: `> SEG2.min` is NOT
+/// vacuous for segment 2 (its row at exactly T fails `>`), so segment 2 must
+/// scan while segment 3 elides → PARTIAL. An elision that confused `>` with
+/// `>=` would index segment 2 and overcount by the row at T.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_exclusive_lower_at_segment_min_does_not_elide_boundary() {
+    let h = build_fla106_harness().await;
+    let sql = "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-02 12:00:00'";
+
+    let info = h.query_path(sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(
+        info.indexed_segments, 1,
+        "only segment 3 is provably vacuous under `>`: {info:?}"
+    );
+    assert_eq!(
+        info.scan_segments, 1,
+        "segment 2 must scan (row at exactly T fails `>`): {info:?}"
+    );
+
+    // seg1 pruned; seg2 scan keeps 160+320 (NOT the row at T); seg3 4480.
+    fla106_assert_exact(&h, "event_time > '2026-06-02 12:00:00'", 5, 4960).await;
+}
+
+/// Exclusive lower bound 1 ms BELOW a segment minimum: `> (SEG2.min − 1ms)`
+/// IS vacuous for segment 2 (min > T-1ms strictly) → fully indexed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_exclusive_lower_one_ms_below_segment_min_elides() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-02 11:59:59.999'",
+    )
+    .await;
+    fla106_assert_exact(&h, "event_time > '2026-06-02 11:59:59.999'", 6, 5040).await;
+}
+
+/// Inclusive upper bound exactly AT a segment maximum: `<= SEG1.max` is
+/// vacuous for segment 1; segments 2+3 are stats-pruned → fully indexed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_inclusive_upper_at_segment_max_elides() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time <= '2026-06-02 11:59:59.999'",
+    )
+    .await;
+    fla106_assert_exact(&h, "event_time <= '2026-06-02 11:59:59.999'", 3, 70).await;
+}
+
+/// Exclusive upper bound exactly AT a segment maximum: `< SEG2.max` is NOT
+/// vacuous for segment 2 (its row at exactly U fails `<`) → segment 2
+/// scans, segment 1 elides (max < U), segment 3 pruned → PARTIAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_exclusive_upper_at_segment_max_does_not_elide_boundary() {
+    let h = build_fla106_harness().await;
+    let sql = "SELECT SUM(duration_ms) FROM events WHERE event_time < '2026-06-02 23:00:00'";
+
+    let info = h.query_path(sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(
+        info.indexed_segments, 1,
+        "segment 1 is provably vacuous under `<`: {info:?}"
+    );
+    assert_eq!(
+        info.scan_segments, 1,
+        "segment 2 must scan (row at exactly U fails `<`): {info:?}"
+    );
+
+    // seg1 all (70) + seg2 rows strictly before 23:00 (80+160).
+    fla106_assert_exact(&h, "event_time < '2026-06-02 23:00:00'", 5, 310).await;
+}
+
+/// Inclusive upper bound exactly AT a segment maximum: `<= SEG2.max` IS
+/// vacuous for segment 2 → segments 1+2 indexed, segment 3 pruned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_inclusive_upper_at_interior_segment_max_elides() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time <= '2026-06-02 23:00:00'",
+    )
+    .await;
+    fla106_assert_exact(&h, "event_time <= '2026-06-02 23:00:00'", 6, 630).await;
+}
+
+/// Exclusive upper bound exactly at SEG2.min: segment 1 elides (max < U),
+/// segment 2 is pruned (no row strictly before its own minimum) → indexed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_exclusive_upper_at_next_segment_min_elides_earlier_segment() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time < '2026-06-02 12:00:00'",
+    )
+    .await;
+    fla106_assert_exact(&h, "event_time < '2026-06-02 12:00:00'", 3, 70).await;
+}
+
+/// BETWEEN with BOTH bounds misaligned, spanning all three segments: the
+/// interior segment (both bounds vacuous) is indexed; both boundary
+/// segments scan. The upper boundary probes ms inclusivity: the row at
+/// 08:45:10.123 is 1 ms past the bound and must be excluded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_between_both_bounds_misaligned_indexes_interior_segment() {
+    let h = build_fla106_harness().await;
+    let window = "event_time >= '2026-06-01 09:00:00.500' \
+                  AND event_time <= '2026-06-03 08:45:10.122'";
+    let sql = format!("SELECT SUM(duration_ms) FROM events WHERE {window}");
+
+    let info = h.query_path(&sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(
+        info.indexed_segments, 1,
+        "interior segment 2 must elide the whole BETWEEN: {info:?}"
+    );
+    assert_eq!(
+        info.scan_segments, 2,
+        "boundary segments 1 and 3 must scan: {info:?}"
+    );
+
+    // seg1: rows at 09:00:00.500, 11:59:59.999 (20+40); seg2: all (560);
+    // seg3: only 01:00:00.000 (640) — 08:45:10.123 is 1 ms past the bound.
+    fla106_assert_exact(&h, window, 6, 1260).await;
+}
+
+/// Aligned (midnight) bound regression guard: still translated to the
+/// `event_date` dimension by the optimizer — index path, exact results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_aligned_midnight_bound_still_translates_and_uses_index() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-02 00:00:00'",
+    )
+    .await;
+    // event_date >= '2026-06-02': seg1's 11:59:59.999 row + seg2 + seg3.
+    fla106_assert_exact(&h, "event_time >= '2026-06-02 00:00:00'", 7, 5080).await;
+}
+
+/// Misaligned bound after every segment maximum: stats pruning (FLA-91)
+/// must still answer via the PRUNED fast path — elision must not regress it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_bound_after_all_maxima_still_pruned() {
+    let h = build_fla106_harness().await;
+    h.assert_pruned(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-04 07:08:09'",
+    )
+    .await;
+}
+
+/// Misaligned bound before every segment minimum: vacuous everywhere →
+/// every immutable segment elides and uses the star-tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_bound_before_all_minima_fully_elides() {
+    let h = build_fla106_harness().await;
+    h.assert_uses_index(
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-05-31 18:30:00'",
+    )
+    .await;
+    fla106_assert_exact(&h, "event_time >= '2026-05-31 18:30:00'", 9, 5110).await;
+}
+
+/// All five aggregate functions through MIXED paths (boundary scan + elided
+/// star-tree + mutable scan), each asserted exactly against hand-computed
+/// ground truth (HLL against the exact distinct count; at cardinality 8
+/// with log2m=8 linear counting the estimate must land within ±1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_all_aggregates_exact_across_mixed_paths_with_mutable() {
+    use datafusion::arrow::array::Int64Array;
+
+    let h = build_fla106_harness_with_mutable().await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    let window = "event_time >= '2026-06-01 09:00:00.500'";
+    let sql = format!(
+        "SELECT COUNT(*), SUM(duration_ms), MIN(duration_ms), MAX(duration_ms), \
+         DISTINCTCOUNTHLL(user_id) FROM events WHERE {window}"
+    );
+
+    // Path: seg1 scans (boundary), seg2+seg3 elide (star-tree), the mutable
+    // segment always scans → PARTIAL with exactly 2 indexed / 2 scanning.
+    let info = h.query_path(&sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert_eq!(info.indexed_segments, 2, "{info:?}");
+    assert_eq!(
+        info.scan_segments, 2,
+        "boundary segment 1 + mutable segment must scan: {info:?}"
+    );
+
+    let batches = h.execute_sql(&sql).await;
+    let batch = batches.iter().find(|b| b.num_rows() > 0).expect("result");
+    let col_i64 = |i: usize| -> i64 {
+        batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap_or_else(|| panic!("column {i} should be Int64"))
+            .value(0)
+    };
+
+    // Mutable rows are included EXACTLY once: COUNT 10 (2 seg1 + 3 seg2 +
+    // 3 seg3 + 2 mutable); 8 would mean dropped, 12 double-counted.
+    assert_eq!(col_i64(0), 10, "COUNT(*) across mixed paths");
+    assert_eq!(col_i64(1), 20_460, "SUM = 60 + 560 + 4480 + 15360");
+    assert_eq!(col_i64(2), 20, "MIN is the boundary-scan row at the bound");
+    assert_eq!(col_i64(3), 10_240, "MAX comes from the mutable segment");
+
+    // Exact distinct users in-window: u1..u8 = 8 (u1 and u3 straddle paths).
+    let exact = fla90_scalar_i64(
+        &h.execute_sql(&format!(
+            "SELECT COUNT(DISTINCT user_id) FROM events WHERE {window}"
+        ))
+        .await,
+    );
+    assert_eq!(exact, 8, "ground-truth distinct users");
+    let hll = col_i64(4);
+    assert!(
+        (hll - exact).abs() <= 1,
+        "DISTINCTCOUNTHLL={hll} diverged from COUNT(DISTINCT)={exact} — \
+         cross-path sketch merge is broken"
+    );
+}
+
+/// Grouped HLL across mixed paths: the 06-02 group receives partial results
+/// from BOTH the boundary scan (seg1's 11:59:59.999 row) and an elided
+/// star-tree segment (seg2) — sketches must union per group, not
+/// double-count; the 06-03 group merges star-tree + mutable rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_grouped_hll_matches_exact_across_mixed_paths() {
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use std::collections::HashMap;
+
+    let h = build_fla106_harness_with_mutable().await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    let window = "event_time >= '2026-06-01 09:00:00.500'";
+    let hll_sql = format!(
+        "SELECT event_date, DISTINCTCOUNTHLL(user_id) AS d FROM events \
+         WHERE {window} GROUP BY event_date"
+    );
+    let exact_sql = format!(
+        "SELECT event_date, COUNT(DISTINCT user_id) AS d FROM events \
+         WHERE {window} GROUP BY event_date"
+    );
+
+    let info = h.query_path(&hll_sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery, "{info:?}");
+    assert!(
+        info.indexed_segments == 2 && info.scan_segments == 2,
+        "expected 2 elided + 2 scanning segments: {info:?}"
+    );
+
+    let collect_map = |batches: Vec<datafusion::arrow::record_batch::RecordBatch>| {
+        let mut m: HashMap<String, i64> = HashMap::new();
+        for b in &batches {
+            let dates = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("event_date Utf8");
+            let vals = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count Int64");
+            for r in 0..b.num_rows() {
+                m.insert(dates.value(r).to_owned(), vals.value(r));
+            }
+        }
+        m
+    };
+
+    let hll = collect_map(h.execute_sql(&hll_sql).await);
+    let exact = collect_map(h.execute_sql(&exact_sql).await);
+
+    // Hand-computed: 06-01 {u2}=1; 06-02 {u3,u4,u5}=3 (u3 arrives via BOTH
+    // the seg1 scan and the elided seg2 star-tree — union, not 4);
+    // 06-03 {u1,u6,u7} ∪ mutable {u1,u8} = 4.
+    let expected: HashMap<String, i64> = HashMap::from([
+        ("2026-06-01".to_owned(), 1),
+        ("2026-06-02".to_owned(), 3),
+        ("2026-06-03".to_owned(), 4),
+    ]);
+    assert_eq!(exact, expected, "COUNT(DISTINCT) ground truth mismatch");
+    assert_eq!(
+        hll.keys().collect::<std::collections::HashSet<_>>(),
+        exact.keys().collect::<std::collections::HashSet<_>>(),
+        "HLL and exact must produce the same date groups"
+    );
+    for (date, &exact_v) in &exact {
+        let hll_v = hll[date];
+        assert!(
+            (hll_v - exact_v).abs() <= 1,
+            "DISTINCTCOUNTHLL({date})={hll_v} diverged from exact {exact_v}"
+        );
+    }
+}
+
+/// Mutable-segment union sanity at the elision boundary: a misaligned bound
+/// inside the mutable window keeps every immutable segment pruned and
+/// filters mutable rows exactly (neither dropped nor double-counted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla106_misaligned_bound_inside_mutable_window_exact() {
+    let h = build_fla106_harness_with_mutable().await;
+    // Only the 22:30:00.500 mutable row is past the bound; the 22:00:00.000
+    // row and every immutable row are before it.
+    fla106_assert_exact(&h, "event_time > '2026-06-03 22:00:00'", 1, 10_240).await;
+    // And at the exact mutable row timestamp, inclusive keeps it.
+    fla106_assert_exact(&h, "event_time >= '2026-06-03 22:30:00.500'", 1, 10_240).await;
 }

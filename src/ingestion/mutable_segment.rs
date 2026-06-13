@@ -285,6 +285,12 @@ fn merge_column_stats(
             ColumnStats {
                 min: batch_min,
                 max: batch_max,
+                // The mutable segment does not track null counts: `None`
+                // means unknown, which is accurate. Its stats feed pruning
+                // only (`stats_prove_no_match`, null-agnostic) — vacuous
+                // -predicate elision (FLA-106) never applies here because
+                // `MutableSegment::can_use_index` is unconditionally false.
+                null_count: None,
             },
         );
     }
