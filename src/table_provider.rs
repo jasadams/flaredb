@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -147,11 +147,22 @@ impl TableProvider for SegmentTable {
         // positions from the inverted index.
         let t_prune = std::time::Instant::now();
         let total_segments = self.segments.len();
-        let surviving: Vec<(PathBuf, Option<RoaringBitmap>)> = self
+        // (url_or_path, size_bytes, bitmap)
+        let surviving: Vec<(String, u64, Option<RoaringBitmap>)> = self
             .segments
             .iter()
             .filter_map(|seg| {
-                let path = seg.parquet_path()?;
+                let url = seg.parquet_path()?;
+                let size = seg.parquet_size_bytes().unwrap_or(0);
+                // A segment that has a parquet_path() should always have a
+                // non-zero size. Zero here means the catalog metadata is
+                // missing size_bytes for an S3 segment, or the local fs stat
+                // failed — either way it is a bug worth catching early.
+                debug_assert!(
+                    size > 0,
+                    "parquet_size_bytes() returned None/0 for a segment that returned \
+                     Some from parquet_path() — check catalog size_bytes field"
+                );
                 if !filter_request.predicates.is_empty()
                     && let Some(filter) = seg.build_filter(&filter_request)
                 {
@@ -162,9 +173,9 @@ impl TableProvider for SegmentTable {
                     {
                         return None;
                     }
-                    return Some((path, bitmap));
+                    return Some((url, size, bitmap));
                 }
-                Some((path, None))
+                Some((url, size, None))
             })
             .collect();
         let prune_us = t_prune.elapsed().as_micros();
@@ -215,56 +226,71 @@ impl TableProvider for SegmentTable {
             source = source.with_predicate(pred);
         }
 
-        // Wire the metadata cache as the file reader factory so footer reads
-        // are served from the in-process LRU on all queries after the first.
-        // Clone the store so it is available both for the factory and for the
-        // access-plan builder below — planning pre-warms the cache so that
-        // execution's get_metadata call always gets a hit.
-        let store = state
-            .runtime_env()
-            .object_store(ObjectStoreUrl::local_filesystem())?;
-        let factory = CachedParquetFileReaderFactory::new(
-            Arc::clone(&self.parquet_metadata_cache),
-            Arc::clone(&store),
-        );
-        source = source.with_parquet_file_reader_factory(Arc::new(factory));
+        // Detect whether any surviving segment is S3-backed.
+        let has_remote_segments = surviving.iter().any(|(url, _, _)| url.starts_with("s3://"));
+
+        // Determine the ObjectStoreUrl for the scan. When segments are a mix
+        // of local and remote this is a configuration error (not expected in
+        // normal operation) — remote segments are an all-or-nothing deployment
+        // decision per table. Use the first segment's URL to decide.
+        let object_store_url = if has_remote_segments {
+            object_store_url_for_url(surviving.first().map_or("", |(url, _, _)| url.as_str()))?
+        } else {
+            ObjectStoreUrl::local_filesystem()
+        };
+
+        if has_remote_segments {
+            // For S3-backed segments, skip the metadata cache reader factory.
+            // DataFusion uses the registered S3 object store directly.
+            // The metadata cache optimization can be extended to S3 in a
+            // future ticket (FLA-109 or similar).
+        } else {
+            // Wire the metadata cache as the file reader factory so footer reads
+            // are served from the in-process LRU on all queries after the first.
+            // Clone the store so it is available both for the factory and for the
+            // access-plan builder below — planning pre-warms the cache so that
+            // execution's get_metadata call always gets a hit.
+            let store = state
+                .runtime_env()
+                .object_store(ObjectStoreUrl::local_filesystem())?;
+            let factory = CachedParquetFileReaderFactory::new(
+                Arc::clone(&self.parquet_metadata_cache),
+                Arc::clone(&store),
+            );
+            source = source.with_parquet_file_reader_factory(Arc::new(factory));
+        }
 
         // Build a FileScanConfig with one file group per segment. Each segment
         // file becomes its own partition, enabling parallel reads.
-        let mut builder =
-            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source));
+        let mut builder = FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source));
 
-        for (path, bitmap) in &surviving {
-            let path_str = path.to_str().ok_or_else(|| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "segment path is not valid UTF-8: {}",
-                    path.display()
-                ))
-            })?;
-
-            let file_size = std::fs::metadata(path)
-                .map_err(|e| {
-                    datafusion::common::DataFusionError::Execution(format!(
-                        "failed to read metadata for segment file {}: {e}",
-                        path.display()
-                    ))
-                })?
-                .len();
-
-            let mut file = PartitionedFile::new(path_str, file_size);
+        for (url, file_size, bitmap) in &surviving {
+            // For local paths, strip the leading "/" so the object store path
+            // doesn't double up the slash. For S3 URLs, strip the
+            // "s3://bucket/" prefix — the object store path is relative to
+            // the bucket root.
+            let obj_path = url_to_object_store_path(url);
+            let mut file = PartitionedFile::new(obj_path, *file_size);
 
             // If the inverted index produced a match bitmap for this segment,
-            // load metadata from the cache (pre-warming it for execution) and
-            // build a ParquetAccessPlan that skips row groups with zero matches.
-            if let Some(bm) = bitmap {
+            // and the segment is local, load metadata from the cache
+            // (pre-warming it for execution) and build a ParquetAccessPlan
+            // that skips row groups with zero matches.
+            // For S3 segments we skip this optimization (metadata not cached).
+            if let Some(bm) = bitmap
+                && !has_remote_segments
+            {
+                let local_path = Path::new(url);
+                let store = state
+                    .runtime_env()
+                    .object_store(ObjectStoreUrl::local_filesystem())?;
                 let metadata = self
                     .parquet_metadata_cache
-                    .get_or_load(&store, path)
+                    .get_or_load(&store, local_path)
                     .await
                     .map_err(|e| {
                         datafusion::common::DataFusionError::Execution(format!(
-                            "load parquet metadata for {}: {e}",
-                            path.display()
+                            "load parquet metadata for {url}: {e}"
                         ))
                     })?;
                 if let Some(access_plan) = build_access_plan_from_bitmap(&metadata, bm) {
@@ -566,11 +592,62 @@ fn bitmap_range_to_row_selection(
 }
 
 // ---------------------------------------------------------------------------
+// Object store URL helpers
+// ---------------------------------------------------------------------------
+
+/// Determine the `ObjectStoreUrl` for a given segment URL or path string.
+///
+/// - `s3://bucket-name/…` → `ObjectStoreUrl::parse("s3://bucket-name/")`.
+///   The store must be registered on the runtime env via
+///   [`crate::register_s3_object_store`] before planning.
+/// - Anything else → `ObjectStoreUrl::local_filesystem()`.
+///
+/// # Errors
+///
+/// Returns `DataFusionError::Execution` when an S3 URL is present but the
+/// bucket component produces a malformed `ObjectStoreUrl`.
+pub(crate) fn object_store_url_for_url(url: &str) -> datafusion::common::Result<ObjectStoreUrl> {
+    url.strip_prefix("s3://").map_or_else(
+        || Ok(ObjectStoreUrl::local_filesystem()),
+        |rest| {
+            let bucket = rest.split_once('/').map_or(rest, |(b, _)| b);
+            ObjectStoreUrl::parse(format!("s3://{bucket}/")).map_err(|e| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "invalid S3 object store URL for segment '{url}': {e}"
+                ))
+            })
+        },
+    )
+}
+
+/// Convert a full URL or absolute path to the object store path component.
+///
+/// `DataFusion`'s `PartitionedFile` takes the path *within* the object store:
+/// - For S3: strip `"s3://bucket-name/"` → `"tables/foo/seg/data.parquet"`
+/// - For local: strip the leading `"/"` → `"data/tables/foo/seg/data.parquet"`
+///
+/// The `object_store` crate's `Path::from` normalises separators, so we just
+/// do a string prefix strip.
+fn url_to_object_store_path(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("s3://") {
+        // Strip "bucket/" prefix.
+        return rest
+            .split_once('/')
+            .map_or(rest, |(_bucket, path)| path)
+            .to_owned();
+    }
+    // Local path: strip leading "/" (object_store local fs expects no leading slash).
+    url.trim_start_matches('/').to_owned()
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::parquet_metadata_cache::ParquetMetadataCache;
     use crate::segment::write_segment;
@@ -608,14 +685,32 @@ mod tests {
         );
 
         // Write two segments using the segment writer.
-        let (schema1, meta1) =
-            write_segment(&csv1, "test_table", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment for batch1 should succeed");
-        let (schema2, meta2) =
-            write_segment(&csv2, "test_table", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment for batch2 should succeed");
+        let (schema1, meta1) = write_segment(
+            &csv1,
+            "test_table",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment for batch1 should succeed");
+        let (schema2, meta2) = write_segment(
+            &csv2,
+            "test_table",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment for batch2 should succeed");
 
         // Schemas from both CSV files should match.
         assert_eq!(
@@ -681,10 +776,19 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
 
-        let (schema, meta) =
-            write_segment(&csv, "proj_test", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, meta) = write_segment(
+            &csv,
+            "proj_test",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let seg_dir = data_dir.join("tables").join("proj_test").join(&meta.id);
 
@@ -737,10 +841,19 @@ mod tests {
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\nShanghai,China,24870000\n",
         );
 
-        let (schema, meta) =
-            write_segment(&csv, "filter_test", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, meta) = write_segment(
+            &csv,
+            "filter_test",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let seg_dir = data_dir.join("tables").join("filter_test").join(&meta.id);
 
@@ -820,14 +933,32 @@ mod tests {
             "city,country,population\nLondon,UK,8982000\nParis,France,2161000\n",
         );
 
-        let (schema, meta1) =
-            write_segment(&csv1, "multi_test", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
-        let (_schema2, meta2) =
-            write_segment(&csv2, "multi_test", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, meta1) = write_segment(
+            &csv1,
+            "multi_test",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
+        let (_schema2, meta2) = write_segment(
+            &csv2,
+            "multi_test",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let seg1_dir = data_dir.join("tables").join("multi_test").join(&meta1.id);
         let seg2_dir = data_dir.join("tables").join("multi_test").join(&meta2.id);

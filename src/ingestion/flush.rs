@@ -54,6 +54,7 @@ pub async fn flush_batches(
     no_dictionary_columns: Option<&[String]>,
     partition: i32,
     latest_offset: i64,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
 ) -> Result<Option<SegmentMetadata>> {
     flush_batches_with_cube(
         batches,
@@ -69,6 +70,7 @@ pub async fn flush_batches(
         no_dictionary_columns,
         partition,
         latest_offset,
+        object_store_config,
     )
     .await
 }
@@ -95,6 +97,7 @@ pub async fn flush_batches_with_cube(
     no_dictionary_columns: Option<&[String]>,
     partition: i32,
     latest_offset: i64,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -165,6 +168,7 @@ pub async fn flush_batches_with_cube(
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         }));
     }
 
@@ -358,7 +362,7 @@ pub async fn flush_batches_with_cube(
         .context("range index build failed during flush")?;
     }
 
-    Ok(Some(SegmentMetadata {
+    let mut meta = SegmentMetadata {
         id: segment_id,
         row_count,
         size_bytes,
@@ -370,7 +374,42 @@ pub async fn flush_batches_with_cube(
         inverted_index_hash: None,
         bloom_filter_hash: None,
         range_index_hash: None,
-    }))
+        parquet_location: None,
+    };
+
+    // When S3 is configured, upload the Parquet file and remove the local copy.
+    // All index files remain on disk. No fallback: if the upload fails we
+    // return an error and the segment is not registered in the catalog.
+    if let Some(config) = object_store_config {
+        let store = crate::object_storage::build_object_store(config)?;
+        let key = config.segment_key(table_name, &meta.id);
+        let s3_url = config.segment_url(table_name, &meta.id);
+        let parquet_path = segment_dir.join("data.parquet");
+        crate::object_storage::upload_to_object_store(&store, &parquet_path, &key)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to upload flushed segment '{}' to S3 (key: {key})",
+                    meta.id
+                )
+            })?;
+        std::fs::remove_file(&parquet_path).with_context(|| {
+            format!(
+                "uploaded segment '{}' to S3 but failed to remove local copy: {}",
+                meta.id,
+                parquet_path.display()
+            )
+        })?;
+        meta.parquet_location = Some(s3_url);
+        tracing::info!(
+            segment_id = %meta.id,
+            key = %key,
+            size_bytes = meta.size_bytes,
+            "flushed segment Parquet uploaded to S3, local copy removed"
+        );
+    }
+
+    Ok(Some(meta))
 }
 
 /// Pattern matching deterministic segment IDs: `{table}__p{digit+}__o{digit+}`.
@@ -713,6 +752,7 @@ mod tests {
             None,
             0,
             100,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -768,6 +808,7 @@ mod tests {
             None,
             0,
             0,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -833,6 +874,7 @@ mod tests {
             None,
             0,
             0,
+            None,
         )
         .await
         .expect("flush_batches should succeed for empty input");
@@ -853,6 +895,7 @@ mod tests {
             None,
             0,
             0,
+            None,
         )
         .await
         .expect("flush_batches should succeed for zero-row batch");
@@ -886,6 +929,7 @@ mod tests {
             None,
             0,
             0,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -917,6 +961,7 @@ mod tests {
             None,
             0,
             0,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -965,6 +1010,7 @@ mod tests {
             None,
             0,
             0,
+            None,
         )
         .await
         .expect("flush_batches should succeed")
@@ -1035,6 +1081,7 @@ mod tests {
             None,
             3,
             42,
+            None,
         )
         .await
         .expect("flush should succeed")
@@ -1071,6 +1118,7 @@ mod tests {
             None,
             0,
             100,
+            None,
         )
         .await
         .expect("first flush should succeed")
@@ -1094,6 +1142,7 @@ mod tests {
             None,
             0,
             100,
+            None,
         )
         .await
         .expect("second flush should succeed (idempotent)")
@@ -1131,6 +1180,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         };
 
         // Add once.
@@ -1177,6 +1227,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         };
         catalog
             .add_segment("events", registered)

@@ -174,6 +174,10 @@ struct LoopContext {
     /// in memory during upsert processing and flushed to disk alongside
     /// offset checkpoints.
     bitmap_registry: crate::bitmap_registry::BitmapRegistry,
+    /// S3 object storage configuration. When set, flushed segments are
+    /// uploaded to S3 and the local Parquet file is removed. `None` for
+    /// local-only deployments.
+    object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 /// Fetch the number of partitions for the configured topic.
@@ -250,6 +254,7 @@ impl IngestionTask {
         memory_pressure: Arc<AtomicU8>,
         segments_registry: crate::query_exec::MutableSegmentsRegistry,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
+        object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -305,6 +310,7 @@ impl IngestionTask {
             memory_pressure,
             segments_registry,
             bitmap_registry,
+            object_store_config,
         };
 
         let inner_handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -1156,6 +1162,7 @@ impl IngestionTask {
             no_dictionary_columns.as_deref(),
             ctx.partition,
             latest_offset,
+            ctx.object_store_config.as_deref(),
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
@@ -1344,6 +1351,7 @@ impl IngestionTask {
         no_dictionary_columns: Option<&[String]>,
         partition: i32,
         latest_offset: i64,
+        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     ) -> Result<Option<crate::catalog::SegmentMetadata>> {
         let mut last_error = None;
 
@@ -1361,6 +1369,7 @@ impl IngestionTask {
                 no_dictionary_columns,
                 partition,
                 latest_offset,
+                object_store_config,
             )
             .await
             {

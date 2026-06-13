@@ -234,6 +234,7 @@ pub async fn handle_flush(
             no_dictionary_columns.as_deref(),
             seg.partition(),
             latest_offset,
+            repl_state.object_store_config.as_deref(),
         )
         .await
         .context("failed to flush batches to Parquet during manual flush")?;

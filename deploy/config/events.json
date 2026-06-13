@@ -28,7 +28,7 @@
     {"source_column": "event_time", "derived_column": "event_hour", "function": "HOUR_FROM_TIMESTAMP"}
   ],
   "indexConfig": {
-    "invertedIndexColumns": ["tenant_id", "event_type"],
+    "invertedIndexColumns": ["tenant_id", "event_type", "canonical_id"],
     "bloomFilterColumns": ["canonical_id", "event_id"],
     "starTreeConfig": {
       "dimensions_split_order": ["tenant_id", "event_date", "event_hour", "country", "event_type", "device_type", "browser", "page_url"],

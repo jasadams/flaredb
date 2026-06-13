@@ -937,6 +937,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -1074,6 +1075,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -1184,6 +1186,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");
@@ -1307,6 +1310,7 @@ mod tests {
                     inverted_index_hash: Some(config_hash.clone()),
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("add segment");

@@ -826,13 +826,16 @@ mod tests {
             p
         };
 
-        let (schema, meta1) =
-            write_segment(&csv1, "cities", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment 1");
-        let (_s, meta2) = write_segment(&csv2, "cities", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment 2");
+        let (schema, meta1) = write_segment(
+            &csv1, "cities", &data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment 1");
+        let (_s, meta2) = write_segment(
+            &csv2, "cities", &data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment 2");
 
         let seg1_dir = data_dir.join("tables").join("cities").join(&meta1.id);
         let seg2_dir = data_dir.join("tables").join("cities").join(&meta2.id);
@@ -924,6 +927,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("write_segment");
@@ -990,9 +994,11 @@ mod tests {
         std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
         let csv = write_segment_csv(&csv_dir, "data.csv");
-        let (schema, meta) = write_segment(&csv, "cities", &data_dir, None, None, None, None, None)
-            .await
-            .expect("write_segment");
+        let (schema, meta) = write_segment(
+            &csv, "cities", &data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment");
         let seg_dir = data_dir.join("tables").join("cities").join(&meta.id);
         let parquet_path = seg_dir.join("data.parquet");
 
@@ -1035,10 +1041,19 @@ mod tests {
             .expect("write replacement csv");
             p
         };
-        let (_new_schema, new_meta) =
-            write_segment(&csv2, "cities_tmp", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write replacement segment");
+        let (_new_schema, new_meta) = write_segment(
+            &csv2,
+            "cities_tmp",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write replacement segment");
         let new_seg_dir = data_dir
             .join("tables")
             .join("cities_tmp")

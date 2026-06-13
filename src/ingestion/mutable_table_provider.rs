@@ -370,10 +370,19 @@ mod tests {
             "immutable.csv",
             "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
         );
-        let (schema, meta) =
-            write_segment(&csv, "hybrid_test", &data_dir, None, None, None, None, None)
-                .await
-                .expect("write_segment should succeed");
+        let (schema, meta) = write_segment(
+            &csv,
+            "hybrid_test",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment should succeed");
 
         let seg_dir = data_dir.join("tables").join("hybrid_test").join(&meta.id);
 
@@ -454,6 +463,7 @@ mod tests {
             &csv,
             "filter_hybrid",
             &data_dir,
+            None,
             None,
             None,
             None,

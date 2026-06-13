@@ -200,6 +200,7 @@ impl SegmentQueryExec {
         segments: Vec<Arc<dyn Segment>>,
         request: AggregationRequest,
         schema: SchemaRef,
+        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -250,18 +251,17 @@ impl SegmentQueryExec {
                     }
                 }
                 // Star-tree indexed — handled via rayon in execute(), no setup needed.
-            } else if let Some(path) = seg.parquet_path()
-                && let Some(s) = path.to_str()
+            } else if let Some(url) = seg.parquet_path()
                 && !seg.has_validity_bitmap()
             {
-                scan_paths.push(s.to_owned());
+                scan_paths.push(url);
             }
         }
 
         let scan_ctx = if scan_paths.is_empty() {
             None
         } else {
-            match Self::build_scan_context(&scan_paths, &request) {
+            match Self::build_scan_context(&scan_paths, &request, object_store_config) {
                 Ok(sc) => Some(Arc::new(sc)),
                 Err(e) => {
                     tracing::warn!("failed to build scan context: {e}");
@@ -277,6 +277,7 @@ impl SegmentQueryExec {
                 &cube_paths,
                 &request,
                 cube_dimensions.as_deref().unwrap_or(&[]),
+                object_store_config,
             ) {
                 Ok(sc) => Some(Arc::new(sc)),
                 Err(e) => {
@@ -300,6 +301,7 @@ impl SegmentQueryExec {
     fn build_scan_context(
         scan_paths: &[String],
         request: &AggregationRequest,
+        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     ) -> anyhow::Result<ScanContext> {
         let handle = tokio::runtime::Handle::current();
         tokio::task::block_in_place(|| {
@@ -307,6 +309,10 @@ impl SegmentQueryExec {
                 let ctx = datafusion::prelude::SessionContext::new_with_config(
                     crate::default_session_config(),
                 );
+                if let Some(s3_config) = object_store_config {
+                    crate::register_s3_object_store(&ctx, s3_config)
+                        .map_err(|e| anyhow::anyhow!("register S3 object store: {e}"))?;
+                }
                 for (i, path) in scan_paths.iter().enumerate() {
                     ctx.register_parquet(
                         &format!("_seg{i}"),
@@ -345,6 +351,7 @@ impl SegmentQueryExec {
         cube_paths: &[String],
         request: &AggregationRequest,
         dimensions: &[String],
+        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     ) -> anyhow::Result<ScanContext> {
         let handle = tokio::runtime::Handle::current();
         tokio::task::block_in_place(|| {
@@ -352,6 +359,10 @@ impl SegmentQueryExec {
                 let ctx = datafusion::prelude::SessionContext::new_with_config(
                     crate::default_session_config(),
                 );
+                if let Some(s3_config) = object_store_config {
+                    crate::register_s3_object_store(&ctx, s3_config)
+                        .map_err(|e| anyhow::anyhow!("register S3 object store for cube: {e}"))?;
+                }
                 for (i, path) in cube_paths.iter().enumerate() {
                     ctx.register_parquet(
                         &format!("_cube{i}"),
@@ -624,14 +635,14 @@ impl ExecutionPlan for SegmentQueryExec {
                 cube_count += 1;
             } else if seg.can_use_index(&self.request) {
                 star_tree_segments.push(seg);
-            } else if let Some(path) = seg.parquet_path() {
+            } else if let Some(url) = seg.parquet_path() {
                 let has_hll = self
                     .request
                     .aggregates
                     .iter()
                     .any(|a| a.function == crate::segment_query::AggFunction::DistinctCountHll);
                 if self.scan_ctx.is_some() && !has_hll && !seg.has_validity_bitmap() {
-                    scan_parquet_paths.push(path.to_string_lossy().to_string());
+                    scan_parquet_paths.push(url);
                 } else {
                     individual_segments.push(seg);
                 }
@@ -1003,6 +1014,11 @@ pub struct SegmentQueryPlanner {
     bloom_cache: Option<Arc<BloomFilterCache>>,
     /// Shared LRU cache for range indexes.
     range_cache: Option<Arc<RangeIndexCache>>,
+    /// S3 object storage configuration. When set, the planner registers the
+    /// S3 object store on each ephemeral `SessionContext` created by
+    /// `SegmentQueryExec` and on each `ParquetSegment` that has a remote
+    /// `parquet_location`.
+    object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 impl SegmentQueryPlanner {
@@ -1025,7 +1041,21 @@ impl SegmentQueryPlanner {
             inverted_cache,
             bloom_cache,
             range_cache,
+            object_store_config: None,
         }
+    }
+
+    /// Attach an S3 object storage configuration so S3-backed segments are
+    /// queryable. When set, each `SegmentQueryExec` and each `ParquetSegment`
+    /// with a remote `parquet_location` will have the S3 object store
+    /// registered on their ephemeral `SessionContext`s.
+    #[must_use]
+    pub fn with_object_store_config(
+        mut self,
+        config: std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
+    ) -> Self {
+        self.object_store_config = Some(config);
+        self
     }
 
     /// Attach a mutable segments registry so the planner can include
@@ -1153,35 +1183,61 @@ impl SegmentQueryPlanner {
             }
         });
 
+        // Populate cache misses. Using an explicit loop (rather than
+        // or_insert_with inside Iterator::map) lets us propagate errors — in
+        // particular, the early-failure when a segment has a remote
+        // parquet_location but no S3 config is available.
+        for seg in segment_metas {
+            let key = format!("{table_name}/{}", seg.id);
+            if cache.contains_key(&key) {
+                continue;
+            }
+            tracing::debug!(
+                table = %table_name,
+                segment_id = %seg.id,
+                "segment cache miss — creating lazy-loaded segment"
+            );
+            let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
+            let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
+            let ps = ParquetSegment::with_index_cache_and_location(
+                seg_dir,
+                Arc::clone(table_schema),
+                star_tree_config.cloned(),
+                None,
+                bitmap,
+                seg.row_count,
+                Arc::clone(&self.index_cache),
+                self.inverted_cache.as_ref().map(Arc::clone),
+                self.bloom_cache.as_ref().map(Arc::clone),
+                self.range_cache.as_ref().map(Arc::clone),
+                seg.parquet_location.clone(),
+                seg.size_bytes,
+            );
+            // Wire in the S3 config for segments with remote Parquet locations
+            // so query_via_scan_async can register the object store on its
+            // ephemeral SessionContext. Fail early if the config is missing —
+            // a late failure at query time produces a confusing error message.
+            let ps = if seg.parquet_location.is_some() {
+                let osc = self.object_store_config.as_ref().ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "segment '{}' in table '{table_name}' has a remote parquet_location \
+                         but no S3 config is available — restart FlareDB with \
+                         --s3-endpoint and --s3-bucket",
+                        seg.id
+                    ))
+                })?;
+                ps.with_object_store_config(Arc::clone(osc))
+            } else {
+                ps
+            };
+            cache.insert(key, Arc::new(ps));
+        }
+
         let segments: Vec<Arc<dyn Segment>> = segment_metas
             .iter()
             .map(|seg| {
                 let key = format!("{table_name}/{}", seg.id);
-                let index_cache = &self.index_cache;
-                let inverted_cache = &self.inverted_cache;
-                let bloom_cache = &self.bloom_cache;
-                let entry = cache.entry(key).or_insert_with(|| {
-                    tracing::debug!(
-                        table = %table_name,
-                        segment_id = %seg.id,
-                        "segment cache miss — creating lazy-loaded segment"
-                    );
-                    let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-                    let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
-                    Arc::new(ParquetSegment::with_index_cache(
-                        seg_dir,
-                        Arc::clone(table_schema),
-                        star_tree_config.cloned(),
-                        None,
-                        bitmap,
-                        seg.row_count,
-                        Arc::clone(index_cache),
-                        inverted_cache.as_ref().map(Arc::clone),
-                        bloom_cache.as_ref().map(Arc::clone),
-                        self.range_cache.as_ref().map(Arc::clone),
-                    ))
-                });
-                Arc::clone(entry) as Arc<dyn Segment>
+                Arc::clone(&cache[&key]) as Arc<dyn Segment>
             })
             .collect();
 
@@ -1244,6 +1300,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             segments,
             query_node.request().clone(),
             query_node.output_arrow_schema(),
+            self.object_store_config.as_deref(),
         );
         Ok(Some(Arc::new(exec)))
     }
@@ -1366,7 +1423,13 @@ mod tests {
 
     #[test]
     fn segment_query_exec_debug_output() {
-        let exec = SegmentQueryExec::new("test".to_owned(), vec![], test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![],
+            test_request(),
+            test_schema(),
+            None,
+        );
         let debug_str = format!("{exec:?}");
         assert!(
             debug_str.contains("SegmentQueryExec"),
@@ -1380,7 +1443,13 @@ mod tests {
 
     #[test]
     fn segment_query_exec_is_leaf() {
-        let exec = SegmentQueryExec::new("test".to_owned(), vec![], test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![],
+            test_request(),
+            test_schema(),
+            None,
+        );
         assert!(
             exec.children().is_empty(),
             "exec should be a leaf node with no children"
@@ -1402,6 +1471,7 @@ mod tests {
             vec![seg1, seg2],
             test_request(),
             test_schema(),
+            None,
         );
 
         let ctx = Arc::new(TaskContext::default());
@@ -1453,7 +1523,13 @@ mod tests {
 
     #[tokio::test]
     async fn segment_query_exec_handles_empty_segments() {
-        let exec = SegmentQueryExec::new("test".to_owned(), vec![], test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            vec![],
+            test_request(),
+            test_schema(),
+            None,
+        );
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -1515,8 +1591,13 @@ mod tests {
         let segments: Vec<Arc<dyn Segment>> =
             vec![fixed_seg, Arc::clone(&mutable_seg) as Arc<dyn Segment>];
 
-        let exec =
-            SegmentQueryExec::new("test".to_owned(), segments, test_request(), test_schema());
+        let exec = SegmentQueryExec::new(
+            "test".to_owned(),
+            segments,
+            test_request(),
+            test_schema(),
+            None,
+        );
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -1574,6 +1655,7 @@ mod tests {
             vec![seg],
             test_request(),
             test_schema(),
+            None,
         ));
 
         let stats = QUERY_STATS
@@ -1614,6 +1696,7 @@ mod tests {
             vec![seg],
             test_request(),
             test_schema(),
+            None,
         ));
 
         let ctx = Arc::new(TaskContext::default());
@@ -1655,6 +1738,7 @@ mod tests {
                     inverted_index_hash: None,
                     bloom_filter_hash: None,
                     range_index_hash: None,
+                    parquet_location: None,
                 },
             )
             .expect("should add segment");
@@ -1692,6 +1776,7 @@ mod tests {
             inverted_index_hash: None,
             bloom_filter_hash: None,
             range_index_hash: None,
+            parquet_location: None,
         }];
         let first_segments = planner
             .build_cached_segments("test_table", &segment_metas, &schema, None)
@@ -1780,6 +1865,7 @@ mod tests {
             vec![seg1, seg2],
             count_star_request(),
             count_star_schema(),
+            None,
         ));
 
         let stats = QUERY_STATS
@@ -1840,6 +1926,7 @@ mod tests {
             vec![seg],
             count_star_request(),
             count_star_schema(),
+            None,
         ));
 
         let stats = QUERY_STATS
@@ -1893,6 +1980,7 @@ mod tests {
             vec![stub, mutable],
             count_star_request(),
             count_star_schema(),
+            None,
         ));
 
         let stats = QUERY_STATS
@@ -1945,6 +2033,7 @@ mod tests {
             vec![mutable],
             count_star_request(),
             count_star_schema(),
+            None,
         ));
 
         let stats = QUERY_STATS

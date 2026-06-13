@@ -15,6 +15,7 @@ pub mod index_filter;
 pub mod indexer;
 pub mod ingestion;
 pub mod inverted_index;
+pub mod object_storage;
 pub mod parquet_metadata_cache;
 pub mod parquet_segment;
 pub mod query_exec;
@@ -38,6 +39,23 @@ pub fn default_session_config() -> datafusion::prelude::SessionConfig {
         .set_bool("datafusion.execution.parquet.reorder_filters", true)
         .set_bool("datafusion.execution.parquet.enable_page_index", true)
         .set_bool("datafusion.execution.parquet.bloom_filter_on_read", false)
+}
+
+/// Register an S3-compatible object store on the given [`datafusion::prelude::SessionContext`].
+///
+/// After this call, `DataFusion` can resolve `s3://{bucket}/...` URLs to the
+/// configured store. Called once at startup when `--s3-endpoint` and
+/// `--s3-bucket` are both provided.
+pub fn register_s3_object_store(
+    ctx: &datafusion::prelude::SessionContext,
+    config: &object_storage::ObjectStorageConfig,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let store = object_storage::build_object_store(config)?;
+    let url = url::Url::parse(&format!("s3://{}/", config.bucket))
+        .with_context(|| format!("invalid S3 bucket name: '{}'", config.bucket))?;
+    ctx.runtime_env().register_object_store(&url, store);
+    Ok(())
 }
 
 #[cfg(test)]
