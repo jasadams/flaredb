@@ -823,7 +823,7 @@ fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig)
 
 impl Segment for ParquetSegment {
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
-        self.can_use_star_tree(request) || self.can_use_cube_index(request)
+        self.star_tree_request(request).is_some() || self.can_use_cube_index(request)
     }
 
     fn row_count(&self) -> Option<usize> {
@@ -843,9 +843,18 @@ impl Segment for ParquetSegment {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        if self.can_use_star_tree(request) {
-            tracing::debug!(segment = %seg_name, "star-tree index");
-            self.query_star_tree(request)
+        if let Some(st_request) = self.star_tree_request(request) {
+            let elided = request.range_predicates.len() - st_request.range_predicates.len();
+            tracing::debug!(segment = %seg_name, elided, "star-tree index");
+            if elided > 0 {
+                tracing::debug!(
+                    target: "query_profile",
+                    segment = %seg_name,
+                    elided,
+                    "vacuous range predicates elided for star-tree",
+                );
+            }
+            self.query_star_tree(&st_request)
         } else if self.can_use_cube_index(request) {
             tracing::debug!(segment = %seg_name, "cube index");
             self.query_via_cube(request)
@@ -1063,6 +1072,91 @@ impl ParquetSegment {
             && all_predicates_covered(request, config)
             && all_range_predicates_covered(request, config)
             && all_exclusion_predicates_covered(request, config)
+    }
+
+    /// The request this segment should serve through the star-tree, if any
+    /// (FLA-106 per-segment vacuous-predicate elision).
+    ///
+    /// Returns the request as-is when it already qualifies for the
+    /// star-tree, or a simplified copy with vacuously-true non-dimension
+    /// range predicates removed when THAT qualifies. Returns `None` when the
+    /// segment must answer the original request another way (cube or scan).
+    ///
+    /// Both [`Segment::can_use_index`] and [`Segment::query`] route through
+    /// this method, so plan-time classification and execution always agree.
+    ///
+    /// Gate ordering (the FLA-96 bug class): segments with invalidated rows
+    /// must never reach the star-tree — pre-aggregated values include dead
+    /// rows. `can_use_star_tree` checks this itself, but the gate must also
+    /// precede any simplified-request evaluation, so it is re-checked
+    /// explicitly before elision work begins.
+    fn star_tree_request<'a>(
+        &self,
+        request: &'a AggregationRequest,
+    ) -> Option<std::borrow::Cow<'a, AggregationRequest>> {
+        if self.can_use_star_tree(request) {
+            return Some(std::borrow::Cow::Borrowed(request));
+        }
+        if self.has_invalidated_rows() {
+            return None;
+        }
+        let simplified = self.elide_vacuous_range_predicates(request)?;
+        if self.can_use_star_tree(&simplified) {
+            Some(std::borrow::Cow::Owned(simplified))
+        } else {
+            None
+        }
+    }
+
+    /// Build a simplified request with every non-dimension range predicate
+    /// that this segment's column statistics PROVE vacuously true removed
+    /// (e.g. `event_time >= T` on a segment whose minimum `event_time` is
+    /// already `>= T` filters nothing — see
+    /// [`crate::segment_indexes::stats_prove_all_match`]).
+    ///
+    /// Returns `None` — keep the raw request, status quo — unless EVERY
+    /// non-dimension range predicate is proven vacuous and at least one was
+    /// elided. Dimension-column range predicates are never touched: the
+    /// star-tree serves them exactly via range traversal.
+    fn elide_vacuous_range_predicates(
+        &self,
+        request: &AggregationRequest,
+    ) -> Option<AggregationRequest> {
+        if request.range_predicates.is_empty() {
+            return None;
+        }
+        let config = self.star_tree_config.as_ref()?;
+        if !self.has_star_tree_available() {
+            return None;
+        }
+        let stats = self.indexes.column_stats()?;
+        let dims: HashSet<&str> = config
+            .dimensions_split_order
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let mut retained = Vec::with_capacity(request.range_predicates.len());
+        let mut elided = 0_usize;
+        for rp in &request.range_predicates {
+            if dims.contains(rp.column.as_str()) {
+                retained.push(rp.clone());
+            } else if crate::segment_indexes::stats_prove_all_match(stats, rp) {
+                elided += 1;
+            } else {
+                // A non-dimension range predicate this segment cannot prove
+                // vacuous keeps the whole segment on the scan path — a
+                // partially-simplified request could never use the star-tree.
+                return None;
+            }
+        }
+        if elided == 0 {
+            return None;
+        }
+        Some(AggregationRequest {
+            range_predicates: retained,
+            ..request.clone()
+        })
     }
 }
 
@@ -1437,8 +1531,40 @@ mod tests {
         let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
         let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
 
+        // population spans [1,500,000, 14,000,000]; a lower bound of
+        // 2,000,000 BINDS (it excludes Munich), so FLA-106 elision must not
+        // apply and the segment must take the scan path.
         let request = AggregationRequest {
             group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![RangePredicate {
+                column: "population".to_owned(),
+                lower: Some("2000000".to_owned()),
+                lower_inclusive: true,
+                upper: None,
+                upper_inclusive: false,
+            }],
+            exclusion_predicates: vec![],
+        };
+
+        assert!(
+            !segment.can_use_index(&request),
+            "binding range predicate on non-dimension column must not use star-tree"
+        );
+    }
+
+    // ─── FLA-106: vacuous-predicate elision tests ──────────────────────
+
+    /// Request with a non-dimension range predicate that is vacuously true
+    /// for the test segment (population spans [1.5M, 14M]; bound `>= 1M`
+    /// filters nothing).
+    fn vacuous_range_request() -> AggregationRequest {
+        AggregationRequest {
+            group_by: vec!["country".to_owned()],
             aggregates: vec![AggregateExpr {
                 column: "population".to_owned(),
                 function: AggFunction::Sum,
@@ -1452,11 +1578,175 @@ mod tests {
                 upper_inclusive: false,
             }],
             exclusion_predicates: vec![],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_use_index_elides_vacuous_non_dimension_range_predicate() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+
+        assert!(
+            segment.can_use_index(&vacuous_range_request()),
+            "a range predicate proven vacuous by column stats must be elided, \
+             making the segment star-tree eligible (FLA-106)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn elided_vacuous_range_query_matches_scan_results() {
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        let star_tree_segment =
+            ParquetSegment::new(segment_dir.clone(), Arc::clone(&schema), config, None, 0);
+        // Same data, no star-tree config → forced raw scan with the raw
+        // predicate: the index-independent ground truth.
+        let scan_segment = ParquetSegment::new(segment_dir, schema, None, None, 0);
+
+        let request = vacuous_range_request();
+        assert!(
+            star_tree_segment.can_use_index(&request),
+            "precondition: the star-tree segment must elide and use the index"
+        );
+        assert!(!scan_segment.can_use_index(&request));
+
+        let extract = |batch: RecordBatch| {
+            let countries = extract_string_values(batch.column(0).as_ref());
+            let sums = extract_i64_values(batch.column(1).as_ref());
+            let mut rows: Vec<(String, i64)> = countries.into_iter().zip(sums).collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
         };
+
+        let indexed = extract(star_tree_segment.query(&request).expect("star-tree query"));
+        let scanned = extract(scan_segment.query(&request).expect("scan query"));
+
+        assert_eq!(
+            indexed, scanned,
+            "elided star-tree results must equal raw-scan results"
+        );
+        assert_eq!(
+            indexed,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "vacuous bound filters nothing — all rows aggregate"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vacuous_predicate_never_bypasses_invalidated_rows_gate() {
+        // FLA-106 hard requirement: elision must NEVER route a segment with
+        // invalidated rows to the star-tree (whose pre-aggregations include
+        // the dead rows) — the FLA-96 bug class.
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..6 {
+            bitmap.insert(i);
+        }
+        bitmap.remove(4); // Invalidate row 4 (Munich, DE, 1,500,000).
+
+        let segment = ParquetSegment::new(segment_dir, schema, config, Some(bitmap), 0);
+
+        let request = vacuous_range_request();
+        assert!(
+            !segment.can_use_index(&request),
+            "segment with invalidated rows must NOT use the star-tree even \
+             when the range predicate is vacuous"
+        );
+
+        // And the answer must come from the bitmap-filtered scan: DE loses
+        // Munich. A star-tree answer would report DE = 5,200,000.
+        let batch = segment.query(&request).expect("query should succeed");
+        let countries = extract_string_values(batch.column(0).as_ref());
+        let sums = extract_i64_values(batch.column(1).as_ref());
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(sums).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            vec![
+                ("DE".to_owned(), 3_700_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "invalidated row (Munich) must be excluded — star-tree leak detected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partially_vacuous_request_keeps_raw_scan() {
+        // One vacuous + one binding non-dimension range predicate: the
+        // segment cannot serve the binding one from the star-tree, so the
+        // WHOLE request must stay on the scan path with ALL raw predicates.
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+
+        let mut request = vacuous_range_request();
+        request.range_predicates.push(RangePredicate {
+            column: "population".to_owned(),
+            lower: None,
+            lower_inclusive: false,
+            upper: Some("5000000".to_owned()), // binds: max is 14M
+            upper_inclusive: true,
+        });
 
         assert!(
             !segment.can_use_index(&request),
-            "range predicate on non-dimension column must not use star-tree"
+            "a binding non-dimension range predicate must keep the segment \
+             on the scan path even when another predicate is vacuous"
+        );
+
+        // Scan must apply BOTH raw predicates: population <= 5M keeps
+        // LA (4M), Chicago (2.7M), Berlin (3.7M), Munich (1.5M).
+        let batch = segment.query(&request).expect("query should succeed");
+        let countries = extract_string_values(batch.column(0).as_ref());
+        let sums = extract_i64_values(batch.column(1).as_ref());
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(sums).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            vec![("DE".to_owned(), 5_200_000), ("US".to_owned(), 6_700_000)],
+            "raw predicates must still filter on the scan path"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn elision_preserves_dimension_range_predicates() {
+        // A dimension range predicate (served exactly by star-tree range
+        // traversal) combined with a vacuous non-dimension one: elision
+        // drops only the vacuous predicate and the dimension filter must
+        // still apply.
+        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
+        let segment = ParquetSegment::new(segment_dir, schema, config, None, 0);
+
+        let mut request = vacuous_range_request();
+        request.range_predicates.push(RangePredicate {
+            column: "country".to_owned(),
+            lower: Some("JP".to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        });
+
+        assert!(
+            segment.can_use_index(&request),
+            "dimension range + vacuous non-dimension range must elide to a \
+             star-tree-eligible request"
+        );
+
+        let batch = segment.query(&request).expect("query should succeed");
+        let countries = extract_string_values(batch.column(0).as_ref());
+        let sums = extract_i64_values(batch.column(1).as_ref());
+        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(sums).collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            vec![("JP".to_owned(), 14_000_000), ("US".to_owned(), 14_700_000)],
+            "the retained dimension range predicate (country >= 'JP') must \
+             still filter star-tree results"
         );
     }
 
