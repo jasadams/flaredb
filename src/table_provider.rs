@@ -201,6 +201,7 @@ impl TableProvider for SegmentTable {
 
         // Convert logical filter expressions to a single physical predicate
         // that the Parquet reader can use for row-group and page pruning.
+        // The predicate is cloned into each per-store group's `ParquetSource`.
         let predicate = if filters.is_empty() {
             None
         } else {
@@ -220,31 +221,120 @@ impl TableProvider for SegmentTable {
             Some(datafusion::physical_expr::conjunction(physical_exprs))
         };
 
+        // Group surviving segments by their resolved ObjectStoreUrl. A table
+        // mid-migration to object storage holds BOTH local segments and S3
+        // segments until compaction migrates them all — this is the normal
+        // transition state, not a configuration error. DataFusion resolves
+        // every PartitionedFile in a FileScanConfig against that config's
+        // single store, so local and remote files cannot share one config.
+        // We build one FileScanConfig per store and union them.
+        //
+        // Ordering is preserved via a Vec keyed by the ObjectStoreUrl string so
+        // the single-store common case produces a deterministic, byte-for-byte
+        // identical plan to the pre-split implementation.
+        let mut groups: Vec<(
+            ObjectStoreUrl,
+            bool,
+            Vec<&(String, u64, Option<RoaringBitmap>)>,
+        )> = Vec::new();
+        for item in &surviving {
+            let store_url = object_store_url_for_url(item.0.as_str())?;
+            let is_local = !item.0.starts_with("s3://");
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|(url, _, _)| url.as_str() == store_url.as_str())
+            {
+                group.2.push(item);
+            } else {
+                groups.push((store_url, is_local, vec![item]));
+            }
+        }
+
+        // Statistics (the COUNT(*) shortcut) are only sound for a single store:
+        // total_rows is a whole-table count and cannot be attached to an
+        // individual group without overcounting per store. Apply it only when
+        // there is exactly one group; for the mixed case correctness wins over
+        // the COUNT(*) optimisation and we skip statistics entirely.
+        let single_group = groups.len() == 1;
+
+        let mut group_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(groups.len());
+        for (store_url, is_local, files) in &groups {
+            let config = self
+                .build_group_scan_config(
+                    state,
+                    store_url,
+                    *is_local,
+                    files,
+                    predicate.clone(),
+                    projection,
+                    limit,
+                    single_group.then_some((total_rows, filters.is_empty())),
+                )
+                .await?;
+            group_plans.push(DataSourceExec::from_data_source(config));
+        }
+
+        let plan_us = t_plan.elapsed().as_micros();
+
+        tracing::debug!(
+            target: "query_profile",
+            total_segments,
+            after_prune,
+            prune_us,
+            plan_us,
+            store_groups = groups.len(),
+            total_us = t_scan_total.elapsed().as_micros(),
+            predicates = equality_predicates.len(),
+            "TableProvider::scan pruning",
+        );
+
+        // Single store: return the DataSourceExec directly so the common case
+        // plan is unchanged. Multiple stores: union the per-store scans.
+        if group_plans.len() == 1 {
+            Ok(group_plans.into_iter().next().expect("len checked == 1"))
+        } else {
+            Ok(datafusion::physical_plan::union::UnionExec::try_new(
+                group_plans,
+            )?)
+        }
+    }
+}
+
+impl SegmentTable {
+    /// Build a [`FileScanConfig`](datafusion::datasource::physical_plan::FileScanConfig)
+    /// for a single homogeneous group of surviving segments that all resolve to
+    /// `store_url`.
+    ///
+    /// `is_local` is `true` when `store_url` is the local filesystem: only then
+    /// do we wire the [`CachedParquetFileReaderFactory`] and build per-file
+    /// [`ParquetAccessPlan`]s from the inverted-index bitmap (S3 groups get
+    /// neither, matching the metadata cache's local-only scope).
+    ///
+    /// `statistics` is `Some((total_rows, filters_empty))` only in the
+    /// single-group case; in the multi-store case it is `None` because the
+    /// whole-table `total_rows` cannot be attached to an individual store group.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-store scan config needs all shared scan params threaded through"
+    )]
+    async fn build_group_scan_config(
+        &self,
+        state: &dyn Session,
+        store_url: &ObjectStoreUrl,
+        is_local: bool,
+        files: &[&(String, u64, Option<RoaringBitmap>)],
+        predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+        projection: Option<&Vec<usize>>,
+        limit: Option<usize>,
+        statistics: Option<(Option<usize>, bool)>,
+    ) -> datafusion::common::Result<datafusion::datasource::physical_plan::FileScanConfig> {
         // Build a ParquetSource with the table schema and optional predicate.
         let mut source = ParquetSource::new(Arc::clone(&self.schema));
         if let Some(pred) = predicate {
             source = source.with_predicate(pred);
         }
 
-        // Detect whether any surviving segment is S3-backed.
-        let has_remote_segments = surviving.iter().any(|(url, _, _)| url.starts_with("s3://"));
-
-        // Determine the ObjectStoreUrl for the scan. When segments are a mix
-        // of local and remote this is a configuration error (not expected in
-        // normal operation) — remote segments are an all-or-nothing deployment
-        // decision per table. Use the first segment's URL to decide.
-        let object_store_url = if has_remote_segments {
-            object_store_url_for_url(surviving.first().map_or("", |(url, _, _)| url.as_str()))?
-        } else {
-            ObjectStoreUrl::local_filesystem()
-        };
-
-        if has_remote_segments {
-            // For S3-backed segments, skip the metadata cache reader factory.
-            // DataFusion uses the registered S3 object store directly.
-            // The metadata cache optimization can be extended to S3 in a
-            // future ticket (FLA-109 or similar).
-        } else {
+        if is_local {
             // Wire the metadata cache as the file reader factory so footer reads
             // are served from the in-process LRU on all queries after the first.
             // Clone the store so it is available both for the factory and for the
@@ -260,11 +350,11 @@ impl TableProvider for SegmentTable {
             source = source.with_parquet_file_reader_factory(Arc::new(factory));
         }
 
-        // Build a FileScanConfig with one file group per segment. Each segment
-        // file becomes its own partition, enabling parallel reads.
-        let mut builder = FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source));
+        // Build a FileScanConfig with one file per segment. Each segment file
+        // becomes its own partition, enabling parallel reads.
+        let mut builder = FileScanConfigBuilder::new(store_url.clone(), Arc::new(source));
 
-        for (url, file_size, bitmap) in &surviving {
+        for (url, file_size, bitmap) in files {
             // For local paths, strip the leading "/" so the object store path
             // doesn't double up the slash. For S3 URLs, strip the
             // "s3://bucket/" prefix — the object store path is relative to
@@ -276,9 +366,9 @@ impl TableProvider for SegmentTable {
             // and the segment is local, load metadata from the cache
             // (pre-warming it for execution) and build a ParquetAccessPlan
             // that skips row groups with zero matches.
-            // For S3 segments we skip this optimization (metadata not cached).
+            // S3 segments skip this optimization (metadata not cached locally).
             if let Some(bm) = bitmap
-                && !has_remote_segments
+                && is_local
             {
                 let local_path = Path::new(url);
                 let store = state
@@ -310,11 +400,12 @@ impl TableProvider for SegmentTable {
         builder = builder.with_limit(limit);
 
         // Provide row-count statistics so DataFusion's AggregateStatistics
-        // physical optimiser can replace COUNT(*) with a constant.
-        // Exact when no filters are applied; inexact otherwise (pruning may
-        // have removed rows).
-        if let Some(n) = total_rows {
-            let num_rows = if filters.is_empty() {
+        // physical optimiser can replace COUNT(*) with a constant. Only applied
+        // in the single-store case (see caller) — the whole-table count is not
+        // a valid per-group statistic. Exact when no filters are applied;
+        // inexact otherwise (pruning may have removed rows).
+        if let Some((Some(n), filters_empty)) = statistics {
+            let num_rows = if filters_empty {
                 Precision::Exact(n)
             } else {
                 Precision::Inexact(n)
@@ -330,21 +421,7 @@ impl TableProvider for SegmentTable {
             });
         }
 
-        let config = builder.build();
-        let plan_us = t_plan.elapsed().as_micros();
-
-        tracing::debug!(
-            target: "query_profile",
-            total_segments,
-            after_prune,
-            prune_us,
-            plan_us,
-            total_us = t_scan_total.elapsed().as_micros(),
-            predicates = equality_predicates.len(),
-            "TableProvider::scan pruning",
-        );
-
-        Ok(DataSourceExec::from_data_source(config))
+        Ok(builder.build())
     }
 }
 
@@ -1234,5 +1311,232 @@ mod tests {
             "expected RowGroupAccess::Selection for sparse bitmap, got {:?}",
             row_groups[0]
         );
+    }
+
+    /// A table with BOTH a local segment and an S3-backed segment must return
+    /// all rows from both stores via per-store scan splitting. This exercises
+    /// the raw-scan path (a non-aggregate `SELECT`), which previously built a
+    /// single `ObjectStoreUrl` from the first surviving segment and silently
+    /// failed to resolve the other store's files. The fix groups segments by
+    /// resolved `ObjectStoreUrl` and unions one `DataSourceExec` per group.
+    #[tokio::test]
+    async fn scan_mixed_local_and_s3_segments_returns_all_rows() {
+        use datafusion::arrow::array::Array;
+        use datafusion::arrow::record_batch::RecordBatch;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).unwrap();
+
+        // Local segment: Asian cities.
+        let csv_local = write_csv(
+            &csv_dir,
+            "local.csv",
+            "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
+        );
+        // S3 segment source: European cities (written locally first so we can
+        // read its parquet bytes, then served from the InMemory store).
+        let csv_s3 = write_csv(
+            &csv_dir,
+            "s3.csv",
+            "city,country,population\nLondon,UK,8982000\nParis,France,2161000\nBerlin,Germany,3645000\n",
+        );
+
+        let (schema, local_meta) = write_segment(
+            &csv_local,
+            "test_table",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment for local should succeed");
+        let (schema2, s3_meta) = write_segment(
+            &csv_s3,
+            "test_table",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment for s3 source should succeed");
+        assert_eq!(schema, schema2, "both segments should share a schema");
+
+        let local_seg_dir = data_dir
+            .join("tables")
+            .join("test_table")
+            .join(&local_meta.id);
+        let s3_seg_dir = data_dir.join("tables").join("test_table").join(&s3_meta.id);
+
+        // Read the S3 segment's parquet bytes from where write_segment placed
+        // them, then publish them into an InMemory object store under an
+        // s3-style key. parquet_path() will return the s3:// URL, so the local
+        // copy is never read by the scan.
+        let s3_parquet_path = s3_seg_dir.join("data.parquet");
+        let s3_bytes = std::fs::read(&s3_parquet_path).expect("read s3 segment parquet bytes");
+        let s3_len = s3_bytes.len() as u64;
+        let object_key = format!("tables/test_table/{}/data.parquet", s3_meta.id);
+        let s3_url = format!("s3://test-bucket/{object_key}");
+
+        let in_memory = InMemory::new();
+        in_memory
+            .put(&ObjPath::from(object_key.as_str()), s3_bytes.into())
+            .await
+            .expect("put s3 segment bytes into InMemory store");
+
+        // Local segment via the standard constructor.
+        let local_seg = Arc::new(ParquetSegment::new(
+            local_seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            local_meta.row_count,
+        ));
+
+        // S3 segment: parquet_location set to the s3:// URL, size from the
+        // byte length. Its own (empty) segment_dir holds no data.parquet, so
+        // the scan must resolve the file against the registered s3 store.
+        let s3_seg = Arc::new(ParquetSegment::with_index_cache_and_location(
+            s3_seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            s3_meta.row_count,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
+            None,
+            None,
+            None,
+            Some(s3_url.clone()),
+            s3_len,
+        ));
+
+        assert_eq!(
+            s3_seg.parquet_path().as_deref(),
+            Some(s3_url.as_str()),
+            "s3 segment should report its s3:// URL as the parquet path"
+        );
+        assert_eq!(
+            s3_seg.parquet_size_bytes(),
+            Some(s3_len),
+            "s3 segment should report the byte length as its size"
+        );
+
+        let segment_table =
+            SegmentTable::new(Arc::clone(&schema), vec![local_seg, s3_seg], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("s3://test-bucket/").unwrap(),
+            Arc::new(in_memory),
+        );
+        ctx.register_table("test_table", Arc::new(segment_table))
+            .expect("register_table should succeed");
+
+        // Raw scan (NOT an aggregate) — this is the broken path. Order by
+        // population for deterministic comparison.
+        let sql = "SELECT city, country, population FROM test_table ORDER BY population";
+        let df = ctx.sql(sql).await.expect("SQL query should succeed");
+
+        // Assert the physical plan is a UnionExec over two DataSourceExec —
+        // proving per-store scan splitting actually happened.
+        let plan = df
+            .clone()
+            .create_physical_plan()
+            .await
+            .expect("physical plan should build");
+        let union = find_union_exec(plan.as_ref())
+            .expect("mixed-store scan must produce a UnionExec over per-store DataSourceExec");
+        assert_eq!(
+            union.children().len(),
+            2,
+            "UnionExec should have one child per store group (local + s3)"
+        );
+        // Each union branch must bottom out in a DataSourceExec (the per-store
+        // Parquet scan). The optimizer may wrap a branch in SortExec for the
+        // ORDER BY, so search the subtree rather than expecting a bare scan.
+        for child in union.children() {
+            assert!(
+                contains_data_source_exec(child.as_ref()),
+                "each UnionExec branch must contain a DataSourceExec, got {child:?}"
+            );
+        }
+
+        let results = df.collect().await.expect("collect should succeed");
+        let row_count: usize = results.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            row_count, 5,
+            "should return all 5 rows (2 local + 3 s3) — a partial scan would return fewer"
+        );
+
+        // Verify the exact set of cities, proving BOTH stores were scanned.
+        let mut cities: Vec<String> = Vec::new();
+        for batch in &results {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .expect("city column should be Utf8");
+            for i in 0..col.len() {
+                cities.push(col.value(i).to_owned());
+            }
+        }
+        cities.sort();
+        assert_eq!(
+            cities,
+            vec![
+                "Berlin".to_owned(),
+                "Delhi".to_owned(),
+                "London".to_owned(),
+                "Paris".to_owned(),
+                "Tokyo".to_owned(),
+            ],
+            "rows from both the local store (Tokyo, Delhi) and the s3 store \
+             (London, Paris, Berlin) must be present"
+        );
+    }
+
+    /// Recursively search a physical plan tree for a [`UnionExec`].
+    fn find_union_exec(
+        plan: &dyn ExecutionPlan,
+    ) -> Option<&datafusion::physical_plan::union::UnionExec> {
+        if let Some(u) = plan
+            .as_any()
+            .downcast_ref::<datafusion::physical_plan::union::UnionExec>()
+        {
+            return Some(u);
+        }
+        for child in plan.children() {
+            if let Some(u) = find_union_exec(child.as_ref()) {
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    /// Recursively check whether a physical plan subtree contains a
+    /// [`DataSourceExec`](datafusion::datasource::source::DataSourceExec).
+    fn contains_data_source_exec(plan: &dyn ExecutionPlan) -> bool {
+        if plan
+            .as_any()
+            .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+            .is_some()
+        {
+            return true;
+        }
+        plan.children()
+            .iter()
+            .any(|c| contains_data_source_exec(c.as_ref()))
     }
 }

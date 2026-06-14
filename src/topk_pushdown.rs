@@ -665,6 +665,16 @@ mod tests {
         }
     }
 
+    impl datafusion::physical_plan::DisplayAs for UnknownStatsExec {
+        fn fmt_as(
+            &self,
+            _t: datafusion::physical_plan::DisplayFormatType,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            write!(f, "UnknownStatsExec")
+        }
+    }
+
     impl ExecutionPlan for UnknownStatsExec {
         fn name(&self) -> &str {
             "UnknownStatsExec"
@@ -674,7 +684,7 @@ mod tests {
             self
         }
 
-        fn properties(&self) -> &datafusion::physical_plan::PlanProperties {
+        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
             self.inner.properties()
         }
 
@@ -694,7 +704,8 @@ mod tests {
             &self,
             partition: usize,
             context: Arc<datafusion::execution::TaskContext>,
-        ) -> datafusion::common::Result<datafusion::physical_plan::SendableRecordBatchStream> {
+        ) -> datafusion::common::Result<datafusion::physical_plan::SendableRecordBatchStream>
+        {
             self.inner.execute(partition, context)
         }
 
