@@ -615,7 +615,15 @@ impl ParquetSegment {
                     let store = crate::object_storage::build_object_store(config)?;
                     let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
                         .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-                    let tmp = tempfile::NamedTempFile::new()
+                    // The `.parquet` suffix matters: when the bitmap covers all
+                    // rows, build_validity_access_plan returns None and the scan
+                    // falls to ctx.register_parquet(), which infers Parquet format
+                    // from the file extension. A suffix-less temp name there fails
+                    // with "failed to register Parquet file".
+                    let tmp = tempfile::Builder::new()
+                        .prefix("flaredb-s3seg-")
+                        .suffix(".parquet")
+                        .tempfile()
                         .context("failed to create temp file for S3 bitmap-segment download")?;
                     crate::object_storage::download_from_object_store(&store, key, tmp.path())
                         .await
