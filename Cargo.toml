@@ -40,11 +40,11 @@ lz4_flex = "0.13"
 bytes = "1"
 object_store = { version = "0.13", features = ["aws"] }
 url = "2"
+tempfile = "3"
 
 [dev-dependencies]
 crc32fast = "1"
 reqwest = { version = "0.12", features = ["json"], default-features = false }
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]

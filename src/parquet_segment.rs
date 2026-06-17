@@ -593,27 +593,53 @@ impl ParquetSegment {
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = std::time::Instant::now();
 
-        // Determine the Parquet URL/path string to query.
-        // - S3-backed segment: parquet_str is an "s3://…" URL.
+        // Determine the Parquet path/URL to query.
         // - Local segment: parquet_str is an absolute filesystem path.
-        let parquet_str: String = if let Some(ref url) = self.parquet_location {
-            anyhow::ensure!(
-                self.valid_doc_ids.is_none(),
-                "S3-backed segment has a validity bitmap — upsert compaction must \
-                 complete before a segment is uploaded to object storage"
-            );
-            url.clone()
-        } else {
-            self.segment_dir
-                .join("data.parquet")
-                .to_str()
-                .context("segment parquet path is not valid UTF-8")?
-                .to_owned()
-        };
-        // For code paths that still work with a local PathBuf (validity access
-        // plan, file size stat), derive it from segment_dir. For S3 segments
-        // those code paths are skipped.
-        let parquet_path = self.segment_dir.join("data.parquet");
+        // - S3-backed segment WITHOUT a validity bitmap: parquet_str is the
+        //   "s3://…" URL, scanned directly via the registered S3 object store.
+        // - S3-backed segment WITH a validity bitmap (upsert invalidations):
+        //   validity filtering needs the Parquet locally (footer metadata for
+        //   the access plan + positional row selection over the local-filesystem
+        //   object store), so download it to a temp file and run the same local
+        //   path. `_s3_tmp` keeps the temp file alive until the scan completes.
+        //   For upsert tables, ANY S3-backed segment can accrue a bitmap as later
+        //   upserts supersede its rows, so this path must be supported (FLA-108).
+        let mut _s3_tmp: Option<tempfile::NamedTempFile> = None;
+        let (parquet_str, parquet_path, scan_from_s3): (String, std::path::PathBuf, bool) =
+            if let Some(ref url) = self.parquet_location {
+                if self.valid_doc_ids.is_some() {
+                    let config = self.object_store_config.as_ref().context(
+                        "S3-backed segment has a validity bitmap but no object_store_config — \
+                         call with_object_store_config() when constructing S3-backed segments",
+                    )?;
+                    let store = crate::object_storage::build_object_store(config)?;
+                    let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
+                        .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
+                    let tmp = tempfile::NamedTempFile::new()
+                        .context("failed to create temp file for S3 bitmap-segment download")?;
+                    crate::object_storage::download_from_object_store(&store, key, tmp.path())
+                        .await
+                        .with_context(|| {
+                            format!("failed to download S3 segment for validity-bitmap scan: {url}")
+                        })?;
+                    let path = tmp.path().to_path_buf();
+                    let s = path
+                        .to_str()
+                        .context("temp parquet path is not valid UTF-8")?
+                        .to_owned();
+                    _s3_tmp = Some(tmp);
+                    (s, path, false)
+                } else {
+                    (url.clone(), self.segment_dir.join("data.parquet"), true)
+                }
+            } else {
+                let path = self.segment_dir.join("data.parquet");
+                let s = path
+                    .to_str()
+                    .context("segment parquet path is not valid UTF-8")?
+                    .to_owned();
+                (s, path, false)
+            };
 
         let has_hll = request
             .aggregates
@@ -626,7 +652,7 @@ impl ParquetSegment {
         // stored remotely. The ephemeral SessionContext has its own RuntimeEnv
         // with no stores pre-registered, so DataFusion would fail with "No
         // object store for scheme s3" without this call.
-        if self.parquet_location.is_some() {
+        if scan_from_s3 {
             if let Some(ref s3_config) = self.object_store_config {
                 crate::register_s3_object_store(&ctx, s3_config)
                     .context("failed to register S3 object store on scan context")?;
