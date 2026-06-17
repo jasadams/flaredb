@@ -70,7 +70,15 @@ pub struct CompactionPolicy {
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            min_segment_age: Duration::from_hours(1),
+            // S3-backed segments carrying an upsert validity bitmap cannot be
+            // scanned until compaction materializes the invalidations (the
+            // segment-query guard rejects them). A 1-hour floor left freshly
+            // flushed upsert segments UNQUERYABLE for up to an hour under heavy
+            // churn (observed wedging the profiles dashboard after a reprocess).
+            // A few minutes still amortizes compaction cost while keeping the
+            // unqueryable window short. The orphan-dir physical-delete guard
+            // (ORPHAN_DIR_MIN_AGE) stays at 1h to protect in-flight queries.
+            min_segment_age: Duration::from_secs(120),
             min_invalid_rows: 1000,
             min_invalid_ratio: 0.20,
             scan_interval: Duration::from_mins(1),
