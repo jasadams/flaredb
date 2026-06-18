@@ -78,34 +78,69 @@ impl ObjectStorageConfig {
 /// integration test runs against. It is also a usable local/dev backend.
 pub const IN_MEMORY_ENDPOINT: &str = "memory://";
 
-/// Process-global registry of in-memory stores, keyed by bucket name, so that
-/// the [`IN_MEMORY_ENDPOINT`] backend behaves like a persistent shared bucket
-/// across independent [`build_object_store`] calls.
-fn in_memory_stores() -> &'static Mutex<HashMap<String, Arc<dyn ObjectStore>>> {
+/// Process-global registry of object stores, keyed by config identity, so that
+/// repeated [`build_object_store`] calls reuse one store — and crucially one
+/// `reqwest` HTTP connection pool — instead of constructing a fresh client (and
+/// new TCP/TLS connections) on every segment scan. A query fan-out over many
+/// S3 segments would otherwise spin up a client per scan with no connection
+/// reuse. For [`IN_MEMORY_ENDPOINT`] this also makes the backend behave like a
+/// persistent shared bucket across calls.
+fn store_cache() -> &'static Mutex<HashMap<String, Arc<dyn ObjectStore>>> {
     static STORES: OnceLock<Mutex<HashMap<String, Arc<dyn ObjectStore>>>> = OnceLock::new();
     STORES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Build an object store from the given config.
+/// Cache key uniquely identifying the store a config maps to. Kept in-process
+/// only (never logged), so including the secret is safe and avoids serving a
+/// stale client if credentials are rotated within a process.
+fn store_cache_key(config: &ObjectStorageConfig) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        config.endpoint,
+        config.bucket,
+        config.region,
+        config.allow_http,
+        config.access_key_id,
+        config.secret_access_key,
+    )
+}
+
+/// Build (or reuse) an object store for the given config.
 ///
 /// Returns an `Arc<dyn ObjectStore>` ready for use with `DataFusion` or direct
-/// `put`/`get` calls. When `config.endpoint` is [`IN_MEMORY_ENDPOINT`] a shared
-/// in-memory store (keyed by bucket) is returned; otherwise an `AmazonS3` store
-/// is built from the credentials.
+/// `put`/`get` calls. Stores are cached by config identity ([`store_cache`]) so
+/// the underlying HTTP client and its connection pool are shared across all
+/// callers. When `config.endpoint` is [`IN_MEMORY_ENDPOINT`] a shared in-memory
+/// store is returned; otherwise an `AmazonS3` store is built once and reused.
 pub fn build_object_store(config: &ObjectStorageConfig) -> Result<Arc<dyn ObjectStore>> {
-    if config.endpoint == IN_MEMORY_ENDPOINT {
-        let mut stores = in_memory_stores()
+    let key = store_cache_key(config);
+    {
+        let cache = store_cache()
             .lock()
-            .map_err(|e| anyhow::anyhow!("in-memory object store registry poisoned: {e}"))?;
-        let store = Arc::clone(
-            stores
-                .entry(config.bucket.clone())
-                .or_insert_with(|| Arc::new(InMemory::new()) as Arc<dyn ObjectStore>),
-        );
-        drop(stores);
-        return Ok(store);
+            .map_err(|e| anyhow::anyhow!("object store cache poisoned: {e}"))?;
+        if let Some(store) = cache.get(&key) {
+            return Ok(Arc::clone(store));
+        }
     }
 
+    let store: Arc<dyn ObjectStore> = if config.endpoint == IN_MEMORY_ENDPOINT {
+        Arc::new(InMemory::new())
+    } else {
+        build_amazon_s3(config)?
+    };
+
+    let mut cache = store_cache()
+        .lock()
+        .map_err(|e| anyhow::anyhow!("object store cache poisoned: {e}"))?;
+    // Another thread may have inserted concurrently; keep the first to win so
+    // every caller shares the same client.
+    let store = Arc::clone(cache.entry(key).or_insert(store));
+    drop(cache);
+    Ok(store)
+}
+
+/// Construct a fresh `AmazonS3` store from the config (no caching).
+fn build_amazon_s3(config: &ObjectStorageConfig) -> Result<Arc<dyn ObjectStore>> {
     let mut builder = AmazonS3Builder::new()
         .with_endpoint(&config.endpoint)
         .with_bucket_name(&config.bucket)

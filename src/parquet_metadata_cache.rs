@@ -369,6 +369,103 @@ impl Drop for CachedParquetReader {
     }
 }
 
+// ─── PreloadedMetadataReaderFactory ──────────────────────────────────────
+
+/// A [`ParquetFileReaderFactory`] that serves an already-loaded
+/// [`ParquetMetaData`] for the file it scans, so `DataFusion` does NOT re-read
+/// the Parquet footer from object storage.
+///
+/// The validity-filtered S3 scan path fetches the footer once (to build its
+/// access plan, cached on the segment) and hands it here — eliminating the
+/// duplicate footer round-trip `DataFusion` would otherwise make. Byte reads
+/// (column chunks) still go to the store and are counted in `bytes_scanned`.
+#[derive(Debug)]
+pub struct PreloadedMetadataReaderFactory {
+    metadata: Arc<ParquetMetaData>,
+    store: Arc<dyn ObjectStore>,
+}
+
+impl PreloadedMetadataReaderFactory {
+    pub fn new(metadata: Arc<ParquetMetaData>, store: Arc<dyn ObjectStore>) -> Self {
+        Self { metadata, store }
+    }
+}
+
+impl ParquetFileReaderFactory for PreloadedMetadataReaderFactory {
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        partitioned_file: PartitionedFile,
+        metadata_size_hint: Option<usize>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> datafusion::common::Result<Box<dyn AsyncFileReader + Send>> {
+        let file_metrics = ParquetFileMetrics::new(
+            partition_index,
+            partitioned_file.object_meta.location.as_ref(),
+            metrics,
+        );
+        let mut inner = ParquetObjectReader::new(
+            Arc::clone(&self.store),
+            partitioned_file.object_meta.location.clone(),
+        )
+        .with_file_size(partitioned_file.object_meta.size);
+        if let Some(hint) = metadata_size_hint {
+            inner = inner.with_footer_size_hint(hint);
+        }
+        Ok(Box::new(PreloadedMetadataReader {
+            file_metrics,
+            inner,
+            metadata: Arc::clone(&self.metadata),
+        }))
+    }
+}
+
+/// [`AsyncFileReader`] that returns preloaded [`ParquetMetaData`] from
+/// `get_metadata` (no footer fetch) and delegates byte reads to the store.
+struct PreloadedMetadataReader {
+    file_metrics: ParquetFileMetrics,
+    inner: ParquetObjectReader,
+    metadata: Arc<ParquetMetaData>,
+}
+
+impl fmt::Debug for PreloadedMetadataReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreloadedMetadataReader")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncFileReader for PreloadedMetadataReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        #[allow(clippy::cast_possible_truncation)]
+        self.file_metrics
+            .bytes_scanned
+            .add((range.end - range.start) as usize);
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>>
+    where
+        Self: Send,
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let total: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+        self.file_metrics.bytes_scanned.add(total);
+        self.inner.get_byte_ranges(ranges)
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        _options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+        let metadata = Arc::clone(&self.metadata);
+        async move { Ok(metadata) }.boxed()
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

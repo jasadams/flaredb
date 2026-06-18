@@ -698,11 +698,14 @@ impl ParquetSegment {
         // The footer metadata is read once and cached on the segment (an S3
         // ranged read for remote segments, the local file otherwise), so
         // repeated queries don't re-fetch it.
-        let validity_plan = if self.valid_doc_ids.is_some() {
+        let (validity_plan, footer_metadata) = if self.valid_doc_ids.is_some() {
             let metadata = self.segment_footer_metadata(s3, file_size).await?;
-            self.build_validity_access_plan_from_metadata(&metadata)?
+            (
+                self.build_validity_access_plan_from_metadata(&metadata)?,
+                Some(metadata),
+            )
         } else {
-            None
+            (None, None)
         };
 
         // Two paths:
@@ -729,7 +732,20 @@ impl ParquetSegment {
             let file = PartitionedFile::new(scan_location.clone(), file_size)
                 .with_extensions(Arc::new(access_plan));
 
-            let source = ParquetSource::new(Arc::clone(&self.schema));
+            let mut source = ParquetSource::new(Arc::clone(&self.schema));
+            // Reuse the footer we already fetched for the access plan so the
+            // reader doesn't re-read it from S3 (eliminates a per-query footer
+            // round-trip for remote segments). Local segments read the footer
+            // from the page cache cheaply, so the factory is S3-only.
+            if let (Some((_, config)), Some(metadata)) = (s3, footer_metadata.as_ref()) {
+                let store = crate::object_storage::build_object_store(config)?;
+                source = source.with_parquet_file_reader_factory(Arc::new(
+                    crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(
+                        Arc::clone(metadata),
+                        store,
+                    ),
+                ));
+            }
             let config = FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
                 .with_file(file)
                 .with_projection_indices(Some(projection_indices))

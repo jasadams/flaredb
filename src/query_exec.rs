@@ -28,11 +28,26 @@ use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
 
-/// Max number of segment Parquet scans issued concurrently during a query's
-/// fan-out. These scans are I/O-bound on object storage; running them
-/// concurrently overlaps S3 read latency, while the cap keeps a wide fan-out
-/// from issuing an unbounded number of simultaneous object-store requests.
-const MAX_CONCURRENT_SEGMENT_SCANS: usize = 16;
+/// Default cap on concurrent segment Parquet scans during a query's fan-out.
+/// These scans are I/O-bound on object storage, so the cap is deliberately
+/// higher than the CPU count (threads mostly wait on S3); it bounds how many
+/// simultaneous object-store requests a wide fan-out may issue.
+const DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS: usize = 16;
+
+/// Resolve the concurrent-scan cap, honoring the `FLAREDB_MAX_CONCURRENT_SCANS`
+/// environment override (parsed once) so it can be tuned to the deployment's
+/// object-store throughput without a rebuild. Falls back to
+/// [`DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS`] when unset or invalid.
+fn max_concurrent_segment_scans() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("FLAREDB_MAX_CONCURRENT_SCANS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS)
+    })
+}
 
 /// Scan I/O-bound segments concurrently, returning one result per segment.
 ///
@@ -41,7 +56,7 @@ const MAX_CONCURRENT_SEGMENT_SCANS: usize = 16;
 /// `DataFusion` work (driving them all on a single `block_on` thread only
 /// overlaps the I/O, leaving the CPU/setup serialized, which measured as
 /// near-serial against real object storage). Bounded by
-/// [`MAX_CONCURRENT_SEGMENT_SCANS`] so a wide fan-out can't spawn unbounded
+/// [`max_concurrent_segment_scans`] so a wide fan-out can't spawn unbounded
 /// concurrent object-store requests. Requires a multi-threaded runtime.
 fn scan_segments_concurrently(
     handle: &tokio::runtime::Handle,
@@ -66,7 +81,7 @@ fn scan_segments_concurrently(
                         .map_err(|e| format!("segment query failed: {e}"))
                 }
             }))
-            .buffer_unordered(MAX_CONCURRENT_SEGMENT_SCANS)
+            .buffer_unordered(max_concurrent_segment_scans())
             .collect::<Vec<_>>()
             .await
         })
