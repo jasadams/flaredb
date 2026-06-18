@@ -166,6 +166,7 @@ async fn main() -> Result<()> {
         Arc::clone(&task_health),
         Arc::clone(&parquet_metadata_cache),
         object_store_config.clone(),
+        cli.min_segment_age_secs,
     );
 
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
@@ -511,6 +512,7 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
             None, // no S3 config in tests
+            None, // default compaction min_segment_age in tests
         );
         state.indexer.start();
         state

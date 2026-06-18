@@ -160,6 +160,19 @@ impl BackgroundCompactionTask {
         self
     }
 
+    /// Override the minimum age a segment must reach before it becomes eligible
+    /// for compaction.
+    ///
+    /// This is a test/operator knob. Production should rely on the default
+    /// (see [`CompactionPolicy::default`]); lowering it makes compaction
+    /// rewrite freshly flushed segments sooner, which the local FLA-108
+    /// harness needs to observe compaction end-to-end within a short run.
+    #[must_use]
+    pub const fn with_min_segment_age(mut self, age: Duration) -> Self {
+        self.policy.min_segment_age = age;
+        self
+    }
+
     /// Spawn the background scanning loop if it is not already running.
     ///
     /// The loop scans all upsert tables for compaction candidates at the

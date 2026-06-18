@@ -95,6 +95,7 @@ impl ReplState {
         task_health: TaskHealthRegistry,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
         object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+        min_segment_age_secs: Option<u64>,
     ) -> Self {
         let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
         let pk_index_registry = rust_olap::upsert::new_pk_index_registry();
@@ -102,7 +103,7 @@ impl ReplState {
             rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
 
         let compaction_task = {
-            let task = BackgroundCompactionTask::new(
+            let mut task = BackgroundCompactionTask::new(
                 Arc::clone(catalog),
                 data_dir.to_path_buf(),
                 Arc::clone(&bitmap_registry),
@@ -111,10 +112,12 @@ impl ReplState {
                 Arc::clone(&parquet_metadata_cache),
             );
             if let Some(ref config) = object_store_config {
-                task.with_object_store_config(Arc::clone(config))
-            } else {
-                task
+                task = task.with_object_store_config(Arc::clone(config));
             }
+            if let Some(secs) = min_segment_age_secs {
+                task = task.with_min_segment_age(std::time::Duration::from_secs(secs));
+            }
+            task
         };
 
         Self {

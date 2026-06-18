@@ -35,6 +35,11 @@ pub struct Cli {
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
+    /// Override the compaction `min_segment_age` (seconds). Test/operator knob;
+    /// defaults to 120s when unset. Leave unset in production.
+    #[arg(long, env = "FLAREDB_MIN_SEGMENT_AGE_SECS")]
+    pub min_segment_age_secs: Option<u64>,
+
     /// Maximum memory for the star-tree index LRU cache (e.g. 512M, 1G).
     /// Default: 256M. Indexes are loaded lazily on first query and evicted
     /// under memory pressure.

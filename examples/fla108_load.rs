@@ -24,9 +24,12 @@ const DEVICES: [&str; 3] = ["mobile", "desktop", "tablet"];
 const BROWSERS: [&str; 4] = ["Chrome", "Firefox", "Safari", "Edge"];
 const EVENT_TYPES: [&str; 4] = ["pageview", "click", "login", "feature_use"];
 const PAGES: [&str; 5] = ["/home", "/about", "/cart", "/pricing", "/docs"];
-/// Bounded canonical_id pool per tenant — small enough that re-upserts collide
-/// and supersede earlier rows.
-const IDS_PER_TENANT: u64 = 2_000;
+/// Default bounded canonical_id pool per tenant — small enough that re-upserts
+/// collide and supersede earlier rows. Override with `--ids-per-tenant`: a
+/// LARGER pool spreads invalidations across more segments, biasing toward
+/// PARTIAL (not full) segment invalidation so segments COMPACT rather than
+/// being fully dead-deleted.
+const DEFAULT_IDS_PER_TENANT: u64 = 2_000;
 
 fn now_millis() -> i64 {
     i64::try_from(
@@ -58,15 +61,36 @@ async fn main() -> anyhow::Result<()> {
     let mut brokers = "localhost:19092".to_owned();
     let mut duration_secs = 60u64;
     let mut rate = 4_000u64; // messages/sec across both topics
+    let mut ids_per_tenant = DEFAULT_IDS_PER_TENANT;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--brokers" => brokers = args.next().expect("--brokers value"),
-            "--duration-secs" => duration_secs = args.next().expect("v").parse().expect("u64"),
-            "--rate" => rate = args.next().expect("v").parse().expect("u64"),
+            "--duration-secs" => {
+                duration_secs = args
+                    .next()
+                    .expect("--duration-secs value")
+                    .parse()
+                    .expect("duration-secs: u64");
+            }
+            "--rate" => {
+                rate = args
+                    .next()
+                    .expect("--rate value")
+                    .parse()
+                    .expect("rate: u64");
+            }
+            "--ids-per-tenant" => {
+                ids_per_tenant = args
+                    .next()
+                    .expect("--ids-per-tenant value")
+                    .parse()
+                    .expect("u64");
+            }
             other => panic!("unknown arg: {other}"),
         }
     }
+    assert!(ids_per_tenant > 0, "--ids-per-tenant must be > 0");
 
     let producer: FutureProducer = ClientConfig::new()
         .set("bootstrap.servers", &brokers)
@@ -76,7 +100,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!(
         "fla108_load: brokers={brokers} duration={duration_secs}s rate={rate}/s \
-         (profiles upsert pool={IDS_PER_TENANT}/tenant)"
+         (profiles upsert pool={ids_per_tenant}/tenant)"
     );
 
     // Track delivery outcomes so failures aren't silently swallowed.
@@ -96,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
     // Spawn a task per send that awaits the delivery report and tallies the
     // outcome, so a broker/connection failure is counted (and surfaced) rather
     // than silently dropped.
-    let mut spawn_delivery = |fut: rdkafka::producer::DeliveryFuture| {
+    let spawn_delivery = |fut: rdkafka::producer::DeliveryFuture| {
         let delivered = Arc::clone(&delivered);
         let failed = Arc::clone(&failed);
         let first_err = Arc::clone(&first_err);
@@ -123,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
         let tick_start = Instant::now();
         for _ in 0..per_tick {
             let tenant = rng.pick(&TENANTS);
-            let cid_num = rng.next() % IDS_PER_TENANT;
+            let cid_num = rng.next() % ids_per_tenant;
             let canonical_id = format!("u{cid_num}");
             let ts = now_millis();
 
