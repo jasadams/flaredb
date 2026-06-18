@@ -54,8 +54,9 @@ pub fn register_bitmap(
 
 /// Look up a bitmap by `(table_name, segment_id)`.
 ///
-/// Returns `None` if no bitmap is registered for the given pair.
-pub(crate) fn get_bitmap(
+/// Returns the shared `Arc<RwLock<RoaringBitmap>>` so callers see live upsert
+/// invalidations, or `None` if no bitmap is registered for the given pair.
+pub fn get_bitmap(
     registry: &BitmapRegistry,
     table_name: &str,
     segment_id: &str,
