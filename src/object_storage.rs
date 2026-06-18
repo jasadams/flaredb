@@ -30,7 +30,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 /// All fields must be valid at construction time; there is no lazy validation.
 /// Build this from CLI args (see `cli.rs`) when `s3_endpoint` and `s3_bucket`
 /// are both set.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ObjectStorageConfig {
     /// HTTP/HTTPS endpoint URL for the S3-compatible service.
     pub endpoint: String,
@@ -44,6 +44,24 @@ pub struct ObjectStorageConfig {
     pub region: String,
     /// Allow plain HTTP connections (required for local `MinIO` without TLS).
     pub allow_http: bool,
+}
+
+/// Hand-written `Debug` so the `secret_access_key` is never printed in
+/// cleartext. This config is threaded through `CompactionContext`,
+/// `IngestionTask`, and `ReplState`, so a derived `Debug` would leak the
+/// secret into any `{:?}` log line. All other fields render normally; the
+/// secret renders as the literal string `[REDACTED]`.
+impl std::fmt::Debug for ObjectStorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStorageConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field("region", &self.region)
+            .field("allow_http", &self.allow_http)
+            .finish()
+    }
 }
 
 impl ObjectStorageConfig {
@@ -162,8 +180,11 @@ fn build_amazon_s3(config: &ObjectStorageConfig) -> Result<Arc<dyn ObjectStore>>
 /// Upload a local file to object storage at the given key.
 ///
 /// Reads the entire file into memory, then issues a single `put` to the store.
-/// For files larger than a few hundred MB consider multipart upload in a future
-/// ticket; Parquet segments are typically well under that threshold.
+/// Parquet segments are typically well under a few hundred MB, but very large
+/// segments would buffer the whole file in memory.
+///
+/// TODO(FLA-116): use multipart upload for large segments to avoid buffering
+/// the whole object in memory.
 ///
 /// **No fallback**: if the upload fails this returns an error. The caller must
 /// not silently retain the local file — the contract is that the local copy is
@@ -258,7 +279,11 @@ pub async fn delete_prefix(config: &ObjectStorageConfig, key_prefix: &str) -> Re
 ///
 /// Reads the entire object into memory, then writes it to `dest_path`. Used
 /// by the compaction path, which needs a local copy of the Parquet file to
-/// read and rewrite it.
+/// read and rewrite it. Like the upload path, this buffers the whole object in
+/// memory and so carries the same OOM risk for very large segments.
+///
+/// TODO(FLA-116): use multipart download for large segments to avoid buffering
+/// the whole object in memory.
 pub async fn download_from_object_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -446,6 +471,42 @@ mod tests {
         assert_eq!(
             bucket_from_s3_url("s3://my-bucket/some/path"),
             Some("my-bucket")
+        );
+    }
+
+    #[test]
+    fn debug_redacts_secret_access_key() {
+        let config = ObjectStorageConfig {
+            endpoint: "http://localhost:9000".to_owned(),
+            bucket: "flaredb".to_owned(),
+            access_key_id: "AKIAEXAMPLE".to_owned(),
+            secret_access_key: "super-secret-value".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        };
+
+        let rendered = format!("{config:?}");
+
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "Debug output must redact the secret with the [REDACTED] marker; got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("super-secret-value"),
+            "Debug output must never print the secret in cleartext; got: {rendered}"
+        );
+        // Prove we didn't over-redact: the non-secret fields stay visible.
+        assert!(
+            rendered.contains("flaredb"),
+            "Debug output must still show the bucket; got: {rendered}"
+        );
+        assert!(
+            rendered.contains("http://localhost:9000"),
+            "Debug output must still show the endpoint; got: {rendered}"
+        );
+        assert!(
+            rendered.contains("AKIAEXAMPLE"),
+            "Debug output must still show the access_key_id; got: {rendered}"
         );
     }
 }
