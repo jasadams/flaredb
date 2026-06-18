@@ -604,39 +604,55 @@ impl ParquetSegment {
         //   path. `_s3_tmp` keeps the temp file alive until the scan completes.
         //   For upsert tables, ANY S3-backed segment can accrue a bitmap as later
         //   upserts supersede its rows, so this path must be supported (FLA-108).
-        let mut _s3_tmp: Option<tempfile::NamedTempFile> = None;
         let (parquet_str, parquet_path, scan_from_s3): (String, std::path::PathBuf, bool) =
             if let Some(ref url) = self.parquet_location {
                 if self.valid_doc_ids.is_some() {
-                    let config = self.object_store_config.as_ref().context(
-                        "S3-backed segment has a validity bitmap but no object_store_config — \
-                         call with_object_store_config() when constructing S3-backed segments",
-                    )?;
-                    let store = crate::object_storage::build_object_store(config)?;
-                    let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
-                        .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-                    // The `.parquet` suffix matters: when the bitmap covers all
-                    // rows, build_validity_access_plan returns None and the scan
-                    // falls to ctx.register_parquet(), which infers Parquet format
-                    // from the file extension. A suffix-less temp name there fails
-                    // with "failed to register Parquet file".
-                    let tmp = tempfile::Builder::new()
-                        .prefix("flaredb-s3seg-")
-                        .suffix(".parquet")
-                        .tempfile()
-                        .context("failed to create temp file for S3 bitmap-segment download")?;
-                    crate::object_storage::download_from_object_store(&store, key, tmp.path())
-                        .await
-                        .with_context(|| {
-                            format!("failed to download S3 segment for validity-bitmap scan: {url}")
+                    // S3-backed segment WITH a validity bitmap: validity filtering
+                    // needs the Parquet locally (footer metadata + positional row
+                    // selection). CACHE it in the segment dir and reuse it — the
+                    // Parquet is immutable (only the bitmap changes), so download
+                    // ONCE. Downloading per query serialized concurrent analytics
+                    // scans on the bounded scan pool and saturated disk I/O,
+                    // starving the catalog-write holder (bitmap flush) so /health's
+                    // catalog.read() blocked and the server wedged under load
+                    // (FLA-108). The cached local copy also lets index recovery
+                    // read it.
+                    let local = self.segment_dir.join("data.parquet");
+                    if !local.exists() {
+                        let config = self.object_store_config.as_ref().context(
+                            "S3-backed segment has a validity bitmap but no object_store_config — \
+                             call with_object_store_config() when constructing S3-backed segments",
+                        )?;
+                        let store = crate::object_storage::build_object_store(config)?;
+                        let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
+                            .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
+                        // Download to a temp in the SAME dir, then atomically rename
+                        // into place so a concurrent scan never sees a partial file.
+                        // Concurrent downloaders race harmlessly: last rename wins,
+                        // bytes are identical.
+                        let tmp = tempfile::Builder::new()
+                            .prefix(".dl-")
+                            .suffix(".parquet")
+                            .tempfile_in(&self.segment_dir)
+                            .context("failed to create temp file for S3 segment download")?;
+                        crate::object_storage::download_from_object_store(&store, key, tmp.path())
+                            .await
+                            .with_context(|| {
+                                format!("failed to download S3 segment for validity-bitmap scan: {url}")
+                            })?;
+                        tmp.persist(&local).map_err(|e| {
+                            anyhow::anyhow!(
+                                "failed to persist downloaded S3 segment to {}: {}",
+                                local.display(),
+                                e.error
+                            )
                         })?;
-                    let path = tmp.path().to_path_buf();
-                    let s = path
+                    }
+                    let s = local
                         .to_str()
-                        .context("temp parquet path is not valid UTF-8")?
+                        .context("cached segment parquet path is not valid UTF-8")?
                         .to_owned();
-                    _s3_tmp = Some(tmp);
-                    (s, path, false)
+                    (s, local, false)
                 } else {
                     (url.clone(), self.segment_dir.join("data.parquet"), true)
                 }
