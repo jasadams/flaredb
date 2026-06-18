@@ -166,6 +166,16 @@ async fn main() -> Result<()> {
         Arc::clone(&task_health),
         Arc::clone(&parquet_metadata_cache),
         object_store_config.clone(),
+        crate::repl::IndexCaches {
+            // Zero budget: the SegmentTable native-scan path threaded through
+            // ReplState does not consult star-tree indexes (the non-zero
+            // star-tree budget lives only on the SegmentQueryPlanner path),
+            // mirroring OlapSchema::table.
+            star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+            inverted: Arc::clone(&inverted_cache),
+            bloom: Arc::clone(&bloom_cache),
+            range: Some(Arc::clone(&range_cache)),
+        },
     );
 
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
@@ -511,6 +521,14 @@ mod tests {
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
             None, // no S3 config in tests
+            crate::repl::IndexCaches {
+                // Zero budget mirrors OlapSchema::table — the SegmentTable path
+                // does not use star-tree indexes.
+                star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+                inverted: Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+                bloom: Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+                range: None,
+            },
         );
         state.indexer.start();
         state

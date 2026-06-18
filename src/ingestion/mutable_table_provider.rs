@@ -24,6 +24,9 @@ use datafusion::physical_plan::union::UnionExec;
 
 use super::mutable_segment::MutableSegment;
 use crate::catalog::Catalog;
+use crate::index_cache::{
+    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+};
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 
 /// Shared registry mapping `table_name → live MutableTableProvider`.
@@ -95,6 +98,21 @@ pub struct MutableTableProvider {
     /// DataFusion-native scan path streams S3-backed segments instead of
     /// resolving a removed local `data.parquet` (FLA-108).
     object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Process-wide LRU cache for star-tree indexes. The DataFusion-native scan
+    /// path does not use star-tree indexes (the star-tree optimizer handles
+    /// those), so this is a zero-budget cache by default — mirroring
+    /// `OlapSchema`. Held only so [`refresh_immutable_from_catalog`] can pass a
+    /// consistent cache to each rebuilt segment (FLA-113).
+    star_tree_cache: Arc<StarTreeIndexCache>,
+    /// Shared LRU cache for inverted indexes. Wired in from the process-wide
+    /// cache so immutable segments rebuilt on the live native-scan path share
+    /// the same cache instance as `OlapSchema` and the `SegmentQuery` path
+    /// (FLA-113). `None` falls back to the unaccelerated path.
+    inverted_cache: Option<Arc<InvertedIndexCache>>,
+    /// Shared LRU cache for bloom filters (see `inverted_cache`).
+    bloom_cache: Option<Arc<BloomFilterCache>>,
+    /// Shared LRU cache for range indexes (see `inverted_cache`).
+    range_cache: Option<Arc<RangeIndexCache>>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -123,6 +141,10 @@ impl MutableTableProvider {
             mutable_segments,
             parquet_metadata_cache,
             object_store_config: None,
+            star_tree_cache: Arc::new(StarTreeIndexCache::new(0)),
+            inverted_cache: None,
+            bloom_cache: None,
+            range_cache: None,
         }
     }
 
@@ -134,6 +156,28 @@ impl MutableTableProvider {
         config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
     ) -> Self {
         self.object_store_config = config;
+        self
+    }
+
+    /// Attach the process-wide index LRU caches so immutable segments rebuilt
+    /// from the catalog (see [`refresh_immutable_from_catalog`]) share the same
+    /// caches as `OlapSchema` and the `SegmentQuery` path (FLA-113).
+    ///
+    /// Pass a zero-budget `star_tree_cache` (`StarTreeIndexCache::new(0)`) here:
+    /// the DataFusion-native scan path does not consult star-tree indexes, so a
+    /// non-zero budget would waste memory. Mirror `OlapSchema::table`.
+    #[must_use]
+    pub fn with_index_caches(
+        mut self,
+        star_tree_cache: Arc<StarTreeIndexCache>,
+        inverted_cache: Option<Arc<InvertedIndexCache>>,
+        bloom_cache: Option<Arc<BloomFilterCache>>,
+        range_cache: Option<Arc<RangeIndexCache>>,
+    ) -> Self {
+        self.star_tree_cache = star_tree_cache;
+        self.inverted_cache = inverted_cache;
+        self.bloom_cache = bloom_cache;
+        self.range_cache = range_cache;
         self
     }
 
@@ -187,10 +231,10 @@ impl MutableTableProvider {
                     None,
                     None,
                     *row_count,
-                    Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
-                    None,
-                    None,
-                    None,
+                    Arc::clone(&self.star_tree_cache),
+                    self.inverted_cache.as_ref().map(Arc::clone),
+                    self.bloom_cache.as_ref().map(Arc::clone),
+                    self.range_cache.as_ref().map(Arc::clone),
                     parquet_location.clone(),
                     *size_bytes,
                 );

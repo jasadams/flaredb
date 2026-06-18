@@ -40,6 +40,25 @@ pub struct ActiveIngestion {
     pub partition_count: i32,
 }
 
+/// The process-wide index LRU caches threaded into [`ReplState`] so the live
+/// `MutableTableProvider` native-scan path shares the same cache instances as
+/// `OlapSchema` and the `SegmentQuery` path (FLA-113).
+///
+/// Bundled into one struct so [`ReplState::new`] stays under the argument-count
+/// limit and callers pass the caches as a single named group.
+pub struct IndexCaches {
+    /// Star-tree LRU cache. The `MutableTableProvider` native-scan path uses a
+    /// zero-budget instance (the star-tree optimizer owns the non-zero budget on
+    /// the `SegmentQueryPlanner` path), mirroring `OlapSchema::table`. The
+    /// zero-budget intent lives at the single construction point in `main.rs`.
+    pub star_tree: Arc<rust_olap::index_cache::StarTreeIndexCache>,
+    pub inverted: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    pub bloom: Arc<rust_olap::index_cache::BloomFilterCache>,
+    /// Optional because the range index is optional / being phased in — match
+    /// `OlapSchema`, where `range_cache` is `Option` for the same reason.
+    pub range: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+}
+
 /// Mutable REPL state shared across command handlers.
 pub struct ReplState {
     pub active_ingestions: HashMap<String, ActiveIngestion>,
@@ -81,6 +100,21 @@ pub struct ReplState {
     /// background retention/compaction tasks so file replacements and
     /// deletions can invalidate stale entries.
     pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// Zero-budget star-tree LRU cache shared with the live
+    /// `MutableTableProvider` native-scan path so all four index caches are
+    /// threaded from the single construction point in `main.rs` (FLA-113). The
+    /// non-zero star-tree budget lives exclusively on the `SegmentQueryPlanner`
+    /// path; this path uses zero budget, mirroring `OlapSchema::table`.
+    pub star_tree_cache: Arc<rust_olap::index_cache::StarTreeIndexCache>,
+    /// Process-wide LRU cache for inverted indexes. The same `Arc` is shared
+    /// with `OlapSchema` and the `SegmentQuery` path so the live
+    /// `MutableTableProvider` native-scan path reuses one cache instance
+    /// (FLA-113).
+    pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    /// Process-wide LRU cache for bloom filters (see `inverted_cache`).
+    pub bloom_cache: Arc<rust_olap::index_cache::BloomFilterCache>,
+    /// Process-wide LRU cache for range indexes (see `inverted_cache`).
+    pub range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
     /// S3 object storage configuration. When set, newly flushed segments from
     /// Kafka ingestion are uploaded to S3 so the catalog remains in a
     /// consistent all-local or all-remote state.
@@ -95,7 +129,14 @@ impl ReplState {
         task_health: TaskHealthRegistry,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
         object_store_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+        index_caches: IndexCaches,
     ) -> Self {
+        let IndexCaches {
+            star_tree: star_tree_cache,
+            inverted: inverted_cache,
+            bloom: bloom_cache,
+            range: range_cache,
+        } = index_caches;
         let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
         let pk_index_registry = rust_olap::upsert::new_pk_index_registry();
         let table_provider_registry =
@@ -137,6 +178,10 @@ impl ReplState {
             table_provider_registry,
             parquet_metadata_cache,
             object_store_config,
+            star_tree_cache,
+            inverted_cache,
+            bloom_cache,
+            range_cache,
         }
     }
 }
