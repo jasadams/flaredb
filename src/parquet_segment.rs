@@ -604,66 +604,51 @@ impl ParquetSegment {
         //   path. `_s3_tmp` keeps the temp file alive until the scan completes.
         //   For upsert tables, ANY S3-backed segment can accrue a bitmap as later
         //   upserts supersede its rows, so this path must be supported (FLA-108).
-        let (parquet_str, parquet_path, scan_from_s3): (String, std::path::PathBuf, bool) =
-            if let Some(ref url) = self.parquet_location {
-                if self.valid_doc_ids.is_some() {
-                    // S3-backed segment WITH a validity bitmap: validity filtering
-                    // needs the Parquet locally (footer metadata + positional row
-                    // selection). CACHE it in the segment dir and reuse it — the
-                    // Parquet is immutable (only the bitmap changes), so download
-                    // ONCE. Downloading per query serialized concurrent analytics
-                    // scans on the bounded scan pool and saturated disk I/O,
-                    // starving the catalog-write holder (bitmap flush) so /health's
-                    // catalog.read() blocked and the server wedged under load
-                    // (FLA-108). The cached local copy also lets index recovery
-                    // read it.
-                    let local = self.segment_dir.join("data.parquet");
-                    if !local.exists() {
-                        let config = self.object_store_config.as_ref().context(
-                            "S3-backed segment has a validity bitmap but no object_store_config — \
-                             call with_object_store_config() when constructing S3-backed segments",
-                        )?;
-                        let store = crate::object_storage::build_object_store(config)?;
-                        let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
-                            .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-                        // Download to a temp in the SAME dir, then atomically rename
-                        // into place so a concurrent scan never sees a partial file.
-                        // Concurrent downloaders race harmlessly: last rename wins,
-                        // bytes are identical.
-                        let tmp = tempfile::Builder::new()
-                            .prefix(".dl-")
-                            .suffix(".parquet")
-                            .tempfile_in(&self.segment_dir)
-                            .context("failed to create temp file for S3 segment download")?;
-                        crate::object_storage::download_from_object_store(&store, key, tmp.path())
-                            .await
-                            .with_context(|| {
-                                format!("failed to download S3 segment for validity-bitmap scan: {url}")
-                            })?;
-                        tmp.persist(&local).map_err(|e| {
-                            anyhow::anyhow!(
-                                "failed to persist downloaded S3 segment to {}: {}",
-                                local.display(),
-                                e.error
-                            )
-                        })?;
-                    }
-                    let s = local
-                        .to_str()
-                        .context("cached segment parquet path is not valid UTF-8")?
-                        .to_owned();
-                    (s, local, false)
-                } else {
-                    (url.clone(), self.segment_dir.join("data.parquet"), true)
-                }
-            } else {
-                let path = self.segment_dir.join("data.parquet");
-                let s = path
-                    .to_str()
-                    .context("segment parquet path is not valid UTF-8")?
-                    .to_owned();
-                (s, path, false)
-            };
+        // Resolve the segment's Parquet to a LOCAL path. An S3-backed segment is
+        // cached in its segment dir on first access and reused thereafter — the
+        // Parquet is immutable, so it is downloaded ONCE. This keeps slow S3
+        // network reads out of the per-query scan path entirely. Doing them per
+        // query — whether a direct S3 scan (no-bitmap segments) or a download
+        // (bitmap segments) — serialized concurrent analytics scans on the bounded
+        // scan (rayon) pool driven by block_on, starving the catalog-write holder
+        // (bitmap flush) so /health's catalog.read() blocked and the whole server
+        // wedged under load (FLA-108). The local copy also lets validity-bitmap
+        // filtering and index recovery read it.
+        let parquet_path = self.segment_dir.join("data.parquet");
+        if let Some(ref url) = self.parquet_location
+            && !parquet_path.exists()
+        {
+            let config = self.object_store_config.as_ref().context(
+                "S3-backed segment has no object_store_config — call \
+                 with_object_store_config() when constructing S3-backed segments",
+            )?;
+            let store = crate::object_storage::build_object_store(config)?;
+            let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
+                .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
+            // Download to a temp in the SAME dir, then atomically rename into
+            // place so a concurrent scan never observes a partial file.
+            // Concurrent downloaders race harmlessly: last rename wins, bytes are
+            // identical.
+            let tmp = tempfile::Builder::new()
+                .prefix(".dl-")
+                .suffix(".parquet")
+                .tempfile_in(&self.segment_dir)
+                .context("failed to create temp file for S3 segment download")?;
+            crate::object_storage::download_from_object_store(&store, key, tmp.path())
+                .await
+                .with_context(|| format!("failed to download S3 segment: {url}"))?;
+            tmp.persist(&parquet_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to persist downloaded S3 segment to {}: {}",
+                    parquet_path.display(),
+                    e.error
+                )
+            })?;
+        }
+        let parquet_str = parquet_path
+            .to_str()
+            .context("segment parquet path is not valid UTF-8")?
+            .to_owned();
 
         let has_hll = request
             .aggregates
@@ -672,21 +657,9 @@ impl ParquetSegment {
 
         let t0 = std::time::Instant::now();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        // Register the S3 object store when this segment's Parquet file is
-        // stored remotely. The ephemeral SessionContext has its own RuntimeEnv
-        // with no stores pre-registered, so DataFusion would fail with "No
-        // object store for scheme s3" without this call.
-        if scan_from_s3 {
-            if let Some(ref s3_config) = self.object_store_config {
-                crate::register_s3_object_store(&ctx, s3_config)
-                    .context("failed to register S3 object store on scan context")?;
-            } else {
-                anyhow::bail!(
-                    "segment has a remote parquet_location but no object_store_config — \
-                     call with_object_store_config() when constructing S3-backed segments"
-                );
-            }
-        }
+        // All scans now read the LOCAL cached Parquet (S3-backed segments are
+        // materialized to the segment dir above), so no S3 object store needs to
+        // be registered on this ephemeral SessionContext.
         let ctx_us = t0.elapsed().as_micros();
 
         // For upsert segments with a partial validity bitmap, the bitmap is
