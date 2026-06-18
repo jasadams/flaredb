@@ -370,12 +370,22 @@ pub fn start_ingestion_pipeline(
         Arc::clone(&repl_state.parquet_metadata_cache),
     ));
 
-    let mutable_provider = Arc::new(MutableTableProvider::new(
-        Arc::clone(&schema),
-        immutable_table,
-        Arc::clone(&mutable_segments),
-        Arc::clone(&repl_state.parquet_metadata_cache),
-    ));
+    let mutable_provider = Arc::new(
+        MutableTableProvider::new(
+            Arc::clone(&schema),
+            immutable_table,
+            Arc::clone(&mutable_segments),
+            Arc::clone(&repl_state.parquet_metadata_cache),
+        )
+        .with_object_store_config(repl_state.object_store_config.clone()),
+    );
+    // Rebuild the immutable snapshot from the catalog so S3-backed segments
+    // carry their parquet_location + store config (the initial build above uses
+    // local-only ParquetSegment::new). Without this the DataFusion-native scan
+    // path resolves S3 segments to a removed local data.parquet (FLA-108).
+    mutable_provider
+        .refresh_immutable_from_catalog(catalog, table_name)
+        .context("failed to build S3-aware immutable snapshot for live provider")?;
     let table_ref = format!("public.{table_name}");
     if let Err(e) = ctx.deregister_table(&table_ref) {
         eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
