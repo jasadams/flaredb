@@ -39,15 +39,31 @@ pub struct ParquetMetadataCache {
 }
 
 struct CacheInner {
-    entries: HashMap<PathBuf, CacheEntry>,
-    access_order: VecDeque<PathBuf>,
+    entries: HashMap<CacheKey, CacheEntry>,
+    access_order: VecDeque<CacheKey>,
     max_entries: usize,
+}
+
+/// Cache key discriminating the two segment-storage models.
+///
+/// - `Local`: a local-filesystem Parquet file, keyed by its absolute path and
+///   validated on every lookup against the file's current size + mtime
+///   (compaction/retention can replace a local file in place).
+/// - `Immutable`: an object-store URL (S3/GCS/Azure). The URL names an
+///   immutable object — a new write produces a new key — so there is nothing
+///   to validate and the footer is fetched at most once per node.
+#[derive(Hash, Eq, PartialEq, Clone, Debug)]
+enum CacheKey {
+    Local(PathBuf),
+    Immutable(String),
 }
 
 struct CacheEntry {
     metadata: Arc<ParquetMetaData>,
-    file_size: u64,
-    mtime: SystemTime,
+    /// `Some((size, mtime))` for local entries (validated on lookup); `None`
+    /// for immutable object-store entries (never validated — the URL is the
+    /// identity of an immutable object).
+    validation: Option<(u64, SystemTime)>,
 }
 
 impl fmt::Debug for ParquetMetadataCache {
@@ -81,12 +97,32 @@ impl ParquetMetadataCache {
 
     /// Return cached metadata for `path` if the file's size and mtime still
     /// match the stored values.  Moves the entry to the MRU position on a
-    /// hit.
+    /// hit.  Thin `&Path` wrapper over [`Self::get_if_valid_key`] for the
+    /// local-filesystem path (the unit-test-facing signature).
     fn get_if_valid(
         &self,
         path: &Path,
         current_size: u64,
         current_mtime: SystemTime,
+    ) -> Option<Arc<ParquetMetaData>> {
+        self.get_if_valid_key(
+            &CacheKey::Local(path.to_path_buf()),
+            Some((current_size, current_mtime)),
+        )
+    }
+
+    /// Return cached metadata for `key`, moving the entry to the MRU position
+    /// on a hit.
+    ///
+    /// When `validation` is `Some((size, mtime))` (local entries) the stored
+    /// size + mtime must match or the entry is treated as stale (a miss). When
+    /// `validation` is `None` (immutable object-store entries) any stored entry
+    /// is a hit — the URL identifies an immutable object, so there is nothing
+    /// to validate.
+    fn get_if_valid_key(
+        &self,
+        key: &CacheKey,
+        validation: Option<(u64, SystemTime)>,
     ) -> Option<Arc<ParquetMetaData>> {
         let mut inner = self
             .inner
@@ -96,19 +132,39 @@ impl ParquetMetadataCache {
             })
             .ok()?;
 
-        let entry = inner.entries.get(path)?;
-        if entry.file_size != current_size || entry.mtime != current_mtime {
-            return None;
+        let entry = inner.entries.get(key)?;
+        if let Some((current_size, current_mtime)) = validation {
+            match entry.validation {
+                Some((size, mtime)) if size == current_size && mtime == current_mtime => {}
+                _ => return None,
+            }
         }
         let arc = Arc::clone(&entry.metadata);
-        touch_access_order(&mut inner.access_order, path);
+        touch_access_order(&mut inner.access_order, key);
         drop(inner);
         Some(arc)
     }
 
-    /// Insert or replace the entry for `path`.  Evicts the LRU entry when
-    /// `max_entries` is reached.  No-ops if `max_entries == 0`.
+    /// Insert or replace the local-filesystem entry for `path`.  Thin `&Path`
+    /// wrapper over [`Self::put_key`] (the unit-test-facing signature).
     fn put(&self, path: &Path, metadata: Arc<ParquetMetaData>, file_size: u64, mtime: SystemTime) {
+        self.put_key(
+            CacheKey::Local(path.to_path_buf()),
+            metadata,
+            Some((file_size, mtime)),
+        );
+    }
+
+    /// Insert or replace the entry for `key`.  Evicts the LRU entry when
+    /// `max_entries` is reached.  No-ops if `max_entries == 0`.  `validation`
+    /// is `Some((size, mtime))` for local entries and `None` for immutable
+    /// object-store entries.
+    fn put_key(
+        &self,
+        key: CacheKey,
+        metadata: Arc<ParquetMetaData>,
+        validation: Option<(u64, SystemTime)>,
+    ) {
         let Ok(mut inner) = self.inner.lock().map_err(|e| {
             tracing::warn!("parquet metadata cache lock poisoned on put: {e}");
         }) else {
@@ -119,10 +175,10 @@ impl ParquetMetadataCache {
             return;
         }
 
-        // Remove existing entry for this path (update case) so the new
+        // Remove existing entry for this key (update case) so the new
         // version lands at the MRU position instead of keeping the old slot.
-        if inner.entries.remove(path).is_some()
-            && let Some(pos) = inner.access_order.iter().position(|p| p == path)
+        if inner.entries.remove(&key).is_some()
+            && let Some(pos) = inner.access_order.iter().position(|k| k == &key)
         {
             inner.access_order.remove(pos);
         }
@@ -131,21 +187,20 @@ impl ParquetMetadataCache {
         while inner.entries.len() >= inner.max_entries {
             if let Some(evict_key) = inner.access_order.pop_front() {
                 inner.entries.remove(&evict_key);
-                tracing::debug!(path = %evict_key.display(), "evicted parquet metadata from cache");
+                tracing::debug!(key = ?evict_key, "evicted parquet metadata from cache");
             } else {
                 break;
             }
         }
 
+        inner.access_order.push_back(key.clone());
         inner.entries.insert(
-            path.to_path_buf(),
+            key,
             CacheEntry {
                 metadata,
-                file_size,
-                mtime,
+                validation,
             },
         );
-        inner.access_order.push_back(path.to_path_buf());
     }
 
     /// Load [`ParquetMetaData`] for `path`, serving from the cache when the
@@ -198,15 +253,64 @@ impl ParquetMetadataCache {
         Ok(arc)
     }
 
+    /// Load [`ParquetMetaData`] for an immutable object-store segment, serving
+    /// from the cache when an entry for `location_key` already exists.
+    ///
+    /// `key` is the object-store path within `store`; `location_key` is the
+    /// stable cache identity (the full `s3://…` URL the segment reports). The
+    /// object is immutable — a new write produces a new URL — so there is no
+    /// size/mtime validation: the footer is fetched at most once per node and
+    /// every subsequent lookup is a hit.
+    ///
+    /// On a miss the footer + page indexes are read via `store` and inserted.
+    /// Errors propagate; there is no fall-back to an unpruned scan (CLAUDE.md:
+    /// no fallback code).
+    ///
+    /// INVARIANT: immutable entries are never invalidated, so callers MUST
+    /// guarantee that once a key's object is written it never changes — a new
+    /// write must produce a new URL/key (and therefore a new `location_key`).
+    pub async fn get_or_load_immutable(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        key: &object_store::path::Path,
+        location_key: &str,
+        file_size: u64,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        let cache_key = CacheKey::Immutable(location_key.to_owned());
+
+        if let Some(cached) = self.get_if_valid_key(&cache_key, None) {
+            return Ok(cached);
+        }
+
+        self.miss_count.fetch_add(1, Ordering::Relaxed);
+
+        let mut reader =
+            ParquetObjectReader::new(Arc::clone(store), key.clone()).with_file_size(file_size);
+
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .load_and_finish(&mut reader, file_size)
+            .await
+            .map_err(|e| {
+                ParquetError::General(format!("load parquet metadata for {location_key}: {e}"))
+            })?;
+        let arc = Arc::new(metadata);
+
+        self.put_key(cache_key, Arc::clone(&arc), None);
+
+        Ok(arc)
+    }
+
     /// Remove the cached entry for `path`, forcing a fresh load on the next
     /// access.  Called by compaction and retention after replacing or deleting
     /// a segment file.
     pub fn invalidate(&self, path: &Path) {
+        let key = CacheKey::Local(path.to_path_buf());
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.entries.remove(path).is_some()
-            && let Some(pos) = inner.access_order.iter().position(|p| p == path)
+        if inner.entries.remove(&key).is_some()
+            && let Some(pos) = inner.access_order.iter().position(|k| k == &key)
         {
             inner.access_order.remove(pos);
         }
@@ -224,11 +328,11 @@ impl ParquetMetadataCache {
 }
 
 /// Move `key` to the back (most-recently-used end) of the access-order deque.
-fn touch_access_order(order: &mut VecDeque<PathBuf>, key: &Path) {
-    if let Some(pos) = order.iter().position(|p| p == key) {
+fn touch_access_order(order: &mut VecDeque<CacheKey>, key: &CacheKey) {
+    if let Some(pos) = order.iter().position(|k| k == key) {
         order.remove(pos);
     }
-    order.push_back(key.to_path_buf());
+    order.push_back(key.clone());
 }
 
 // ─── CachedParquetFileReaderFactory ──────────────────────────────────────
@@ -244,11 +348,65 @@ fn touch_access_order(order: &mut VecDeque<PathBuf>, key: &Path) {
 pub struct CachedParquetFileReaderFactory {
     cache: Arc<ParquetMetadataCache>,
     store: Arc<dyn ObjectStore>,
+    mode: ReaderMode,
+    /// The store-authority string (e.g. `s3://bucket-name/`) used to make the
+    /// immutable cache key globally unique across buckets. The `cache` is
+    /// shared across every per-store group in a `SegmentTable`, and the
+    /// bucket-relative object path is NOT unique across buckets — two buckets
+    /// can each hold a segment at the same relative path. Composing the
+    /// authority into the cache key prevents one bucket's footer from being
+    /// silently served for another bucket's file (the immutable path skips
+    /// size/mtime validation, so such a collision would be silent).
+    ///
+    /// Empty for [`ReaderMode::Local`] (the local path keys by absolute path,
+    /// which is already globally unique); set for [`ReaderMode::Immutable`].
+    store_authority: String,
+}
+
+/// How a [`CachedParquetFileReaderFactory`] keys and validates the metadata it
+/// caches, so one factory (and one reader) serves both storage models without
+/// duplicating the struct.
+///
+/// - `Local`: reconstruct the absolute local-filesystem path and validate the
+///   cached footer against the file's size + mtime on each lookup.
+/// - `Immutable`: key by the object-store URL with no validation — the URL
+///   names an immutable object (compute/storage-separated S3 segments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderMode {
+    Local,
+    Immutable,
 }
 
 impl CachedParquetFileReaderFactory {
+    /// Local-filesystem mode: footer reads are keyed by absolute path and
+    /// validated against file size + mtime.
     pub fn new(cache: Arc<ParquetMetadataCache>, store: Arc<dyn ObjectStore>) -> Self {
-        Self { cache, store }
+        Self {
+            cache,
+            store,
+            mode: ReaderMode::Local,
+            store_authority: String::new(),
+        }
+    }
+
+    /// Immutable object-store mode (S3/GCS/Azure): footer reads are keyed by
+    /// the object's URL with no size/mtime validation — the object is
+    /// immutable, so the footer is fetched at most once per node.
+    ///
+    /// `store_authority` is the store-authority string (e.g. `s3://bucket/`)
+    /// that qualifies the cache key so footers from different buckets sharing
+    /// the same bucket-relative object path never collide.
+    pub fn new_immutable(
+        cache: Arc<ParquetMetadataCache>,
+        store: Arc<dyn ObjectStore>,
+        store_authority: String,
+    ) -> Self {
+        Self {
+            cache,
+            store,
+            mode: ReaderMode::Immutable,
+            store_authority,
+        }
     }
 }
 
@@ -267,19 +425,29 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         );
         let file_size = partitioned_file.object_meta.size;
 
-        // Reconstruct the absolute local-filesystem path.  The
-        // LocalFileSystem ObjectStore normalises paths by stripping the
-        // leading `/`, so we prepend it back for stat() and cache keying.
-        let abs_path = PathBuf::from(format!(
-            "/{}",
-            partitioned_file.object_meta.location.as_ref()
-        ));
+        let obj_location = partitioned_file.object_meta.location.clone();
 
-        let mut inner = ParquetObjectReader::new(
-            Arc::clone(&self.store),
-            partitioned_file.object_meta.location.clone(),
-        )
-        .with_file_size(file_size);
+        // How the reader keys the metadata cache for this file.
+        let key = match self.mode {
+            // Reconstruct the absolute local-filesystem path.  The
+            // LocalFileSystem ObjectStore normalises paths by stripping the
+            // leading `/`, so we prepend it back for stat() and cache keying.
+            ReaderMode::Local => ReaderKey::Local(PathBuf::from(format!(
+                "/{}",
+                partitioned_file.object_meta.location.as_ref()
+            ))),
+            // Immutable object-store: read from the bucket-relative object
+            // path, but key the cache by the store authority composed with
+            // that path so footers never collide across buckets that share a
+            // relative path. The GET still uses the bucket-relative path.
+            ReaderMode::Immutable => ReaderKey::Immutable {
+                path: obj_location.clone(),
+                location_key: format!("{}|{}", self.store_authority, obj_location.as_ref()),
+            },
+        };
+
+        let mut inner = ParquetObjectReader::new(Arc::clone(&self.store), obj_location)
+            .with_file_size(file_size);
 
         if let Some(hint) = metadata_size_hint {
             inner = inner.with_footer_size_hint(hint);
@@ -289,12 +457,25 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             file_metrics,
             inner,
             partitioned_file,
-            path: abs_path,
+            key,
             cache: Arc::clone(&self.cache),
             store: Arc::clone(&self.store),
             file_size,
         }))
     }
+}
+
+/// Per-file cache-keying data captured when a [`CachedParquetReader`] is
+/// created, so `get_metadata` dispatches to the matching cache path.
+enum ReaderKey {
+    /// Local file: absolute path used for stat-validated cache lookup.
+    Local(PathBuf),
+    /// Immutable object-store file: object-store path to read from plus the
+    /// stable URL used as the (never-validated) cache key.
+    Immutable {
+        path: object_store::path::Path,
+        location_key: String,
+    },
 }
 
 // ─── CachedParquetReader ─────────────────────────────────────────────────
@@ -306,7 +487,7 @@ pub struct CachedParquetReader {
     pub file_metrics: ParquetFileMetrics,
     pub inner: ParquetObjectReader,
     partitioned_file: PartitionedFile,
-    path: PathBuf,
+    key: ReaderKey,
     cache: Arc<ParquetMetadataCache>,
     store: Arc<dyn ObjectStore>,
     file_size: u64,
@@ -314,9 +495,16 @@ pub struct CachedParquetReader {
 
 impl fmt::Debug for CachedParquetReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachedParquetReader")
-            .field("path", &self.path)
-            .field("file_size", &self.file_size)
+        let mut dbg = f.debug_struct("CachedParquetReader");
+        match &self.key {
+            ReaderKey::Local(path) => {
+                dbg.field("path", path);
+            }
+            ReaderKey::Immutable { location_key, .. } => {
+                dbg.field("location_key", location_key);
+            }
+        }
+        dbg.field("file_size", &self.file_size)
             .finish_non_exhaustive()
     }
 }
@@ -350,8 +538,23 @@ impl AsyncFileReader for CachedParquetReader {
         // not borrow `self` across the await point.
         let cache = Arc::clone(&self.cache);
         let store = Arc::clone(&self.store);
-        let path = self.path.clone();
-        async move { cache.get_or_load(&store, &path).await }.boxed()
+        let file_size = self.file_size;
+        match &self.key {
+            ReaderKey::Local(path) => {
+                let path = path.clone();
+                async move { cache.get_or_load(&store, &path).await }.boxed()
+            }
+            ReaderKey::Immutable { path, location_key } => {
+                let path = path.clone();
+                let location_key = location_key.clone();
+                async move {
+                    cache
+                        .get_or_load_immutable(&store, &path, &location_key, file_size)
+                        .await
+                }
+                .boxed()
+            }
+        }
     }
 }
 

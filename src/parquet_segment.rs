@@ -133,6 +133,15 @@ impl std::fmt::Debug for ParquetSegment {
     }
 }
 
+/// Identifies the single Parquet file a scan reads: the object store it lives
+/// in, its path within that store, and its size. Bundled so the shared scan
+/// helper takes one parameter instead of three positional ones.
+struct ScanTarget<'a> {
+    object_store_url: &'a ObjectStoreUrl,
+    scan_location: &'a str,
+    file_size: u64,
+}
+
 impl ParquetSegment {
     /// Create a new `ParquetSegment` wrapping the given segment directory.
     ///
@@ -601,6 +610,90 @@ impl ParquetSegment {
         Ok(Some(plan))
     }
 
+    /// Scan a single Parquet file via a [`FileScanConfig`], collect the
+    /// (projected, optionally validity-filtered) batches into a `MemTable`
+    /// registered as `segment_data`, and return it as a [`DataFrame`] plus the
+    /// number of rows read.
+    ///
+    /// Shared by the validity-bitmap branch (which passes `access_plan =
+    /// Some(..)`) and the S3 no-bitmap branch (which passes `None`). Both
+    /// project to only the columns the query needs (mirroring `DataFusion`'s
+    /// projection pushdown) and both hand the reader an already-loaded footer
+    /// via [`PreloadedMetadataReaderFactory`] when a `preloaded` `(metadata,
+    /// store)` pair is supplied, so the footer is never re-read from object
+    /// storage. The local-bitmap case passes `preloaded = None`: the footer is
+    /// read from the local page cache cheaply, so no factory is wired (matching
+    /// the prior behavior).
+    ///
+    /// Returns an empty-result `DataFrame` sentinel via `Ok(None)` when the
+    /// scan produced no batches, so the caller can short-circuit to an empty
+    /// result schema (the scan path has no rows to aggregate).
+    async fn collect_via_scan_to_memtable(
+        &self,
+        ctx: &SessionContext,
+        target: &ScanTarget<'_>,
+        request: &AggregationRequest,
+        preloaded: Option<(Arc<ParquetMetaData>, Arc<dyn object_store::ObjectStore>)>,
+        access_plan: Option<ParquetAccessPlan>,
+    ) -> Result<Option<(DataFrame, usize)>> {
+        // Project to only the columns the query needs, by file-schema index,
+        // mirroring DataFusion's projection pushdown.
+        let needed = needed_columns(request);
+        let projection_indices = needed
+            .iter()
+            .map(|c| {
+                self.schema
+                    .index_of(c)
+                    .with_context(|| format!("column '{c}' not in segment schema"))
+            })
+            .collect::<Result<Vec<usize>>>()?;
+
+        let mut source = ParquetSource::new(Arc::clone(&self.schema));
+        if let Some((metadata, store)) = preloaded {
+            // Reuse the already-fetched footer so the reader doesn't re-read it
+            // from object storage (eliminates a per-query footer round-trip for
+            // remote segments).
+            source = source.with_parquet_file_reader_factory(Arc::new(
+                crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(metadata, store),
+            ));
+        }
+
+        let mut file = PartitionedFile::new(target.scan_location.to_owned(), target.file_size);
+        if let Some(plan) = access_plan {
+            file = file.with_extensions(Arc::new(plan));
+        }
+
+        let config = FileScanConfigBuilder::new(target.object_store_url.clone(), Arc::new(source))
+            .with_file(file)
+            .with_projection_indices(Some(projection_indices))
+            .context("failed to apply projection to Parquet scan")?
+            .build();
+        let plan = DataSourceExec::from_data_source(config);
+
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .context("failed to collect Parquet scan batches")?;
+        let rows: usize = batches
+            .iter()
+            .map(datafusion::arrow::array::RecordBatch::num_rows)
+            .sum();
+
+        if batches.is_empty() {
+            return Ok(None);
+        }
+
+        let batch_schema = batches[0].schema();
+        let mem_table = MemTable::try_new(batch_schema, vec![batches])
+            .context("failed to create MemTable from Parquet scan data")?;
+        ctx.register_table("segment_data", std::sync::Arc::new(mem_table))
+            .context("failed to register MemTable in session context")?;
+        let df = ctx
+            .table("segment_data")
+            .await
+            .context("failed to read MemTable as DataFrame")?;
+        Ok(Some((df, rows)))
+    }
+
     /// Query by scanning the raw Parquet data via `DataFusion`.
     ///
     /// `DataFusion`'s `read_parquet` and `collect` are async, so we bridge to
@@ -715,74 +808,69 @@ impl ParquetSegment {
         //   access plan (projected to needed columns), then register the
         //   already-filtered batches as a MemTable for the aggregation.
         let t0 = std::time::Instant::now();
+        let scan_target = ScanTarget {
+            object_store_url: &object_store_url,
+            scan_location: &scan_location,
+            file_size,
+        };
         let (mut df, read_rows) = if let Some(access_plan) = validity_plan {
-            // Project to only the columns the query needs, by file-schema
-            // index, mirroring the projection pushdown of the no-bitmap path.
-            let needed = needed_columns(request);
-            let projection_indices = needed
-                .iter()
-                .map(|c| {
-                    self.schema
-                        .index_of(c)
-                        .with_context(|| format!("column '{c}' not in segment schema"))
-                })
-                .collect::<Result<Vec<usize>>>()?;
+            // Validity-bitmap branch: read via a FileScanConfig carrying the
+            // access plan so dead rows are excluded in-reader. Reuse the footer
+            // already fetched for the access plan when this is an S3 segment so
+            // the reader doesn't re-read it; local segments read the footer from
+            // the page cache cheaply, so no factory is wired there.
+            let preloaded = match (s3, footer_metadata.as_ref()) {
+                (Some((_, config)), Some(metadata)) => {
+                    let store = crate::object_storage::build_object_store(config)?;
+                    Some((Arc::clone(metadata), store))
+                }
+                _ => None,
+            };
 
-            let file = PartitionedFile::new(scan_location.clone(), file_size)
-                .with_extensions(Arc::new(access_plan));
-
-            let mut source = ParquetSource::new(Arc::clone(&self.schema));
-            // Reuse the footer we already fetched for the access plan so the
-            // reader doesn't re-read it from S3 (eliminates a per-query footer
-            // round-trip for remote segments). Local segments read the footer
-            // from the page cache cheaply, so the factory is S3-only.
-            if let (Some((_, config)), Some(metadata)) = (s3, footer_metadata.as_ref()) {
-                let store = crate::object_storage::build_object_store(config)?;
-                source = source.with_parquet_file_reader_factory(Arc::new(
-                    crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(
-                        Arc::clone(metadata),
-                        store,
-                    ),
-                ));
-            }
-            let config = FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
-                .with_file(file)
-                .with_projection_indices(Some(projection_indices))
-                .context("failed to apply projection to validity-filtered scan")?
-                .build();
-            let plan = DataSourceExec::from_data_source(config);
-
-            // Batch arrival order is irrelevant from here on: every batch
-            // already contains only live rows.
-            let filtered_batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-                .await
-                .context("failed to collect validity-filtered Parquet batches")?;
-            // Live rows read (the access plan filters dead rows in-reader).
-            let rows: usize = filtered_batches
-                .iter()
-                .map(datafusion::arrow::array::RecordBatch::num_rows)
-                .sum();
-
-            if filtered_batches.is_empty() {
+            if let Some(df_rows) = self
+                .collect_via_scan_to_memtable(
+                    &ctx,
+                    &scan_target,
+                    request,
+                    preloaded,
+                    Some(access_plan),
+                )
+                .await?
+            {
+                df_rows
+            } else {
                 let schema = build_empty_result_schema(request, &self.schema)?;
                 return Ok(RecordBatch::new_empty(schema));
             }
+        } else if let Some((_, config)) = s3 {
+            // S3-backed, no validity bitmap. DataFusion's register_parquet
+            // would re-read the Parquet footer from object storage on every
+            // query. Instead, fetch the footer once (cached on the per-segment
+            // OnceLock) and hand it to a PreloadedMetadataReaderFactory so the
+            // reader never re-fetches it — sharing the scan/collect/MemTable
+            // path with the bitmap branch above, but WITHOUT an access plan.
+            let metadata = self.segment_footer_metadata(s3, file_size).await?;
+            let store = crate::object_storage::build_object_store(config)?;
 
-            let batch_schema = filtered_batches[0].schema();
-            let mem_table = MemTable::try_new(batch_schema, vec![filtered_batches])
-                .context("failed to create MemTable from filtered Parquet data")?;
-            ctx.register_table("segment_data", std::sync::Arc::new(mem_table))
-                .context("failed to register MemTable in session context")?;
-            let df = ctx
-                .table("segment_data")
-                .await
-                .context("failed to read MemTable as DataFrame")?;
-            (df, rows)
+            if let Some(df_rows) = self
+                .collect_via_scan_to_memtable(
+                    &ctx,
+                    &scan_target,
+                    request,
+                    Some((metadata, store)),
+                    None,
+                )
+                .await?
+            {
+                df_rows
+            } else {
+                let schema = build_empty_result_schema(request, &self.schema)?;
+                return Ok(RecordBatch::new_empty(schema));
+            }
         } else {
-            // Register parquet directly — DataFusion handles column pruning
-            // and predicate pushdown. Reads only the columns the query needs.
-            // For S3-backed segments, register_location is the "s3://…" URL,
-            // which DataFusion streams via the object store registered above.
+            // Local, no validity bitmap. Register parquet directly —
+            // DataFusion handles column pruning and predicate pushdown, reading
+            // only the columns the query needs from the local page cache.
             ctx.register_parquet(
                 "segment_data",
                 register_location.as_str(),
@@ -2349,6 +2437,135 @@ mod tests {
                 ("US".to_owned(), 3),
             ],
             "COUNT(*) per country should match"
+        );
+    }
+
+    // ─── FLA-112 Gap #1: S3 no-bitmap scan footer caching ───────────────
+
+    /// FLA-112 Gap #1: the no-bitmap S3 scan path must load the Parquet footer
+    /// exactly once (through the per-segment `parquet_metadata` `OnceLock`)
+    /// rather than re-reading it from object storage on every query.
+    ///
+    /// Before the fix this branch called `ctx.register_parquet(s3://…)`, which
+    /// never touched `segment_footer_metadata` — so the `OnceLock` stayed empty
+    /// and `DataFusion` re-read the footer per query. After the fix the branch
+    /// fetches the footer via `segment_footer_metadata` (populating the
+    /// `OnceLock`) and hands it to a `PreloadedMetadataReaderFactory`. We assert
+    /// the `OnceLock` is populated after the first query (which the old code
+    /// path never did), that a direct `segment_footer_metadata` call returns the
+    /// SAME cached `Arc` (no re-fetch), and that two queries return identical
+    /// correct results.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s3_no_bitmap_scan_loads_footer_once() {
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path as ObjPath;
+
+        // Write a segment locally so we have real parquet bytes to publish.
+        let (_tmp, segment_dir, schema, _config) = setup_segment(false).await;
+        let local_parquet = segment_dir.join("data.parquet");
+        let bytes = std::fs::read(&local_parquet).expect("read segment parquet bytes");
+        let file_size = bytes.len() as u64;
+
+        // Unique bucket → isolated in-memory store for this test.
+        let bucket = format!("fla112-gap1-{}", ulid::Ulid::new());
+        let object_key = "tables/cities/seg/data.parquet";
+        let s3_url = format!("s3://{bucket}/{object_key}");
+        let config = Arc::new(crate::object_storage::ObjectStorageConfig {
+            endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+            bucket: bucket.clone(),
+            access_key_id: "test".to_owned(),
+            secret_access_key: "test".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        });
+
+        // Publish the bytes into the shared in-memory store the production path
+        // resolves via build_object_store(config).
+        let store = crate::object_storage::build_object_store(&config).expect("build store");
+        store
+            .put(&ObjPath::from(object_key), bytes.into())
+            .await
+            .expect("put parquet bytes");
+
+        // S3-backed segment, NO validity bitmap → exercises the no-bitmap branch.
+        let segment = ParquetSegment::with_index_cache_and_location(
+            segment_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            6,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
+            None,
+            None,
+            None,
+            Some(s3_url.clone()),
+            file_size,
+        )
+        .with_object_store_config(Arc::clone(&config));
+
+        assert!(
+            segment.parquet_metadata.get().is_none(),
+            "footer must not be loaded before any query"
+        );
+
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        // First query — the no-bitmap S3 branch must fetch + cache the footer.
+        let result1 = segment
+            .query_via_scan_async(&request)
+            .await
+            .expect("first S3 scan query should succeed");
+        assert!(
+            segment.parquet_metadata.get().is_some(),
+            "no-bitmap S3 scan must populate the footer OnceLock (old register_parquet path did not)"
+        );
+        let cached_footer = Arc::clone(
+            segment
+                .parquet_metadata
+                .get()
+                .expect("footer cached after first query"),
+        );
+
+        // A direct footer fetch must return the SAME Arc — proving no re-read.
+        let refetched = segment
+            .segment_footer_metadata(Some((s3_url.as_str(), &config)), file_size)
+            .await
+            .expect("segment_footer_metadata should succeed");
+        assert!(
+            Arc::ptr_eq(&cached_footer, &refetched),
+            "footer must be served from the OnceLock, not re-fetched from S3"
+        );
+
+        // Second query — results must be identical (footer still served once).
+        let result2 = segment
+            .query_via_scan_async(&request)
+            .await
+            .expect("second S3 scan query should succeed");
+
+        let rows1 = extract_sorted_string_i64(&result1);
+        let rows2 = extract_sorted_string_i64(&result2);
+        assert_eq!(
+            rows1,
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ],
+            "S3 scan must return correct per-country sums"
+        );
+        assert_eq!(
+            rows1, rows2,
+            "both S3 scan queries must return identical rows"
         );
     }
 

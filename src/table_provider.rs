@@ -348,6 +348,20 @@ impl SegmentTable {
                 Arc::clone(&store),
             );
             source = source.with_parquet_file_reader_factory(Arc::new(factory));
+        } else {
+            // Immutable S3 group: wire the metadata cache in immutable mode so
+            // the Parquet footer for each remote segment is fetched at most once
+            // per node (keyed by the object URL, no size/mtime validation) —
+            // DataFusion would otherwise re-read the S3 footer on every query.
+            // The S3 store is registered on the runtime env in production via
+            // register_s3_object_store; resolve it here for the reader factory.
+            let store = state.runtime_env().object_store(store_url)?;
+            let factory = CachedParquetFileReaderFactory::new_immutable(
+                Arc::clone(&self.parquet_metadata_cache),
+                store,
+                store_url.as_str().to_owned(),
+            );
+            source = source.with_parquet_file_reader_factory(Arc::new(factory));
         }
 
         // Build a FileScanConfig with one file per segment. Each segment file
@@ -1504,6 +1518,290 @@ mod tests {
             ],
             "rows from both the local store (Tokyo, Delhi) and the s3 store \
              (London, Paris, Berlin) must be present"
+        );
+    }
+
+    /// FLA-112 Gap #2: a `SegmentTable` over an S3-backed segment must serve
+    /// the Parquet footer from the shared metadata cache on the second query
+    /// instead of re-reading it from object storage. The immutable reader
+    /// factory keys by the object URL and increments `miss_count` only on the
+    /// first footer load, so a second identical query must NOT increase
+    /// `miss_count`. A test that passed without the wiring (`DataFusion`'s
+    /// default factory) would see `miss_count` stay at 0 — here it is exactly 1
+    /// after the first query and unchanged after the second, proving the cache
+    /// is on the S3 scan path.
+    #[tokio::test]
+    async fn s3_segment_footer_served_from_cache_on_second_query() {
+        use datafusion::arrow::record_batch::RecordBatch;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).unwrap();
+
+        let csv = write_csv(
+            &csv_dir,
+            "s3.csv",
+            "city,country,population\nLondon,UK,8982000\nParis,France,2161000\nBerlin,Germany,3645000\n",
+        );
+
+        let (schema, s3_meta) = write_segment(
+            &csv,
+            "test_table",
+            &data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment for s3 source should succeed");
+
+        let s3_seg_dir = data_dir.join("tables").join("test_table").join(&s3_meta.id);
+        let s3_parquet_path = s3_seg_dir.join("data.parquet");
+        let s3_bytes = std::fs::read(&s3_parquet_path).expect("read s3 segment parquet bytes");
+        let s3_len = s3_bytes.len() as u64;
+        let object_key = format!("tables/test_table/{}/data.parquet", s3_meta.id);
+        let s3_url = format!("s3://test-bucket/{object_key}");
+
+        let in_memory = InMemory::new();
+        in_memory
+            .put(&ObjPath::from(object_key.as_str()), s3_bytes.into())
+            .await
+            .expect("put s3 segment bytes into InMemory store");
+
+        let s3_seg = Arc::new(ParquetSegment::with_index_cache_and_location(
+            s3_seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            s3_meta.row_count,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
+            None,
+            None,
+            None,
+            Some(s3_url.clone()),
+            s3_len,
+        ));
+
+        // Shared cache with a non-zero budget so footer metadata is retained.
+        let cache = Arc::new(ParquetMetadataCache::new(1024));
+        let segment_table =
+            SegmentTable::new(Arc::clone(&schema), vec![s3_seg], Arc::clone(&cache));
+
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("s3://test-bucket/").unwrap(),
+            Arc::new(in_memory),
+        );
+        ctx.register_table("test_table", Arc::new(segment_table))
+            .expect("register_table should succeed");
+
+        let sql = "SELECT city, country, population FROM test_table ORDER BY population";
+
+        // First query — fetches and caches the footer (one miss).
+        let results1 = ctx
+            .sql(sql)
+            .await
+            .expect("sql1")
+            .collect()
+            .await
+            .expect("collect1");
+        let rows1: usize = results1.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows1, 3, "first query must return all S3 rows");
+        let misses_after_first = cache.miss_count();
+        assert_eq!(
+            misses_after_first, 1,
+            "first query must load the S3 footer exactly once (got {misses_after_first})"
+        );
+
+        // Second identical query — footer must come from the cache: no new miss.
+        let results2 = ctx
+            .sql(sql)
+            .await
+            .expect("sql2")
+            .collect()
+            .await
+            .expect("collect2");
+        let rows2: usize = results2.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows2, rows1, "second query must return identical row count");
+        assert_eq!(
+            cache.miss_count(),
+            misses_after_first,
+            "second query must serve the S3 footer from cache (no new miss)"
+        );
+    }
+
+    /// Write a segment from `csv_content`, publish its Parquet bytes into a
+    /// fresh `InMemory` store at `object_key`, register that store under
+    /// `s3://{bucket}/`, and return an S3-backed [`ParquetSegment`] for it.
+    ///
+    /// Used by [`immutable_footer_cache_key_is_bucket_qualified`] to stand up
+    /// two distinct buckets that hold different segments at the SAME relative
+    /// key.
+    async fn publish_s3_segment(
+        ctx: &SessionContext,
+        csv_dir: &std::path::Path,
+        data_dir: &std::path::Path,
+        bucket: &str,
+        object_key: &str,
+        csv_content: &str,
+    ) -> (SchemaRef, Arc<ParquetSegment>) {
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+
+        let csv = write_csv(csv_dir, &format!("{bucket}.csv"), csv_content);
+        let table_name = format!("{bucket}_table");
+        let (schema, meta) = write_segment(
+            &csv,
+            &table_name,
+            data_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("write_segment for {bucket}: {e}"));
+
+        let seg_dir = data_dir.join("tables").join(&table_name).join(&meta.id);
+        let bytes = std::fs::read(seg_dir.join("data.parquet")).expect("read segment bytes");
+        let len = bytes.len() as u64;
+
+        let store = InMemory::new();
+        store
+            .put(&ObjPath::from(object_key), bytes.into())
+            .await
+            .expect("put segment bytes");
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse(&format!("s3://{bucket}/")).unwrap(),
+            Arc::new(store),
+        );
+
+        let segment = Arc::new(ParquetSegment::with_index_cache_and_location(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            meta.row_count,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
+            None,
+            None,
+            None,
+            Some(format!("s3://{bucket}/{object_key}")),
+            len,
+        ));
+        (schema, segment)
+    }
+
+    /// FLA-112 review fix: the immutable cache key must be qualified by the
+    /// store authority (e.g. `s3://bucket/`) so two DIFFERENT buckets holding
+    /// DISTINCT segments at the SAME bucket-relative object path never collide.
+    ///
+    /// The immutable path skips size/mtime validation, so a bare relative-path
+    /// key would silently serve bucket-a's footer for bucket-b's file. Here we
+    /// register two `InMemory` stores under different buckets, each holding a
+    /// distinct segment at the identical relative key, share ONE
+    /// `ParquetMetadataCache`, query both, and assert: (1) the query returns
+    /// the rows of BOTH buckets (no cross-bucket footer mixup), and (2)
+    /// `miss_count` reflects two distinct footer loads (one per bucket), not
+    /// one. This test fails if the cache key is not bucket-qualified.
+    #[tokio::test]
+    async fn immutable_footer_cache_key_is_bucket_qualified() {
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).unwrap();
+
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+
+        // SAME bucket-relative object key for BOTH segments — the collision
+        // case. The bytes differ; only the bucket distinguishes them.
+        let object_key = "tables/orders/seg/data.parquet";
+        let (schema, seg_a) = publish_s3_segment(
+            &ctx,
+            &csv_dir,
+            &data_dir,
+            "bucket-a",
+            object_key,
+            "city,country,population\nTokyo,JP,13960000\nOsaka,JP,2700000\n",
+        )
+        .await;
+        let (_schema_b, seg_b) = publish_s3_segment(
+            &ctx,
+            &csv_dir,
+            &data_dir,
+            "bucket-b",
+            object_key,
+            "city,country,population\nLondon,UK,8982000\nManchester,UK,553230\nLeeds,UK,789194\n",
+        )
+        .await;
+
+        // ONE shared cache across both per-bucket groups.
+        let cache = Arc::new(ParquetMetadataCache::new(1024));
+        let segment_table =
+            SegmentTable::new(Arc::clone(&schema), vec![seg_a, seg_b], Arc::clone(&cache));
+        ctx.register_table("orders", Arc::new(segment_table))
+            .expect("register_table should succeed");
+
+        // The union of both segments must return all 5 rows with each bucket's
+        // own data. If footers collided, one bucket's parquet would be read
+        // with the other's metadata → wrong row counts or read errors.
+        let results = ctx
+            .sql("SELECT city, population FROM orders ORDER BY population")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        let total_rows: usize = results.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            total_rows, 5,
+            "must return all rows from BOTH buckets (2 + 3), proving no cross-bucket footer mixup"
+        );
+
+        // Verify the actual values from BOTH buckets are present — a footer
+        // mixup would not surface bucket-b's distinct cities/populations.
+        let cities: Vec<String> = results
+            .iter()
+            .flat_map(|b| {
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StringArray>()
+                    .expect("city column is Utf8");
+                (0..b.num_rows())
+                    .map(|i| col.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for expected in ["Tokyo", "Osaka", "London", "Manchester", "Leeds"] {
+            assert!(
+                cities.contains(&expected.to_owned()),
+                "expected city '{expected}' from its bucket in results, got {cities:?}"
+            );
+        }
+
+        // Two DISTINCT buckets → two distinct footer loads. With a bare
+        // relative-path key the second bucket would hit the first's cached
+        // footer and miss_count would be 1.
+        assert_eq!(
+            cache.miss_count(),
+            2,
+            "each bucket's footer must load independently (got {})",
+            cache.miss_count()
         );
     }
 
