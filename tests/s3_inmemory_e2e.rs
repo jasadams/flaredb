@@ -225,7 +225,11 @@ fn invalidate_rows(bitmaps: &BitmapRegistry, table: &str, segment_id: &str, coun
 }
 
 /// Look up a segment's catalog `row_count`, or `None` if the segment is gone.
-fn catalog_row_count(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) -> Option<usize> {
+fn catalog_row_count(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment_id: &str,
+) -> Option<usize> {
     let cat = catalog.read().expect("catalog read");
     cat.get_table(table)?
         .segments()
@@ -506,7 +510,10 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
             Some(url.as_str()),
             "compacted segment must keep its S3 parquet_location"
         );
-        assert_eq!(seg.row_count, LIVE, "catalog row_count must equal live rows");
+        assert_eq!(
+            seg.row_count, LIVE,
+            "catalog row_count must equal live rows"
+        );
     }
     let local_parquet = data_dir
         .join("tables")
@@ -718,7 +725,9 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
     drop(bitmaps1);
 
     // ── Reload the catalog from disk into fresh process state. ──
-    let catalog2 = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("reload catalog")));
+    let catalog2 = Arc::new(RwLock::new(
+        Catalog::load(&data_dir).expect("reload catalog"),
+    ));
 
     // Every reloaded segment must still be remote (parquet_location persisted)
     // and have NO local data.parquet — so the queries below MUST hit S3.
