@@ -7,6 +7,7 @@ use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use roaring::RoaringBitmap;
 use xxhash_rust::xxh64::xxh64;
 
 use crate::ingestion::mutable_segment::MutableSegment;
@@ -305,53 +306,77 @@ impl PartitionUpsertManager {
                     format!("failed to build parquet reader for segment '{segment_id}'")
                 })?;
 
-            // Track the global row offset across batches within this segment.
-            let mut global_row: u32 = 0;
-
+            let mut batches = Vec::new();
             for batch_result in reader {
-                let batch = batch_result.with_context(|| {
+                batches.push(batch_result.with_context(|| {
                     format!("failed to read parquet batch from segment '{segment_id}'")
-                })?;
+                })?);
+            }
 
-                let num_rows = batch.num_rows();
+            self.index_segment_batches(segment_id, &batches, bitmap.as_ref())?;
+        }
 
-                for row_offset in 0..num_rows {
-                    let doc_id = global_row
-                        .checked_add(
-                            u32::try_from(row_offset).context("row offset overflow in rebuild")?,
-                        )
-                        .context("doc_id overflow in rebuild")?;
+        Ok(())
+    }
 
-                    // Skip invalidated rows (cleared bits in the bitmap).
-                    if let Some(ref bm) = bitmap
-                        && !bm.contains(doc_id)
-                    {
-                        continue;
-                    }
+    /// Index a single segment's (PK-projected) record batches into the PK index.
+    ///
+    /// Doc IDs are assigned by row position in file order across the batches;
+    /// rows whose bit is cleared in `bitmap` (superseded by later upserts) are
+    /// skipped. Newer segments must be indexed after older ones so their entries
+    /// win (last-writer-wins).
+    ///
+    /// This is the batch-based core shared by [`rebuild_from_segments`] (local
+    /// file read) and startup recovery for S3-backed segments (Parquet streamed
+    /// from object storage into memory — no local copy).
+    pub fn index_segment_batches(
+        &mut self,
+        segment_id: &str,
+        batches: &[RecordBatch],
+        bitmap: Option<&RoaringBitmap>,
+    ) -> Result<()> {
+        // Track the global row offset across batches within this segment.
+        let mut global_row: u32 = 0;
 
-                    let pk_hash = self.hash_primary_key(&batch, row_offset).with_context(|| {
-                        format!("failed to hash PK for row {doc_id} in segment '{segment_id}'")
-                    })?;
+        for batch in batches {
+            let num_rows = batch.num_rows();
 
-                    // Insert (or overwrite) — newer segments are processed later
-                    // so their entries naturally win.
-                    self.pk_index.insert(
-                        pk_hash,
-                        RecordLocation {
-                            segment_ref: SegmentRef::Immutable {
-                                segment_id: segment_id.clone(),
-                            },
-                            doc_id,
-                        },
-                    );
+            for row_offset in 0..num_rows {
+                let doc_id = global_row
+                    .checked_add(
+                        u32::try_from(row_offset).context("row offset overflow in rebuild")?,
+                    )
+                    .context("doc_id overflow in rebuild")?;
+
+                // Skip invalidated rows (cleared bits in the bitmap).
+                if let Some(bm) = bitmap
+                    && !bm.contains(doc_id)
+                {
+                    continue;
                 }
 
-                global_row = global_row
-                    .checked_add(
-                        u32::try_from(num_rows).context("batch row count overflow in rebuild")?,
-                    )
-                    .context("global row offset overflow in rebuild")?;
+                let pk_hash = self.hash_primary_key(batch, row_offset).with_context(|| {
+                    format!("failed to hash PK for row {doc_id} in segment '{segment_id}'")
+                })?;
+
+                // Insert (or overwrite) — newer segments are processed later
+                // so their entries naturally win.
+                self.pk_index.insert(
+                    pk_hash,
+                    RecordLocation {
+                        segment_ref: SegmentRef::Immutable {
+                            segment_id: segment_id.to_owned(),
+                        },
+                        doc_id,
+                    },
+                );
             }
+
+            global_row = global_row
+                .checked_add(
+                    u32::try_from(num_rows).context("batch row count overflow in rebuild")?,
+                )
+                .context("global row offset overflow in rebuild")?;
         }
 
         Ok(())

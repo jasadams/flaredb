@@ -38,6 +38,11 @@ pub struct OlapSchema {
     /// LRU cache for range indexes.
     range_cache: Option<Arc<RangeIndexCache>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// S3 object storage config. When set, S3-backed segments built for the
+    /// `DataFusion` scan path carry their `parquet_location` + store config so a
+    /// remote segment resolves correctly instead of looking for a local
+    /// `data.parquet` that was removed after flush (FLA-108 bug #2).
+    object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -65,7 +70,19 @@ impl OlapSchema {
             bloom_cache,
             range_cache,
             parquet_metadata_cache,
+            object_store_config: None,
         }
+    }
+
+    /// Attach an S3 object storage config so S3-backed segments served via the
+    /// `DataFusion` scan path stream their Parquet from object storage.
+    #[must_use]
+    pub fn with_object_store_config(
+        mut self,
+        config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    ) -> Self {
+        self.object_store_config = config;
+        self
     }
 }
 
@@ -131,7 +148,7 @@ impl SchemaProvider for OlapSchema {
             .iter()
             .map(|seg| {
                 let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
-                Arc::new(ParquetSegment::with_index_cache(
+                let ps = ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&schema),
                     None,
@@ -142,7 +159,21 @@ impl SchemaProvider for OlapSchema {
                     Some(Arc::clone(&self.inverted_cache)),
                     Some(Arc::clone(&self.bloom_cache)),
                     self.range_cache.as_ref().map(Arc::clone),
-                ))
+                    seg.parquet_location.clone(),
+                    seg.size_bytes,
+                );
+                // S3-backed segments need the store config so the scan path can
+                // fetch the Parquet into the read-through cache.
+                let ps = if seg.parquet_location.is_some() {
+                    if let Some(ref osc) = self.object_store_config {
+                        ps.with_object_store_config(Arc::clone(osc))
+                    } else {
+                        ps
+                    }
+                } else {
+                    ps
+                };
+                Arc::new(ps)
             })
             .collect();
 

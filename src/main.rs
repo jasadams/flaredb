@@ -153,6 +153,12 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Make the catalog-backed scan path (used by queries the optimizer does not
+    // rewrite to SegmentQuery) S3-aware: segments carry their parquet_location
+    // and store config so remote Parquet resolves correctly. Applied here since
+    // `object_store_config` is built above.
+    let olap_schema = olap_schema.with_object_store_config(object_store_config.clone());
+
     let mut repl_state = ReplState::new(
         &catalog_arc,
         &data_dir,
@@ -696,7 +702,8 @@ mod tests {
             .expect("handle_index_set should succeed");
 
         repl_state.indexer.shutdown().await;
-        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_object_store_config(None);
         repl_state.indexer.start();
 
         {
@@ -742,7 +749,8 @@ mod tests {
         .expect("second load should succeed");
 
         repl_state.indexer.shutdown().await;
-        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_object_store_config(None);
         repl_state.indexer.start();
 
         {
@@ -930,7 +938,8 @@ mod tests {
             .expect("set star-tree config");
 
         repl_state.indexer.shutdown().await;
-        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_object_store_config(None);
         repl_state.indexer.start();
 
         handle_load(
@@ -945,7 +954,8 @@ mod tests {
         .expect("load seg2");
 
         repl_state.indexer.shutdown().await;
-        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone());
+        repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_object_store_config(None);
         repl_state.indexer.start();
 
         {

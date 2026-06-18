@@ -480,6 +480,21 @@ pub async fn build_star_tree_for_segment(
         )
     })?;
 
+    build_star_tree_from_batches(segment_dir, raw_batches, config, transforms)
+}
+
+/// Build and persist a star-tree index from in-memory record batches.
+///
+/// Same as [`build_star_tree_for_segment`] but takes pre-read batches instead of
+/// reading `segment_dir/data.parquet`. The background indexer uses this for
+/// S3-backed segments, whose Parquet is streamed from object storage into
+/// memory rather than copied to local disk.
+pub fn build_star_tree_from_batches(
+    segment_dir: &Path,
+    raw_batches: Vec<datafusion::arrow::array::RecordBatch>,
+    config: &StarTreeConfig,
+    transforms: Option<&[TransformConfig]>,
+) -> Result<u64> {
     if raw_batches.is_empty() {
         // Empty segment — nothing to index.
         return Ok(0);

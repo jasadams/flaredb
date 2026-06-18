@@ -285,7 +285,7 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
-    let (schema, transform_configs, upsert_config, segment_dirs, row_counts) = {
+    let (schema, transform_configs, upsert_config, segment_dirs, row_counts, segment_locations) = {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -310,7 +310,14 @@ pub fn start_ingestion_pipeline(
             .iter()
             .map(|seg| seg.row_count)
             .collect();
-        (schema, transforms, upsert, dirs, row_counts)
+        // S3 parquet_location per segment (aligned with `dirs`), so the PK-index
+        // rebuild below can fetch remote segments into the read-through cache.
+        let locations: Vec<Option<String>> = table_meta
+            .segments()
+            .iter()
+            .map(|seg| seg.parquet_location.clone())
+            .collect();
+        (schema, transforms, upsert, dirs, row_counts, locations)
     };
 
     let checkpoint_path = data_dir
@@ -422,8 +429,48 @@ pub fn start_ingestion_pipeline(
     let shared_upsert_manager = if let Some(ref uc) = upsert_config {
         let mut mgr = PartitionUpsertManager::new(uc.primary_key_columns.clone());
         if !segment_dirs.is_empty() {
-            mgr.rebuild_from_segments(&segment_dirs)
-                .context("failed to rebuild PK index from existing segments")?;
+            // Rebuild the PK index oldest-first (last-writer-wins). Local
+            // segments read their Parquet from disk; S3-backed segments stream
+            // their PK columns from object storage into memory — no local copy
+            // (compute/storage separation). The validity bitmap always lives
+            // locally alongside the segment dir. Streaming runs on the
+            // multi-threaded runtime's main worker, where block_in_place +
+            // block_on is valid.
+            let pk_cols = uc.primary_key_columns.clone();
+            for ((seg_id, seg_dir), location) in segment_dirs.iter().zip(&segment_locations) {
+                if let Some(url) = location {
+                    let s3_config = repl_state.object_store_config.as_ref().with_context(|| {
+                        format!(
+                            "segment '{seg_id}' is stored in S3 ({url}) but no object storage \
+                             config is available for PK index rebuild"
+                        )
+                    })?;
+                    let (_, batches) = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(
+                            rust_olap::object_storage::read_record_batches(
+                                s3_config,
+                                url,
+                                Some(&pk_cols),
+                            ),
+                        )
+                    })
+                    .with_context(|| {
+                        format!("failed to stream S3 segment '{seg_id}' for PK index rebuild")
+                    })?;
+                    let bitmap = rust_olap::parquet_segment::ParquetSegment::load_bitmap(seg_dir)
+                        .with_context(|| {
+                            format!("failed to load validity bitmap for segment '{seg_id}'")
+                        })?;
+                    mgr.index_segment_batches(seg_id, &batches, bitmap.as_ref())
+                        .with_context(|| format!("failed to index S3 segment '{seg_id}'"))?;
+                } else {
+                    mgr.rebuild_from_segments(std::slice::from_ref(&(
+                        seg_id.clone(),
+                        seg_dir.clone(),
+                    )))
+                    .context("failed to rebuild PK index from existing segments")?;
+                }
+            }
             println!(
                 "Rebuilt PK index for '{table_name}': {} entries from {} segments",
                 mgr.len(),
