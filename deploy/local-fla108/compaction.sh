@@ -219,17 +219,18 @@ echo "compaction log: compacted=$compacted_lines uploaded=$uploaded_lines"
 [ "$compacted_lines" -ge 1 ] || fail "no 'compaction: compacted segment' lines in $LOG (compaction never ran)"
 [ "$uploaded_lines" -ge 1 ] || fail "no 'compaction: uploaded compacted segment' lines in $LOG (no S3 re-upload)"
 
-# 2. Extract a compacted segment_id from the log and verify the storage effect.
+# 2. Verify the storage effect using the FULL SET of compacted segments, not a
+#    single one. Under sustained upsert load an early segment can be compacted
+#    and then LATER fully invalidated and dropped via delete_dead_segment, so it
+#    legitimately will NOT be in the AFTER listing. The compact+upload path is
+#    proven by asserting that at least one compacted segment SURVIVES in AFTER as
+#    an uploaded object, and — for the strongest proof — that a compacted segment
+#    present in BOTH snapshots SHRANK (invalid rows physically dropped).
 #    Log line: "compaction: compacted segment <id> in table <table>: ..."
-SEG_ID=$(grep "compaction: compacted segment" "$LOG" 2>/dev/null \
-  | sed -n 's/.*compacted segment \([^ ]*\) in table.*/\1/p' | head -1)
-[ -n "$SEG_ID" ] || fail "could not parse a compacted segment_id from $LOG"
-echo "compacted segment_id: $SEG_ID"
-
-# The uploaded object key is tables/<table>/<segment_id>/data.parquet. Compaction
-# overwrites the SAME key in place (segment_id unchanged) after dropping invalid
-# rows, so the object must EXIST in AFTER and have SHRUNK vs BEFORE.
-seg_path_frag="/$SEG_ID/data.parquet"
+mapfile -t COMPACTED_IDS < <(grep "compaction: compacted segment" "$LOG" 2>/dev/null \
+  | sed -n 's/.*compacted segment \([^ ]*\) in table.*/\1/p' | sort -u)
+[ "${#COMPACTED_IDS[@]}" -ge 1 ] || fail "could not parse any compacted segment_id from $LOG"
+echo "distinct compacted segments: ${#COMPACTED_IDS[@]}"
 
 # `mc ls --recursive --json` emits one JSON object per line with a `.key` path
 # and an integer `.size` (raw bytes). Match the object whose key ends with the
@@ -245,28 +246,39 @@ if diff -q "$OUT/s3-before.txt" "$OUT/s3-after.txt" >/dev/null 2>&1; then
 fi
 echo "S3 listing changed BEFORE -> AFTER (ok)"
 
-# 2b. The compacted segment_id must appear as an uploaded object in AFTER.
-grep -q "$seg_path_frag" "$OUT/s3-after.txt" \
-  || fail "compacted segment $SEG_ID not present as an S3 object in AFTER listing"
+# 2b. At least one compacted segment must SURVIVE as an uploaded object in AFTER.
+#     Scan all compacted ids; record the first survivor, and prefer a survivor
+#     that is also in BEFORE so the shrink (2c) is size-comparable.
+survivor=""        # any compacted segment present in AFTER
+shrink_id=""       # compacted segment present in BOTH snapshots
+shrink_before=""; shrink_after=""
+for sid in "${COMPACTED_IDS[@]}"; do
+  frag="/$sid/data.parquet"
+  ab=$(size_for_seg "$OUT/s3-after.txt" "$frag")
+  [ -n "$ab" ] || continue          # not present in AFTER (compacted then dropped)
+  [ -n "$survivor" ] || survivor="$sid"
+  bb=$(size_for_seg "$OUT/s3-before.txt" "$frag")
+  if [ -n "$bb" ]; then
+    shrink_id="$sid"; shrink_before="$bb"; shrink_after="$ab"
+    break
+  fi
+done
+[ -n "$survivor" ] \
+  || fail "no compacted segment survived as an S3 object in AFTER (compact+upload path not observable)"
+echo "surviving compacted S3 object: $survivor"
 
-# 2c. The object must have SHRUNK (compaction drops invalid rows). `mc ls --json`
-#     reports raw byte sizes, so this is a direct integer compare. Requires the
-#     object to have existed in BEFORE too; if it didn't (segment flushed after
-#     the snapshot), the log proof (compacted + uploaded) plus its presence in
-#     AFTER already establish the compaction effect, so we WARN-and-skip the size
-#     comparison while still requiring a non-empty AFTER object as a floor.
-before_b=$(size_for_seg "$OUT/s3-before.txt" "$seg_path_frag")
-after_b=$(size_for_seg "$OUT/s3-after.txt" "$seg_path_frag")
-echo "segment $SEG_ID bytes: before='$before_b' after='$after_b'"
-if [ -n "$before_b" ] && [ -n "$after_b" ]; then
-  [ "$after_b" -lt "$before_b" ] \
-    || fail "compacted segment $SEG_ID did not shrink (before=$before_b after=$after_b); invalid rows not dropped"
+# 2c. The strongest proof: a compacted segment present in BOTH snapshots must
+#     have SHRUNK (compaction physically drops invalid rows; same key overwritten
+#     in place). If every survivor was flushed after the BEFORE snapshot, the log
+#     proof (compacted + uploaded) plus the AFTER survivor already establish the
+#     effect, so WARN-and-skip the size comparison rather than fail.
+if [ -n "$shrink_id" ]; then
+  echo "segment $shrink_id bytes: before=$shrink_before after=$shrink_after"
+  [ "$shrink_after" -lt "$shrink_before" ] \
+    || fail "compacted segment $shrink_id did not shrink (before=$shrink_before after=$shrink_after); invalid rows not dropped"
   echo "compacted object shrank (ok)"
 else
-  # The compacted segment was flushed after the BEFORE snapshot. Require a
-  # non-empty AFTER object as a floor; log the skip clearly.
-  [ -n "$after_b" ] || fail "compacted segment $SEG_ID has no size in AFTER listing"
-  echo "WARN: segment $SEG_ID absent from BEFORE snapshot (before='$before_b'); shrink not size-comparable, log+presence proof stands"
+  echo "WARN: no compacted segment present in BOTH snapshots; shrink not size-comparable, log+survivor proof stands"
 fi
 
 # 3. Health + query worker errors must be zero (drive.sh's soft summary -> hard).
