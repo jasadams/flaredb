@@ -377,9 +377,15 @@ pub async fn flush_batches_with_cube(
         parquet_location: None,
     };
 
-    // When S3 is configured, upload the Parquet file and remove the local copy.
-    // All index files remain on disk. No fallback: if the upload fails we
-    // return an error and the segment is not registered in the catalog.
+    // When S3 is configured, upload the Parquet file and record its remote
+    // location. The local copy is intentionally NOT removed here: downstream
+    // steps that need the just-written Parquet — in particular the PK-index
+    // rebuild in `post_flush_updates` — read it locally. Removing it here and
+    // then rebuilding the PK index from the now-deleted file was the FLA-108
+    // flush showstopper ("data.parquet not found" → flush fails → ingestion
+    // stops). The caller removes the local copy as the LAST step, after every
+    // index that needs it is built (see `post_flush_updates`). No fallback: if
+    // the upload fails we return an error and the segment is not registered.
     if let Some(config) = object_store_config {
         let store = crate::object_storage::build_object_store(config)?;
         let key = config.segment_key(table_name, &meta.id);
@@ -393,19 +399,12 @@ pub async fn flush_batches_with_cube(
                     meta.id
                 )
             })?;
-        std::fs::remove_file(&parquet_path).with_context(|| {
-            format!(
-                "uploaded segment '{}' to S3 but failed to remove local copy: {}",
-                meta.id,
-                parquet_path.display()
-            )
-        })?;
         meta.parquet_location = Some(s3_url);
         tracing::info!(
             segment_id = %meta.id,
             key = %key,
             size_bytes = meta.size_bytes,
-            "flushed segment Parquet uploaded to S3, local copy removed"
+            "flushed segment Parquet uploaded to S3 (local copy retained until indexes built)"
         );
     }
 
@@ -587,9 +586,7 @@ pub fn build_range_indexes(
     segment_dir: &std::path::Path,
     columns: &[String],
 ) -> Result<()> {
-    use datafusion::arrow::array::{Array, Int64Array};
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use std::io::Write as _;
 
     let file = std::fs::File::open(parquet_path).with_context(|| {
         format!(
@@ -610,6 +607,21 @@ pub fn build_range_indexes(
         all_batches.push(batch);
     }
 
+    build_range_indexes_from_batches(&all_batches, segment_dir, columns)
+}
+
+/// Build range indexes from in-memory record batches (no file read).
+///
+/// Used by the background indexer for S3-backed segments, whose Parquet is
+/// streamed from object storage into memory rather than copied to local disk.
+pub fn build_range_indexes_from_batches(
+    all_batches: &[RecordBatch],
+    segment_dir: &std::path::Path,
+    columns: &[String],
+) -> Result<()> {
+    use datafusion::arrow::array::{Array, Int64Array};
+    use std::io::Write as _;
+
     if all_batches.is_empty() {
         return Ok(());
     }
@@ -622,7 +634,7 @@ pub fn build_range_indexes(
 
         // Find the max value to determine slice count.
         let mut max_value: u64 = 0;
-        for batch in &all_batches {
+        for batch in all_batches {
             let array = batch.column(col_idx);
             let i64_array = array
                 .as_any()
@@ -640,7 +652,7 @@ pub fn build_range_indexes(
 
         // Build the range bitmap.
         let mut builder = RangeBitmapBuilder::new(max_value);
-        for batch in &all_batches {
+        for batch in all_batches {
             let array = batch.column(col_idx);
             let i64_array = array
                 .as_any()
