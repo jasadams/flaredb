@@ -34,6 +34,45 @@ use crate::segment_query::{AggregationRequest, Segment};
 /// from issuing an unbounded number of simultaneous object-store requests.
 const MAX_CONCURRENT_SEGMENT_SCANS: usize = 16;
 
+/// Scan I/O-bound segments concurrently, returning one result per segment.
+///
+/// Each scan is `tokio::spawn`ed as its own task so it runs across the runtime's
+/// worker threads — overlapping both the S3 read latency AND the per-segment
+/// `DataFusion` work (driving them all on a single `block_on` thread only
+/// overlaps the I/O, leaving the CPU/setup serialized, which measured as
+/// near-serial against real object storage). Bounded by
+/// [`MAX_CONCURRENT_SEGMENT_SCANS`] so a wide fan-out can't spawn unbounded
+/// concurrent object-store requests. Requires a multi-threaded runtime.
+fn scan_segments_concurrently(
+    handle: &tokio::runtime::Handle,
+    segments: Vec<Arc<dyn Segment>>,
+    request: &AggregationRequest,
+) -> Vec<std::result::Result<RecordBatch, String>> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let request = request.clone();
+    tokio::task::block_in_place(|| {
+        handle.block_on(async move {
+            use futures::stream::StreamExt as _;
+            futures::stream::iter(segments.into_iter().map(|seg| {
+                let request = request.clone();
+                // Spawn so the scan runs on a worker thread (true parallelism);
+                // `seg` and `request` are moved in, making the task `'static`.
+                async move {
+                    tokio::spawn(async move { seg.query_async(&request).await })
+                        .await
+                        .map_err(|e| format!("segment scan task panicked: {e}"))?
+                        .map_err(|e| format!("segment query failed: {e}"))
+                }
+            }))
+            .buffer_unordered(MAX_CONCURRENT_SEGMENT_SCANS)
+            .collect::<Vec<_>>()
+            .await
+        })
+    })
+}
+
 // ─── QueryStats ───────────────────────────────────────────────────────
 
 /// Execution statistics for a single query, surfaced via the HTTP API
@@ -694,21 +733,9 @@ impl ExecutionPlan for SegmentQueryExec {
         // (the cause of the analytics wedge under concurrent load: blocking
         // scans saturated the bounded pool and starved the catalog-lock holder).
         if !individual_segments.is_empty() {
-            let scan_results: Vec<std::result::Result<RecordBatch, String>> =
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        use futures::stream::StreamExt as _;
-                        futures::stream::iter(individual_segments.iter().map(|segment| async move {
-                            segment
-                                .query_async(request)
-                                .await
-                                .map_err(|e| format!("segment query failed: {e}"))
-                        }))
-                        .buffer_unordered(MAX_CONCURRENT_SEGMENT_SCANS)
-                        .collect::<Vec<_>>()
-                        .await
-                    })
-                });
+            let owned: Vec<Arc<dyn Segment>> =
+                individual_segments.iter().map(|s| Arc::clone(s)).collect();
+            let scan_results = scan_segments_concurrently(&handle, owned, &self.request);
             for result in scan_results {
                 per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
             }
@@ -733,26 +760,14 @@ impl ExecutionPlan for SegmentQueryExec {
             } else {
                 // Fallback: no cached context — scan each segment concurrently
                 // (same bounded-async pattern, S3 latency overlaps).
-                let fallback_segments: Vec<&Arc<dyn Segment>> = self
+                let fallback_segments: Vec<Arc<dyn Segment>> = self
                     .segments
                     .iter()
                     .filter(|s| !s.can_use_index(request))
                     .filter(|s| s.parquet_path().is_some())
+                    .map(Arc::clone)
                     .collect();
-                let results: Vec<std::result::Result<RecordBatch, String>> =
-                    tokio::task::block_in_place(|| {
-                        handle.block_on(async {
-                            use futures::stream::StreamExt as _;
-                            futures::stream::iter(fallback_segments.iter().map(|seg| async move {
-                                seg.query_async(request)
-                                    .await
-                                    .map_err(|e| format!("segment query failed: {e}"))
-                            }))
-                            .buffer_unordered(MAX_CONCURRENT_SEGMENT_SCANS)
-                            .collect::<Vec<_>>()
-                            .await
-                        })
-                    });
+                let results = scan_segments_concurrently(&handle, fallback_segments, request);
                 let mut batches = Vec::new();
                 for r in results {
                     batches.push(r.map_err(DataFusionError::Execution)?);

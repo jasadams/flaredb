@@ -167,6 +167,17 @@ pub async fn put_object_bytes(config: &ObjectStorageConfig, key: &str, bytes: Ve
     Ok(())
 }
 
+/// Delete an object from storage at the given key. Used to clean up segments
+/// (e.g. after compaction supersedes one, or by tests tearing down fixtures).
+pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()> {
+    let store = build_object_store(config)?;
+    store
+        .delete(&ObjPath::from(key))
+        .await
+        .with_context(|| format!("failed to delete S3 key '{key}'"))?;
+    Ok(())
+}
+
 // ─── Download ───────────────────────────────────────────────────────────────
 
 /// Download an S3 object to a local path.

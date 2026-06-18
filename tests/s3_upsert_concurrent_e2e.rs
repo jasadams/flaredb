@@ -632,3 +632,212 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
         "profiles GROUP BY counts must sum to the live row total"
     );
 }
+
+// ─── Real MinIO test (gated; run explicitly) ────────────────────────────────
+//
+// Exercises the streaming path against a real S3-compatible service over the
+// network, where round-trip latency actually exists (the in-memory store has
+// none). Verifies correctness AND that the concurrent async fan-out overlaps
+// S3 latency: a GROUP BY scanning N bitmap-carrying S3 segments should finish
+// in roughly one segment's round-trips, not N times that.
+//
+// Ignored by default (needs network + credentials). Run with:
+//   FLA108_MINIO_ENDPOINT=http://192.168.1.100:9000 \
+//   FLA108_MINIO_BUCKET=flaredb \
+//   FLA108_MINIO_KEY=... FLA108_MINIO_SECRET=... \
+//   cargo test --test s3_upsert_concurrent_e2e -- --ignored --nocapture
+
+/// Process-unique suffix for test table names so segment keys never collide
+/// with (or pollute) real data in a shared bucket.
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}_{nanos}", std::process::id())
+}
+
+fn real_minio_config() -> Arc<ObjectStorageConfig> {
+    let endpoint = std::env::var("FLA108_MINIO_ENDPOINT")
+        .expect("set FLA108_MINIO_ENDPOINT to run the real-MinIO test");
+    let bucket =
+        std::env::var("FLA108_MINIO_BUCKET").expect("set FLA108_MINIO_BUCKET (e.g. flaredb)");
+    Arc::new(ObjectStorageConfig {
+        endpoint,
+        bucket,
+        access_key_id: std::env::var("FLA108_MINIO_KEY").expect("set FLA108_MINIO_KEY"),
+        secret_access_key: std::env::var("FLA108_MINIO_SECRET").expect("set FLA108_MINIO_SECRET"),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a real MinIO endpoint + credentials (network); run with --ignored"]
+async fn real_minio_streaming_overlaps_latency_and_is_correct() {
+    const NUM_SEGMENTS: i64 = 12;
+    const INVALIDATED_PER_SEG: u32 = 100;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = real_minio_config();
+
+    // Unique table name so we never collide with (or pollute) real data; the
+    // segment keys live under tables/<table>/... and are deleted at the end.
+    let table = format!("fla108_real_{}", unique_suffix());
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let bitmaps = bitmap_registry::new_bitmap_registry();
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table_with_config(
+            &table,
+            profiles_schema(),
+            None,
+            Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["user_id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+        )
+        .expect("create table");
+        cat.save().expect("save");
+    }
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+
+    // Ingest N segments to real MinIO; supersede some rows in each so every
+    // segment carries a partial validity bitmap (the streaming-with-access-plan
+    // path, the one that previously required a local download).
+    let mut segment_ids = Vec::new();
+    for s in 0..NUM_SEGMENTS {
+        let base = s * ROWS_PER_SEGMENT;
+        let id = flush_segment_to_s3(
+            profiles_batch(base),
+            &table,
+            &data_dir,
+            &profiles_schema(),
+            &catalog,
+            &bitmaps,
+            Some(&upsert_mgr),
+            &config,
+            0,
+            base + ROWS_PER_SEGMENT - 1,
+        )
+        .await;
+        if let Some(lock) = bitmap_registry::get_bitmap(&bitmaps, &table, &id) {
+            let mut bm = lock.write().expect("bitmap write");
+            for doc in 0..INVALIDATED_PER_SEG {
+                bm.remove(doc);
+            }
+        }
+        segment_ids.push(id);
+    }
+
+    let live_rows =
+        NUM_SEGMENTS * ROWS_PER_SEGMENT - NUM_SEGMENTS * i64::from(INVALIDATED_PER_SEG);
+    let ctx = build_session(&catalog, &data_dir, &bitmaps, &config);
+
+    // Cold: footers fetched + segments streamed for the first time.
+    let t_cold = Instant::now();
+    let cold_total: i64 = scalar_count(&ctx, &format!("SELECT COUNT(*) FROM {table}")).await;
+    let cold_ms = t_cold.elapsed().as_millis();
+
+    // Warm: footer metadata cached on the segment instances.
+    let t_warm = Instant::now();
+    let warm_total: i64 = scalar_count(&ctx, &format!("SELECT COUNT(*) FROM {table}")).await;
+    let warm_ms = t_warm.elapsed().as_millis();
+
+    let t_grp = Instant::now();
+    let grouped: i64 = group_by_country(&ctx, &table)
+        .await
+        .iter()
+        .map(|(_, c)| *c)
+        .sum();
+    let grp_ms = t_grp.elapsed().as_millis();
+
+    println!(
+        "real-MinIO: {NUM_SEGMENTS} bitmap segments | COUNT(*) cold={cold_ms}ms warm={warm_ms}ms \
+         | GROUP BY={grp_ms}ms | live_rows={live_rows}"
+    );
+
+    // Correctness: validity bitmaps applied to streamed S3 segments.
+    assert_eq!(cold_total, live_rows, "COUNT(*) must exclude superseded rows");
+    assert_eq!(warm_total, live_rows, "warm COUNT(*) must match");
+    assert_eq!(grouped, live_rows, "GROUP BY must sum to live rows");
+
+    // Overlap: scanning all N segments concurrently must finish far faster than
+    // doing them one-after-another. Measure one segment's round-trip cost, then
+    // assert the N-segment scan is well under N x that. (Footers are cached, so
+    // both measurements are warm and comparable.)
+    let single_table = format!("fla108_single_{}", unique_suffix());
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table_with_config(
+            &single_table,
+            profiles_schema(),
+            None,
+            Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["user_id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+        )
+        .expect("create single-seg table");
+        cat.save().expect("save");
+    }
+    let single_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+    let single_id = flush_segment_to_s3(
+        profiles_batch(0),
+        &single_table,
+        &data_dir,
+        &profiles_schema(),
+        &catalog,
+        &bitmaps,
+        Some(&single_mgr),
+        &config,
+        0,
+        ROWS_PER_SEGMENT - 1,
+    )
+    .await;
+    if let Some(lock) = bitmap_registry::get_bitmap(&bitmaps, &single_table, &single_id) {
+        lock.write().expect("bitmap write").remove(0);
+    }
+    let ctx2 = build_session(&catalog, &data_dir, &bitmaps, &config);
+    // warm the single-segment footer
+    let _ = scalar_count(&ctx2, &format!("SELECT COUNT(*) FROM {single_table}")).await;
+    let t_single = Instant::now();
+    let _ = group_by_country(&ctx2, &single_table).await;
+    let single_ms = t_single.elapsed().as_millis().max(1);
+
+    println!(
+        "real-MinIO overlap: single-segment scan={single_ms}ms, {NUM_SEGMENTS}-segment scan={grp_ms}ms \
+         (serialized would be ~{}ms)",
+        single_ms * u128::try_from(NUM_SEGMENTS).unwrap()
+    );
+    // Concurrent fan-out should be far below fully-serialized cost. Use a loose
+    // bound (half of serialized) to stay robust against network jitter.
+    let serialized = single_ms * u128::try_from(NUM_SEGMENTS).unwrap();
+    assert!(
+        u128::from(grp_ms) < serialized / 2 + u128::from(single_ms),
+        "N-segment scan ({grp_ms}ms) should overlap S3 latency, not serialize \
+         (single={single_ms}ms, serialized≈{serialized}ms)"
+    );
+
+    // ── Cleanup: delete every object this test wrote. ──
+    let mut cleanup_keys: Vec<String> = segment_ids
+        .iter()
+        .map(|id| config.segment_key(&table, id))
+        .collect();
+    cleanup_keys.push(config.segment_key(&single_table, &single_id));
+    for key in cleanup_keys {
+        if let Err(e) = rust_olap::object_storage::delete_object(&config, &key).await {
+            eprintln!("cleanup warning: failed to delete {key}: {e:#}");
+        }
+    }
+}
