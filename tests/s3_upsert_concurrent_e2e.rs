@@ -208,9 +208,7 @@ fn build_session(
     let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
         32 * 1024 * 1024,
     ));
-    let pq_cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(
-        256,
-    ));
+    let pq_cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(256));
 
     let olap_schema = OlapSchema::new(
         Arc::clone(catalog),
@@ -277,7 +275,8 @@ async fn scalar_count(ctx: &SessionContext, sql: &str) -> i64 {
 
 /// GROUP BY country → sorted (country, count) pairs (handles Utf8/Utf8View).
 async fn group_by_country(ctx: &SessionContext, table: &str) -> Vec<(String, i64)> {
-    let sql = format!("SELECT country, COUNT(*) AS c FROM {table} GROUP BY country ORDER BY country");
+    let sql =
+        format!("SELECT country, COUNT(*) AS c FROM {table} GROUP BY country ORDER BY country");
     let batches = ctx
         .sql(&sql)
         .await
@@ -430,8 +429,8 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
                 "SELECT COUNT(*) FROM events WHERE country = 'DE'",
             ];
             while !stop.load(Ordering::Relaxed) {
-                let sql = queries[(worker as usize + runs.load(Ordering::Relaxed) as usize)
-                    % queries.len()];
+                let sql = queries
+                    [(worker as usize + runs.load(Ordering::Relaxed) as usize) % queries.len()];
                 match ctx.sql(sql).await {
                     Ok(df) => match df.collect().await {
                         Ok(_) => {
@@ -557,7 +556,8 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     stop.store(true, Ordering::Relaxed);
     for h in handles {
-        h.await.expect("task must not panic (no flush stopping consumption)");
+        h.await
+            .expect("task must not panic (no flush stopping consumption)");
     }
 
     // ── Assertions ──
@@ -736,8 +736,7 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
         segment_ids.push(id);
     }
 
-    let live_rows =
-        NUM_SEGMENTS * ROWS_PER_SEGMENT - NUM_SEGMENTS * i64::from(INVALIDATED_PER_SEG);
+    let live_rows = NUM_SEGMENTS * ROWS_PER_SEGMENT - NUM_SEGMENTS * i64::from(INVALIDATED_PER_SEG);
     let ctx = build_session(&catalog, &data_dir, &bitmaps, &config);
 
     // Cold: footers fetched + segments streamed for the first time.
@@ -764,7 +763,10 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
     );
 
     // Correctness: validity bitmaps applied to streamed S3 segments.
-    assert_eq!(cold_total, live_rows, "COUNT(*) must exclude superseded rows");
+    assert_eq!(
+        cold_total, live_rows,
+        "COUNT(*) must exclude superseded rows"
+    );
     assert_eq!(warm_total, live_rows, "warm COUNT(*) must match");
     assert_eq!(grouped, live_rows, "GROUP BY must sum to live rows");
 

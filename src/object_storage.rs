@@ -192,7 +192,11 @@ pub async fn upload_to_object_store(
 /// Used by the bloom-filter rewrite for S3-backed segments: the rewritten
 /// Parquet is produced in memory and put straight to the bucket, so no local
 /// file is ever written.
-pub async fn put_object_bytes(config: &ObjectStorageConfig, key: &str, bytes: Vec<u8>) -> Result<()> {
+pub async fn put_object_bytes(
+    config: &ObjectStorageConfig,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<()> {
     let store = build_object_store(config)?;
     let obj_path = ObjPath::from(key);
     store
@@ -296,8 +300,8 @@ pub async fn load_parquet_metadata(
     let key = key_from_s3_url(parquet_location, &config.bucket)
         .with_context(|| format!("malformed S3 parquet_location URL: {parquet_location}"))?;
     let obj_path = ObjPath::from(key);
-    let mut reader =
-        parquet::arrow::async_reader::ParquetObjectReader::new(store, obj_path).with_file_size(file_size);
+    let mut reader = parquet::arrow::async_reader::ParquetObjectReader::new(store, obj_path)
+        .with_file_size(file_size);
     let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
         .load_and_finish(&mut reader, file_size)
         .await
@@ -358,14 +362,14 @@ pub async fn read_record_batches(
 
     let mut batches = Vec::new();
     while let Some(batch) = stream.next().await {
-        batches.push(
-            batch.with_context(|| format!("failed to read batch from {parquet_location}"))?,
-        );
+        batches
+            .push(batch.with_context(|| format!("failed to read batch from {parquet_location}"))?);
     }
 
-    let schema = batches
-        .first()
-        .map_or_else(|| stream.schema().clone(), datafusion::arrow::array::RecordBatch::schema);
+    let schema = batches.first().map_or_else(
+        || stream.schema().clone(),
+        datafusion::arrow::array::RecordBatch::schema,
+    );
     Ok((schema, batches))
 }
 

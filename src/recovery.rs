@@ -469,8 +469,8 @@ pub fn start_ingestion_pipeline(
                     })?;
                     let bitmap = rust_olap::parquet_segment::ParquetSegment::load_bitmap(seg_dir)
                         .with_context(|| {
-                            format!("failed to load validity bitmap for segment '{seg_id}'")
-                        })?;
+                        format!("failed to load validity bitmap for segment '{seg_id}'")
+                    })?;
                     mgr.index_segment_batches(seg_id, &batches, bitmap.as_ref())
                         .with_context(|| format!("failed to index S3 segment '{seg_id}'"))?;
                 } else {

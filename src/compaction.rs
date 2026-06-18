@@ -78,7 +78,7 @@ impl Default for CompactionPolicy {
             // A few minutes still amortizes compaction cost while keeping the
             // unqueryable window short. The orphan-dir physical-delete guard
             // (ORPHAN_DIR_MIN_AGE) stays at 1h to protect in-flight queries.
-            min_segment_age: Duration::from_secs(120),
+            min_segment_age: Duration::from_mins(2),
             min_invalid_rows: 1000,
             min_invalid_ratio: 0.20,
             scan_interval: Duration::from_mins(1),
@@ -450,12 +450,12 @@ fn scan_and_compact(ctx: &CompactionContext<'_>, policy: &CompactionPolicy) {
 
     let (to_compact, to_delete) =
         match collect_compaction_candidates(ctx.catalog, ctx.bitmap_registry, policy) {
-        Ok(result) => result,
-        Err(e) => {
-            tracing::warn!("compaction: failed to scan for candidates: {e:#}");
-            return;
-        }
-    };
+            Ok(result) => result,
+            Err(e) => {
+                tracing::warn!("compaction: failed to scan for candidates: {e:#}");
+                return;
+            }
+        };
 
     if to_compact.is_empty() && to_delete.is_empty() {
         return;
@@ -556,8 +556,9 @@ fn collect_compaction_candidates(
 
             // Live invalid count from the in-memory registry bitmap (current
             // even on idle tables); fall back to the catalog's recorded count.
-            let invalid_count = live_invalid_count(bitmap_registry, table_name, &seg.id, seg.row_count)
-                .or(seg.invalid_row_count);
+            let invalid_count =
+                live_invalid_count(bitmap_registry, table_name, &seg.id, seg.row_count)
+                    .or(seg.invalid_row_count);
 
             let Some(invalid_count) = invalid_count else {
                 continue;
@@ -619,6 +620,13 @@ fn live_invalid_count(
 /// The directory itself is NOT deleted here: it becomes unreferenced and is
 /// swept by [`remove_orphan_segment_dirs`] on a later pass, once the
 /// [`ORPHAN_DIR_MIN_AGE`] grace period lets in-flight queries drain.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the catalog write lock is deliberately held across remove_segment_bitmap so the \
+              catalog mutation and the registry bitmap removal are applied atomically (FLA-89); \
+              dropping it early after cat.save() would reopen the flush/orphan-sweep race the \
+              comment below describes"
+)]
 fn delete_dead_segment(
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
@@ -1649,8 +1657,12 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let policy = CompactionPolicy::default();
 
-        let (to_compact, to_delete) =
-            collect_compaction_candidates(&catalog_arc, &crate::bitmap_registry::new_bitmap_registry(), &policy).expect("collect candidates");
+        let (to_compact, to_delete) = collect_compaction_candidates(
+            &catalog_arc,
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &policy,
+        )
+        .expect("collect candidates");
 
         // Only the upsert table should be considered.
         assert!(
@@ -1680,7 +1692,10 @@ mod tests {
         // Catalog records NO invalid rows (stale) — without the registry this
         // segment would be skipped entirely.
         catalog
-            .add_segment("profiles", segment_with_invalids("seg-idle", old, 5000, None))
+            .add_segment(
+                "profiles",
+                segment_with_invalids("seg-idle", old, 5000, None),
+            )
             .expect("add segment");
         catalog.save().expect("save");
         let catalog_arc = Arc::new(RwLock::new(catalog));
@@ -1714,14 +1729,22 @@ mod tests {
             .expect("create table");
         let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
         catalog
-            .add_segment("profiles", segment_with_invalids("seg-dead", old, 100, None))
+            .add_segment(
+                "profiles",
+                segment_with_invalids("seg-dead", old, 100, None),
+            )
             .expect("add segment");
         catalog.save().expect("save");
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         let registry = crate::bitmap_registry::new_bitmap_registry();
-        crate::bitmap_registry::register_bitmap(&registry, "profiles", "seg-dead", RoaringBitmap::new())
-            .expect("register empty bitmap");
+        crate::bitmap_registry::register_bitmap(
+            &registry,
+            "profiles",
+            "seg-dead",
+            RoaringBitmap::new(),
+        )
+        .expect("register empty bitmap");
 
         let policy = CompactionPolicy::default();
         let (_, to_delete) = collect_compaction_candidates(&catalog_arc, &registry, &policy)
@@ -1765,8 +1788,12 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let policy = CompactionPolicy::default();
 
-        let (to_compact, _) =
-            collect_compaction_candidates(&catalog_arc, &crate::bitmap_registry::new_bitmap_registry(), &policy).expect("collect candidates");
+        let (to_compact, _) = collect_compaction_candidates(
+            &catalog_arc,
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &policy,
+        )
+        .expect("collect candidates");
 
         let compact_ids: Vec<&str> = to_compact.iter().map(|(_, id)| id.as_str()).collect();
         assert!(
@@ -1811,8 +1838,12 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let policy = CompactionPolicy::default();
 
-        let (to_compact, _) =
-            collect_compaction_candidates(&catalog_arc, &crate::bitmap_registry::new_bitmap_registry(), &policy).expect("collect candidates");
+        let (to_compact, _) = collect_compaction_candidates(
+            &catalog_arc,
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &policy,
+        )
+        .expect("collect candidates");
 
         let compact_ids: Vec<&str> = to_compact.iter().map(|(_, id)| id.as_str()).collect();
         assert!(
@@ -1857,8 +1888,12 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let policy = CompactionPolicy::default();
 
-        let (to_compact, _) =
-            collect_compaction_candidates(&catalog_arc, &crate::bitmap_registry::new_bitmap_registry(), &policy).expect("collect candidates");
+        let (to_compact, _) = collect_compaction_candidates(
+            &catalog_arc,
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &policy,
+        )
+        .expect("collect candidates");
 
         let compact_ids: Vec<&str> = to_compact.iter().map(|(_, id)| id.as_str()).collect();
         assert!(
@@ -1903,8 +1938,12 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let policy = CompactionPolicy::default();
 
-        let (to_compact, to_delete) =
-            collect_compaction_candidates(&catalog_arc, &crate::bitmap_registry::new_bitmap_registry(), &policy).expect("collect candidates");
+        let (to_compact, to_delete) = collect_compaction_candidates(
+            &catalog_arc,
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &policy,
+        )
+        .expect("collect candidates");
 
         let delete_ids: Vec<&str> = to_delete.iter().map(|(_, id)| id.as_str()).collect();
         assert!(
@@ -1950,8 +1989,12 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let policy = CompactionPolicy::default();
 
-        let (to_compact, to_delete) =
-            collect_compaction_candidates(&catalog_arc, &crate::bitmap_registry::new_bitmap_registry(), &policy).expect("collect candidates");
+        let (to_compact, to_delete) = collect_compaction_candidates(
+            &catalog_arc,
+            &crate::bitmap_registry::new_bitmap_registry(),
+            &policy,
+        )
+        .expect("collect candidates");
 
         assert!(
             to_compact.is_empty(),

@@ -337,11 +337,24 @@ async fn process_job(
         IndexAction::InvertedIndex {
             columns,
             config_hash,
-        } => process_inverted_index(catalog, &segment_dir, job, batches, columns, config_hash).await,
+        } => {
+            process_inverted_index(catalog, &segment_dir, job, batches, columns, config_hash).await
+        }
         IndexAction::BloomFilter {
             configs,
             config_hash,
-        } => process_bloom_filter(catalog, &segment_dir, job, batches, configs, config_hash, s3).await,
+        } => {
+            process_bloom_filter(
+                catalog,
+                &segment_dir,
+                job,
+                batches,
+                configs,
+                config_hash,
+                s3,
+            )
+            .await
+        }
         IndexAction::RangeIndex {
             columns,
             config_hash,
@@ -425,7 +438,12 @@ async fn process_star_tree(
     let seg_dir = segment_dir.to_path_buf();
     let config = config.clone();
     let index_size = tokio::task::spawn_blocking(move || {
-        crate::segment::build_star_tree_from_batches(&seg_dir, batches, &config, transforms.as_deref())
+        crate::segment::build_star_tree_from_batches(
+            &seg_dir,
+            batches,
+            &config,
+            transforms.as_deref(),
+        )
     })
     .await
     .context("star-tree build task panicked")?
@@ -591,8 +609,12 @@ fn build_bloom_parquet_bytes(
 fn write_local_parquet_atomic(segment_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
     let staging_path = segment_dir.join("data.parquet.rebuilding");
-    let mut file = std::fs::File::create(&staging_path)
-        .with_context(|| format!("failed to create staging Parquet: {}", staging_path.display()))?;
+    let mut file = std::fs::File::create(&staging_path).with_context(|| {
+        format!(
+            "failed to create staging Parquet: {}",
+            staging_path.display()
+        )
+    })?;
     file.write_all(bytes)
         .context("failed to write staging Parquet bytes")?;
     file.sync_all()
@@ -649,7 +671,12 @@ async fn process_bloom_filter(
     })
     .await
     .context("bloom filter rebuild task panicked")?
-    .with_context(|| format!("bloom filter rebuild failed for segment '{}'", job.segment_id))?;
+    .with_context(|| {
+        format!(
+            "bloom filter rebuild failed for segment '{}'",
+            job.segment_id
+        )
+    })?;
 
     if let Some((url, config)) = s3 {
         // S3-backed: PUT the rewritten Parquet to the same key. Object storage

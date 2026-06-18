@@ -662,9 +662,8 @@ impl ParquetSegment {
                 let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
                     .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
                 (
-                    crate::table_provider::object_store_url_for_url(url).map_err(|e| {
-                        anyhow::anyhow!("invalid S3 object store URL '{url}': {e}")
-                    })?,
+                    crate::table_provider::object_store_url_for_url(url)
+                        .map_err(|e| anyhow::anyhow!("invalid S3 object store URL '{url}': {e}"))?,
                     key.to_owned(),
                     url.to_owned(),
                     self.parquet_size_bytes_cached,

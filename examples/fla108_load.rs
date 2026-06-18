@@ -143,7 +143,9 @@ async fn main() -> anyhow::Result<()> {
                 .to_string();
                 let key = format!("{tenant}:{canonical_id}");
                 match producer.send_result(
-                    FutureRecord::to("profile-updates").payload(&payload).key(&key),
+                    FutureRecord::to("profile-updates")
+                        .payload(&payload)
+                        .key(&key),
                 ) {
                     Ok(fut) => spawn_delivery(fut),
                     Err((e, _)) => {
