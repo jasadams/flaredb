@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::catalog::{BloomFilterColumnConfig, Catalog};
 use crate::inverted_index;
-use crate::segment::{build_star_tree_for_segment, build_writer_properties};
+use crate::segment::build_writer_properties;
 use crate::star_tree::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
@@ -86,6 +86,11 @@ pub struct BackgroundIndexer {
     handle: Option<JoinHandle<()>>,
     completed: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
+    /// S3 object storage config. When set, index jobs whose segment Parquet
+    /// lives in object storage fetch it to the local read-through cache before
+    /// building (see [`process_job`]); without it, a remote segment's index
+    /// build fails fast rather than reading a missing local file.
+    object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 impl BackgroundIndexer {
@@ -101,7 +106,19 @@ impl BackgroundIndexer {
             handle: None,
             completed: Arc::new(AtomicUsize::new(0)),
             total: Arc::new(AtomicUsize::new(0)),
+            object_store_config: None,
         }
+    }
+
+    /// Attach an S3 object storage config so index jobs for S3-backed segments
+    /// fetch the Parquet to the local read-through cache before building.
+    #[must_use]
+    pub fn with_object_store_config(
+        mut self,
+        config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    ) -> Self {
+        self.object_store_config = config;
+        self
     }
 
     /// Add jobs to the processing queue and update the total counter.
@@ -141,6 +158,7 @@ impl BackgroundIndexer {
         let pending = Arc::clone(&self.pending);
         let shutdown = Arc::clone(&self.shutdown);
         let completed = Arc::clone(&self.completed);
+        let object_store_config = self.object_store_config.clone();
 
         let handle = tokio::spawn(async move {
             loop {
@@ -160,7 +178,7 @@ impl BackgroundIndexer {
                     continue;
                 };
 
-                process_job(&catalog, &data_dir, &job).await;
+                process_job(&catalog, &data_dir, object_store_config.as_deref(), &job).await;
                 completed.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -256,80 +274,152 @@ impl BackgroundIndexer {
 ///
 /// Index builds are best-effort: a failure for one segment should not prevent
 /// other segments from being indexed. Errors are logged to stderr.
-async fn process_job(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path, job: &IndexJob) {
+async fn process_job(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    job: &IndexJob,
+) {
     let segment_dir = data_dir
         .join("tables")
         .join(&job.table_name)
         .join(&job.segment_id);
 
-    match &job.action {
+    // DeleteStarTree only touches a local index file — no segment data needed.
+    if matches!(job.action, IndexAction::DeleteStarTree) {
+        if let Err(e) = process_delete_star_tree(catalog, &segment_dir, job).await {
+            eprintln!(
+                "Error: failed to delete star-tree index for segment '{}' in table '{}': {e:#}",
+                job.segment_id, job.table_name,
+            );
+        }
+        return;
+    }
+
+    // Every other action needs the segment's record batches. Read them into
+    // memory: streamed from object storage for S3-backed segments (no local
+    // copy — compute/storage separation), or read from the local file
+    // otherwise. Without this an S3 segment's index build fails with "No such
+    // file" → no indexes → analytics full-scans (FLA-108 bug #2).
+    let (batches, parquet_location) = match load_segment_batches(
+        catalog,
+        object_store_config,
+        &job.table_name,
+        &job.segment_id,
+        &segment_dir,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "Error: failed to read segment '{}' in table '{}' for indexing: {e:#}",
+                job.segment_id, job.table_name,
+            );
+            return;
+        }
+    };
+
+    if batches.is_empty() {
+        return;
+    }
+
+    // S3 target (URL + store config) for actions that write back to object
+    // storage — only the bloom rewrite, which produces a new Parquet.
+    let s3 = parquet_location.as_deref().zip(object_store_config);
+
+    let result = match &job.action {
         IndexAction::StarTree {
             config,
             config_hash,
-        } => {
-            if let Err(e) = process_star_tree(catalog, &segment_dir, job, config, config_hash).await
-            {
-                eprintln!(
-                    "Error: failed to build star-tree index for segment '{}' in table '{}': {e:#}",
-                    job.segment_id, job.table_name,
-                );
-            }
-        }
-        IndexAction::DeleteStarTree => {
-            if let Err(e) = process_delete_star_tree(catalog, &segment_dir, job).await {
-                eprintln!(
-                    "Error: failed to delete star-tree index for segment '{}' in table '{}': {e:#}",
-                    job.segment_id, job.table_name,
-                );
-            }
-        }
+        } => process_star_tree(catalog, &segment_dir, job, batches, config, config_hash).await,
+        IndexAction::DeleteStarTree => unreachable!("handled above"),
         IndexAction::InvertedIndex {
             columns,
             config_hash,
         } => {
-            if let Err(e) =
-                process_inverted_index(catalog, &segment_dir, job, columns, config_hash).await
-            {
-                eprintln!(
-                    "Error: failed to build inverted index for segment '{}' in table '{}': {e:#}",
-                    job.segment_id, job.table_name,
-                );
-            }
+            process_inverted_index(catalog, &segment_dir, job, batches, columns, config_hash).await
         }
         IndexAction::BloomFilter {
             configs,
             config_hash,
         } => {
-            if let Err(e) =
-                process_bloom_filter(catalog, &segment_dir, job, configs, config_hash).await
-            {
-                eprintln!(
-                    "Error: failed to rebuild bloom filter for segment '{}' in table '{}': {e:#}",
-                    job.segment_id, job.table_name,
-                );
-            }
+            process_bloom_filter(
+                catalog,
+                &segment_dir,
+                job,
+                batches,
+                configs,
+                config_hash,
+                s3,
+            )
+            .await
         }
         IndexAction::RangeIndex {
             columns,
             config_hash,
-        } => {
-            if let Err(e) =
-                process_range_index(catalog, &segment_dir, job, columns, config_hash).await
-            {
-                eprintln!(
-                    "Error: failed to build range index for segment '{}' in table '{}': {e:#}",
-                    job.segment_id, job.table_name,
-                );
-            }
-        }
+        } => process_range_index(catalog, &segment_dir, job, batches, columns, config_hash).await,
+    };
+
+    if let Err(e) = result {
+        eprintln!(
+            "Error: index job ({:?}) failed for segment '{}' in table '{}': {e:#}",
+            job.action, job.segment_id, job.table_name,
+        );
     }
 }
 
-/// Build or rebuild a star-tree index for a segment.
+/// Read a segment's record batches into memory for indexing.
+///
+/// For S3-backed segments (catalog `parquet_location` is set) the Parquet is
+/// streamed from object storage via ranged reads — nothing is written to local
+/// disk (compute/storage separation: raw data stays in S3). Local segments are
+/// read from `segment_dir/data.parquet`. Returns the schema, batches, and the
+/// `parquet_location` (`Some` for S3 — the bloom rewrite re-uploads to it).
+async fn load_segment_batches(
+    catalog: &Arc<RwLock<Catalog>>,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    table_name: &str,
+    segment_id: &str,
+    segment_dir: &Path,
+) -> anyhow::Result<(
+    Vec<datafusion::arrow::record_batch::RecordBatch>,
+    Option<String>,
+)> {
+    let parquet_location: Option<String> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
+            .and_then(|s| s.parquet_location.clone())
+    };
+
+    if let Some(ref url) = parquet_location {
+        let config = object_store_config.with_context(|| {
+            format!(
+                "segment '{segment_id}' in table '{table_name}' is stored in S3 ({url}) but the \
+                 indexer has no object storage config — restart with --s3-endpoint and --s3-bucket"
+            )
+        })?;
+        let (_, batches) = crate::object_storage::read_record_batches(config, url, None)
+            .await
+            .with_context(|| {
+                format!("failed to stream S3 Parquet for segment '{segment_id}' to build index")
+            })?;
+        Ok((batches, parquet_location))
+    } else {
+        let (_, batches) = read_segment_batches_with_schema(segment_dir)?;
+        Ok((batches, None))
+    }
+}
+
+/// Build or rebuild a star-tree index from a segment's in-memory batches.
 async fn process_star_tree(
     catalog: &Arc<RwLock<Catalog>>,
     segment_dir: &Path,
     job: &IndexJob,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     config: &StarTreeConfig,
     config_hash: &str,
 ) -> anyhow::Result<()> {
@@ -344,11 +434,20 @@ async fn process_star_tree(
             .and_then(|t| t.transform_configs().map(<[_]>::to_vec))
     };
 
-    // DataFusion's execution engine already uses spawn_blocking internally
-    // for CPU-heavy work, so we can call the async function directly here.
-    let index_size = build_star_tree_for_segment(segment_dir, config, transforms.as_deref())
-        .await
-        .with_context(|| format!("star-tree build failed for segment '{}'", job.segment_id))?;
+    // CPU-heavy build off the async runtime.
+    let seg_dir = segment_dir.to_path_buf();
+    let config = config.clone();
+    let index_size = tokio::task::spawn_blocking(move || {
+        crate::segment::build_star_tree_from_batches(
+            &seg_dir,
+            batches,
+            &config,
+            transforms.as_deref(),
+        )
+    })
+    .await
+    .context("star-tree build task panicked")?
+    .with_context(|| format!("star-tree build failed for segment '{}'", job.segment_id))?;
 
     // Update the catalog with the new index metadata.
     let now = Utc::now();
@@ -429,15 +528,10 @@ async fn process_inverted_index(
     catalog: &Arc<RwLock<Catalog>>,
     segment_dir: &Path,
     job: &IndexJob,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     columns: &[String],
     config_hash: &str,
 ) -> anyhow::Result<()> {
-    let batches = read_segment_batches(segment_dir)?;
-
-    if batches.is_empty() {
-        return Ok(());
-    }
-
     // CPU-heavy work: build and write the inverted index.
     let seg_dir = segment_dir.to_path_buf();
     let cols = columns.to_vec();
@@ -477,24 +571,80 @@ async fn process_inverted_index(
     Ok(())
 }
 
-/// Rewrite a segment's Parquet file with bloom filter properties.
+/// Serialize record batches to a Parquet byte buffer with the given bloom
+/// filter / encoding writer properties. Produced once and then either uploaded
+/// to S3 or written to the local segment directory.
+fn build_bloom_parquet_bytes(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    configs: &[BloomFilterColumnConfig],
+    sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let sorting = crate::segment::resolve_sorting_columns(schema, sorted_column);
+    let props = build_writer_properties(
+        Some(configs),
+        sorting,
+        schema,
+        sorted_column,
+        no_dictionary_columns,
+    );
+    let mut writer =
+        datafusion::parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props))
+            .context("failed to create ArrowWriter for bloom filter rebuild")?;
+    for batch in batches {
+        writer
+            .write(batch)
+            .context("failed to write batch during bloom filter rebuild")?;
+    }
+    writer
+        .close()
+        .context("failed to close ArrowWriter for bloom filter rebuild")?;
+    Ok(buf)
+}
+
+/// Write the rewritten Parquet bytes into the segment dir via tmp + fsync +
+/// atomic rename (crash-safe), replacing the existing `data.parquet`.
+fn write_local_parquet_atomic(segment_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let staging_path = segment_dir.join("data.parquet.rebuilding");
+    let mut file = std::fs::File::create(&staging_path).with_context(|| {
+        format!(
+            "failed to create staging Parquet: {}",
+            staging_path.display()
+        )
+    })?;
+    file.write_all(bytes)
+        .context("failed to write staging Parquet bytes")?;
+    file.sync_all()
+        .context("failed to fsync staging Parquet before rename")?;
+    drop(file);
+    let final_path = segment_dir.join("data.parquet");
+    std::fs::rename(&staging_path, &final_path).with_context(|| {
+        format!(
+            "failed to rename {} -> {}",
+            staging_path.display(),
+            final_path.display()
+        )
+    })
+}
+
+/// Rewrite a segment's Parquet with bloom filter properties.
 ///
-/// Reads the segment's `data.parquet`, rewrites it to `data.parquet.rebuilding`
-/// with the configured bloom filters, then atomically renames the new file into
-/// place.
+/// The Parquet is rebuilt in memory once, then for S3-backed segments
+/// (`s3 = Some`) PUT back to the same object-storage key (no local file is
+/// written), or for local segments written into the segment dir via an atomic
+/// rename.
 async fn process_bloom_filter(
     catalog: &Arc<RwLock<Catalog>>,
     segment_dir: &Path,
     job: &IndexJob,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     configs: &[BloomFilterColumnConfig],
     config_hash: &str,
+    s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
 ) -> anyhow::Result<()> {
-    let (schema, batches) = read_segment_batches_with_schema(segment_dir)?;
-
-    if batches.is_empty() {
-        return Ok(());
-    }
-
     // Read the sorted column and no-dictionary column configs from the catalog
     // so we can preserve encoding metadata when rewriting the Parquet file.
     let (sorted_column, no_dictionary_columns) = {
@@ -508,74 +658,42 @@ async fn process_bloom_filter(
         (sc, ndc)
     };
 
-    // Write the new Parquet file with bloom filters to a staging path.
-    let parquet_path = segment_dir.join("data.parquet");
-    let staging_path = segment_dir.join("data.parquet.rebuilding");
+    let schema = batches[0].schema();
     let configs_owned = configs.to_vec();
-
-    let seg_dir = segment_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::create(&staging_path).with_context(|| {
-            format!(
-                "failed to create staging Parquet: {}",
-                staging_path.display()
-            )
-        })?;
-        let sorting = crate::segment::resolve_sorting_columns(&schema, sorted_column.as_deref());
-        let props = build_writer_properties(
-            Some(&configs_owned),
-            sorting,
+    let bytes = tokio::task::spawn_blocking(move || {
+        build_bloom_parquet_bytes(
             &schema,
+            &batches,
+            &configs_owned,
             sorted_column.as_deref(),
             no_dictionary_columns.as_deref(),
-        );
-        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-            file,
-            Arc::clone(&schema),
-            Some(props),
         )
-        .context("failed to create ArrowWriter for bloom filter rebuild")?;
-
-        for batch in &batches {
-            writer
-                .write(batch)
-                .context("failed to write batch during bloom filter rebuild")?;
-        }
-
-        writer
-            .close()
-            .context("failed to close ArrowWriter for bloom filter rebuild")?;
-
-        // fsync the staging file before rename for crash safety.
-        let staging_file = std::fs::OpenOptions::new()
-            .read(true)
-            .open(&staging_path)
-            .context("failed to open staging file for fsync")?;
-        staging_file
-            .sync_all()
-            .context("failed to fsync staging Parquet before rename")?;
-        drop(staging_file);
-
-        let final_path = seg_dir.join("data.parquet");
-        std::fs::rename(&staging_path, &final_path).with_context(|| {
-            format!(
-                "failed to rename {} -> {}",
-                staging_path.display(),
-                final_path.display()
-            )
-        })?;
-
-        anyhow::Ok(())
     })
     .await
     .context("bloom filter rebuild task panicked")?
     .with_context(|| {
         format!(
-            "bloom filter rebuild failed for segment '{}' in '{}'",
-            job.segment_id,
-            parquet_path.display()
+            "bloom filter rebuild failed for segment '{}'",
+            job.segment_id
         )
     })?;
+
+    if let Some((url, config)) = s3 {
+        // S3-backed: PUT the rewritten Parquet to the same key. Object storage
+        // stays authoritative and no local file is written.
+        let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
+            .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
+        crate::object_storage::put_object_bytes(config, key, bytes)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to upload bloom-rewritten segment '{}' to S3",
+                    job.segment_id
+                )
+            })?;
+    } else {
+        write_local_parquet_atomic(segment_dir, &bytes)?;
+    }
 
     // Update the catalog with the new bloom filter hash.
     {
@@ -612,15 +730,14 @@ async fn process_range_index(
     catalog: &Arc<RwLock<Catalog>>,
     segment_dir: &Path,
     job: &IndexJob,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
     columns: &[String],
     config_hash: &str,
 ) -> anyhow::Result<()> {
-    let parquet_path = segment_dir.join("data.parquet");
-
     let cols = columns.to_vec();
     let seg_dir = segment_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        crate::ingestion::flush::build_range_indexes(&parquet_path, &seg_dir, &cols)
+        crate::ingestion::flush::build_range_indexes_from_batches(&batches, &seg_dir, &cols)
     })
     .await
     .context("range index build task panicked")?
@@ -655,14 +772,6 @@ async fn process_range_index(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Read all record batches from a segment's `data.parquet` file.
-fn read_segment_batches(
-    segment_dir: &Path,
-) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
-    let (_, batches) = read_segment_batches_with_schema(segment_dir)?;
-    Ok(batches)
-}
 
 /// Read all record batches and the schema from a segment's `data.parquet`.
 fn read_segment_batches_with_schema(

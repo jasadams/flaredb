@@ -13,11 +13,13 @@
 //!
 //! See the storage architecture section of `CLAUDE.md` for the design rationale.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use object_store::aws::AmazonS3Builder;
+use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 
@@ -65,11 +67,80 @@ impl ObjectStorageConfig {
 
 // ─── Store builder ──────────────────────────────────────────────────────────
 
-/// Build an `AmazonS3` object store from the given config.
+/// Sentinel endpoint that selects an in-process, in-memory object store instead
+/// of a real S3 service.
+///
+/// All [`build_object_store`] calls that share a bucket return the SAME
+/// in-memory store, so an upload through one call is visible to a download
+/// through another — exactly like a real shared bucket. This exercises the full
+/// upload/download/delete code paths (the real `object_store::ObjectStore`
+/// trait) without a network service, which is what the concurrent-load
+/// integration test runs against. It is also a usable local/dev backend.
+pub const IN_MEMORY_ENDPOINT: &str = "memory://";
+
+/// Process-global registry of object stores, keyed by config identity, so that
+/// repeated [`build_object_store`] calls reuse one store — and crucially one
+/// `reqwest` HTTP connection pool — instead of constructing a fresh client (and
+/// new TCP/TLS connections) on every segment scan. A query fan-out over many
+/// S3 segments would otherwise spin up a client per scan with no connection
+/// reuse. For [`IN_MEMORY_ENDPOINT`] this also makes the backend behave like a
+/// persistent shared bucket across calls.
+fn store_cache() -> &'static Mutex<HashMap<String, Arc<dyn ObjectStore>>> {
+    static STORES: OnceLock<Mutex<HashMap<String, Arc<dyn ObjectStore>>>> = OnceLock::new();
+    STORES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cache key uniquely identifying the store a config maps to. Kept in-process
+/// only (never logged), so including the secret is safe and avoids serving a
+/// stale client if credentials are rotated within a process.
+fn store_cache_key(config: &ObjectStorageConfig) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        config.endpoint,
+        config.bucket,
+        config.region,
+        config.allow_http,
+        config.access_key_id,
+        config.secret_access_key,
+    )
+}
+
+/// Build (or reuse) an object store for the given config.
 ///
 /// Returns an `Arc<dyn ObjectStore>` ready for use with `DataFusion` or direct
-/// `put`/`get` calls.
+/// `put`/`get` calls. Stores are cached by config identity ([`store_cache`]) so
+/// the underlying HTTP client and its connection pool are shared across all
+/// callers. When `config.endpoint` is [`IN_MEMORY_ENDPOINT`] a shared in-memory
+/// store is returned; otherwise an `AmazonS3` store is built once and reused.
 pub fn build_object_store(config: &ObjectStorageConfig) -> Result<Arc<dyn ObjectStore>> {
+    let key = store_cache_key(config);
+    {
+        let cache = store_cache()
+            .lock()
+            .map_err(|e| anyhow::anyhow!("object store cache poisoned: {e}"))?;
+        if let Some(store) = cache.get(&key) {
+            return Ok(Arc::clone(store));
+        }
+    }
+
+    let store: Arc<dyn ObjectStore> = if config.endpoint == IN_MEMORY_ENDPOINT {
+        Arc::new(InMemory::new())
+    } else {
+        build_amazon_s3(config)?
+    };
+
+    let mut cache = store_cache()
+        .lock()
+        .map_err(|e| anyhow::anyhow!("object store cache poisoned: {e}"))?;
+    // Another thread may have inserted concurrently; keep the first to win so
+    // every caller shares the same client.
+    let store = Arc::clone(cache.entry(key).or_insert(store));
+    drop(cache);
+    Ok(store)
+}
+
+/// Construct a fresh `AmazonS3` store from the config (no caching).
+fn build_amazon_s3(config: &ObjectStorageConfig) -> Result<Arc<dyn ObjectStore>> {
     let mut builder = AmazonS3Builder::new()
         .with_endpoint(&config.endpoint)
         .with_bucket_name(&config.bucket)
@@ -116,6 +187,71 @@ pub async fn upload_to_object_store(
     Ok(())
 }
 
+/// Upload an in-memory byte buffer to object storage at the given key.
+///
+/// Used by the bloom-filter rewrite for S3-backed segments: the rewritten
+/// Parquet is produced in memory and put straight to the bucket, so no local
+/// file is ever written.
+pub async fn put_object_bytes(
+    config: &ObjectStorageConfig,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let store = build_object_store(config)?;
+    let obj_path = ObjPath::from(key);
+    store
+        .put(&obj_path, bytes::Bytes::from(bytes).into())
+        .await
+        .with_context(|| format!("failed to upload to S3 key '{key}'"))?;
+    Ok(())
+}
+
+/// Delete an object from storage at the given key. Used to clean up segments
+/// (e.g. after compaction supersedes one, or by tests tearing down fixtures).
+pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()> {
+    let store = build_object_store(config)?;
+    store
+        .delete(&ObjPath::from(key))
+        .await
+        .with_context(|| format!("failed to delete S3 key '{key}'"))?;
+    Ok(())
+}
+
+/// Delete every object whose key starts with `key_prefix`; returns the count.
+///
+/// A raw byte-prefix sweep used by the real-MinIO integration test to remove
+/// its fixtures (including any left by an earlier interrupted run) without
+/// touching unrelated data.
+///
+/// `object_store::list` matches whole path *segments* (`tables/foo` is not a
+/// prefix of `tables/foobar/x`), so a partial-segment prefix like
+/// `tables/fla108_` would list nothing. We therefore list from the last
+/// complete segment of the prefix and apply the raw byte-prefix filter in code,
+/// which both finds partial-segment matches and guarantees only matching keys
+/// are deleted.
+pub async fn delete_prefix(config: &ObjectStorageConfig, key_prefix: &str) -> Result<usize> {
+    use futures::StreamExt as _;
+    let store = build_object_store(config)?;
+    let list_root = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut listing = if list_root.is_empty() {
+        store.list(None)
+    } else {
+        store.list(Some(&ObjPath::from(list_root)))
+    };
+    let mut deleted = 0usize;
+    while let Some(meta) = listing.next().await {
+        let meta = meta.with_context(|| format!("failed to list objects under '{list_root}'"))?;
+        if meta.location.as_ref().starts_with(key_prefix) {
+            store
+                .delete(&meta.location)
+                .await
+                .with_context(|| format!("failed to delete '{}'", meta.location))?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 // ─── Download ───────────────────────────────────────────────────────────────
 
 /// Download an S3 object to a local path.
@@ -144,6 +280,97 @@ pub async fn download_from_object_store(
         )
     })?;
     Ok(())
+}
+
+// ─── Streaming reads (no local persistence) ─────────────────────────────────
+
+/// Load only the Parquet footer metadata for an S3-backed segment, via a ranged
+/// object-store read (no full download, nothing written to disk).
+///
+/// Used by the scan path to build a validity-bitmap [`ParquetAccessPlan`] (which
+/// needs per-row-group row counts) without materializing the segment locally.
+/// `file_size` is the catalog-recorded size — the footer reader uses it to issue
+/// the suffix range request.
+pub async fn load_parquet_metadata(
+    config: &ObjectStorageConfig,
+    parquet_location: &str,
+    file_size: u64,
+) -> Result<Arc<parquet::file::metadata::ParquetMetaData>> {
+    let store = build_object_store(config)?;
+    let key = key_from_s3_url(parquet_location, &config.bucket)
+        .with_context(|| format!("malformed S3 parquet_location URL: {parquet_location}"))?;
+    let obj_path = ObjPath::from(key);
+    let mut reader = parquet::arrow::async_reader::ParquetObjectReader::new(store, obj_path)
+        .with_file_size(file_size);
+    let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+        .load_and_finish(&mut reader, file_size)
+        .await
+        .with_context(|| format!("failed to load Parquet metadata from {parquet_location}"))?;
+    Ok(Arc::new(metadata))
+}
+
+/// Stream an S3-backed segment's record batches into memory, optionally
+/// projecting to a subset of columns.
+///
+/// Reads ranges from object storage via the async Parquet reader — no local
+/// file is ever written. Used by the background indexer (full read to rebuild an
+/// index) and startup PK-index recovery (PK-column projection). Returns the
+/// (possibly projected) Arrow schema alongside the batches.
+pub async fn read_record_batches(
+    config: &ObjectStorageConfig,
+    parquet_location: &str,
+    projection: Option<&[String]>,
+) -> Result<(
+    datafusion::arrow::datatypes::SchemaRef,
+    Vec<datafusion::arrow::array::RecordBatch>,
+)> {
+    use futures::StreamExt as _;
+    use parquet::arrow::ProjectionMask;
+    use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+
+    let store = build_object_store(config)?;
+    let key = key_from_s3_url(parquet_location, &config.bucket)
+        .with_context(|| format!("malformed S3 parquet_location URL: {parquet_location}"))?;
+    let obj_path = ObjPath::from(key);
+    let head = store
+        .head(&obj_path)
+        .await
+        .with_context(|| format!("failed to stat S3 object for key '{key}'"))?;
+    let reader = ParquetObjectReader::new(store, obj_path).with_file_size(head.size);
+
+    let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .with_context(|| format!("failed to open Parquet stream for {parquet_location}"))?;
+
+    if let Some(columns) = projection {
+        let arrow_schema = builder.schema();
+        let indices = columns
+            .iter()
+            .map(|c| {
+                arrow_schema
+                    .index_of(c)
+                    .with_context(|| format!("column '{c}' not in segment '{parquet_location}'"))
+            })
+            .collect::<Result<Vec<usize>>>()?;
+        let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+        builder = builder.with_projection(mask);
+    }
+
+    let mut stream = builder
+        .build()
+        .with_context(|| format!("failed to build Parquet stream for {parquet_location}"))?;
+
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.next().await {
+        batches
+            .push(batch.with_context(|| format!("failed to read batch from {parquet_location}"))?);
+    }
+
+    let schema = batches.first().map_or_else(
+        || stream.schema().clone(),
+        datafusion::arrow::array::RecordBatch::schema,
+    );
+    Ok((schema, batches))
 }
 
 /// Extract the object store key from an S3 URL.

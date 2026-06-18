@@ -28,6 +28,66 @@ use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
 
+/// Default cap on concurrent segment Parquet scans during a query's fan-out.
+/// These scans are I/O-bound on object storage, so the cap is deliberately
+/// higher than the CPU count (threads mostly wait on S3); it bounds how many
+/// simultaneous object-store requests a wide fan-out may issue.
+const DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS: usize = 16;
+
+/// Resolve the concurrent-scan cap, honoring the `FLAREDB_MAX_CONCURRENT_SCANS`
+/// environment override (parsed once) so it can be tuned to the deployment's
+/// object-store throughput without a rebuild. Falls back to
+/// [`DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS`] when unset or invalid.
+fn max_concurrent_segment_scans() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("FLAREDB_MAX_CONCURRENT_SCANS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS)
+    })
+}
+
+/// Scan I/O-bound segments concurrently, returning one result per segment.
+///
+/// Each scan is `tokio::spawn`ed as its own task so it runs across the runtime's
+/// worker threads — overlapping both the S3 read latency AND the per-segment
+/// `DataFusion` work (driving them all on a single `block_on` thread only
+/// overlaps the I/O, leaving the CPU/setup serialized, which measured as
+/// near-serial against real object storage). Bounded by
+/// [`max_concurrent_segment_scans`] so a wide fan-out can't spawn unbounded
+/// concurrent object-store requests. Requires a multi-threaded runtime.
+fn scan_segments_concurrently(
+    handle: &tokio::runtime::Handle,
+    segments: Vec<Arc<dyn Segment>>,
+    request: &AggregationRequest,
+) -> Vec<std::result::Result<RecordBatch, String>> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let request = request.clone();
+    tokio::task::block_in_place(|| {
+        handle.block_on(async move {
+            use futures::stream::StreamExt as _;
+            futures::stream::iter(segments.into_iter().map(|seg| {
+                let request = request.clone();
+                // Spawn so the scan runs on a worker thread (true parallelism);
+                // `seg` and `request` are moved in, making the task `'static`.
+                async move {
+                    tokio::spawn(async move { seg.query_async(&request).await })
+                        .await
+                        .map_err(|e| format!("segment scan task panicked: {e}"))?
+                        .map_err(|e| format!("segment query failed: {e}"))
+                }
+            }))
+            .buffer_unordered(max_concurrent_segment_scans())
+            .collect::<Vec<_>>()
+            .await
+        })
+    })
+}
+
 // ─── QueryStats ───────────────────────────────────────────────────────
 
 /// Execution statistics for a single query, surfaced via the HTTP API
@@ -658,37 +718,52 @@ impl ExecutionPlan for SegmentQueryExec {
         let handle = tokio::runtime::Handle::current();
         let request = &self.request;
 
-        // Query star-tree + individual segments in parallel via rayon.
-        let direct_segments: Vec<&Arc<dyn Segment>> = star_tree_segments
-            .into_iter()
-            .chain(individual_segments)
-            .collect();
-
-        // Profiling: total wall-clock of the parallel fan-out (NOT the sum of
-        // per-segment times). Emitted under the `query_profile` tracing target;
-        // enable with `RUST_LOG=query_profile=debug`.
+        // Profiling: total wall-clock of the fan-out (NOT the sum of per-segment
+        // times). Emitted under the `query_profile` tracing target; enable with
+        // `RUST_LOG=query_profile=debug`.
         let t_fanout = std::time::Instant::now();
-        let direct_results: Vec<std::result::Result<RecordBatch, String>> = direct_segments
-            .par_iter()
-            .map(|segment| {
-                let _guard = handle.enter();
-                segment
-                    .query(request)
-                    .map_err(|e| format!("segment query failed: {e}"))
-            })
-            .collect();
+        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
+
+        // Star-tree segments answer from an in-memory index — CPU-bound, no I/O.
+        // Run them on the rayon pool for parallel CPU.
+        if !star_tree_segments.is_empty() {
+            let star_results: Vec<std::result::Result<RecordBatch, String>> = star_tree_segments
+                .par_iter()
+                .map(|segment| {
+                    let _guard = handle.enter();
+                    segment
+                        .query(request)
+                        .map_err(|e| format!("segment query failed: {e}"))
+                })
+                .collect();
+            for result in star_results {
+                per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
+            }
+        }
+
+        // Individual scan segments (validity-bitmap / HLL / no-batch-context
+        // fallback) read Parquet from object storage — I/O-bound. Run them as
+        // bounded-concurrency async tasks so the runtime overlaps S3 read
+        // latency across segments, instead of a thread blocking on each scan
+        // (the cause of the analytics wedge under concurrent load: blocking
+        // scans saturated the bounded pool and starved the catalog-lock holder).
+        if !individual_segments.is_empty() {
+            let owned: Vec<Arc<dyn Segment>> =
+                individual_segments.iter().map(|s| Arc::clone(s)).collect();
+            let scan_results = scan_segments_concurrently(&handle, owned, &self.request);
+            for result in scan_results {
+                per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
+            }
+        }
+
         tracing::debug!(
             target: "query_profile",
             fanout_wall_us = t_fanout.elapsed().as_micros(),
-            num_segments = direct_segments.len(),
+            star_tree_segments = star_tree_segments.len(),
+            scan_segments = individual_segments.len(),
             rayon_threads = rayon::current_num_threads(),
-            "star-tree fan-out (parallel wall-clock)",
+            "segment fan-out (parallel wall-clock)",
         );
-
-        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
-        for result in direct_results {
-            per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
-        }
 
         // Use the cached scan context for batched parquet scanning.
         if !scan_parquet_paths.is_empty() {
@@ -698,21 +773,16 @@ impl ExecutionPlan for SegmentQueryExec {
                 })
                 .map_err(|e| DataFusionError::Execution(format!("batched scan failed: {e}")))?
             } else {
-                // Fallback: no cached context, run per-segment.
-                let fallback_segments: Vec<&Arc<dyn Segment>> = self
+                // Fallback: no cached context — scan each segment concurrently
+                // (same bounded-async pattern, S3 latency overlaps).
+                let fallback_segments: Vec<Arc<dyn Segment>> = self
                     .segments
                     .iter()
                     .filter(|s| !s.can_use_index(request))
                     .filter(|s| s.parquet_path().is_some())
+                    .map(Arc::clone)
                     .collect();
-                let results: Vec<_> = fallback_segments
-                    .par_iter()
-                    .map(|seg| {
-                        let _guard = handle.enter();
-                        seg.query(request)
-                            .map_err(|e| format!("segment query failed: {e}"))
-                    })
-                    .collect();
+                let results = scan_segments_concurrently(&handle, fallback_segments, request);
                 let mut batches = Vec::new();
                 for r in results {
                     batches.push(r.map_err(DataFusionError::Execution)?);
@@ -1456,7 +1526,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // execute() bridges to async via block_in_place for I/O-bound segment
+    // scans, which requires a multi-threaded runtime (as production uses).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn segment_query_exec_executes_and_reaggregates() {
         // Two segments, each with partial data.
         let seg1 = Arc::new(FixedSegment {
@@ -1644,7 +1716,7 @@ mod tests {
 
     // ─── QueryStats task-local tests ──────────────────────────────────
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_populates_query_stats_in_task_local() {
         let seg = Arc::new(FixedSegment {
             batch: make_test_batch(&["US"], &[100]),
@@ -1683,7 +1755,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execute_without_task_local_does_not_panic() {
         // When no QUERY_STATS scope is active (e.g. REPL usage), execute
         // should still work without errors.
@@ -1917,7 +1989,7 @@ mod tests {
         // row_count() deliberately NOT implemented — uses default (None)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_count_star_falls_through_when_row_count_unavailable() {
         let seg = Arc::new(NoMetadataSegment) as Arc<dyn Segment>;
 

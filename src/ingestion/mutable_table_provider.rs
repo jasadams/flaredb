@@ -90,6 +90,11 @@ pub struct MutableTableProvider {
     immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// S3 object storage config. When set, immutable segments rebuilt from the
+    /// catalog carry their `parquet_location` + store config so the
+    /// DataFusion-native scan path streams S3-backed segments instead of
+    /// resolving a removed local `data.parquet` (FLA-108).
+    object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -117,7 +122,19 @@ impl MutableTableProvider {
             immutable_table: RwLock::new(immutable_table),
             mutable_segments,
             parquet_metadata_cache,
+            object_store_config: None,
         }
+    }
+
+    /// Attach an S3 object storage config so immutable segments rebuilt from the
+    /// catalog (see [`refresh_immutable_from_catalog`]) are S3-aware.
+    #[must_use]
+    pub fn with_object_store_config(
+        mut self,
+        config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    ) -> Self {
+        self.object_store_config = config;
+        self
     }
 
     /// Replace the immutable backing table (e.g. after a flush writes a new
@@ -149,20 +166,46 @@ impl MutableTableProvider {
         let seg_data: Vec<_> = table_meta
             .segments()
             .iter()
-            .map(|seg| (seg.id.clone(), seg.row_count))
+            .map(|seg| {
+                (
+                    seg.id.clone(),
+                    seg.row_count,
+                    seg.parquet_location.clone(),
+                    seg.size_bytes,
+                )
+            })
             .collect();
         drop(cat);
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
             .iter()
-            .map(|(id, row_count)| {
+            .map(|(id, row_count, parquet_location, size_bytes)| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(id);
-                Arc::new(crate::parquet_segment::ParquetSegment::new(
+                let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),
                     None,
                     None,
+                    None,
                     *row_count,
-                ))
+                    Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                    None,
+                    None,
+                    None,
+                    parquet_location.clone(),
+                    *size_bytes,
+                );
+                // S3-backed segments need the store config so the scan path can
+                // stream them (otherwise they resolve to a removed local file).
+                let ps = if parquet_location.is_some() {
+                    if let Some(ref osc) = self.object_store_config {
+                        ps.with_object_store_config(Arc::clone(osc))
+                    } else {
+                        ps
+                    }
+                } else {
+                    ps
+                };
+                Arc::new(ps)
             })
             .collect();
         let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(

@@ -194,10 +194,22 @@ pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
 // ─── Segment trait ───────────────────────────────────────────────────────
 
 /// A queryable segment — the segment decides how to answer a query.
+#[async_trait::async_trait]
 pub trait Segment: Send + Sync {
     /// Answer an aggregation query using the best available strategy.
     /// Returns a pre-aggregated `RecordBatch` (GROUP BY keys + metric values).
     fn query(&self, request: &AggregationRequest) -> anyhow::Result<RecordBatch>;
+
+    /// Async variant of [`query`] for I/O-bound segments.
+    ///
+    /// The default delegates to the synchronous [`query`]. `ParquetSegment`
+    /// overrides it to `await` its object-storage scan directly, so the runtime
+    /// can overlap S3 read latency across many concurrent segment scans instead
+    /// of a thread blocking on each one. CPU-bound segments (in-memory
+    /// star-tree, mutable) keep the default — there is no I/O to overlap.
+    async fn query_async(&self, request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+        self.query(request)
+    }
 
     /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;

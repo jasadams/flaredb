@@ -422,20 +422,14 @@ struct HealthResponse {
 async fn health_check(
     State(state): State<AppState>,
 ) -> Result<Json<HealthResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let cat = state.catalog.read().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "catalog lock poisoned"})),
-        )
-    })?;
-    let table_names = cat.list_tables();
-    let total_segments: usize = table_names
-        .iter()
-        .filter_map(|name| cat.get_table(name))
-        .map(|t| t.segments().len())
-        .sum();
-    let tables = table_names.len();
-    drop(cat);
+    // /health is a liveness probe and MUST stay responsive even when the
+    // catalog write lock is contended (flush/compaction). Blocking on
+    // `catalog.read()` would queue this handler behind a pending writer, so a
+    // slow query holding read locks could wedge /health entirely (FLA-108
+    // bug #3). Use a bounded non-blocking `try_read` instead: the segment count
+    // is best-effort (`None` when momentarily contended), liveness never blocks.
+    let segment_counts = read_segment_counts_nonblocking(&state.catalog);
+    let (tables, total_segments) = segment_counts.unwrap_or((0, 0));
 
     let ingestion = state.ingestion_health.read().map_err(|_| {
         (
@@ -477,6 +471,34 @@ async fn health_check(
         ingestion: ingestion_snapshot,
         background_tasks: task_health_snapshot,
     }))
+}
+
+/// Best-effort `(table_count, total_segment_count)` from the catalog without
+/// ever blocking on the lock.
+///
+/// Tries `try_read` a few times with tiny pauses (writers hold the catalog only
+/// briefly), returning `None` if the lock stays contended. This keeps /health
+/// non-blocking — a liveness probe must not queue behind a pending writer.
+fn read_segment_counts_nonblocking(catalog: &Arc<RwLock<Catalog>>) -> Option<(usize, usize)> {
+    for _ in 0..8 {
+        match catalog.try_read() {
+            Ok(cat) => {
+                let table_names = cat.list_tables();
+                let total_segments: usize = table_names
+                    .iter()
+                    .filter_map(|name| cat.get_table(name))
+                    .map(|t| t.segments().len())
+                    .sum();
+                return Some((table_names.len(), total_segments));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // A poisoned lock is a real fault, not contention — give up.
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        }
+    }
+    None
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {

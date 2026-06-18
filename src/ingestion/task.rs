@@ -1212,6 +1212,11 @@ impl IngestionTask {
     ) -> Result<()> {
         let new_segment_id = meta.id.clone();
         let flushed_row_count = meta.row_count;
+        // Whether this segment's Parquet lives in object storage. When set, the
+        // local data.parquet written by flush is a cache we remove as the LAST
+        // step below — only after every index that reads it (incl. the PK
+        // index) has been built. See `flush_batches_with_cube`.
+        let is_s3_backed = meta.parquet_location.is_some();
 
         // Update catalog under a write lock.
         {
@@ -1327,6 +1332,28 @@ impl IngestionTask {
         ctx.table_provider
             .refresh_immutable_from_catalog(&ctx.catalog, &ctx.config.table_name)
             .context("failed to refresh table provider after flush")?;
+
+        // LAST step for S3-backed segments: drop the local data.parquet cache.
+        // Everything that needs it (star-tree/inverted/range built in flush, PK
+        // index rebuilt above) is done; the read path re-fetches it on demand
+        // (read-through cache). Best-effort: a leftover local file only wastes
+        // disk — failing here must never halt ingestion.
+        if is_s3_backed {
+            let parquet_path = ctx
+                .data_dir
+                .join("tables")
+                .join(&ctx.config.table_name)
+                .join(&new_segment_id)
+                .join("data.parquet");
+            if let Err(e) = std::fs::remove_file(&parquet_path) {
+                tracing::warn!(
+                    table = ctx.config.table_name,
+                    segment_id = %new_segment_id,
+                    "uploaded segment to S3 but failed to remove local cache copy {}: {e}",
+                    parquet_path.display(),
+                );
+            }
+        }
 
         ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         Ok(())

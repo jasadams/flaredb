@@ -119,7 +119,8 @@ impl ReplState {
 
         Self {
             active_ingestions: HashMap::new(),
-            indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf()),
+            indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
+                .with_object_store_config(object_store_config.clone()),
             retention_task: BackgroundRetentionTask::new(
                 Arc::clone(catalog),
                 data_dir.to_path_buf(),

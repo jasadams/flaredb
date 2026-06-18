@@ -12,7 +12,7 @@ use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::prelude::*;
-use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use roaring::RoaringBitmap;
 
 use crate::cube_index::CUBE_INDEX_FILENAME;
@@ -98,6 +98,12 @@ pub struct ParquetSegment {
     /// object store on the ephemeral `SessionContext` it creates. `None` for
     /// all local segments.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Cached Parquet footer metadata, used to build the validity access plan
+    /// without re-fetching the footer on every query. Segments are immutable,
+    /// so this is loaded once (a ranged S3 read for remote segments, a file
+    /// read for local ones) and reused for the life of the cached segment
+    /// instance. Populated lazily on the first bitmap-filtered scan.
+    parquet_metadata: std::sync::OnceLock<Arc<ParquetMetaData>>,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -118,6 +124,10 @@ impl std::fmt::Debug for ParquetSegment {
             .field(
                 "has_object_store_config",
                 &self.object_store_config.is_some(),
+            )
+            .field(
+                "footer_metadata_cached",
+                &self.parquet_metadata.get().is_some(),
             )
             .finish()
     }
@@ -207,6 +217,7 @@ impl ParquetSegment {
             parquet_location: None,
             parquet_size_bytes_cached,
             object_store_config: None,
+            parquet_metadata: std::sync::OnceLock::new(),
         }
     }
 
@@ -314,6 +325,7 @@ impl ParquetSegment {
             parquet_location,
             parquet_size_bytes_cached,
             object_store_config: None,
+            parquet_metadata: std::sync::OnceLock::new(),
         }
     }
 
@@ -518,7 +530,42 @@ impl ParquetSegment {
     /// scan delivers batches — unlike positional post-filtering of collected
     /// batches, which silently mis-filters when batches arrive out of file
     /// order (FLA-105).
-    fn build_validity_access_plan(&self, parquet_path: &Path) -> Result<Option<ParquetAccessPlan>> {
+    /// Footer metadata for this segment, cached on the instance (segments are
+    /// immutable). Loaded via a ranged S3 read for remote segments, or a
+    /// footer-only file read for local ones. Row-group row counts are all the
+    /// validity access plan needs — no page indexes are loaded.
+    async fn segment_footer_metadata(
+        &self,
+        s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
+        file_size: u64,
+    ) -> Result<Arc<ParquetMetaData>> {
+        if let Some(metadata) = self.parquet_metadata.get() {
+            return Ok(Arc::clone(metadata));
+        }
+        let metadata = if let Some((url, config)) = s3 {
+            crate::object_storage::load_parquet_metadata(config, url, file_size).await?
+        } else {
+            let path = self.segment_dir.join("data.parquet");
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("failed to open Parquet file: {}", path.display()))?;
+            let meta = ParquetMetaDataReader::new()
+                .parse_and_finish(&file)
+                .with_context(|| format!("failed to load Parquet metadata: {}", path.display()))?;
+            Arc::new(meta)
+        };
+        // Race-tolerant: an immutable segment yields identical metadata, so if
+        // a concurrent query set it first we just use ours and drop the set.
+        let _ = self.parquet_metadata.set(Arc::clone(&metadata));
+        Ok(metadata)
+    }
+
+    /// Build the validity [`ParquetAccessPlan`] from already-loaded footer
+    /// metadata. Shared by the local-file and S3-streaming scan paths so the
+    /// bitmap-to-row-group mapping logic lives in exactly one place.
+    fn build_validity_access_plan_from_metadata(
+        &self,
+        metadata: &ParquetMetaData,
+    ) -> Result<Option<ParquetAccessPlan>> {
         let Some(ref bitmap_lock) = self.valid_doc_ids else {
             return Ok(None);
         };
@@ -526,19 +573,6 @@ impl ParquetSegment {
             .read()
             .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?
             .clone();
-
-        // Footer-only metadata read — row-group row counts are all the plan
-        // builder needs (no page indexes).
-        let file = std::fs::File::open(parquet_path)
-            .with_context(|| format!("failed to open Parquet file: {}", parquet_path.display()))?;
-        let metadata = ParquetMetaDataReader::new()
-            .parse_and_finish(&file)
-            .with_context(|| {
-                format!(
-                    "failed to load Parquet metadata: {}",
-                    parquet_path.display()
-                )
-            })?;
 
         let total_rows = u64::try_from(metadata.file_metadata().num_rows())
             .context("Parquet file reports a negative row count")?;
@@ -550,7 +584,7 @@ impl ParquetSegment {
         anyhow::ensure!(
             u32::try_from(total_rows).is_ok(),
             "upsert segment {} has {total_rows} rows, exceeding the u32 validity bitmap address space",
-            parquet_path.display()
+            self.segment_dir.display()
         );
 
         if bitmap.len() >= total_rows {
@@ -558,10 +592,10 @@ impl ParquetSegment {
             return Ok(None);
         }
 
-        let plan = build_access_plan_from_bitmap(&metadata, &bitmap).ok_or_else(|| {
+        let plan = build_access_plan_from_bitmap(metadata, &bitmap).ok_or_else(|| {
             anyhow::anyhow!(
                 "failed to build validity access plan for {} (malformed row-group metadata)",
-                parquet_path.display()
+                self.segment_dir.display()
             )
         })?;
         Ok(Some(plan))
@@ -584,71 +618,31 @@ impl ParquetSegment {
     /// When a validity bitmap is present, the raw Parquet data is first
     /// filtered to exclude invalidated rows before aggregation.
     ///
-    /// For S3-backed segments the Parquet file is accessed via the URL in
-    /// `parquet_location`. `DataFusion` resolves the URL through the registered
-    /// S3 object store. Validity-bitmap filtering is not supported for
-    /// S3-backed segments — upsert compaction must have run (producing a new
-    /// local segment) before a segment can be uploaded to S3.
+    /// S3-backed segments are streamed directly from object storage via ranged
+    /// reads — never copied to local disk. Compute/storage separation: raw
+    /// Parquet stays in S3, only indexes live locally. For upsert tables any
+    /// S3-backed segment can accrue a validity bitmap (later upserts supersede
+    /// its rows); the bitmap is pushed into the read as a `ParquetAccessPlan`
+    /// built from a footer-only metadata fetch, so filtering happens in-reader
+    /// against the S3 object store without a local copy.
     #[allow(clippy::too_many_lines)]
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_total = std::time::Instant::now();
 
-        // Determine the Parquet path/URL to query.
-        // - Local segment: parquet_str is an absolute filesystem path.
-        // - S3-backed segment WITHOUT a validity bitmap: parquet_str is the
-        //   "s3://…" URL, scanned directly via the registered S3 object store.
-        // - S3-backed segment WITH a validity bitmap (upsert invalidations):
-        //   validity filtering needs the Parquet locally (footer metadata for
-        //   the access plan + positional row selection over the local-filesystem
-        //   object store), so download it to a temp file and run the same local
-        //   path. `_s3_tmp` keeps the temp file alive until the scan completes.
-        //   For upsert tables, ANY S3-backed segment can accrue a bitmap as later
-        //   upserts supersede its rows, so this path must be supported (FLA-108).
-        // Resolve the segment's Parquet to a LOCAL path. An S3-backed segment is
-        // cached in its segment dir on first access and reused thereafter — the
-        // Parquet is immutable, so it is downloaded ONCE. This keeps slow S3
-        // network reads out of the per-query scan path entirely. Doing them per
-        // query — whether a direct S3 scan (no-bitmap segments) or a download
-        // (bitmap segments) — serialized concurrent analytics scans on the bounded
-        // scan (rayon) pool driven by block_on, starving the catalog-write holder
-        // (bitmap flush) so /health's catalog.read() blocked and the whole server
-        // wedged under load (FLA-108). The local copy also lets validity-bitmap
-        // filtering and index recovery read it.
-        let parquet_path = self.segment_dir.join("data.parquet");
-        if let Some(ref url) = self.parquet_location
-            && !parquet_path.exists()
-        {
-            let config = self.object_store_config.as_ref().context(
+        // Resolve how to read this segment WITHOUT copying it locally.
+        // S3-backed: stream via the registered object store (ranged reads).
+        // Local: read from the filesystem.
+        let s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)> = match (
+            self.parquet_location.as_deref(),
+            self.object_store_config.as_deref(),
+        ) {
+            (Some(url), Some(cfg)) => Some((url, cfg)),
+            (Some(_), None) => anyhow::bail!(
                 "S3-backed segment has no object_store_config — call \
-                 with_object_store_config() when constructing S3-backed segments",
-            )?;
-            let store = crate::object_storage::build_object_store(config)?;
-            let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
-                .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-            // Download to a temp in the SAME dir, then atomically rename into
-            // place so a concurrent scan never observes a partial file.
-            // Concurrent downloaders race harmlessly: last rename wins, bytes are
-            // identical.
-            let tmp = tempfile::Builder::new()
-                .prefix(".dl-")
-                .suffix(".parquet")
-                .tempfile_in(&self.segment_dir)
-                .context("failed to create temp file for S3 segment download")?;
-            crate::object_storage::download_from_object_store(&store, key, tmp.path())
-                .await
-                .with_context(|| format!("failed to download S3 segment: {url}"))?;
-            tmp.persist(&parquet_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to persist downloaded S3 segment to {}: {}",
-                    parquet_path.display(),
-                    e.error
-                )
-            })?;
-        }
-        let parquet_str = parquet_path
-            .to_str()
-            .context("segment parquet path is not valid UTF-8")?
-            .to_owned();
+                 with_object_store_config() when constructing S3-backed segments"
+            ),
+            _ => None,
+        };
 
         let has_hll = request
             .aggregates
@@ -657,9 +651,39 @@ impl ParquetSegment {
 
         let t0 = std::time::Instant::now();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
-        // All scans now read the LOCAL cached Parquet (S3-backed segments are
-        // materialized to the segment dir above), so no S3 object store needs to
-        // be registered on this ephemeral SessionContext.
+
+        // Resolve (object store URL, file path within that store, register URL,
+        // file size). For S3 the object store is registered on this ephemeral
+        // context so DataFusion streams ranged reads from it.
+        let (object_store_url, scan_location, register_location, file_size) =
+            if let Some((url, config)) = s3 {
+                crate::register_s3_object_store(&ctx, config)
+                    .context("failed to register S3 object store for segment scan")?;
+                let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
+                    .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
+                (
+                    crate::table_provider::object_store_url_for_url(url)
+                        .map_err(|e| anyhow::anyhow!("invalid S3 object store URL '{url}': {e}"))?,
+                    key.to_owned(),
+                    url.to_owned(),
+                    self.parquet_size_bytes_cached,
+                )
+            } else {
+                let local = self.segment_dir.join("data.parquet");
+                let local_str = local
+                    .to_str()
+                    .context("segment parquet path is not valid UTF-8")?
+                    .to_owned();
+                let size = std::fs::metadata(&local)
+                    .with_context(|| format!("failed to stat Parquet file: {}", local.display()))?
+                    .len();
+                (
+                    ObjectStoreUrl::local_filesystem(),
+                    local_str.clone(),
+                    local_str,
+                    size,
+                )
+            };
         let ctx_us = t0.elapsed().as_micros();
 
         // For upsert segments with a partial validity bitmap, the bitmap is
@@ -670,7 +694,18 @@ impl ParquetSegment {
         // scan's batch arrival order is not the file's row order, so a
         // positional filter attributes validity bits to the wrong rows
         // (FLA-105: per-group counts drifted run-to-run on upsert tables).
-        let validity_plan = self.build_validity_access_plan(&parquet_path)?;
+        // The footer metadata is read once and cached on the segment (an S3
+        // ranged read for remote segments, the local file otherwise), so
+        // repeated queries don't re-fetch it.
+        let (validity_plan, footer_metadata) = if self.valid_doc_ids.is_some() {
+            let metadata = self.segment_footer_metadata(s3, file_size).await?;
+            (
+                self.build_validity_access_plan_from_metadata(&metadata)?,
+                Some(metadata),
+            )
+        } else {
+            (None, None)
+        };
 
         // Two paths:
         // - No filtering needed (no bitmap, or bitmap covers every row):
@@ -693,21 +728,28 @@ impl ParquetSegment {
                 })
                 .collect::<Result<Vec<usize>>>()?;
 
-            let file_size = std::fs::metadata(&parquet_path)
-                .with_context(|| {
-                    format!("failed to stat Parquet file: {}", parquet_path.display())
-                })?
-                .len();
-            let file = PartitionedFile::new(parquet_str.clone(), file_size)
+            let file = PartitionedFile::new(scan_location.clone(), file_size)
                 .with_extensions(Arc::new(access_plan));
 
-            let source = ParquetSource::new(Arc::clone(&self.schema));
-            let config =
-                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                    .with_file(file)
-                    .with_projection_indices(Some(projection_indices))
-                    .context("failed to apply projection to validity-filtered scan")?
-                    .build();
+            let mut source = ParquetSource::new(Arc::clone(&self.schema));
+            // Reuse the footer we already fetched for the access plan so the
+            // reader doesn't re-read it from S3 (eliminates a per-query footer
+            // round-trip for remote segments). Local segments read the footer
+            // from the page cache cheaply, so the factory is S3-only.
+            if let (Some((_, config)), Some(metadata)) = (s3, footer_metadata.as_ref()) {
+                let store = crate::object_storage::build_object_store(config)?;
+                source = source.with_parquet_file_reader_factory(Arc::new(
+                    crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(
+                        Arc::clone(metadata),
+                        store,
+                    ),
+                ));
+            }
+            let config = FileScanConfigBuilder::new(object_store_url.clone(), Arc::new(source))
+                .with_file(file)
+                .with_projection_indices(Some(projection_indices))
+                .context("failed to apply projection to validity-filtered scan")?
+                .build();
             let plan = DataSourceExec::from_data_source(config);
 
             // Batch arrival order is irrelevant from here on: every batch
@@ -739,15 +781,15 @@ impl ParquetSegment {
         } else {
             // Register parquet directly — DataFusion handles column pruning
             // and predicate pushdown. Reads only the columns the query needs.
-            // For S3-backed segments, parquet_str is an "s3://…" URL that
-            // DataFusion resolves via the registered S3 object store.
+            // For S3-backed segments, register_location is the "s3://…" URL,
+            // which DataFusion streams via the object store registered above.
             ctx.register_parquet(
                 "segment_data",
-                parquet_str.as_str(),
+                register_location.as_str(),
                 ParquetReadOptions::default(),
             )
             .await
-            .with_context(|| format!("failed to register Parquet file: {parquet_str}"))?;
+            .with_context(|| format!("failed to register Parquet file: {register_location}"))?;
 
             let df = ctx
                 .table("segment_data")
@@ -995,9 +1037,24 @@ fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig)
 
 // ─── Segment trait implementation ───────────────────────────────────────
 
+#[async_trait::async_trait]
 impl Segment for ParquetSegment {
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
         self.star_tree_request(request).is_some() || self.can_use_cube_index(request)
+    }
+
+    /// Async query: the Parquet-scan branch is awaited directly (no
+    /// `block_on`), so the query fan-out can run many segment scans
+    /// concurrently and overlap their S3 read latency. The index branches
+    /// (star-tree / cube) are CPU-bound and run inline.
+    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        if let Some(st_request) = self.star_tree_request(request) {
+            self.query_star_tree(&st_request)
+        } else if self.can_use_cube_index(request) {
+            self.query_via_cube(request)
+        } else {
+            self.query_via_scan_async(request).await
+        }
     }
 
     fn row_count(&self) -> Option<usize> {
