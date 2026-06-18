@@ -98,6 +98,12 @@ pub struct ParquetSegment {
     /// object store on the ephemeral `SessionContext` it creates. `None` for
     /// all local segments.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Cached Parquet footer metadata, used to build the validity access plan
+    /// without re-fetching the footer on every query. Segments are immutable,
+    /// so this is loaded once (a ranged S3 read for remote segments, a file
+    /// read for local ones) and reused for the life of the cached segment
+    /// instance. Populated lazily on the first bitmap-filtered scan.
+    parquet_metadata: std::sync::OnceLock<Arc<ParquetMetaData>>,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -118,6 +124,10 @@ impl std::fmt::Debug for ParquetSegment {
             .field(
                 "has_object_store_config",
                 &self.object_store_config.is_some(),
+            )
+            .field(
+                "footer_metadata_cached",
+                &self.parquet_metadata.get().is_some(),
             )
             .finish()
     }
@@ -207,6 +217,7 @@ impl ParquetSegment {
             parquet_location: None,
             parquet_size_bytes_cached,
             object_store_config: None,
+            parquet_metadata: std::sync::OnceLock::new(),
         }
     }
 
@@ -314,6 +325,7 @@ impl ParquetSegment {
             parquet_location,
             parquet_size_bytes_cached,
             object_store_config: None,
+            parquet_metadata: std::sync::OnceLock::new(),
         }
     }
 
@@ -518,23 +530,33 @@ impl ParquetSegment {
     /// scan delivers batches — unlike positional post-filtering of collected
     /// batches, which silently mis-filters when batches arrive out of file
     /// order (FLA-105).
-    fn build_validity_access_plan(&self, parquet_path: &Path) -> Result<Option<ParquetAccessPlan>> {
-        if self.valid_doc_ids.is_none() {
-            return Ok(None);
+    /// Footer metadata for this segment, cached on the instance (segments are
+    /// immutable). Loaded via a ranged S3 read for remote segments, or a
+    /// footer-only file read for local ones. Row-group row counts are all the
+    /// validity access plan needs — no page indexes are loaded.
+    async fn segment_footer_metadata(
+        &self,
+        s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
+        file_size: u64,
+    ) -> Result<Arc<ParquetMetaData>> {
+        if let Some(metadata) = self.parquet_metadata.get() {
+            return Ok(Arc::clone(metadata));
         }
-        // Footer-only metadata read — row-group row counts are all the plan
-        // builder needs (no page indexes).
-        let file = std::fs::File::open(parquet_path)
-            .with_context(|| format!("failed to open Parquet file: {}", parquet_path.display()))?;
-        let metadata = ParquetMetaDataReader::new()
-            .parse_and_finish(&file)
-            .with_context(|| {
-                format!(
-                    "failed to load Parquet metadata: {}",
-                    parquet_path.display()
-                )
-            })?;
-        self.build_validity_access_plan_from_metadata(&metadata)
+        let metadata = if let Some((url, config)) = s3 {
+            crate::object_storage::load_parquet_metadata(config, url, file_size).await?
+        } else {
+            let path = self.segment_dir.join("data.parquet");
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("failed to open Parquet file: {}", path.display()))?;
+            let meta = ParquetMetaDataReader::new()
+                .parse_and_finish(&file)
+                .with_context(|| format!("failed to load Parquet metadata: {}", path.display()))?;
+            Arc::new(meta)
+        };
+        // Race-tolerant: an immutable segment yields identical metadata, so if
+        // a concurrent query set it first we just use ours and drop the set.
+        let _ = self.parquet_metadata.set(Arc::clone(&metadata));
+        Ok(metadata)
     }
 
     /// Build the validity [`ParquetAccessPlan`] from already-loaded footer
@@ -673,16 +695,12 @@ impl ParquetSegment {
         // scan's batch arrival order is not the file's row order, so a
         // positional filter attributes validity bits to the wrong rows
         // (FLA-105: per-group counts drifted run-to-run on upsert tables).
-        // The footer metadata is fetched from wherever the segment lives — an
-        // S3 ranged read for remote segments, the local file otherwise.
+        // The footer metadata is read once and cached on the segment (an S3
+        // ranged read for remote segments, the local file otherwise), so
+        // repeated queries don't re-fetch it.
         let validity_plan = if self.valid_doc_ids.is_some() {
-            if let Some((url, config)) = s3 {
-                let metadata =
-                    crate::object_storage::load_parquet_metadata(config, url, file_size).await?;
-                self.build_validity_access_plan_from_metadata(&metadata)?
-            } else {
-                self.build_validity_access_plan(&self.segment_dir.join("data.parquet"))?
-            }
+            let metadata = self.segment_footer_metadata(s3, file_size).await?;
+            self.build_validity_access_plan_from_metadata(&metadata)?
         } else {
             None
         };
@@ -1004,9 +1022,24 @@ fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig)
 
 // ─── Segment trait implementation ───────────────────────────────────────
 
+#[async_trait::async_trait]
 impl Segment for ParquetSegment {
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
         self.star_tree_request(request).is_some() || self.can_use_cube_index(request)
+    }
+
+    /// Async query: the Parquet-scan branch is awaited directly (no
+    /// `block_on`), so the query fan-out can run many segment scans
+    /// concurrently and overlap their S3 read latency. The index branches
+    /// (star-tree / cube) are CPU-bound and run inline.
+    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        if let Some(st_request) = self.star_tree_request(request) {
+            self.query_star_tree(&st_request)
+        } else if self.can_use_cube_index(request) {
+            self.query_via_cube(request)
+        } else {
+            self.query_via_scan_async(request).await
+        }
     }
 
     fn row_count(&self) -> Option<usize> {
