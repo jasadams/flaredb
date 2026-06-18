@@ -70,7 +70,15 @@ pub struct CompactionPolicy {
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            min_segment_age: Duration::from_hours(1),
+            // S3-backed segments carrying an upsert validity bitmap cannot be
+            // scanned until compaction materializes the invalidations (the
+            // segment-query guard rejects them). A 1-hour floor left freshly
+            // flushed upsert segments UNQUERYABLE for up to an hour under heavy
+            // churn (observed wedging the profiles dashboard after a reprocess).
+            // A few minutes still amortizes compaction cost while keeping the
+            // unqueryable window short. The orphan-dir physical-delete guard
+            // (ORPHAN_DIR_MIN_AGE) stays at 1h to protect in-flight queries.
+            min_segment_age: Duration::from_secs(120),
             min_invalid_rows: 1000,
             min_invalid_ratio: 0.20,
             scan_interval: Duration::from_mins(1),
@@ -593,6 +601,22 @@ fn delete_dead_segment(
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         cat.remove_segment(table_name, segment_id)?;
         cat.save()?;
+
+        // Remove the registry bitmap WHILE STILL HOLDING the catalog write lock.
+        // `flush_dirty_bitmaps` snapshots the registry under this same lock and
+        // relies on the FLA-89 invariant that the catalog mutation and the
+        // registry bitmap removal are applied atomically under it (see
+        // `swap_segment_and_live_state`, which does its dir swap + bitmap replace
+        // + catalog update all under this lock). Removing the bitmap *after*
+        // releasing the lock opened a window where a concurrent flush snapshotted
+        // the still-present bitmap and wrote `valid_docs.bitmap` into the segment
+        // directory the orphan sweep then removed — failing the flush and halting
+        // the table's consumer. Lock order stays catalog -> registry, matching
+        // every other writer, so no deadlock.
+        crate::bitmap_registry::remove_segment_bitmap(bitmap_registry, table_name, segment_id)
+            .with_context(|| {
+                format!("failed to remove bitmap registry entry for segment '{segment_id}'")
+            })?;
     }
 
     // Delete the S3 object when the segment was stored remotely. This is
@@ -635,11 +659,6 @@ fn delete_dead_segment(
             );
         }
     }
-
-    crate::bitmap_registry::remove_segment_bitmap(bitmap_registry, table_name, segment_id)
-        .with_context(|| {
-            format!("failed to remove bitmap registry entry for segment '{segment_id}'")
-        })?;
 
     if let Some(provider) =
         crate::ingestion::mutable_table_provider::get_table_provider(provider_registry, table_name)
@@ -2641,6 +2660,73 @@ mod tests {
         // that halted ingestion in the incident.
         crate::bitmap_registry::flush_dirty_bitmaps(&registry, &catalog_arc, data_dir, "events")
             .expect("flush_dirty_bitmaps must succeed after dead segment deletion");
+    }
+
+    #[test]
+    fn flush_dirty_bitmaps_skips_segment_absent_from_catalog() {
+        // FLA-88 hardening: even if a registry bitmap outlives its catalog
+        // entry (segment deleted by compaction), flush_dirty_bitmaps must SKIP
+        // it rather than try to write into the — possibly already orphan-swept
+        // — directory. Writing there previously failed the flush and halted the
+        // table's consumer. This guards the catalog-membership check.
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path();
+
+        let mut catalog = Catalog::load(data_dir).expect("load catalog");
+        catalog
+            .create_table_with_config("events", test_schema(), None, Some(test_upsert_config()))
+            .expect("create table");
+        let old = Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+        catalog
+            .add_segment("events", segment_with_invalids("live-seg", old, 4, Some(1)))
+            .expect("add live segment");
+        catalog.save().expect("save");
+
+        write_test_segment(
+            data_dir,
+            "events",
+            "live-seg",
+            &[5, 6, 7, 8],
+            &["e", "f", "g", "h"],
+            &[0, 1, 2],
+        );
+
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        let live_bitmap: RoaringBitmap = [0u32, 1, 2].into_iter().collect();
+        crate::bitmap_registry::register_bitmap(&registry, "events", "live-seg", live_bitmap)
+            .expect("register live bitmap");
+        // Ghost: registered bitmap, NOT in the catalog, NO directory on disk.
+        crate::bitmap_registry::register_bitmap(
+            &registry,
+            "events",
+            "ghost-seg",
+            RoaringBitmap::new(),
+        )
+        .expect("register ghost bitmap");
+
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+
+        // Must succeed despite the ghost segment having no directory.
+        crate::bitmap_registry::flush_dirty_bitmaps(&registry, &catalog_arc, data_dir, "events")
+            .expect("flush must skip the catalog-absent ghost segment, not error");
+
+        assert!(
+            !data_dir
+                .join("tables")
+                .join("events")
+                .join("ghost-seg")
+                .exists(),
+            "flush must not create a directory for a catalog-absent segment"
+        );
+        assert!(
+            data_dir
+                .join("tables")
+                .join("events")
+                .join("live-seg")
+                .join("valid_docs.bitmap")
+                .exists(),
+            "the live segment's bitmap must still be flushed"
+        );
     }
 
     #[tokio::test]

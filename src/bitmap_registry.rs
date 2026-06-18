@@ -116,6 +116,23 @@ pub(crate) fn flush_dirty_bitmaps(
     }
 
     for (segment_id, bitmap) in &bitmaps_snapshot {
+        // Only flush bitmaps for segments the catalog still references, checked
+        // under the catalog write lock we hold here. `delete_dead_segment`
+        // removes a segment's catalog entry and its registry bitmap atomically
+        // under this same lock, but if a stale registry entry ever outlives its
+        // catalog entry, the segment directory may already have been removed by
+        // the orphan sweep — and writing its now-moot validity bitmap there
+        // would fail the flush and HALT the table's consumer (FLA-88). A segment
+        // absent from the catalog has no live data, so its bitmap is irrelevant;
+        // skip it rather than letting one deleted segment wedge ingestion.
+        let Some(total_rows) = cat
+            .get_table(table_name)
+            .and_then(|t| t.segments().iter().find(|s| s.id == *segment_id))
+            .map(|s| s.row_count)
+        else {
+            continue;
+        };
+
         let segment_dir = data_dir.join("tables").join(table_name).join(segment_id);
 
         // Atomic write: serialize to .tmp, then rename.
@@ -139,17 +156,9 @@ pub(crate) fn flush_dirty_bitmaps(
         })?;
 
         // Update the catalog's invalid_row_count for this segment.
-        let total_rows = cat
-            .get_table(table_name)
-            .and_then(|t| t.segments().iter().find(|s| s.id == *segment_id))
-            .map(|s| s.row_count);
-
-        if let Some(total_rows) = total_rows {
-            let valid_rows =
-                usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
-            let invalid_count = total_rows.saturating_sub(valid_rows);
-            cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
-        }
+        let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
+        let invalid_count = total_rows.saturating_sub(valid_rows);
+        cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
     }
 
     cat.save()
