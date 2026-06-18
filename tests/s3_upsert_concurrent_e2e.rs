@@ -829,15 +829,12 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
          (single={single_ms}ms, serialized≈{serialized}ms)"
     );
 
-    // ── Cleanup: delete every object this test wrote. ──
-    let mut cleanup_keys: Vec<String> = segment_ids
-        .iter()
-        .map(|id| config.segment_key(&table, id))
-        .collect();
-    cleanup_keys.push(config.segment_key(&single_table, &single_id));
-    for key in cleanup_keys {
-        if let Err(e) = rust_olap::object_storage::delete_object(&config, &key).await {
-            eprintln!("cleanup warning: failed to delete {key}: {e:#}");
-        }
+    // ── Cleanup: sweep every object under the test prefix (this run plus any
+    //    left by an earlier interrupted run). Test tables are all named
+    //    fla108_*, so their segment keys live under tables/fla108_. ──
+    let _ = (&segment_ids, &single_id); // keys are covered by the prefix sweep
+    match rust_olap::object_storage::delete_prefix(&config, "tables/fla108_").await {
+        Ok(n) => println!("real-MinIO cleanup: deleted {n} test object(s)"),
+        Err(e) => eprintln!("cleanup warning: prefix delete failed: {e:#}"),
     }
 }

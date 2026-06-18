@@ -178,6 +178,41 @@ pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()
     Ok(())
 }
 
+/// Delete every object whose key starts with `key_prefix`; returns the count.
+///
+/// A raw byte-prefix sweep used by the real-MinIO integration test to remove
+/// its fixtures (including any left by an earlier interrupted run) without
+/// touching unrelated data.
+///
+/// `object_store::list` matches whole path *segments* (`tables/foo` is not a
+/// prefix of `tables/foobar/x`), so a partial-segment prefix like
+/// `tables/fla108_` would list nothing. We therefore list from the last
+/// complete segment of the prefix and apply the raw byte-prefix filter in code,
+/// which both finds partial-segment matches and guarantees only matching keys
+/// are deleted.
+pub async fn delete_prefix(config: &ObjectStorageConfig, key_prefix: &str) -> Result<usize> {
+    use futures::StreamExt as _;
+    let store = build_object_store(config)?;
+    let list_root = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut listing = if list_root.is_empty() {
+        store.list(None)
+    } else {
+        store.list(Some(&ObjPath::from(list_root)))
+    };
+    let mut deleted = 0usize;
+    while let Some(meta) = listing.next().await {
+        let meta = meta.with_context(|| format!("failed to list objects under '{list_root}'"))?;
+        if meta.location.as_ref().starts_with(key_prefix) {
+            store
+                .delete(&meta.location)
+                .await
+                .with_context(|| format!("failed to delete '{}'", meta.location))?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 // ─── Download ───────────────────────────────────────────────────────────────
 
 /// Download an S3 object to a local path.
