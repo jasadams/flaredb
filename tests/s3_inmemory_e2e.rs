@@ -1,0 +1,803 @@
+//! FLA-110 acceptance tests: S3-backed segment compaction and catalog reload
+//! against an in-process shared in-memory object store
+//! ([`rust_olap::object_storage::IN_MEMORY_ENDPOINT`]).
+//!
+//! These cover two FLA-108 acceptance criteria not exercised elsewhere:
+//!
+//!   AC4 — Compacting a remote (S3-backed) segment runs the REAL compaction
+//!         pipeline ([`BackgroundCompactionTask`]) against object storage:
+//!           * partial compaction re-uploads a clean compacted Parquet IN PLACE
+//!             (same key) and updates the catalog `row_count` to the live count;
+//!           * a fully-dead segment is genuinely DELETED from object storage and
+//!             dropped from the catalog.
+//!         Each assertion inspects the actual S3 object (via the
+//!         `object_store::ObjectStore` trait) and the catalog — a test that
+//!         passed without the compaction/S3 path running would be rejected.
+//!
+//!   AC5 — Reloading the catalog ([`Catalog::load`]) restores remote segments
+//!         (their `parquet_location` survives) with NO local `data.parquet`, and
+//!         a fresh session built from the reloaded catalog returns the SAME
+//!         correct query results — which proves the S3 read path after restart,
+//!         since there is no local file to read from.
+
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use datafusion::arrow::array::{AsArray, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::*;
+use tempfile::TempDir;
+
+use rust_olap::bitmap_registry::{self, BitmapRegistry};
+use rust_olap::catalog::Catalog;
+use rust_olap::compaction::BackgroundCompactionTask;
+use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
+use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+use rust_olap::upsert::manager::PartitionUpsertManager;
+use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry};
+
+use object_store::path::Path as ObjPath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
+
+// ─── Fixtures ──────────────────────────────────────────────────────────────
+
+const ROWS_PER_SEGMENT: i64 = 2_000;
+const COUNTRIES: [&str; 4] = ["US", "DE", "JP", "BR"];
+
+const fn country_for(id: i64) -> &'static str {
+    COUNTRIES[(id as usize) % COUNTRIES.len()]
+}
+
+fn profiles_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("score", DataType::Int64, false),
+    ]))
+}
+
+fn events_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+    ]))
+}
+
+/// Build one profiles segment batch with `rows` rows: `user_id` in `[base, base+rows)`.
+fn profiles_batch(base: i64, rows: i64) -> RecordBatch {
+    let ids: Vec<i64> = (base..base + rows).collect();
+    let countries: Vec<&str> = ids.iter().map(|id| country_for(*id)).collect();
+    let scores: Vec<i64> = ids.iter().map(|id| id % 100).collect();
+    RecordBatch::try_new(
+        profiles_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(countries)),
+            Arc::new(Int64Array::from(scores)),
+        ],
+    )
+    .expect("build profiles batch")
+}
+
+fn events_batch(base: i64, rows: i64) -> RecordBatch {
+    let ids: Vec<i64> = (base..base + rows).collect();
+    let countries: Vec<&str> = ids.iter().map(|id| country_for(*id)).collect();
+    let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
+    RecordBatch::try_new(
+        events_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(countries)),
+            Arc::new(Int64Array::from(amounts)),
+        ],
+    )
+    .expect("build events batch")
+}
+
+fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
+    Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: bucket.to_owned(),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    })
+}
+
+// ─── Ingestion helper (mirrors the production flush → post-flush sequence) ────
+
+/// Flush a batch to an S3-backed segment, reproducing the production ordering
+/// from `IngestionTask::post_flush_updates`:
+///   1. `flush_batches` uploads to S3 and KEEPS the local data.parquet,
+///   2. register the segment in the catalog,
+///   3. register an all-valid bitmap (upsert only),
+///   4. rebuild the PK index by scanning the LOCAL data.parquet,
+///   5. remove the local data.parquet as the LAST step.
+///
+/// Returns the new segment id.
+#[allow(clippy::too_many_arguments)]
+async fn flush_segment_to_s3(
+    batch: RecordBatch,
+    table: &str,
+    data_dir: &Path,
+    schema: &SchemaRef,
+    catalog: &Arc<RwLock<Catalog>>,
+    bitmaps: &BitmapRegistry,
+    upsert_mgr: Option<&Arc<std::sync::Mutex<PartitionUpsertManager>>>,
+    config: &ObjectStorageConfig,
+    partition: i32,
+    offset: i64,
+) -> String {
+    let row_count = batch.num_rows();
+    let meta = flush_batches(
+        vec![batch],
+        table,
+        data_dir,
+        Arc::clone(schema),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        partition,
+        offset,
+        Some(config),
+    )
+    .await
+    .expect("flush_batches should succeed")
+    .expect("non-empty batch yields a segment");
+
+    assert!(
+        meta.parquet_location.is_some(),
+        "S3-backed flush must record a parquet_location"
+    );
+    let segment_id = meta.id.clone();
+    let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
+    let local_parquet = segment_dir.join("data.parquet");
+    assert!(
+        local_parquet.exists(),
+        "flush must retain the local data.parquet until indexes are built"
+    );
+
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.add_segment(table, meta).expect("add segment");
+        cat.save().expect("save catalog");
+    }
+
+    if let Some(mgr) = upsert_mgr {
+        let mut bitmap = roaring::RoaringBitmap::new();
+        bitmap.insert_range(0..u32::try_from(row_count).expect("row count fits u32"));
+        bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
+            .expect("register bitmap");
+
+        let mut guard = mgr.lock().expect("upsert manager lock");
+        guard
+            .rebuild_segment_index(&segment_id, &segment_dir)
+            .expect("PK index rebuild must succeed");
+    }
+
+    // LAST step: drop the local cache copy (read path re-fetches from S3).
+    std::fs::remove_file(&local_parquet).expect("remove local cache copy");
+
+    segment_id
+}
+
+/// Backdate a segment's `created_at` so it clears the compaction age gate
+/// (`CompactionPolicy::min_segment_age` = 2 min). Reads the segment, clones it,
+/// rewinds `created_at`, and rewrites it via remove+add+save.
+fn backdate_segment(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) {
+    let mut cat = catalog.write().expect("catalog write");
+    let seg = cat
+        .get_table(table)
+        .expect("table exists")
+        .segments()
+        .iter()
+        .find(|s| s.id == segment_id)
+        .expect("segment exists")
+        .clone();
+    let mut modified = seg;
+    modified.created_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    cat.remove_segment(table, segment_id).expect("remove");
+    cat.add_segment(table, modified).expect("add");
+    cat.save().expect("save");
+}
+
+/// Invalidate the first `count` doc ids of a segment's registry bitmap, the
+/// authoritative live-row source the compaction candidate scan consults.
+fn invalidate_rows(bitmaps: &BitmapRegistry, table: &str, segment_id: &str, count: u32) {
+    let lock = bitmap_registry::get_bitmap(bitmaps, table, segment_id)
+        .expect("segment has a registry bitmap");
+    let mut bm = lock.write().expect("bitmap write");
+    for doc in 0..count {
+        bm.remove(doc);
+    }
+}
+
+/// Look up a segment's catalog `row_count`, or `None` if the segment is gone.
+fn catalog_row_count(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) -> Option<usize> {
+    let cat = catalog.read().expect("catalog read");
+    cat.get_table(table)?
+        .segments()
+        .iter()
+        .find(|s| s.id == segment_id)
+        .map(|s| s.row_count)
+}
+
+/// Whether a segment id is still listed in the catalog for `table`.
+fn segment_in_catalog(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) -> bool {
+    let cat = catalog.read().expect("catalog read");
+    cat.get_table(table)
+        .is_some_and(|t| t.segments().iter().any(|s| s.id == segment_id))
+}
+
+/// Build a [`BackgroundCompactionTask`] wired for S3, run its first scan, poll
+/// `predicate` (against the catalog/store mutations the scan makes) until it
+/// returns `true` or the timeout elapses, then shut the task down. Panics on
+/// timeout so a swap that never happens FAILS the test (no soft pass).
+async fn run_compaction_until<F>(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    bitmaps: &BitmapRegistry,
+    config: &Arc<ObjectStorageConfig>,
+    description: &str,
+    mut predicate: F,
+) where
+    F: FnMut() -> bool,
+{
+    let mut task = BackgroundCompactionTask::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        Arc::clone(bitmaps),
+        new_pk_index_registry(),
+        new_table_provider_registry(),
+        Arc::new(ParquetMetadataCache::new(256)),
+    )
+    .with_object_store_config(Arc::clone(config));
+
+    // start() runs the FIRST scan immediately on loop entry, then sleeps.
+    task.start();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut satisfied = false;
+    while Instant::now() < deadline {
+        if predicate() {
+            satisfied = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.shutdown().await;
+
+    assert!(
+        satisfied,
+        "compaction did not produce the expected state within 10s: {description}"
+    );
+}
+
+// ─── Session wiring (mirrors recovery.rs / main.rs) ──────────────────────────
+
+fn build_session(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    bitmaps: &BitmapRegistry,
+    config: &Arc<ObjectStorageConfig>,
+) -> SessionContext {
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        64 * 1024 * 1024,
+    ));
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        32 * 1024 * 1024,
+    ));
+    let pq_cache = Arc::new(ParquetMetadataCache::new(256));
+
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+        None,
+        Arc::clone(&pq_cache),
+    )
+    .with_object_store_config(Some(Arc::clone(config)));
+
+    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        64 * 1024 * 1024,
+    ));
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        index_cache,
+        Some(inverted_cache),
+        Some(bloom_cache),
+        None,
+    )
+    .with_bitmap_registry(Arc::clone(bitmaps))
+    .with_object_store_config(Arc::clone(config));
+
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    rust_olap::register_s3_object_store(&ctx, config).expect("register S3 object store");
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+    ctx
+}
+
+// ─── Query helpers ───────────────────────────────────────────────────────────
+
+async fn scalar_count(ctx: &SessionContext, sql: &str) -> i64 {
+    let batches = ctx
+        .sql(sql)
+        .await
+        .unwrap_or_else(|e| panic!("SQL parse failed: {sql}: {e:#}"))
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("SQL collect failed: {sql}: {e:#}"));
+    let batch = &batches[0];
+    batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count is Int64")
+        .value(0)
+}
+
+/// GROUP BY country → sorted (country, count) pairs (handles Utf8/Utf8View).
+async fn group_by_country(ctx: &SessionContext, table: &str) -> Vec<(String, i64)> {
+    let sql =
+        format!("SELECT country, COUNT(*) AS c FROM {table} GROUP BY country ORDER BY country");
+    let batches = ctx
+        .sql(&sql)
+        .await
+        .unwrap_or_else(|e| panic!("group by parse failed: {e:#}"))
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("group by collect failed: {e:#}"));
+    let mut pairs = Vec::new();
+    for batch in &batches {
+        let countries = batch.column(0);
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count Int64");
+        for i in 0..batch.num_rows() {
+            let c = match countries.data_type() {
+                DataType::Utf8 => countries.as_string::<i32>().value(i).to_owned(),
+                DataType::Utf8View => countries.as_string_view().value(i).to_owned(),
+                other => panic!("unexpected country type {other}"),
+            };
+            pairs.push((c, counts.value(i)));
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+/// `store.head` size for a key, or `None` if the object does not exist.
+async fn head_size(store: &Arc<dyn ObjectStore>, key: &str) -> Option<u64> {
+    match store.head(&ObjPath::from(key)).await {
+        Ok(meta) => Some(meta.size),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("unexpected head error for '{key}': {e}"),
+    }
+}
+
+fn upsert_config() -> UpsertConfig {
+    UpsertConfig {
+        mode: UpsertMode::Full,
+        primary_key_columns: vec!["user_id".to_owned()],
+        comparison_column: None,
+        max_entries: None,
+    }
+}
+
+// ─── AC4: compact a remote (S3-backed) segment ────────────────────────────────
+
+/// Partial compaction (75% invalid): the segment id is unchanged, so the
+/// compacted Parquet is re-uploaded to the SAME S3 key (overwrite in place;
+/// the explicit old-object delete branch is correctly skipped). Asserts the
+/// catalog now records the live row count, the local file is gone, and the S3
+/// object is a clean compacted Parquet holding exactly the live rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_partial_overwrites_s3_object_with_live_rows() {
+    const TOTAL: i64 = 2_000;
+    const INVALID: u32 = 1_500; // 75% ≥ 20% ratio, 1500 ≥ 1000 min_invalid_rows
+    const LIVE: usize = (TOTAL as usize) - (INVALID as usize); // 500
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = s3_config("fla110-compact-partial");
+    let store = object_storage::build_object_store(&config).expect("build store");
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let bitmaps = bitmap_registry::new_bitmap_registry();
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
+            .expect("create profiles");
+        cat.save().expect("save");
+    }
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+
+    let segment_id = flush_segment_to_s3(
+        profiles_batch(0, TOTAL),
+        "profiles",
+        &data_dir,
+        &profiles_schema(),
+        &catalog,
+        &bitmaps,
+        Some(&upsert_mgr),
+        &config,
+        0,
+        TOTAL - 1,
+    )
+    .await;
+
+    let key = config.segment_key("profiles", &segment_id);
+    let url = config.segment_url("profiles", &segment_id);
+
+    // BEFORE: object exists in S3, catalog has the full row count.
+    let size_before = head_size(&store, &key)
+        .await
+        .expect("S3 object must exist before compaction");
+    assert_eq!(
+        catalog_row_count(&catalog, "profiles", &segment_id),
+        Some(TOTAL as usize),
+        "catalog should record the full row count before compaction"
+    );
+
+    // Make the segment a compaction candidate: clear the age gate and
+    // invalidate 1500 of 2000 live rows in the registry bitmap.
+    backdate_segment(&catalog, "profiles", &segment_id);
+    invalidate_rows(&bitmaps, "profiles", &segment_id, INVALID);
+
+    // Drive the real compaction task; wait for the catalog row_count to drop
+    // to the live count (the observable result of the swap).
+    {
+        let catalog_probe = Arc::clone(&catalog);
+        let seg = segment_id.clone();
+        run_compaction_until(
+            &catalog,
+            &data_dir,
+            &bitmaps,
+            &config,
+            "partial compaction should rewrite row_count to the live count",
+            move || catalog_row_count(&catalog_probe, "profiles", &seg) == Some(LIVE),
+        )
+        .await;
+    }
+
+    // AFTER: the catalog segment still points at the same S3 URL, now with the
+    // live row count; the local cache copy never reappears.
+    {
+        let cat = catalog.read().expect("catalog read");
+        let seg = cat
+            .get_table("profiles")
+            .expect("profiles table")
+            .segments()
+            .iter()
+            .find(|s| s.id == segment_id)
+            .expect("segment still present after partial compaction");
+        assert_eq!(
+            seg.parquet_location.as_deref(),
+            Some(url.as_str()),
+            "compacted segment must keep its S3 parquet_location"
+        );
+        assert_eq!(seg.row_count, LIVE, "catalog row_count must equal live rows");
+    }
+    let local_parquet = data_dir
+        .join("tables")
+        .join("profiles")
+        .join(&segment_id)
+        .join("data.parquet");
+    assert!(
+        !local_parquet.exists(),
+        "compaction must remove the local Parquet after re-uploading to S3"
+    );
+
+    // Strongest assertion: read the compacted object back from S3 and count the
+    // PHYSICAL rows — proves a clean compacted Parquet was actually uploaded.
+    let (_, batches) = object_storage::read_record_batches(&config, &url, None)
+        .await
+        .expect("read compacted S3 object");
+    let physical_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(
+        physical_rows, LIVE,
+        "compacted S3 Parquet must contain exactly the live rows"
+    );
+
+    // The overwritten object should be smaller than the original (500 < 2000 rows).
+    let size_after = head_size(&store, &key)
+        .await
+        .expect("compacted S3 object must still exist (overwritten in place)");
+    assert!(
+        size_after < size_before,
+        "compacted object ({size_after} bytes) should be smaller than the original \
+         ({size_before} bytes)"
+    );
+}
+
+/// Fully-dead compaction (100% invalid): routes to `delete_dead_segment`, the
+/// only path that issues a real `store.delete`. Asserts the S3 object is gone
+/// (head → `NotFound`) and the segment is dropped from the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_fully_dead_deletes_s3_object() {
+    const TOTAL: i64 = 2_000;
+    const INVALID: u32 = 2_000; // 100% invalid → fully dead
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = s3_config("fla110-compact-dead");
+    let store = object_storage::build_object_store(&config).expect("build store");
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let bitmaps = bitmap_registry::new_bitmap_registry();
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
+            .expect("create profiles");
+        cat.save().expect("save");
+    }
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+
+    let segment_id = flush_segment_to_s3(
+        profiles_batch(0, TOTAL),
+        "profiles",
+        &data_dir,
+        &profiles_schema(),
+        &catalog,
+        &bitmaps,
+        Some(&upsert_mgr),
+        &config,
+        0,
+        TOTAL - 1,
+    )
+    .await;
+
+    let key = config.segment_key("profiles", &segment_id);
+
+    // BEFORE: object exists, segment listed.
+    assert!(
+        head_size(&store, &key).await.is_some(),
+        "S3 object must exist before compaction"
+    );
+    assert!(
+        segment_in_catalog(&catalog, "profiles", &segment_id),
+        "segment must be listed before compaction"
+    );
+
+    // Make it a delete candidate: clear age gate, invalidate ALL rows.
+    backdate_segment(&catalog, "profiles", &segment_id);
+    invalidate_rows(&bitmaps, "profiles", &segment_id, INVALID);
+
+    // Drive compaction; wait for the segment to disappear from the catalog
+    // (the observable result of delete_dead_segment).
+    {
+        let catalog_probe = Arc::clone(&catalog);
+        let seg = segment_id.clone();
+        run_compaction_until(
+            &catalog,
+            &data_dir,
+            &bitmaps,
+            &config,
+            "fully-dead segment should be removed from the catalog",
+            move || !segment_in_catalog(&catalog_probe, "profiles", &seg),
+        )
+        .await;
+    }
+
+    // AFTER: the S3 object is genuinely deleted, and the catalog no longer
+    // lists the segment.
+    assert!(
+        head_size(&store, &key).await.is_none(),
+        "fully-dead compaction must delete the S3 object (head → NotFound)"
+    );
+    assert!(
+        !segment_in_catalog(&catalog, "profiles", &segment_id),
+        "fully-dead segment must be removed from the catalog"
+    );
+}
+
+// ─── AC5: restart (reload catalog) with remote segments ───────────────────────
+
+/// After a simulated restart (drop session + bitmap registry, then
+/// `Catalog::load`), remote segments survive with their `parquet_location` and
+/// no local `data.parquet`, and a fresh session returns identical correct
+/// results — proving the S3 read path after reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_reloads_remote_segments_and_queries_correctly() {
+    const SEGMENTS: i64 = 3;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = s3_config("fla110-restart");
+
+    // ── Pre-restart process state ──
+    let catalog1 = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let bitmaps1 = bitmap_registry::new_bitmap_registry();
+    {
+        let mut cat = catalog1.write().expect("catalog write");
+        // Append table (no upsert) — the simplest remote-segment read path.
+        cat.create_table("events", events_schema())
+            .expect("create events");
+        // One upsert table too, to cover the bitmap-carrying reload path.
+        cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
+            .expect("create profiles");
+        cat.save().expect("save");
+    }
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+
+    let mut event_segment_ids = Vec::new();
+    let mut profile_segment_ids = Vec::new();
+    for s in 0..SEGMENTS {
+        let base = s * ROWS_PER_SEGMENT;
+        event_segment_ids.push(
+            flush_segment_to_s3(
+                events_batch(base, ROWS_PER_SEGMENT),
+                "events",
+                &data_dir,
+                &events_schema(),
+                &catalog1,
+                &bitmaps1,
+                None,
+                &config,
+                0,
+                base + ROWS_PER_SEGMENT - 1,
+            )
+            .await,
+        );
+        profile_segment_ids.push(
+            flush_segment_to_s3(
+                profiles_batch(base, ROWS_PER_SEGMENT),
+                "profiles",
+                &data_dir,
+                &profiles_schema(),
+                &catalog1,
+                &bitmaps1,
+                Some(&upsert_mgr),
+                &config,
+                0,
+                base + ROWS_PER_SEGMENT - 1,
+            )
+            .await,
+        );
+    }
+    {
+        let cat = catalog1.read().expect("catalog read");
+        cat.save().expect("save catalog");
+    }
+
+    let expected_total = SEGMENTS * ROWS_PER_SEGMENT;
+
+    // Session #1: capture correct baseline results.
+    let ctx1 = build_session(&catalog1, &data_dir, &bitmaps1, &config);
+    let events_count_1 = scalar_count(&ctx1, "SELECT COUNT(*) FROM events").await;
+    let profiles_count_1 = scalar_count(&ctx1, "SELECT COUNT(*) FROM profiles").await;
+    let events_group_1 = group_by_country(&ctx1, "events").await;
+    assert_eq!(
+        events_count_1, expected_total,
+        "pre-restart events COUNT(*) must read all S3 segments"
+    );
+    assert_eq!(
+        profiles_count_1, expected_total,
+        "pre-restart profiles COUNT(*) must read all S3 segments"
+    );
+
+    // ── Simulate a process restart: drop session #1 and the bitmap registry. ──
+    drop(ctx1);
+    drop(catalog1);
+    drop(bitmaps1);
+
+    // ── Reload the catalog from disk into fresh process state. ──
+    let catalog2 = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("reload catalog")));
+
+    // Every reloaded segment must still be remote (parquet_location persisted)
+    // and have NO local data.parquet — so the queries below MUST hit S3.
+    {
+        let cat = catalog2.read().expect("catalog read");
+        for table in ["events", "profiles"] {
+            let segs = cat.get_table(table).expect("table reloaded").segments();
+            assert_eq!(
+                i64::try_from(segs.len()).expect("segment count fits i64"),
+                SEGMENTS,
+                "all {SEGMENTS} {table} segments must survive reload"
+            );
+            for seg in segs {
+                assert!(
+                    seg.parquet_location.is_some(),
+                    "reloaded {table} segment {} must keep its remote parquet_location",
+                    seg.id
+                );
+                let local = data_dir
+                    .join("tables")
+                    .join(table)
+                    .join(&seg.id)
+                    .join("data.parquet");
+                assert!(
+                    !local.exists(),
+                    "reloaded {table} segment {} must have no local data.parquet \
+                     (query must hit S3)",
+                    seg.id
+                );
+            }
+        }
+    }
+
+    // Fresh bitmap registry; re-register all-valid bitmaps for the upsert
+    // table's reloaded segments (append tables need none).
+    let bitmaps2 = bitmap_registry::new_bitmap_registry();
+    for seg_id in &profile_segment_ids {
+        let mut bitmap = roaring::RoaringBitmap::new();
+        bitmap.insert_range(0..u32::try_from(ROWS_PER_SEGMENT).expect("fits u32"));
+        bitmap_registry::register_bitmap(&bitmaps2, "profiles", seg_id, bitmap)
+            .expect("register reloaded bitmap");
+    }
+
+    // AC5 per-segment: every collected event segment id must survive the reload
+    // with its exact S3 parquet_location intact.
+    for seg_id in &event_segment_ids {
+        let cat = catalog2.read().expect("catalog read");
+        let seg = cat
+            .get_table("events")
+            .expect("events table reloaded")
+            .segments()
+            .iter()
+            .find(|s| s.id == *seg_id)
+            .unwrap_or_else(|| panic!("event segment {seg_id} missing from reloaded catalog"));
+        assert_eq!(
+            seg.parquet_location.as_deref(),
+            Some(config.segment_url("events", seg_id).as_str()),
+            "reloaded event segment {seg_id} must keep its S3 parquet_location"
+        );
+    }
+
+    // Session #2 from the reloaded catalog.
+    let ctx2 = build_session(&catalog2, &data_dir, &bitmaps2, &config);
+    let events_count_2 = scalar_count(&ctx2, "SELECT COUNT(*) FROM events").await;
+    let profiles_count_2 = scalar_count(&ctx2, "SELECT COUNT(*) FROM profiles").await;
+    let events_group_2 = group_by_country(&ctx2, "events").await;
+
+    // Results after reload must match the pre-restart baseline. Since the
+    // segments have no local file, correctness PROVES the S3 read path.
+    assert_eq!(
+        events_count_2, events_count_1,
+        "post-restart events COUNT(*) must match pre-restart (read from S3)"
+    );
+    assert_eq!(
+        profiles_count_2, profiles_count_1,
+        "post-restart profiles COUNT(*) must match pre-restart (read from S3)"
+    );
+    assert_eq!(
+        events_group_2, events_group_1,
+        "post-restart events GROUP BY must match pre-restart (read from S3)"
+    );
+}
