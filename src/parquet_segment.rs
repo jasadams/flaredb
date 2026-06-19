@@ -352,6 +352,26 @@ impl ParquetSegment {
         self
     }
 
+    /// Attach the indexed-column name sets (from the catalog table metadata) so
+    /// the pruning path can gate inverted/bloom index-file loads on column
+    /// membership (FLA-119).
+    ///
+    /// Production callers that hold the catalog table metadata should call this
+    /// with `table_meta.inverted_index_columns()` and
+    /// `table_meta.bloom_filter_column_names()`. When left unset, the pruning
+    /// path falls back to the conservative pre-FLA-119 behavior (always probe).
+    #[must_use]
+    pub fn with_index_columns(
+        mut self,
+        inverted_columns: Option<Arc<[String]>>,
+        bloom_columns: Option<Arc<[String]>>,
+    ) -> Self {
+        self.indexes = self
+            .indexes
+            .with_index_columns(inverted_columns, bloom_columns);
+        self
+    }
+
     /// Whether the segment has any invalidated rows (bitmap exists and has
     /// cleared bits compared to the full range).
     ///
@@ -1235,8 +1255,15 @@ impl Segment for ParquetSegment {
 
         // 2. Bloom pruning — handles equality predicates only. If bloom
         //    filters prove no equality predicate value exists, return an
-        //    empty filter immediately.
-        if !request.predicates.is_empty() {
+        //    empty filter immediately. Gate the (multi-MB) bloom-filter load on
+        //    column membership: a predicate column with no bloom filter can
+        //    never be pruned by it, so loading the filter set is pure waste
+        //    (FLA-119, same gate as can_prune).
+        if !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
+        {
             let eq_pairs: Vec<(String, String)> = request
                 .predicates
                 .iter()
@@ -1253,8 +1280,14 @@ impl Segment for ParquetSegment {
         // 3a. Inverted index — for equality predicates regardless of
         //     other predicate types (range, exclusion). The inverted index
         //     contributes its bitmap; range/exclusion contribute theirs.
-        //     All are composed via AND.
+        //     All are composed via AND. Gate the (multi-MB) inverted-index
+        //     load on column membership, same as can_prune (FLA-119): if no
+        //     predicate column is inverted-indexed, the load can contribute
+        //     nothing to the filter.
         if !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
             && let Some(matching_bitmap) = self.inverted_match_internal(&request.predicates)
         {
             filters.push(Box::new(InvertedIndexFilter::new(matching_bitmap)));
@@ -1309,7 +1342,15 @@ impl Segment for ParquetSegment {
         }
 
         // 2. Bloom pruning — O(1) per predicate hash probe.
-        if !request.predicates.is_empty() {
+        //    Gate the (potentially multi-MB) bloom-filter file load on whether
+        //    any predicate column is actually covered by a bloom filter. A
+        //    column with no bloom filter can never be pruned by it, so loading
+        //    the filter set for such a predicate is pure waste (FLA-119).
+        if !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
+        {
             let eq_pairs: Vec<(String, String)> = request
                 .predicates
                 .iter()
@@ -1326,7 +1367,12 @@ impl Segment for ParquetSegment {
         //    range or exclusion predicates.
         //    Does NOT intersect with the validity bitmap — intentionally
         //    less precise than build_filter() but avoids O(dead-rows) cost.
+        //    Gate the (potentially multi-MB) inverted-index file load on
+        //    column membership, same as bloom above (FLA-119).
         if !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
             && let Some(bitmap) = self.inverted_match_internal(&request.predicates)
             && bitmap.is_empty()
         {
@@ -4202,6 +4248,164 @@ mod tests {
         assert!(
             !segment.can_prune(&request),
             "segment with matching rows should NOT prune"
+        );
+    }
+
+    /// Build a segment over the indexed `setup_segment_with_indexes` directory
+    /// using shared inverted/bloom caches (so the test can inspect their
+    /// `miss_count`) and a given pair of catalog-sourced indexed-column sets.
+    ///
+    /// Returns the segment plus the two shared caches.
+    fn indexed_segment_with_shared_caches(
+        segment_dir: PathBuf,
+        schema: SchemaRef,
+        inverted_columns: Option<Arc<[String]>>,
+        bloom_columns: Option<Arc<[String]>>,
+    ) -> (
+        ParquetSegment,
+        Arc<InvertedIndexCache>,
+        Arc<BloomFilterCache>,
+    ) {
+        let inverted_cache = Arc::new(InvertedIndexCache::new(64 * 1024 * 1024));
+        let bloom_cache = Arc::new(BloomFilterCache::new(64 * 1024 * 1024));
+        let segment = ParquetSegment::with_index_cache_and_location(
+            segment_dir,
+            schema,
+            None,
+            None,
+            None,
+            6,
+            Arc::new(StarTreeIndexCache::new(0)),
+            Some(Arc::clone(&inverted_cache)),
+            Some(Arc::clone(&bloom_cache)),
+            None,
+            None,
+            0,
+        )
+        .with_index_columns(inverted_columns, bloom_columns);
+        (segment, inverted_cache, bloom_cache)
+    }
+
+    /// FLA-119: an equality predicate on a column that has NO inverted index
+    /// must NOT trigger a load of the (potentially multi-MB) inverted index
+    /// file. The indexed column is `country`; `city` is NOT inverted.
+    ///
+    /// Before the fix, `can_prune` loaded the inverted index unconditionally
+    /// to look up `city`, finding nothing — pure waste and a guaranteed cache
+    /// miss on every call. After the fix, the column-membership gate skips the
+    /// load entirely, so the cache miss count stays at zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_does_not_load_inverted_for_non_indexed_column() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        // Catalog says only `country` is inverted/bloom-indexed.
+        let inverted_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
+        let bloom_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
+        let (segment, inverted_cache, _bloom_cache) = indexed_segment_with_shared_caches(
+            segment_dir,
+            schema,
+            Some(inverted_columns),
+            Some(bloom_columns),
+        );
+
+        // Equality predicate on `city`, which has no inverted index. `LA` is
+        // within the column's stats range, so stats pruning does not short the
+        // path — the inverted gate is what must prevent the load.
+        let request = count_star_request_with_eq("city", "LA");
+        let _ = segment.can_prune(&request);
+
+        assert_eq!(
+            inverted_cache.miss_count(),
+            0,
+            "can_prune must NOT load the inverted index for a non-indexed \
+             predicate column (FLA-119): probing it can never prune"
+        );
+    }
+
+    /// FLA-119: the bloom analogue of the inverted gate test. An equality
+    /// predicate on the non-bloom column `city` must not load the bloom set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_does_not_load_bloom_for_non_indexed_column() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let inverted_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
+        let bloom_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
+        let (segment, _inverted_cache, bloom_cache) = indexed_segment_with_shared_caches(
+            segment_dir,
+            schema,
+            Some(inverted_columns),
+            Some(bloom_columns),
+        );
+
+        let request = count_star_request_with_eq("city", "LA");
+        let _ = segment.can_prune(&request);
+
+        assert_eq!(
+            bloom_cache.miss_count(),
+            0,
+            "can_prune must NOT load the bloom filters for a non-bloom \
+             predicate column (FLA-119)"
+        );
+    }
+
+    /// No-regression for FLA-119: an equality predicate on the genuinely
+    /// inverted column `country` must STILL load + probe the inverted index,
+    /// and an absent indexed value must STILL prune. The column-membership
+    /// gate must not suppress the load for covered columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_still_probes_inverted_for_indexed_column() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        // Gate bloom OFF (empty bloom set) so the inverted index is the stage
+        // that must do the pruning — otherwise bloom proves `FR` absent first
+        // and the inverted index is never consulted.
+        let inverted_columns: Arc<[String]> = Arc::from(vec!["country".to_owned()]);
+        let bloom_columns: Arc<[String]> = Arc::from(Vec::<String>::new());
+        let (segment, inverted_cache, bloom_cache) = indexed_segment_with_shared_caches(
+            segment_dir,
+            schema,
+            Some(inverted_columns),
+            Some(bloom_columns),
+        );
+
+        // `FR` is within the [DE, US] stats range; with bloom gated off it
+        // reaches the inverted index, which has no rows for it — so the segment
+        // must prune. This proves the indexed inverted path still works.
+        let request = count_star_request_with_eq("country", "FR");
+        assert!(
+            segment.can_prune(&request),
+            "absent INDEXED value must still prune via the inverted index"
+        );
+        assert_eq!(
+            bloom_cache.miss_count(),
+            0,
+            "bloom was gated off in this test, so it must not have been loaded"
+        );
+        assert!(
+            inverted_cache.miss_count() >= 1,
+            "the inverted index MUST be loaded for an indexed predicate column \
+             — the gate only skips NON-indexed columns (FLA-119)"
+        );
+    }
+
+    /// FLA-119 safety: when the indexed-column sets are unknown (`None` — a
+    /// construction site that did not supply them), `can_prune` preserves the
+    /// pre-FLA-119 behavior and still probes the inverted index. This proves
+    /// the gate degrades to "always probe", never to "never probe".
+    ///
+    /// `city` is NOT bloom-indexed, so the bloom stage cannot short-circuit;
+    /// the `None` inverted gate must therefore fall through to a real load.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn can_prune_probes_inverted_when_columns_unknown() {
+        let (_tmp, segment_dir, schema) = setup_segment_with_indexes().await;
+        let (segment, inverted_cache, _bloom_cache) =
+            indexed_segment_with_shared_caches(segment_dir, schema, None, None);
+
+        // `city = 'LA'` is present, so the segment does NOT prune — but with an
+        // unknown inverted-column set the gate must still LOAD the inverted
+        // index to find that out (the pre-FLA-119 always-probe behavior).
+        let request = count_star_request_with_eq("city", "LA");
+        let _ = segment.can_prune(&request);
+        assert!(
+            inverted_cache.miss_count() >= 1,
+            "unknown column sets must fall back to probing (pre-FLA-119 behavior)"
         );
     }
 

@@ -290,6 +290,22 @@ pub struct SegmentIndexes {
     bloom_cache: Option<Arc<BloomFilterCache>>,
     range_cache: Option<Arc<RangeIndexCache>>,
     column_stats: Option<HashMap<String, ColumnStats>>,
+    /// Names of the columns covered by this segment's inverted index, sourced
+    /// cheaply from the catalog table metadata at construction time.
+    ///
+    /// This lets the pruning path decide whether a predicate column could
+    /// possibly be pruned by the inverted index WITHOUT deserializing the
+    /// (multi-MB) index file first (FLA-119). `None` means "unknown" — the
+    /// construction site did not supply the list — in which case
+    /// [`Self::should_probe_inverted`] conservatively returns `true` to
+    /// preserve the pre-FLA-119 behavior (load and probe). A column absent from
+    /// a `Some(..)` set genuinely has no inverted index, so probing it could
+    /// never prune anyway.
+    inverted_columns: Option<Arc<[String]>>,
+    /// Names of the columns covered by this segment's bloom filters, sourced
+    /// cheaply from the catalog table metadata at construction time. See
+    /// [`Self::inverted_columns`] for the `None`/`Some` semantics.
+    bloom_columns: Option<Arc<[String]>>,
 }
 
 impl SegmentIndexes {
@@ -313,7 +329,67 @@ impl SegmentIndexes {
             bloom_cache,
             range_cache,
             column_stats,
+            inverted_columns: None,
+            bloom_columns: None,
         }
+    }
+
+    /// Attach the indexed-column name sets sourced from the catalog table
+    /// metadata so the pruning path can gate index-file loads on column
+    /// membership (FLA-119).
+    ///
+    /// Pass `inverted_columns` / `bloom_columns` straight from
+    /// [`crate::catalog::TableMetadata::inverted_index_columns`] /
+    /// [`crate::catalog::TableMetadata::bloom_filter_column_names`]. Leaving
+    /// either `None` keeps the conservative pre-FLA-119 behavior (always probe)
+    /// for that index type.
+    #[must_use]
+    pub fn with_index_columns(
+        mut self,
+        inverted_columns: Option<Arc<[String]>>,
+        bloom_columns: Option<Arc<[String]>>,
+    ) -> Self {
+        self.inverted_columns = inverted_columns;
+        self.bloom_columns = bloom_columns;
+        self
+    }
+
+    /// Whether the inverted index should be probed for the given equality
+    /// predicate columns.
+    ///
+    /// Returns `true` only when at least one predicate column is known to be
+    /// covered by this segment's inverted index, or when the covered-column set
+    /// is unknown (`None`). When the set is known and disjoint from the
+    /// predicate columns, returns `false` — probing would deserialize the index
+    /// file only to find no entry for the column, which can never prune
+    /// (FLA-119).
+    pub fn should_probe_inverted<'a, I>(&self, predicate_columns: I) -> bool
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        Self::should_probe(self.inverted_columns.as_deref(), predicate_columns)
+    }
+
+    /// Whether the bloom filters should be probed for the given equality
+    /// predicate columns. Mirror of [`Self::should_probe_inverted`].
+    pub fn should_probe_bloom<'a, I>(&self, predicate_columns: I) -> bool
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        Self::should_probe(self.bloom_columns.as_deref(), predicate_columns)
+    }
+
+    fn should_probe<'a, I>(covered: Option<&[String]>, predicate_columns: I) -> bool
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let Some(covered) = covered else {
+            // Unknown covered-column set: preserve pre-FLA-119 behavior.
+            return true;
+        };
+        predicate_columns
+            .into_iter()
+            .any(|col| covered.iter().any(|c| c == col))
     }
 
     /// Return the star-tree index for this segment, loading it through the
@@ -668,6 +744,8 @@ impl fmt::Debug for SegmentIndexes {
                     .as_ref()
                     .map(|s| format!("{} columns", s.len())),
             )
+            .field("inverted_columns", &self.inverted_columns)
+            .field("bloom_columns", &self.bloom_columns)
             .finish()
     }
 }
@@ -1014,6 +1092,69 @@ mod tests {
             debug.contains("bloom_cache: Some(\"configured\")"),
             "debug output should show bloom_cache as configured: {debug}"
         );
+    }
+
+    // ─── should_probe gate (FLA-119) ────────────────────────────────────
+
+    fn indexes_with_columns(
+        inverted: Option<Vec<&str>>,
+        bloom: Option<Vec<&str>>,
+    ) -> SegmentIndexes {
+        let to_arc = |v: Vec<&str>| -> Arc<[String]> {
+            v.into_iter().map(str::to_owned).collect::<Vec<_>>().into()
+        };
+        SegmentIndexes::new(PathBuf::from("/tmp/seg"), None, None, None, None, None)
+            .with_index_columns(inverted.map(to_arc), bloom.map(to_arc))
+    }
+
+    #[test]
+    fn should_probe_skips_when_column_not_covered() {
+        let idx = indexes_with_columns(Some(vec!["country"]), Some(vec!["country"]));
+        assert!(
+            !idx.should_probe_inverted(["city"]),
+            "a non-inverted predicate column must NOT trigger an inverted probe"
+        );
+        assert!(
+            !idx.should_probe_bloom(["city"]),
+            "a non-bloom predicate column must NOT trigger a bloom probe"
+        );
+    }
+
+    #[test]
+    fn should_probe_when_any_column_covered() {
+        let idx = indexes_with_columns(Some(vec!["country"]), Some(vec!["country"]));
+        assert!(
+            idx.should_probe_inverted(["country"]),
+            "an inverted predicate column must trigger a probe"
+        );
+        assert!(
+            idx.should_probe_inverted(["city", "country"]),
+            "any one covered column among the predicates must trigger a probe"
+        );
+        assert!(idx.should_probe_bloom(["country"]));
+    }
+
+    #[test]
+    fn should_probe_when_columns_unknown() {
+        let idx = indexes_with_columns(None, None);
+        assert!(
+            idx.should_probe_inverted(["anything"]),
+            "unknown inverted set falls back to always-probe (pre-FLA-119)"
+        );
+        assert!(
+            idx.should_probe_bloom(["anything"]),
+            "unknown bloom set falls back to always-probe (pre-FLA-119)"
+        );
+    }
+
+    #[test]
+    fn should_probe_skips_when_covered_set_empty() {
+        let idx = indexes_with_columns(Some(vec![]), Some(vec![]));
+        assert!(
+            !idx.should_probe_inverted(["country"]),
+            "an empty (known) covered set means no column is indexed — never probe"
+        );
+        assert!(!idx.should_probe_bloom(["country"]));
     }
 
     // ─── ColumnStatValue tests ──────────────────────────────────────────

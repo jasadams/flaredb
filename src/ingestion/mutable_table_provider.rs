@@ -219,6 +219,13 @@ impl MutableTableProvider {
                 )
             })
             .collect();
+        // Capture the indexed-column sets so can_prune() on the rebuilt
+        // immutable segments can gate inverted/bloom index-file loads on column
+        // membership (FLA-119).
+        let inverted_columns = table_meta
+            .inverted_index_columns()
+            .map(Arc::<[String]>::from);
+        let bloom_columns = Arc::<[String]>::from(table_meta.bloom_filter_column_names());
         drop(cat);
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
             .iter()
@@ -249,6 +256,8 @@ impl MutableTableProvider {
                 } else {
                     ps
                 };
+                let ps = ps
+                    .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
                 Arc::new(ps)
             })
             .collect();
