@@ -1,0 +1,407 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! FLA-119: the plan-time segment-pruning probe must NOT load a segment's
+//! inverted / bloom index file unless an equality predicate column is actually
+//! covered by that index, and the live `SegmentQuery` path's inverted / bloom
+//! caches must RETAIN across plans.
+//!
+//! These tests drive the real `SegmentQueryPlanner` → `SegmentQueryExec::new`
+//! → `Segment::can_prune` path by building the physical plan (which is where
+//! `can_prune` runs, per `plan_extension`). They assert the index-LOAD count
+//! via `InvertedIndexCache::miss_count()` / `BloomFilterCache::miss_count()`,
+//! per the CLAUDE.md query-path rule — a result-only test would pass with or
+//! without the gate and prove nothing.
+//!
+//! Fix A: a query whose predicate column is NOT inverted/bloom-indexed must
+//!        leave both caches' miss counts at zero (no file ever loaded).
+//! Fix B: a repeated query whose predicate column IS inverted-indexed must add
+//!        zero NEW misses on the second plan (the budgeted cache retained).
+
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::*;
+use tempfile::TempDir;
+
+use rust_olap::catalog::{BloomFilterColumnConfig, Catalog};
+use rust_olap::index_cache::{
+    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+};
+use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::segment::{build_star_tree_for_segment, write_segment};
+use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+
+/// Budget large enough that nothing is evicted: the retention assertion in
+/// the Fix B test relies on the second plan finding the index resident.
+const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Two segments, each containing BOTH `US` and `DE` rows so an equality
+/// predicate on `country` is never stats-pruned (every segment's country
+/// min/max bracket the queried value) and therefore actually reaches the
+/// inverted-index probe. `device` is the NON-indexed equality column used by
+/// the Fix A test; it too appears in every segment so stats never prune it.
+const SEG1_CSV: &str = "\
+country,device,value
+US,mobile,100
+DE,desktop,200
+";
+
+const SEG2_CSV: &str = "\
+country,device,value
+US,desktop,300
+DE,mobile,400
+";
+
+fn star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned(), "device".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+/// Shared caches handed to the planner. Kept by the harness so tests can read
+/// `miss_count()` on the exact instances the live path consults.
+struct Caches {
+    inverted: Arc<InvertedIndexCache>,
+    bloom: Arc<BloomFilterCache>,
+    range: Arc<RangeIndexCache>,
+    star_tree: Arc<StarTreeIndexCache>,
+}
+
+struct Harness {
+    ctx: SessionContext,
+    caches: Caches,
+    _tmp: TempDir,
+}
+
+impl Harness {
+    /// Build a table `t` with two segments, an inverted index on `country`,
+    /// a bloom filter on `country`, and a star-tree. The inverted/bloom column
+    /// sets the catalog reports are `["country"]` — so an equality predicate on
+    /// any OTHER column must NOT trigger an index-file load (Fix A).
+    async fn build() -> Self {
+        Self::build_with_bloom_gate(true).await
+    }
+
+    /// Like [`Self::build`], but when `register_bloom_columns` is `false` the
+    /// catalog reports an EMPTY bloom-column set even though the segments are
+    /// written with bloom filters on disk. This gates the bloom stage OFF in
+    /// `can_prune` (the FLA-119 membership gate sees no bloom-covered column),
+    /// forcing an absent-but-in-stats-range `country` value to reach and be
+    /// pruned by the INVERTED index rather than short-circuited by bloom.
+    async fn build_with_bloom_gate(register_bloom_columns: bool) -> Self {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csv");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let inverted_cols = vec!["country".to_owned()];
+        let bloom_cfgs = vec![BloomFilterColumnConfig {
+            column: "country".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+        let mut seg_ids = Vec::new();
+        for (i, csv) in [SEG1_CSV, SEG2_CSV].iter().enumerate() {
+            let csv_path = csv_dir.join(format!("seg{i}.csv"));
+            std::fs::write(&csv_path, csv).expect("write csv");
+            let (schema, meta) = write_segment(
+                &csv_path,
+                "t",
+                &data_dir,
+                None,
+                Some(&inverted_cols),
+                Some(&bloom_cfgs),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("write_segment should succeed");
+
+            let seg_dir = data_dir.join("tables").join("t").join(&meta.id);
+            assert!(
+                seg_dir
+                    .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
+                    .exists(),
+                "inverted index file should exist on disk for segment {i}"
+            );
+
+            let mut cat = catalog.write().expect("catalog lock");
+            if cat.get_table("t").is_none() {
+                cat.create_table("t", schema).expect("create table");
+            }
+            cat.add_segment("t", meta).expect("add segment");
+            cat.save().expect("save catalog");
+            drop(cat);
+
+            seg_ids.push(seg_dir);
+        }
+
+        {
+            let mut cat = catalog.write().expect("catalog lock");
+            cat.set_inverted_index_columns("t", inverted_cols)
+                .expect("set inverted index columns");
+            if register_bloom_columns {
+                cat.set_bloom_filter_columns("t", bloom_cfgs)
+                    .expect("set bloom filter columns");
+            }
+            cat.set_star_tree_config("t", star_tree_config())
+                .expect("set star-tree config");
+            cat.save().expect("save catalog");
+        }
+
+        for seg_dir in &seg_ids {
+            build_star_tree_for_segment(seg_dir, &star_tree_config(), None)
+                .await
+                .expect("build star-tree should succeed");
+        }
+
+        let caches = Caches {
+            inverted: Arc::new(InvertedIndexCache::new(CACHE_BUDGET)),
+            bloom: Arc::new(BloomFilterCache::new(CACHE_BUDGET)),
+            range: Arc::new(RangeIndexCache::new(CACHE_BUDGET)),
+            star_tree: Arc::new(StarTreeIndexCache::new(CACHE_BUDGET)),
+        };
+
+        let ctx = build_session(&catalog, &data_dir, &caches);
+
+        Self {
+            ctx,
+            caches,
+            _tmp: tmp,
+        }
+    }
+
+    /// Build the physical plan for `sql`. This is the call that drives
+    /// `SegmentQueryExec::new` → `Segment::can_prune` (via the extension
+    /// planner), without executing the query.
+    async fn plan(&self, sql: &str) {
+        let df = self
+            .ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+        df.create_physical_plan()
+            .await
+            .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"));
+    }
+}
+
+/// Build a `SessionContext` wired with the same budgeted shared inverted/bloom
+/// caches on BOTH `OlapSchema` and the `SegmentQueryPlanner` — exactly how
+/// `main.rs` wires the live server. The caches are passed by `Arc::clone`, so
+/// the instances the tests read are the instances the query path consults.
+fn build_session(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    caches: &Caches,
+) -> SessionContext {
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&caches.inverted),
+        Arc::clone(&caches.bloom),
+        Some(Arc::clone(&caches.range)),
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        Arc::clone(&caches.star_tree),
+        Some(Arc::clone(&caches.inverted)),
+        Some(Arc::clone(&caches.bloom)),
+        Some(Arc::clone(&caches.range)),
+    );
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+    ctx
+}
+
+/// FIX A: an equality predicate on a column that is NOT inverted/bloom-indexed
+/// must never load the inverted or bloom index files during plan-time pruning.
+///
+/// `device` has neither an inverted index nor a bloom filter (only `country`
+/// does). The query is shaped so the star-tree does NOT cover it (a non-grouped
+/// SUM filtered by a non-dimension-leading equality still reaches `can_prune`),
+/// and `device='mobile'` is present in every segment so stats pruning never
+/// fires — the ONLY thing that could load an index here is the prune probe.
+///
+/// HOW THIS FAILS WITHOUT FIX A: pre-fix, `can_prune` calls
+/// `bloom_proves_absent` and `inverted_match_internal` unconditionally for any
+/// equality predicate. Each of the two segments would deserialize its inverted
+/// index AND its bloom filter from disk, so `inverted.miss_count()` would be 2
+/// and `bloom.miss_count()` would be 2. The gate makes both stay 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_a_non_indexed_predicate_never_loads_index() {
+    let h = Harness::build().await;
+
+    assert_eq!(
+        h.caches.inverted.miss_count(),
+        0,
+        "no inverted load should have happened before any query"
+    );
+    assert_eq!(h.caches.bloom.miss_count(), 0);
+
+    // Equality on `device` — NOT inverted-indexed, NOT bloom-indexed.
+    h.plan("SELECT SUM(value) FROM t WHERE device = 'mobile'")
+        .await;
+
+    assert_eq!(
+        h.caches.inverted.miss_count(),
+        0,
+        "FLA-119 Fix A: planning an equality query on a NON-inverted column must \
+         not load any inverted index file (got {} loads)",
+        h.caches.inverted.miss_count()
+    );
+    assert_eq!(
+        h.caches.bloom.miss_count(),
+        0,
+        "FLA-119 Fix A: planning an equality query on a NON-bloom column must not \
+         load any bloom filter (got {} loads)",
+        h.caches.bloom.miss_count()
+    );
+}
+
+/// FIX A — correctness preserved: when the predicate column IS inverted-indexed
+/// and the value is genuinely absent from a segment, `can_prune` must still
+/// load the index and PRUNE that segment. The gate must not suppress a real
+/// prune.
+///
+/// Bloom is gated OFF (the catalog reports no bloom columns) so the INVERTED
+/// index — not bloom — is the stage that proves absence. `country='EE'` is
+/// lexicographically inside every segment's [DE, US] stats range (so stats
+/// pruning does NOT fire) yet present in no segment, so it reaches the inverted
+/// index, which has no rows for it → all segments prune. This mirrors the
+/// `can_prune_still_probes_inverted_for_indexed_column` unit test and proves
+/// the inverted load+prune genuinely happened (miss_count > 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_a_indexed_predicate_still_prunes_absent_value() {
+    let h = Harness::build_with_bloom_gate(false).await;
+
+    let info = plan_to_segment_count(&h, "SELECT SUM(value) FROM t WHERE country = 'EE'").await;
+    assert_eq!(
+        info, 0,
+        "FLA-119 Fix A correctness: an inverted-indexed equality on a value \
+         absent from every segment must still prune all segments (got {info} kept)"
+    );
+    assert_eq!(
+        h.caches.bloom.miss_count(),
+        0,
+        "bloom was gated off (no bloom columns registered), so no bloom filter \
+         file may be loaded — the inverted index must do the pruning"
+    );
+    assert!(
+        h.caches.inverted.miss_count() > 0,
+        "the inverted index MUST be loaded when the predicate column is indexed \
+         (otherwise the prune above could not have used it)"
+    );
+}
+
+/// FIX B: re-planning the same query whose predicate column IS inverted-indexed
+/// must add ZERO new inverted-cache misses — the budgeted shared cache retains
+/// the index across plans.
+///
+/// HOW THIS FAILS WITHOUT FIX B: if the live path passed a zero-budget inverted
+/// cache (or a private, non-shared one), the second plan would re-load every
+/// segment's index from disk and `miss_count()` would grow on the second plan.
+/// With the budgeted shared cache, the second plan produces no new misses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_b_indexed_predicate_cache_retains_across_plans() {
+    let h = Harness::build().await;
+
+    // 'US' is present in BOTH segments, so neither is stats-pruned and the
+    // inverted index of each is loaded the first time.
+    let sql = "SELECT SUM(value) FROM t WHERE country = 'US'";
+    h.plan(sql).await;
+    let after_first = h.caches.inverted.miss_count();
+    assert!(
+        after_first > 0,
+        "first plan on an inverted-indexed column should load the index \
+         (got {after_first} misses)"
+    );
+
+    h.plan(sql).await;
+    let after_second = h.caches.inverted.miss_count();
+    assert_eq!(
+        after_second,
+        after_first,
+        "FLA-119 Fix B: the budgeted shared inverted cache must retain across \
+         plans — the second plan added {} new miss(es)",
+        after_second - after_first
+    );
+    assert!(
+        h.caches.inverted.entry_count() > 0,
+        "the inverted cache should hold resident entries after retention"
+    );
+}
+
+/// FIX B — sharing identity: the cache the live query path populates is the
+/// SAME `Arc` instance the test holds (mirrors the FLA-113 sharing test). We
+/// observe population through an independent clone and confirm `Arc::ptr_eq`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_b_inverted_cache_arc_is_shared() {
+    let h = Harness::build().await;
+    let observer = Arc::clone(&h.caches.inverted);
+    assert!(
+        Arc::ptr_eq(&observer, &h.caches.inverted),
+        "test setup: observer must be the same Arc as the harness cache"
+    );
+
+    h.plan("SELECT SUM(value) FROM t WHERE country = 'US'")
+        .await;
+
+    assert!(
+        observer.miss_count() > 0,
+        "the cache observed via an independent Arc clone should record the load, \
+         proving the live SegmentQuery path consults the SAME budgeted instance \
+         the test (and main.rs) holds"
+    );
+}
+
+/// Build the physical plan and report how many segments survived pruning. Drives
+/// the same `can_prune` path as `Harness::plan` but reads back the plan's
+/// segment count via the query-path inspector.
+async fn plan_to_segment_count(h: &Harness, sql: &str) -> usize {
+    let df = h
+        .ctx
+        .sql(sql)
+        .await
+        .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+    let plan = df
+        .create_physical_plan()
+        .await
+        .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"));
+    rust_olap::query_path::extract_query_path(&plan).total_segments
+}

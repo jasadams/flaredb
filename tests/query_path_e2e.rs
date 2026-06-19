@@ -33,6 +33,10 @@ struct OptimizationTestHarness {
     /// Handle to the registered live mutable segment (when the harness was
     /// built with one), so tests can assert fan-out snapshot cache behavior.
     mutable_segment: Option<Arc<MutableSegment>>,
+    /// Shared inverted-index LRU cache wired into the SegmentQuery path, so
+    /// tests can assert how many inverted-index loads a query triggers
+    /// (FLA-119: a non-inverted predicate column must trigger zero loads).
+    inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
     _tmp: TempDir,
 }
 
@@ -378,7 +382,7 @@ impl HarnessBuilder {
             ))
         });
 
-        let ctx = if let Some(ref rc) = range_cache {
+        let (ctx, inverted_cache) = if let Some(ref rc) = range_cache {
             create_session_with_range_cache(
                 &catalog,
                 &data_dir,
@@ -430,6 +434,7 @@ impl HarnessBuilder {
         OptimizationTestHarness {
             ctx,
             mutable_segment: mutable_segment_handle,
+            inverted_cache,
             _tmp: tmp,
         }
     }
@@ -534,16 +539,25 @@ fn create_session(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     mutable_registry: Option<MutableSegmentsRegistry>,
-) -> SessionContext {
+) -> (
+    SessionContext,
+    Arc<rust_olap::index_cache::InvertedIndexCache>,
+) {
     create_session_with_range_cache(catalog, data_dir, mutable_registry, None)
 }
 
+/// Returns the session plus the shared inverted-index cache, so tests can
+/// assert how many inverted-index loads (misses) a query triggers on the
+/// `SegmentQuery` path (FLA-119).
 fn create_session_with_range_cache(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     mutable_registry: Option<MutableSegmentsRegistry>,
     range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
-) -> SessionContext {
+) -> (
+    SessionContext,
+    Arc<rust_olap::index_cache::InvertedIndexCache>,
+) {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
@@ -565,7 +579,7 @@ fn create_session_with_range_cache(
         Arc::clone(catalog),
         data_dir.to_path_buf(),
         index_cache,
-        Some(inverted_cache),
+        Some(Arc::clone(&inverted_cache)),
         Some(bloom_cache),
         range_cache,
     );
@@ -586,7 +600,7 @@ fn create_session_with_range_cache(
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
         .expect("register schema");
-    ctx
+    (ctx, inverted_cache)
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,6 +1808,80 @@ async fn stats_pruning_equality_keeps_matching_segment() {
     assert_eq!(
         sum, 1500,
         "SUM(value) should be 100+200+300+400+500=1500 (only US segment), got {sum}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: FLA-119 — can_prune must not load the inverted index for a predicate
+// column that is NOT inverted-indexed (planning-time pruning cost).
+// ---------------------------------------------------------------------------
+
+/// A query whose equality predicate is on a star-tree DIMENSION that is NOT
+/// inverted-indexed must be rewritten to the `SegmentQuery` path (so segment
+/// pruning runs) yet must trigger ZERO inverted-index loads. Before FLA-119,
+/// `can_prune` loaded every segment's inverted index unconditionally — a
+/// multi-MB read per segment per plan — even though the predicate column had
+/// no inverted index. Asserts the path AND the load count (per CLAUDE.md).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn can_prune_does_not_load_inverted_for_non_inverted_dimension() {
+    // Star-tree dimensions: country, device, browser. Inverted index: country
+    // ONLY. The predicate below is on `device`, a dimension with no inverted
+    // index.
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .inverted_index_columns(vec!["country".to_owned()])
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await;
+
+    let sql = "SELECT browser, SUM(duration_ms) FROM t WHERE device = 'mobile' GROUP BY browser";
+    // Must still be rewritten to the SegmentQuery path (pruning runs here).
+    h.assert_uses_index(sql).await;
+
+    assert_eq!(
+        h.inverted_cache.miss_count(),
+        0,
+        "can_prune must NOT load any segment's inverted index when the \
+         predicate column ('device') has no inverted index (FLA-119); \
+         got {} loads",
+        h.inverted_cache.miss_count()
+    );
+
+    // Correctness is unaffected: mobile rows are US/Safari(300), DE/Firefox(500),
+    // JP/Chrome(600), BR/Safari(800), DE/Chrome(450) → Chrome 1050, Safari 1100,
+    // Firefox 500. Just assert the query executes and returns rows.
+    let batches = h.execute_sql(sql).await;
+    let total_rows: usize = batches
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum();
+    assert!(total_rows > 0, "query should return grouped rows");
+}
+
+/// No-regression companion: an equality predicate on the genuinely inverted
+/// dimension `country` MUST still load the inverted index (the gate only skips
+/// non-inverted columns), proving FLA-119 did not disable inverted pruning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn can_prune_still_loads_inverted_for_inverted_dimension() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .inverted_index_columns(vec!["country".to_owned()])
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await;
+
+    // `country = 'MX'` is absent from every segment but lies WITHIN the column's
+    // byte-range stats [BR, US], so stats pruning cannot short the path — the
+    // inverted index must be consulted (loaded) to prove absence and prune.
+    let sql = "SELECT browser, SUM(duration_ms) FROM t WHERE country = 'MX' GROUP BY browser";
+    let _ = h.query_path(sql).await;
+
+    assert!(
+        h.inverted_cache.miss_count() >= 1,
+        "the inverted index MUST be loaded for an inverted predicate column \
+         ('country') — the FLA-119 gate only skips non-inverted columns"
     );
 }
 

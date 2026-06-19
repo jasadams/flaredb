@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -86,6 +87,13 @@ impl CacheableIndex for RangeBitmap {
 /// on disk.
 pub struct IndexLruCache<T: CacheableIndex> {
     inner: Mutex<LruCacheInner<T>>,
+    /// Count of disk loads (cache misses) since construction. A miss is any
+    /// `get_or_load` call that read the index from disk rather than returning
+    /// a resident `Arc`. Used to assert index-load behavior in tests (the
+    /// CLAUDE.md query-path rule): a query that never touches a given index
+    /// leaves this at its prior value, and a retained cache produces zero new
+    /// misses on a repeated query.
+    miss_count: AtomicU64,
 }
 
 struct LruCacheInner<T> {
@@ -127,6 +135,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                 current_bytes: 0,
                 max_bytes,
             }),
+            miss_count: AtomicU64::new(0),
         }
     }
 
@@ -172,7 +181,9 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             }
         } // Lock dropped here.
 
-        // Phase 2: Load from disk without holding the lock.
+        // Phase 2: Load from disk without holding the lock. This is the cache
+        // miss — count it for index-load assertions in tests.
+        self.miss_count.fetch_add(1, Ordering::Relaxed);
         let t_disk = std::time::Instant::now();
         let index = T::load_from_path(idx_path).with_context(|| {
             format!("failed to load {cache_name} index: {}", idx_path.display())
@@ -259,6 +270,17 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     pub fn entry_count(&self) -> usize {
         self.inner.lock().map_or(0, |inner| inner.entries.len())
     }
+
+    /// Total number of disk loads (cache misses) since construction.
+    ///
+    /// A miss is any `get_or_load` call that read the index from disk rather
+    /// than returning a resident `Arc`. This is monotonic and never decreases.
+    /// Used by index-path tests to assert that a query does NOT load a given
+    /// index (count stays flat) and that a retained cache serves a repeated
+    /// query without new disk loads (no new misses).
+    pub fn miss_count(&self) -> u64 {
+        self.miss_count.load(Ordering::Relaxed)
+    }
 }
 
 /// Move `key` to the back of the access order deque (most recently used).
@@ -283,6 +305,7 @@ impl<T: CacheableIndex> std::fmt::Debug for IndexLruCache<T> {
             .field("entries", &entries)
             .field("current_bytes", &bytes)
             .field("max_bytes", &max)
+            .field("miss_count", &self.miss_count.load(Ordering::Relaxed))
             .finish()
     }
 }

@@ -1208,6 +1208,8 @@ impl SegmentQueryPlanner {
         segment_metas: &[crate::catalog::SegmentMetadata],
         table_schema: &SchemaRef,
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+        inverted_columns: Option<&Arc<[String]>>,
+        bloom_columns: Option<&Arc<[String]>>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
         let current_keys: HashSet<String> = segment_metas
             .iter()
@@ -1300,6 +1302,9 @@ impl SegmentQueryPlanner {
             } else {
                 ps
             };
+            // Carry the catalog's indexed-column sets so can_prune() can gate
+            // inverted/bloom index-file loads on column membership (FLA-119).
+            let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
             cache.insert(key, Arc::new(ps));
         }
 
@@ -1333,7 +1338,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(None); // Not our node — delegate to another planner.
         };
 
-        let (table_schema, star_tree_config, segment_metas) = {
+        let (table_schema, star_tree_config, segment_metas, inverted_columns, bloom_columns) = {
             let cat = self.catalog.read().map_err(|e| {
                 DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
             })?;
@@ -1344,6 +1349,8 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                 Arc::clone(table.schema()),
                 table.star_tree_config().cloned(),
                 table.segments().to_vec(),
+                table.inverted_index_columns().map(Arc::<[String]>::from),
+                Some(Arc::<[String]>::from(table.bloom_filter_column_names())),
             )
         };
 
@@ -1352,6 +1359,8 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             &segment_metas,
             &table_schema,
             star_tree_config.as_ref(),
+            inverted_columns.as_ref(),
+            bloom_columns.as_ref(),
         )?;
 
         // Also add mutable segments if available for this table.
@@ -1851,7 +1860,7 @@ mod tests {
             parquet_location: None,
         }];
         let first_segments = planner
-            .build_cached_segments("test_table", &segment_metas, &schema, None)
+            .build_cached_segments("test_table", &segment_metas, &schema, None, None, None)
             .expect("first build_cached_segments should succeed");
         assert_eq!(first_segments.len(), 1, "should return one segment");
 
@@ -1864,7 +1873,7 @@ mod tests {
 
         // Second call — should be a cache hit (same Arc returned).
         let second_segments = planner
-            .build_cached_segments("test_table", &segment_metas, &schema, None)
+            .build_cached_segments("test_table", &segment_metas, &schema, None, None, None)
             .expect("second build_cached_segments should succeed");
         assert_eq!(second_segments.len(), 1, "should return one segment");
 
