@@ -1216,48 +1216,60 @@ impl MutableSegment {
         }
     }
 
-    /// Freeze the segment: flush any in-flight builder rows, return all
-    /// frozen batches, and reset to empty.
+    /// Freeze the segment: capture all frozen batches, then drop them, in one
+    /// step. Returns the batches and the latest offset.
     ///
-    /// Lock ordering: buffer before `valid_doc_ids` before `snapshot_cache`.
-    #[allow(clippy::significant_drop_tightening)]
+    /// This is the atomic capture+drop convenience used by tests and the
+    /// REPL/bench paths. The production flush loop (FLA-118) instead calls
+    /// [`freeze_capture`](Self::freeze_capture) and
+    /// [`drop_flushed`](Self::drop_flushed) separately so the rows stay
+    /// queryable until the new immutable segment is visible — see those
+    /// methods for the ordering/durability invariant.
     pub fn freeze(&self) -> Result<(Vec<RecordBatch>, i64)> {
-        let (frozen, offset, bitmap_snapshot) = {
-            let mut guard = self
-                .buffer
-                .write()
-                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on freeze: {e}"))?;
+        let captured = self.freeze_capture()?;
+        self.drop_flushed()?;
+        Ok(captured)
+    }
 
+    /// Capture step of a two-phase flush (FLA-118).
+    ///
+    /// Builds the same cast/bitmap-filtered batches that the durable Parquet
+    /// write needs, **without mutating any state**: it does not reset the
+    /// buffer, zero `num_rows`, bump `snapshot_generation`, or clear the
+    /// snapshot cache. The segment therefore keeps reporting its rows through
+    /// the entire flush — readers continue to count them via
+    /// [`snapshot_projected`](Self::snapshot_projected) until
+    /// [`drop_flushed`](Self::drop_flushed) runs.
+    ///
+    /// Idempotent: ingestion is single-threaded per table, so no rows are
+    /// appended between capture and drop. Re-calling (e.g. on a flush retry)
+    /// re-captures the identical batches.
+    ///
+    /// Lock ordering: buffer before `valid_doc_ids`.
+    #[allow(clippy::significant_drop_tightening)]
+    pub fn freeze_capture(&self) -> Result<(Vec<RecordBatch>, i64)> {
+        let (frozen, offset, bitmap_snapshot) = {
+            let guard = self
+                .buffer
+                .read()
+                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on capture: {e}"))?;
+
+            // Snapshot the validity bitmap WITHOUT clearing it — the rows must
+            // stay queryable until drop_flushed.
             let bitmap = if let Some(ref bitmap_lock) = self.valid_doc_ids {
-                let mut bm = bitmap_lock
-                    .write()
-                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on freeze: {e}"))?;
-                let snapshot = bm.clone();
-                bm.clear();
-                Some(snapshot)
+                let bm = bitmap_lock
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on capture: {e}"))?;
+                Some(bm.clone())
             } else {
                 None
             };
 
             let batches = guard.raw_batches()?;
-            guard.reset()?;
             let offset = self.latest_offset.load(Ordering::Relaxed);
 
             (batches, offset, bitmap)
         };
-
-        self.num_rows.store(0, Ordering::Relaxed);
-        self.estimated_bytes.store(0, Ordering::Relaxed);
-        if let Ok(mut ts) = self.created_at.lock() {
-            *ts = Instant::now();
-        }
-
-        // Clear cached snapshot — segment is now empty; free memory eagerly.
-        self.snapshot_cache
-            .write()
-            .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned in freeze: {e}"))?
-            .take();
-        self.snapshot_generation.fetch_add(1, Ordering::Release);
 
         // Filter by validity bitmap BEFORE casting dict→Utf8 so dead rows
         // are never materialized. Arrow's filter_record_batch handles
@@ -1278,6 +1290,55 @@ impl MutableSegment {
             .collect::<Result<Vec<_>>>()?;
 
         Ok((cast_batches, offset))
+    }
+
+    /// Drop step of a two-phase flush (FLA-118).
+    ///
+    /// Clears the buffer, validity bitmap, and snapshot cache, zeroes the row
+    /// counters, and bumps `snapshot_generation` so readers stop counting the
+    /// flushed rows.
+    ///
+    /// **Durability invariant**: the production flush loop must only call this
+    /// AFTER (1) the Parquet segment is durably written, (2) the catalog
+    /// `add_segment`+`save` is committed, and (3) the immutable provider has
+    /// refreshed the new segment in. Until all three hold, a reader counting
+    /// `immutable + mutable` would undercount by these rows. If the flush
+    /// fails before then, this is never called, so the rows remain in the
+    /// mutable buffer for the retry (no data loss on retry).
+    ///
+    /// Lock ordering: buffer before `valid_doc_ids` before `snapshot_cache`.
+    #[allow(clippy::significant_drop_tightening)]
+    pub fn drop_flushed(&self) -> Result<()> {
+        {
+            let mut guard = self
+                .buffer
+                .write()
+                .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on drop: {e}"))?;
+
+            if let Some(ref bitmap_lock) = self.valid_doc_ids {
+                bitmap_lock
+                    .write()
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on drop: {e}"))?
+                    .clear();
+            }
+
+            guard.reset()?;
+        }
+
+        self.num_rows.store(0, Ordering::Relaxed);
+        self.estimated_bytes.store(0, Ordering::Relaxed);
+        if let Ok(mut ts) = self.created_at.lock() {
+            *ts = Instant::now();
+        }
+
+        // Clear cached snapshot — segment is now empty; free memory eagerly.
+        self.snapshot_cache
+            .write()
+            .map_err(|e| anyhow::anyhow!("snapshot cache lock poisoned on drop: {e}"))?
+            .take();
+        self.snapshot_generation.fetch_add(1, Ordering::Release);
+
+        Ok(())
     }
 
     /// Current row count across all accumulated batches (relaxed read).

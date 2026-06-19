@@ -299,18 +299,14 @@ impl TableProvider for MutableTableProvider {
             projection = projection.map(std::vec::Vec::len),
             "MutableTableProvider::scan",
         );
-        // Clone the immutable table Arc under a brief read lock, then scan
-        // outside the lock to avoid holding it across async work.
-        let immutable = {
-            let guard = self.immutable_table.read().map_err(|e| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "immutable table lock poisoned: {e}"
-                ))
-            })?;
-            Arc::clone(&guard)
-        };
-        let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
-
+        // FLA-118: sample the MUTABLE snapshot BEFORE cloning the immutable Arc.
+        // Combined with the flush ordering (swap immutable in, THEN drop mutable
+        // rows), sampling mutable-before-immutable makes an undercount across the
+        // flush boundary impossible: a reader that observes an empty mutable
+        // segment necessarily already observes the new immutable segment (the
+        // swap happened-before the drop). UnionExec is order-independent, so the
+        // result is identical regardless of which source we sample first.
+        //
         // Snapshot all mutable segments under a brief read lock.
         // Pass projection to snapshot_projected so we only cast needed columns.
         // Skip projection for empty index lists (e.g. COUNT(*)) since a
@@ -329,6 +325,18 @@ impl TableProvider for MutableTableProvider {
                 .map(|seg| seg.snapshot_projected(proj_slice))
                 .collect::<Vec<_>>()
         };
+
+        // Clone the immutable table Arc under a brief read lock, then scan
+        // outside the lock to avoid holding it across async work.
+        let immutable = {
+            let guard = self.immutable_table.read().map_err(|e| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "immutable table lock poisoned: {e}"
+                ))
+            })?;
+            Arc::clone(&guard)
+        };
+        let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
 
         // Build MemoryExec plans from non-empty snapshots.
         // When we projected during snapshot, the batches already have the
@@ -604,6 +612,213 @@ mod tests {
 
         let row_count: usize = results.iter().map(|b| b.num_rows()).sum();
         assert_eq!(row_count, 2, "should match Tokyo and Shanghai (both > 12M)");
+    }
+
+    /// Run `SELECT COUNT(*)` through the REAL scan/SegmentQuery path of the
+    /// provider and return the visible total. Registers a fresh
+    /// `SessionContext` each call so DataFusion re-plans against the provider's
+    /// current immutable+mutable state (AC3: this exercises `provider.scan`).
+    async fn count_via_scan(provider: &Arc<MutableTableProvider>, table_name: &str) -> i64 {
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        ctx.register_table(table_name, Arc::clone(provider) as Arc<dyn TableProvider>)
+            .expect("register_table should succeed");
+        let df = ctx
+            .sql(&format!("SELECT COUNT(*) AS cnt FROM {table_name}"))
+            .await
+            .expect("SQL query should succeed");
+        let results = df.collect().await.expect("collect should succeed");
+        let batch = &results[0];
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column should be Int64")
+            .value(0)
+    }
+
+    /// FLA-118: `SELECT COUNT(*)` must never transiently drop during a
+    /// mutable→immutable flush.
+    ///
+    /// Drives the flush handoff in the SAME ORDER production uses
+    /// (`freeze_capture` → durable Parquet write → catalog `add_segment`+`save`
+    /// → `refresh_immutable_from_catalog` → `drop_flushed`) and probes
+    /// `COUNT(*)` through the real scan path at every observable point. The
+    /// visible total must be monotonic non-decreasing and never fall below the
+    /// pre-flush total (N×S + F).
+    ///
+    /// The vulnerable point is immediately after `freeze_capture` (where the
+    /// OLD atomic `freeze()` would have already zeroed the mutable rows) and
+    /// before `refresh_immutable_from_catalog` makes the new segment visible.
+    /// On the pre-fix code this probe returns N×S (F short); with the two-phase
+    /// split it returns N×S + F.
+    #[tokio::test]
+    async fn count_star_never_dips_across_flush_fla118() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let table_name = "fla118";
+
+        // Immutable committed rows: N×S = 2.
+        let csv = write_csv(
+            &csv_dir,
+            "immutable.csv",
+            "city,country,population\nTokyo,Japan,13960000\nDelhi,India,11030000\n",
+        );
+        let (schema, meta) = write_segment(
+            &csv, table_name, &data_dir, None, None, None, None, None, None,
+        )
+        .await
+        .expect("write_segment should succeed");
+
+        // Build a catalog that knows about the committed segment so
+        // refresh_immutable_from_catalog can rebuild the SegmentTable from it.
+        let catalog = {
+            let mut cat =
+                crate::catalog::Catalog::load(&data_dir).expect("catalog load should succeed");
+            cat.create_table(table_name, Arc::clone(&schema))
+                .expect("create_table should succeed");
+            cat.add_segment(table_name, meta.clone())
+                .expect("add_segment should succeed");
+            cat.save().expect("catalog save should succeed");
+            Arc::new(RwLock::new(cat))
+        };
+
+        let seg_dir = data_dir.join("tables").join(table_name).join(&meta.id);
+        let seg = Arc::new(crate::parquet_segment::ParquetSegment::new(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            meta.row_count,
+        ));
+        let immutable_table: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![seg],
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
+
+        // Mutable segment holding F = 3 rows.
+        let mutable_seg = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        mutable_seg
+            .append(
+                make_batch(
+                    &schema,
+                    &["London", "Paris", "Madrid"],
+                    &["UK", "France", "Spain"],
+                    &[8_982_000, 2_161_000, 3_223_000],
+                ),
+                3,
+            )
+            .expect("append should succeed");
+        let mutable_segments = Arc::new(RwLock::new(vec![Arc::clone(&mutable_seg)]));
+
+        let provider = Arc::new(MutableTableProvider::new(
+            Arc::clone(&schema),
+            immutable_table,
+            mutable_segments,
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        ));
+
+        let pre_flush = count_via_scan(&provider, table_name).await;
+        assert_eq!(pre_flush, 5, "pre-flush COUNT(*) should be N×S + F = 2 + 3");
+
+        // --- Flush handoff in production order ---
+
+        // 1. Capture (does NOT drop the rows from the mutable snapshot).
+        let (frozen, latest_offset) = mutable_seg
+            .freeze_capture()
+            .expect("freeze_capture should succeed");
+        assert!(!frozen.is_empty(), "captured batches should be non-empty");
+
+        // VULNERABLE POINT: rows captured but new segment not yet visible.
+        // OLD atomic freeze() would already have zeroed the mutable rows here,
+        // yielding 2. The two-phase split keeps them queryable → 5.
+        let at_capture = count_via_scan(&provider, table_name).await;
+        assert!(
+            at_capture >= pre_flush,
+            "COUNT(*) dipped after capture (FLA-118): expected >= {pre_flush}, got {at_capture}"
+        );
+
+        // 2. Durable Parquet write for the new immutable segment.
+        let new_meta = crate::ingestion::flush::flush_batches(
+            frozen,
+            table_name,
+            &data_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            latest_offset,
+            None,
+        )
+        .await
+        .expect("flush_batches should succeed")
+        .expect("flush should produce segment metadata");
+
+        // Still must not have dropped (durability invariant — drop comes last).
+        let at_parquet = count_via_scan(&provider, table_name).await;
+        assert!(
+            at_parquet >= pre_flush,
+            "COUNT(*) dipped after Parquet write (FLA-118): expected >= {pre_flush}, got {at_parquet}"
+        );
+
+        // 3. Commit to catalog.
+        {
+            let mut cat = catalog.write().expect("catalog lock");
+            cat.add_segment(table_name, new_meta)
+                .expect("add_segment should succeed");
+            cat.save().expect("catalog save should succeed");
+        }
+
+        let at_commit = count_via_scan(&provider, table_name).await;
+        assert!(
+            at_commit >= pre_flush,
+            "COUNT(*) dipped after catalog commit (FLA-118): expected >= {pre_flush}, got {at_commit}"
+        );
+
+        // 4. Make the new immutable segment query-visible.
+        provider
+            .refresh_immutable_from_catalog(&catalog, table_name)
+            .expect("refresh_immutable_from_catalog should succeed");
+
+        // Both sources now contribute (immutable=5, mutable still=3) → 8.
+        let at_refresh = count_via_scan(&provider, table_name).await;
+        assert!(
+            at_refresh >= pre_flush,
+            "COUNT(*) dipped after refresh (FLA-118): expected >= {pre_flush}, got {at_refresh}"
+        );
+
+        // 5. NOW drop the flushed rows from the mutable snapshot.
+        mutable_seg
+            .drop_flushed()
+            .expect("drop_flushed should succeed");
+
+        let post_flush = count_via_scan(&provider, table_name).await;
+        assert_eq!(
+            post_flush, pre_flush,
+            "post-flush COUNT(*) should equal pre-flush total (no rows lost)"
+        );
+
+        // The visible total must never drop BELOW the pre-flush baseline at any
+        // step of the handoff (the FLA-118 guarantee). A transient OVERcount is
+        // allowed (and expected at `at_refresh`, where the new immutable segment
+        // is visible while the mutable rows have not yet been dropped), so we
+        // assert `>= pre_flush` rather than strict step-over-step monotonicity.
+        let series = [
+            pre_flush, at_capture, at_parquet, at_commit, at_refresh, post_flush,
+        ];
+        for value in series {
+            assert!(
+                value >= pre_flush,
+                "COUNT(*) fell below pre-flush total during flush: series = {series:?}"
+            );
+        }
     }
 
     #[tokio::test]
