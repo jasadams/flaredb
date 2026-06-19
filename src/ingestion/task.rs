@@ -1104,13 +1104,19 @@ impl IngestionTask {
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
     /// write the offset checkpoint.
     async fn flush_segment(ctx: &LoopContext) -> Result<()> {
-        // Capture estimated bytes before freeze resets the counter.
+        // Capture estimated bytes before drop_flushed zeroes the counter.
         let estimated_bytes = ctx.mutable_segment.estimated_bytes();
 
+        // FLA-118: capture the rows for the durable write WITHOUT dropping them
+        // from the queryable snapshot. They stay countable through the Parquet
+        // write + catalog commit + immutable refresh; `drop_flushed` clears them
+        // only AFTER the new immutable segment is visible (see
+        // `post_flush_updates`). On a flush failure we never drop, so the rows
+        // remain in the mutable buffer for the retry.
         let (frozen, latest_offset) = ctx
             .mutable_segment
-            .freeze()
-            .context("failed to freeze mutable segment")?;
+            .freeze_capture()
+            .context("failed to capture mutable segment for flush")?;
 
         if frozen.is_empty() {
             return Ok(());
@@ -1332,6 +1338,17 @@ impl IngestionTask {
         ctx.table_provider
             .refresh_immutable_from_catalog(&ctx.catalog, &ctx.config.table_name)
             .context("failed to refresh table provider after flush")?;
+
+        // FLA-118 durability invariant: only NOW — after the Parquet is durably
+        // written, the catalog committed, and the immutable provider refreshed
+        // the new segment in — do we drop the captured rows from the mutable
+        // snapshot. Because ingestion is single-threaded per table, no rows were
+        // appended between freeze_capture and here, so this clears exactly the
+        // captured rows. A reader can never observe committed-only: the new
+        // segment is visible before the mutable rows leave the snapshot.
+        ctx.mutable_segment
+            .drop_flushed()
+            .context("failed to drop flushed rows from mutable segment")?;
 
         // LAST step for S3-backed segments: drop the local data.parquet cache.
         // Everything that needs it (star-tree/inverted/range built in flush, PK
