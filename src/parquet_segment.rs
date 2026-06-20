@@ -372,6 +372,40 @@ impl ParquetSegment {
         self
     }
 
+    /// Route this segment's index resolution through the shared [`IndexCatalog`]
+    /// (FLA Phase 1).
+    ///
+    /// The binding is derived from the segment's data-file location: a local
+    /// segment binds `DataFileRef::Local`; a segment with a remote
+    /// `parquet_location` binds `DataFileRef::Object` (its sidecar index files
+    /// still live next to the local `segment_dir`). When left unset, the segment
+    /// uses the default sidecar-existence manifest, preserving prior behavior.
+    #[must_use]
+    pub fn with_index_catalog(
+        mut self,
+        catalog: Arc<dyn crate::index_catalog::IndexCatalog>,
+        table_name: &str,
+    ) -> Self {
+        let table: Arc<str> = Arc::from(table_name);
+        let binding = self.parquet_location.as_ref().map_or_else(
+            || {
+                crate::index_catalog::DataBinding::local(
+                    Arc::clone(&table),
+                    self.segment_dir.clone(),
+                )
+            },
+            |url| {
+                crate::index_catalog::DataBinding::object(
+                    Arc::clone(&table),
+                    self.segment_dir.clone(),
+                    Arc::from(url.as_str()),
+                )
+            },
+        );
+        self.indexes = self.indexes.with_catalog(catalog, binding);
+        self
+    }
+
     /// Whether the segment has any invalidated rows (bitmap exists and has
     /// cleared bits compared to the full range).
     ///

@@ -1125,6 +1125,22 @@ pub struct SegmentQueryPlanner {
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
 }
 
+/// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
+///
+/// All four are derived from the same `TableMetadata` under one catalog read
+/// lock; bundling them keeps the builder signature small and the FLA-119
+/// covered-column sets adjacent to the catalog seam they belong to.
+#[derive(Clone, Copy)]
+struct TableIndexInputs<'a> {
+    star_tree_config: Option<&'a crate::star_tree::config::StarTreeConfig>,
+    /// FLA-119 inverted covered-column set (drives `should_probe_inverted`).
+    inverted_columns: Option<&'a Arc<[String]>>,
+    /// FLA-119 bloom covered-column set (drives `should_probe_bloom`).
+    bloom_columns: Option<&'a Arc<[String]>>,
+    /// The shared index catalog seam used to resolve index artifacts.
+    index_catalog: &'a Arc<dyn crate::index_catalog::IndexCatalog>,
+}
+
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner` with shared index caches.
     pub fn new(
@@ -1241,10 +1257,14 @@ impl SegmentQueryPlanner {
         table_name: &str,
         segment_metas: &[crate::catalog::SegmentMetadata],
         table_schema: &SchemaRef,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-        inverted_columns: Option<&Arc<[String]>>,
-        bloom_columns: Option<&Arc<[String]>>,
+        index_inputs: &TableIndexInputs<'_>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
+        let TableIndexInputs {
+            star_tree_config,
+            inverted_columns,
+            bloom_columns,
+            index_catalog,
+        } = *index_inputs;
         let current_keys: HashSet<String> = segment_metas
             .iter()
             .map(|s| format!("{table_name}/{}", s.id))
@@ -1339,6 +1359,9 @@ impl SegmentQueryPlanner {
             // Carry the catalog's indexed-column sets so can_prune() can gate
             // inverted/bloom index-file loads on column membership (FLA-119).
             let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
+            // Route index artifact resolution through the shared index catalog
+            // seam (FLA Phase 1).
+            let ps = ps.with_index_catalog(Arc::clone(index_catalog), table_name);
             cache.insert(key, Arc::new(ps));
         }
 
@@ -1372,19 +1395,35 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(None); // Not our node — delegate to another planner.
         };
 
-        let (table_schema, star_tree_config, segment_metas, inverted_columns, bloom_columns) = {
+        let (
+            table_schema,
+            star_tree_config,
+            segment_metas,
+            inverted_columns,
+            bloom_columns,
+            index_catalog,
+        ) = {
             let cat = self.catalog.read().map_err(|e| {
                 DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
             })?;
             let table = cat.get_table(query_node.table_name()).ok_or_else(|| {
                 DataFusionError::Plan(format!("table '{}' not found", query_node.table_name()))
             })?;
+            // Build the per-table index overlay from catalog ground truth so
+            // segment index resolution routes through the shared catalog seam
+            // (FLA Phase 1). Rebuilt per plan; pure function of TableMetadata.
+            let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> =
+                Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
+                    query_node.table_name(),
+                    table,
+                ));
             (
                 Arc::clone(table.schema()),
                 table.star_tree_config().cloned(),
                 table.segments().to_vec(),
                 table.inverted_index_columns().map(Arc::<[String]>::from),
                 Some(Arc::<[String]>::from(table.bloom_filter_column_names())),
+                index_catalog,
             )
         };
 
@@ -1392,9 +1431,12 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             query_node.table_name(),
             &segment_metas,
             &table_schema,
-            star_tree_config.as_ref(),
-            inverted_columns.as_ref(),
-            bloom_columns.as_ref(),
+            &TableIndexInputs {
+                star_tree_config: star_tree_config.as_ref(),
+                inverted_columns: inverted_columns.as_ref(),
+                bloom_columns: bloom_columns.as_ref(),
+                index_catalog: &index_catalog,
+            },
         )?;
 
         // Also add mutable segments if available for this table.
@@ -1893,8 +1935,16 @@ mod tests {
             range_index_hash: None,
             parquet_location: None,
         }];
+        let test_index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> =
+            Arc::new(crate::index_catalog::ManifestIndexCatalog::empty());
+        let test_index_inputs = TableIndexInputs {
+            star_tree_config: None,
+            inverted_columns: None,
+            bloom_columns: None,
+            index_catalog: &test_index_catalog,
+        };
         let first_segments = planner
-            .build_cached_segments("test_table", &segment_metas, &schema, None, None, None)
+            .build_cached_segments("test_table", &segment_metas, &schema, &test_index_inputs)
             .expect("first build_cached_segments should succeed");
         assert_eq!(first_segments.len(), 1, "should return one segment");
 
@@ -1907,7 +1957,7 @@ mod tests {
 
         // Second call — should be a cache hit (same Arc returned).
         let second_segments = planner
-            .build_cached_segments("test_table", &segment_metas, &schema, None, None, None)
+            .build_cached_segments("test_table", &segment_metas, &schema, &test_index_inputs)
             .expect("second build_cached_segments should succeed");
         assert_eq!(second_segments.len(), 1, "should return one segment");
 

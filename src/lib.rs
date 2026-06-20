@@ -11,6 +11,7 @@ pub mod cube_index;
 pub mod health;
 pub mod hll;
 pub mod index_cache;
+pub mod index_catalog;
 pub mod index_filter;
 pub mod indexer;
 pub mod ingestion;

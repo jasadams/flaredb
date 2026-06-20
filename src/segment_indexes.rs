@@ -24,6 +24,9 @@ use crate::bloom_filter::BloomFilterSet;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
+use crate::index_catalog::{
+    ArtifactLocation, DataBinding, IndexCatalog, IndexKind, ManifestIndexCatalog,
+};
 use crate::inverted_index::InvertedIndex;
 use crate::range_bitmap::RangeBitmap;
 use crate::star_tree::builder::StarTreeIndex;
@@ -285,6 +288,19 @@ struct StatsAccumulator {
 /// (or running without caches in tests) can express that statically.
 pub struct SegmentIndexes {
     segment_dir: PathBuf,
+    /// The index catalog seam (FLA Phase 1). Resolves "which artifact of kind T
+    /// covers this segment, and where" — replacing the per-accessor
+    /// `segment_dir.join(filename)` + `Path::exists` discovery. The LRU caches
+    /// below still turn the resolved [`ArtifactLocation`] into a resident
+    /// `Arc<T>`, so caching / lazy-load / `miss_count` semantics are unchanged.
+    ///
+    /// Defaults to a [`ManifestIndexCatalog::empty`] (sidecar-existence-only)
+    /// when no catalog is supplied (the test/eager path), so resolution stays
+    /// byte-identical to the pre-seam filename-joining behavior there.
+    catalog: Arc<dyn IndexCatalog>,
+    /// The immutable data this segment's indexes are bound to. Carries the
+    /// table name + local/remote data-file location; the catalog keys off it.
+    binding: DataBinding,
     star_tree_cache: Option<Arc<StarTreeIndexCache>>,
     inverted_cache: Option<Arc<InvertedIndexCache>>,
     bloom_cache: Option<Arc<BloomFilterCache>>,
@@ -314,7 +330,7 @@ impl SegmentIndexes {
     /// Pass `None` for any cache that the segment does not need (e.g., if the
     /// table has no star-tree config, pass `None` for `star_tree_cache`).
     #[must_use]
-    pub const fn new(
+    pub fn new(
         segment_dir: PathBuf,
         star_tree_cache: Option<Arc<StarTreeIndexCache>>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
@@ -322,8 +338,15 @@ impl SegmentIndexes {
         range_cache: Option<Arc<RangeIndexCache>>,
         column_stats: Option<HashMap<String, ColumnStats>>,
     ) -> Self {
+        // Default seam: an empty manifest (sidecar-existence-only) bound to the
+        // local segment dir. This makes resolution byte-identical to the
+        // pre-seam filename-joining behavior for the test/eager path.
+        let binding = DataBinding::local(Arc::from("__local__"), segment_dir.clone());
+        let catalog: Arc<dyn IndexCatalog> = Arc::new(ManifestIndexCatalog::empty());
         Self {
             segment_dir,
+            catalog,
+            binding,
             star_tree_cache,
             inverted_cache,
             bloom_cache,
@@ -332,6 +355,19 @@ impl SegmentIndexes {
             inverted_columns: None,
             bloom_columns: None,
         }
+    }
+
+    /// Override the index catalog + data binding for this segment (FLA Phase 1).
+    ///
+    /// Production callers pass the engine's shared [`IndexCatalog`] and the
+    /// segment's [`DataBinding`] so artifact resolution is answered by the
+    /// catalog (and, in a later phase, can be swapped for an Iceberg-backed
+    /// implementation) instead of the default sidecar-existence manifest.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Arc<dyn IndexCatalog>, binding: DataBinding) -> Self {
+        self.catalog = catalog;
+        self.binding = binding;
+        self
     }
 
     /// Attach the indexed-column name sets sourced from the catalog table
@@ -406,19 +442,32 @@ impl SegmentIndexes {
             return Ok(None);
         };
 
-        let idx_path = self
-            .segment_dir
-            .join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
-
-        if !idx_path.exists() {
+        let Some(idx_path) = self.resolve_local(IndexKind::StarTree, None)? else {
             return Ok(None);
-        }
+        };
 
         let index = cache
             .get_or_load(&idx_path)
             .context("failed to load star-tree index through cache")?;
 
         Ok(Some(index))
+    }
+
+    /// Resolve the local artifact path for `kind` through the index catalog.
+    ///
+    /// Returns `Ok(None)` when the catalog has no such artifact (absent / not
+    /// configured / Pending) — matching today's missing-file ⇒ `Ok(None)`
+    /// scan-fallback semantics. In Phase 1 every resolved artifact is a
+    /// [`ArtifactLocation::LocalFile`]; a non-local artifact is treated as
+    /// absent (no remote index load path exists yet).
+    fn resolve_local(&self, kind: IndexKind, column: Option<&str>) -> Result<Option<PathBuf>> {
+        let Some(artifact) = self.catalog.resolve(&self.binding, kind, column)? else {
+            return Ok(None);
+        };
+        match artifact.location {
+            ArtifactLocation::LocalFile(path) => Ok(Some(path)),
+            ArtifactLocation::Object(_) => Ok(None),
+        }
     }
 
     /// Return the inverted index for this segment, loading it through the
@@ -431,13 +480,9 @@ impl SegmentIndexes {
             return Ok(None);
         };
 
-        let idx_path = self
-            .segment_dir
-            .join(crate::inverted_index::INVERTED_INDEX_FILENAME);
-
-        if !idx_path.exists() {
+        let Some(idx_path) = self.resolve_local(IndexKind::Inverted, None)? else {
             return Ok(None);
-        }
+        };
 
         let index = cache
             .get_or_load(&idx_path)
@@ -459,11 +504,9 @@ impl SegmentIndexes {
             return Ok(None);
         };
 
-        let parquet_path = self.segment_dir.join("data.parquet");
-
-        if !parquet_path.exists() {
+        let Some(parquet_path) = self.resolve_local(IndexKind::Bloom, None)? else {
             return Ok(None);
-        }
+        };
 
         let filters = cache
             .get_or_load(&parquet_path)
@@ -485,11 +528,9 @@ impl SegmentIndexes {
             return Ok(None);
         };
 
-        let idx_path = self.segment_dir.join(format!("range_{column}.idx"));
-
-        if !idx_path.exists() {
+        let Some(idx_path) = self.resolve_local(IndexKind::Range, Some(column))? else {
             return Ok(None);
-        }
+        };
 
         let bitmap = cache
             .get_or_load(&idx_path)
@@ -721,6 +762,8 @@ impl fmt::Debug for SegmentIndexes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SegmentIndexes")
             .field("segment_dir", &self.segment_dir)
+            .field("catalog", &self.catalog)
+            .field("binding", &self.binding)
             .field(
                 "star_tree_cache",
                 &self.star_tree_cache.as_ref().map(|_| "configured"),

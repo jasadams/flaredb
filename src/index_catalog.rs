@@ -1,0 +1,702 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! The `IndexCatalog` seam: the one question the optimizer asks about an index.
+//!
+//! Today the prune/optimizer path resolves an index by joining a local
+//! `PathBuf` with a hardcoded filename and calling a per-type LRU cache. Index
+//! identity, discovery, and storage location all collapse into "a file next to
+//! `data.parquet` in a segment dir." This module inserts a single layer of
+//! indirection — [`IndexCatalog`] — between [`crate::segment_indexes::SegmentIndexes`]
+//! (which still owns the FLA-119 column-membership gate) and
+//! [`crate::index_cache::IndexLruCache`] (which still turns an artifact handle
+//! into a resident `Arc<T>`).
+//!
+//! Phase 1 is the **binding** phase, not the **bytes** phase: the artifact
+//! format (`startree.idx`, `inverted.idx`, `range_{col}.idx`, bloom-in-Parquet)
+//! is byte-identical, and the only Phase-1 implementation
+//! ([`ManifestIndexCatalog`]) reproduces today's path-joining + `Path::exists`
+//! discovery exactly. The trait exists so a Phase-6 `IcebergIndexCatalog` is a
+//! new `impl`, not a rewrite.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use crate::catalog::TableMetadata;
+
+// ─── Binding key ───────────────────────────────────────────────────────────
+
+/// Identifies the immutable data a set of indexes is bound to.
+///
+/// An index is *structurally* never stale because it is bound to immutable
+/// data: today a sealed local segment, tomorrow an Iceberg snapshot's data
+/// file. A new snapshot with a new data-file path is simply unindexed work to
+/// do lazily — never a "rebuild because the bytes under me changed" event.
+///
+/// Mirrors Iceberg field names (`snapshot_id`, `data_file_path`) so the
+/// Phase-6 `IcebergIndexCatalog` adapter is near-mechanical.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DataBinding {
+    /// The table this data belongs to (`FlareDB` table name now; Iceberg
+    /// `namespace.table` later — opaque to the catalog seam).
+    pub table: Arc<str>,
+
+    /// The immutable data file the indexes cover. Reuses the exact local-vs-remote
+    /// split that [`crate::parquet_segment::ParquetSegment`]'s `parquet_location`
+    /// already encodes.
+    pub data_file: DataFileRef,
+
+    /// Iceberg snapshot id, when the data came from an Iceberg snapshot.
+    ///
+    /// `None` for today's native sealed segments. The catalog treats `None` as
+    /// "owned native segment, identity is the `data_file` path." When Phase 3
+    /// lands, sealed segments carry a snapshot id and this becomes `Some`.
+    pub snapshot: Option<SnapshotId>,
+}
+
+impl DataBinding {
+    /// Construct a binding for a local (owned, on-disk) segment directory.
+    #[must_use]
+    pub const fn local(table: Arc<str>, segment_dir: PathBuf) -> Self {
+        Self {
+            table,
+            data_file: DataFileRef::Local { segment_dir },
+            snapshot: None,
+        }
+    }
+
+    /// Construct a binding for an object-store-backed (owned-but-remote) data
+    /// file. The local sidecar directory is still carried because Phase-1
+    /// index artifacts (`startree.idx`, …) live next to the local `segment_dir`
+    /// even when `data.parquet` is remote.
+    #[must_use]
+    pub const fn object(table: Arc<str>, segment_dir: PathBuf, url: Arc<str>) -> Self {
+        Self {
+            table,
+            data_file: DataFileRef::Object { segment_dir, url },
+            snapshot: None,
+        }
+    }
+
+    /// The local segment directory that holds this binding's index sidecars.
+    ///
+    /// In Phase 1 the index artifacts are always local sidecars next to the
+    /// (possibly remote) `data.parquet`, so both `DataFileRef` variants carry
+    /// the local directory.
+    #[must_use]
+    pub fn segment_dir(&self) -> &Path {
+        match &self.data_file {
+            DataFileRef::Local { segment_dir } | DataFileRef::Object { segment_dir, .. } => {
+                segment_dir
+            }
+        }
+    }
+}
+
+/// Locates the immutable data file. Unifies today's local-dir model and the
+/// remote/object-store model that already exists for S3 segments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DataFileRef {
+    /// Local segment directory containing `data.parquet` (+ today's sidecars).
+    Local { segment_dir: PathBuf },
+    /// Object-store-backed `data.parquet` (`s3://…`). The `segment_dir` still
+    /// locates the local index sidecars (Phase 1 keeps them on disk).
+    Object { segment_dir: PathBuf, url: Arc<str> },
+}
+
+/// Iceberg snapshot id (`i64` to match Iceberg). Newtype so it can't be
+/// confused with a row count or offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SnapshotId(pub i64);
+
+// ─── Index identity / artifact types ────────────────────────────────────────
+
+/// The kinds of index the overlay tracks.
+///
+/// Stats (Parquet footer min/max) are deliberately NOT here — they are not an
+/// overlay artifact. Bloom is included for uniformity even though its bytes live
+/// inside the Parquet file today (the artifact handle just points at
+/// `data.parquet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexKind {
+    StarTree,
+    Inverted,
+    Range,
+    Bloom,
+}
+
+impl IndexKind {
+    /// Human-readable name for log/test messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StarTree => "star-tree",
+            Self::Inverted => "inverted",
+            Self::Range => "range",
+            Self::Bloom => "bloom",
+        }
+    }
+}
+
+/// Build/validity lifecycle of a bound index. Mirrors the Iceberg
+/// secondary-index notion of an index version having a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexStatus {
+    /// Built and bound to the data — usable now.
+    Ready,
+    /// Known to be wanted (config says so) but not yet built for this binding.
+    /// The query path treats this exactly like "absent": scan fallback.
+    Pending,
+}
+
+/// Where the index bytes live. A *stable handle*, not necessarily a local path
+/// — for Phase 5/6 this is an object-store URL into the separate index store.
+///
+/// The catalog returns this (not a bare `PathBuf`) precisely so the
+/// `PathBuf`-keyed cache is not locked into the trait surface.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ArtifactLocation {
+    /// Local sidecar file (today's model). The cache loads it via the existing
+    /// `CacheableIndex::load_from_path`.
+    LocalFile(PathBuf),
+    /// Object-store artifact (Phase 5+ separate index store). Not loaded in
+    /// Phase 1; included so the type is migration-stable.
+    Object(Arc<str>),
+}
+
+impl ArtifactLocation {
+    /// The local file path, if this artifact lives on local disk. Phase 1
+    /// artifacts are always [`ArtifactLocation::LocalFile`].
+    #[must_use]
+    pub fn as_local_file(&self) -> Option<&Path> {
+        match self {
+            Self::LocalFile(path) => Some(path),
+            Self::Object(_) => None,
+        }
+    }
+}
+
+/// Mirrors Iceberg `IndexVersion`.
+///
+/// Phase 1 stubs this at `IndexVersion(0)` for every artifact (path-keyed
+/// caching + the existing `invalidate(path)` stays the rebuild path); real
+/// version issuance is revisited at Phase 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IndexVersion(pub u64);
+
+/// A resolved, usable index artifact.
+///
+/// Carries everything the cache needs to load the bytes, with NO knowledge of
+/// how the catalog found it.
+#[derive(Debug, Clone)]
+pub struct IndexArtifact {
+    pub kind: IndexKind,
+    /// The columns this artifact covers. Lets the optimizer answer "covering
+    /// columns C" without loading the bytes (the catalog-side source of the
+    /// FLA-119 covered-column sets). Empty when the catalog does not track a
+    /// covered-column set for this kind (e.g. star-tree, whose coverage is
+    /// answered by `can_use_star_tree` above the seam).
+    pub columns: Arc<[String]>,
+    /// Where the bytes live. A stable handle, not necessarily a local path.
+    pub location: ArtifactLocation,
+    pub status: IndexStatus,
+    /// Phase 1: always version `0` (see [`IndexVersion`]).
+    pub version: IndexVersion,
+}
+
+// ─── The trait ──────────────────────────────────────────────────────────────
+
+/// The one question the optimizer asks.
+///
+/// Implementations: [`ManifestIndexCatalog`] (Phase 1), `IcebergIndexCatalog`
+/// (Phase 6). The optimizer NEVER downcasts or branches on which impl it has —
+/// swapping the impl IS the migration.
+pub trait IndexCatalog: Send + Sync + std::fmt::Debug {
+    /// Resolve the artifact for an index of `kind` bound to `binding`.
+    ///
+    /// Returns `Ok(None)` when no such index is tracked OR it is `Pending` (not
+    /// yet built) — both mean "scan fallback," matching today's missing-file ⇒
+    /// `Ok(None)` semantics. For `Range`, `column` names the predicate column
+    /// (`range_{column}.idx`); it is ignored for the other kinds.
+    fn resolve(
+        &self,
+        binding: &DataBinding,
+        kind: IndexKind,
+        column: Option<&str>,
+    ) -> Result<Option<IndexArtifact>>;
+
+    /// The covered-column set for `kind` at `binding`, WITHOUT resolving/loading
+    /// the artifact. The catalog-backed source for the FLA-119 gate
+    /// (`should_probe_*`). `None` ⇒ unknown ⇒ caller preserves pre-FLA-119
+    /// always-probe behavior. Cheap: answered from the manifest, never the bytes.
+    fn covered_columns(&self, binding: &DataBinding, kind: IndexKind) -> Option<Arc<[String]>>;
+}
+
+// ─── ManifestIndexCatalog (Phase 1) ──────────────────────────────────────────
+
+/// Per-table index configuration the manifest needs to answer `resolve` and
+/// `covered_columns`. Derived from [`TableMetadata`]; holds only the cheap
+/// "which kinds are configured + which columns they cover" facts, never bytes.
+#[derive(Debug, Clone, Default)]
+struct TableIndexConfig {
+    /// Whether the table has a star-tree config (gates star-tree resolution,
+    /// mirroring `with_cube_config`'s `star_tree_config.is_some()` check).
+    has_star_tree: bool,
+    /// Inverted-index covered columns. `None` ⇒ unknown (pre-FLA-119
+    /// always-probe); `Some` ⇒ the exact set (possibly empty).
+    inverted_columns: Option<Arc<[String]>>,
+    /// Bloom-filter covered columns. Same `None`/`Some` semantics.
+    bloom_columns: Option<Arc<[String]>>,
+    /// Range-index covered columns. Same `None`/`Some` semantics.
+    range_columns: Option<Arc<[String]>>,
+}
+
+/// Backs [`IndexCatalog`] with `FlareDB`'s own state.
+///
+/// **Rebuildable from ground truth — never a source of truth** (PK-index
+/// philosophy): the manifest is a pure function of (catalog config, on-disk
+/// sidecar existence), rebuilt on load, NOT persisted in Phase 1.
+///
+/// Per the resolved design decision, this is a GLOBAL, table-qualified catalog:
+/// one shared instance for the engine, holding per-table config internally and
+/// keyed by the `DataBinding`'s `table`. Resolution checks `Path::exists` on the
+/// binding's `segment_dir` — exactly the check today's accessors do.
+#[derive(Debug, Default)]
+pub struct ManifestIndexCatalog {
+    /// Per-table index config, keyed by table name. Empty ⇒ "no config known"
+    /// (the test/eager fallback), in which case resolution is governed purely
+    /// by sidecar existence and covered-column sets are unknown.
+    tables: HashMap<String, TableIndexConfig>,
+}
+
+impl ManifestIndexCatalog {
+    /// An empty catalog with no per-table config. Resolution falls back to pure
+    /// sidecar existence (any kind whose file exists resolves); covered-column
+    /// sets are unknown (`None`). Used by the test/eager `SegmentIndexes` path
+    /// where the cache presence already gates by config.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Build the overlay config for one table from catalog metadata. Pure
+    /// function of [`TableMetadata`] — re-runnable any time, which is what makes
+    /// "rebuildable, never a source of truth" hold. Registers the table's index
+    /// config so subsequent `resolve`/`covered_columns` for any of its bindings
+    /// answer from it.
+    #[must_use]
+    pub fn from_table(table_name: &str, table: &TableMetadata) -> Self {
+        let mut catalog = Self::default();
+        catalog.register_table(table_name, table);
+        catalog
+    }
+
+    /// Register (or replace) one table's index config from catalog metadata.
+    pub fn register_table(&mut self, table_name: &str, table: &TableMetadata) {
+        let inverted_columns = table
+            .inverted_index_columns()
+            .map(|cols| Arc::<[String]>::from(cols.to_vec()));
+        let bloom_columns = Some(Arc::<[String]>::from(table.bloom_filter_column_names()));
+        let range_columns = table
+            .range_index_columns()
+            .map(|cols| Arc::<[String]>::from(cols.to_vec()));
+        self.tables.insert(
+            table_name.to_owned(),
+            TableIndexConfig {
+                has_star_tree: table.star_tree_config().is_some(),
+                inverted_columns,
+                bloom_columns,
+                range_columns,
+            },
+        );
+    }
+
+    /// The per-table config for a binding, or the all-default config when the
+    /// table is not registered (the test/eager fallback path).
+    fn config_for<'a>(&'a self, binding: &DataBinding) -> std::borrow::Cow<'a, TableIndexConfig> {
+        self.tables.get(binding.table.as_ref()).map_or_else(
+            || std::borrow::Cow::Owned(TableIndexConfig::default()),
+            std::borrow::Cow::Borrowed,
+        )
+    }
+
+    /// The on-disk sidecar path for `kind` under `binding`'s segment dir,
+    /// matching today's accessor filename conventions exactly.
+    fn sidecar_path(binding: &DataBinding, kind: IndexKind, column: Option<&str>) -> PathBuf {
+        let dir = binding.segment_dir();
+        match kind {
+            IndexKind::StarTree => dir.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            IndexKind::Inverted => dir.join(crate::inverted_index::INVERTED_INDEX_FILENAME),
+            IndexKind::Bloom => dir.join("data.parquet"),
+            IndexKind::Range => dir.join(format!("range_{}.idx", column.unwrap_or_default())),
+        }
+    }
+
+    /// Whether the table's config permits `kind` to resolve at all, BEFORE the
+    /// sidecar-existence check.
+    ///
+    /// Only the star-tree is config-gated here, mirroring exactly the
+    /// `star_tree_config.is_some()` check in `ParquetSegment::with_cube_config`
+    /// (`has_star_tree_file = star_tree_config.is_some() && …exists()`). When the
+    /// table is unregistered (`empty()` fallback), the star-tree is permitted so
+    /// the eager accessor path — where star-tree-cache presence is the real
+    /// config gate — stays byte-identical.
+    ///
+    /// Inverted/bloom/range are NOT config-gated: their resolution hinges solely
+    /// on sidecar existence (matching the pre-seam accessors, which checked only
+    /// `Path::exists`). The FLA-119 column-membership gate lives ABOVE the seam
+    /// on `SegmentIndexes::should_probe_*`, not here.
+    const fn kind_permitted(cfg: &TableIndexConfig, kind: IndexKind, registered: bool) -> bool {
+        match kind {
+            IndexKind::StarTree => !registered || cfg.has_star_tree,
+            IndexKind::Inverted | IndexKind::Bloom | IndexKind::Range => true,
+        }
+    }
+}
+
+impl IndexCatalog for ManifestIndexCatalog {
+    fn resolve(
+        &self,
+        binding: &DataBinding,
+        kind: IndexKind,
+        column: Option<&str>,
+    ) -> Result<Option<IndexArtifact>> {
+        let registered = self.tables.contains_key(binding.table.as_ref());
+        let cfg = self.config_for(binding);
+
+        if !Self::kind_permitted(&cfg, kind, registered) {
+            return Ok(None);
+        }
+
+        let path = Self::sidecar_path(binding, kind, column);
+        if !path.exists() {
+            return Ok(None);
+        }
+
+        let columns = match kind {
+            IndexKind::Inverted => cfg.inverted_columns.clone().unwrap_or_default(),
+            IndexKind::Bloom => cfg.bloom_columns.clone().unwrap_or_default(),
+            IndexKind::Range => cfg.range_columns.clone().unwrap_or_default(),
+            IndexKind::StarTree => Arc::from([]),
+        };
+
+        Ok(Some(IndexArtifact {
+            kind,
+            columns,
+            location: ArtifactLocation::LocalFile(path),
+            status: IndexStatus::Ready,
+            version: IndexVersion(0),
+        }))
+    }
+
+    fn covered_columns(&self, binding: &DataBinding, kind: IndexKind) -> Option<Arc<[String]>> {
+        let cfg = self.config_for(binding);
+        match kind {
+            IndexKind::Inverted => cfg.inverted_columns.clone(),
+            IndexKind::Bloom => cfg.bloom_columns.clone(),
+            IndexKind::Range => cfg.range_columns.clone(),
+            // Star-tree coverage is answered by `can_use_star_tree` above the
+            // seam, not via covered-column membership.
+            IndexKind::StarTree => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tempfile::TempDir;
+
+    use crate::segment::{build_star_tree_for_segment, write_segment};
+    use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+
+    fn star_tree_config() -> StarTreeConfig {
+        StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "city".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        }
+    }
+
+    fn write_test_csv(dir: &std::path::Path) -> std::path::PathBuf {
+        let csv_path = dir.join("cities.csv");
+        std::fs::write(
+            &csv_path,
+            "city,country,population\n\
+             NYC,US,8000000\n\
+             Berlin,DE,3700000\n\
+             Tokyo,JP,14000000\n",
+        )
+        .expect("write CSV");
+        csv_path
+    }
+
+    /// Build a segment dir with a Parquet file, a star-tree index, and an
+    /// inverted index. Returns (guard, segment_dir).
+    async fn setup_segment() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("csv dir");
+        let csv_path = write_test_csv(&csv_dir);
+
+        let (_schema, seg_meta) = write_segment(
+            &csv_path,
+            "cities",
+            &data_dir,
+            None,
+            Some(&["city".to_owned(), "country".to_owned()]),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("write_segment");
+
+        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
+        build_star_tree_for_segment(&segment_dir, &star_tree_config(), None)
+            .await
+            .expect("build star-tree");
+        (tmp, segment_dir)
+    }
+
+    fn local_binding(segment_dir: &Path) -> DataBinding {
+        DataBinding::local(Arc::from("cities"), segment_dir.to_path_buf())
+    }
+
+    #[test]
+    fn empty_catalog_resolves_present_sidecar() {
+        // Unregistered table ⇒ resolution governed purely by sidecar existence.
+        let tmp = TempDir::new().expect("temp dir");
+        let seg = tmp.path().join("seg");
+        std::fs::create_dir_all(&seg).expect("seg dir");
+        std::fs::write(seg.join(STAR_TREE_INDEX_FILENAME), b"x").expect("write idx");
+
+        let catalog = ManifestIndexCatalog::empty();
+        let binding = local_binding(&seg);
+        let artifact = catalog
+            .resolve(&binding, IndexKind::StarTree, None)
+            .expect("resolve ok")
+            .expect("present sidecar resolves");
+        assert_eq!(
+            artifact.location,
+            ArtifactLocation::LocalFile(seg.join(STAR_TREE_INDEX_FILENAME))
+        );
+        assert_eq!(artifact.status, IndexStatus::Ready);
+        assert_eq!(artifact.version, IndexVersion(0));
+    }
+
+    #[test]
+    fn resolve_returns_none_for_absent_sidecar() {
+        let tmp = TempDir::new().expect("temp dir");
+        let seg = tmp.path().join("seg");
+        std::fs::create_dir_all(&seg).expect("seg dir");
+
+        let catalog = ManifestIndexCatalog::empty();
+        let binding = local_binding(&seg);
+        assert!(
+            catalog
+                .resolve(&binding, IndexKind::Inverted, None)
+                .expect("resolve ok")
+                .is_none(),
+            "absent inverted sidecar ⇒ Ok(None) ⇒ scan fallback"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_matches_accessor_paths() {
+        // The "pure indirection" proof: resolve yields the SAME local paths the
+        // pre-refactor SegmentIndexes accessors compute.
+        let (_tmp, seg) = setup_segment().await;
+        let catalog = ManifestIndexCatalog::empty();
+        let binding = local_binding(&seg);
+
+        let st = catalog
+            .resolve(&binding, IndexKind::StarTree, None)
+            .expect("resolve ok")
+            .expect("star-tree present");
+        assert_eq!(
+            st.location.as_local_file(),
+            Some(
+                seg.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME)
+                    .as_path()
+            )
+        );
+
+        let inv = catalog
+            .resolve(&binding, IndexKind::Inverted, None)
+            .expect("resolve ok")
+            .expect("inverted present");
+        assert_eq!(
+            inv.location.as_local_file(),
+            Some(
+                seg.join(crate::inverted_index::INVERTED_INDEX_FILENAME)
+                    .as_path()
+            )
+        );
+
+        let bloom = catalog
+            .resolve(&binding, IndexKind::Bloom, None)
+            .expect("resolve ok")
+            .expect("bloom (data.parquet) present");
+        assert_eq!(
+            bloom.location.as_local_file(),
+            Some(seg.join("data.parquet").as_path())
+        );
+
+        // Range sidecar for a specific column matches range_{col}.idx.
+        assert!(
+            catalog
+                .resolve(&binding, IndexKind::Range, Some("population"))
+                .expect("resolve ok")
+                .is_none(),
+            "no range index built for this segment ⇒ None"
+        );
+    }
+
+    /// Build a real `Catalog` with one table named `cities` whose schema
+    /// covers the test CSV, returning the temp guard + catalog. Ground-truth
+    /// `TableMetadata` is pulled from this rather than fabricated.
+    fn catalog_with_cities() -> (TempDir, crate::catalog::Catalog) {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let tmp = TempDir::new().expect("temp dir");
+        let mut catalog = crate::catalog::Catalog::load(tmp.path()).expect("load catalog");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, true),
+            Field::new("country", DataType::Utf8, true),
+            Field::new("population", DataType::Int64, true),
+        ]));
+        catalog
+            .create_table("cities", schema)
+            .expect("create table");
+        (tmp, catalog)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn from_table_gates_star_tree_on_config() {
+        let (_tmp, seg) = setup_segment().await;
+
+        // A table registered WITHOUT a star-tree config must not resolve the
+        // star-tree sidecar even though the file exists on disk — mirroring the
+        // `star_tree_config.is_some()` gate in `with_cube_config`.
+        let (_cat_tmp, cat) = catalog_with_cities();
+        let table = cat.get_table("cities").expect("table present");
+        let catalog = ManifestIndexCatalog::from_table("cities", table);
+        let binding = local_binding(&seg);
+
+        assert!(
+            catalog
+                .resolve(&binding, IndexKind::StarTree, None)
+                .expect("resolve ok")
+                .is_none(),
+            "no star-tree config ⇒ star-tree never resolves (config gate)"
+        );
+
+        // And with a star-tree config registered, the same on-disk sidecar
+        // DOES resolve — proving the gate is the config, not the file.
+        let (_cat_tmp2, mut cat2) = catalog_with_cities();
+        cat2.set_star_tree_config("cities", star_tree_config())
+            .expect("set star-tree config");
+        let table2 = cat2.get_table("cities").expect("table present");
+        let catalog2 = ManifestIndexCatalog::from_table("cities", table2);
+        assert!(
+            catalog2
+                .resolve(&binding, IndexKind::StarTree, None)
+                .expect("resolve ok")
+                .is_some(),
+            "star-tree config + present sidecar ⇒ resolves"
+        );
+    }
+
+    #[test]
+    fn covered_columns_matches_table_metadata() {
+        let (_tmp, mut cat) = catalog_with_cities();
+        cat.set_inverted_index_columns("cities", vec!["country".to_owned()])
+            .expect("set inverted columns");
+        let table = cat.get_table("cities").expect("table present");
+        let catalog = ManifestIndexCatalog::from_table("cities", table);
+        let binding = DataBinding::local(Arc::from("cities"), PathBuf::from("/tmp/seg"));
+
+        assert_eq!(
+            catalog
+                .covered_columns(&binding, IndexKind::Inverted)
+                .as_deref(),
+            Some(["country".to_owned()].as_slice()),
+        );
+        // Bloom columns default to an empty (known) set when unconfigured.
+        assert_eq!(
+            catalog
+                .covered_columns(&binding, IndexKind::Bloom)
+                .as_deref(),
+            Some([].as_slice())
+        );
+        // Star-tree coverage is not answered by covered_columns.
+        assert!(
+            catalog
+                .covered_columns(&binding, IndexKind::StarTree)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn covered_columns_unknown_for_unregistered_table() {
+        let catalog = ManifestIndexCatalog::empty();
+        let binding = DataBinding::local(Arc::from("absent"), PathBuf::from("/tmp/seg"));
+        assert!(
+            catalog
+                .covered_columns(&binding, IndexKind::Inverted)
+                .is_none(),
+            "unregistered table ⇒ unknown covered set ⇒ pre-FLA-119 always-probe"
+        );
+    }
+
+    #[test]
+    fn object_binding_resolves_local_sidecar() {
+        // S3 data file, local sidecars: resolve still finds the on-disk index.
+        let tmp = TempDir::new().expect("temp dir");
+        let seg = tmp.path().join("seg");
+        std::fs::create_dir_all(&seg).expect("seg dir");
+        std::fs::write(seg.join("inverted.idx"), b"x").expect("write idx");
+
+        let catalog = ManifestIndexCatalog::empty();
+        let binding = DataBinding::object(
+            Arc::from("t"),
+            seg.clone(),
+            Arc::from("s3://bucket/tables/t/seg/data.parquet"),
+        );
+        let artifact = catalog
+            .resolve(&binding, IndexKind::Inverted, None)
+            .expect("resolve ok")
+            .expect("object binding resolves local sidecar");
+        assert_eq!(
+            artifact.location,
+            ArtifactLocation::LocalFile(seg.join("inverted.idx"))
+        );
+        assert_eq!(binding.snapshot, None);
+    }
+
+    #[test]
+    fn snapshot_round_trips() {
+        let with = DataBinding {
+            table: Arc::from("t"),
+            data_file: DataFileRef::Local {
+                segment_dir: PathBuf::from("/tmp/s"),
+            },
+            snapshot: Some(SnapshotId(42)),
+        };
+        assert_eq!(with.snapshot, Some(SnapshotId(42)));
+        let without = DataBinding::local(Arc::from("t"), PathBuf::from("/tmp/s"));
+        assert_eq!(without.snapshot, None);
+    }
+}

@@ -176,6 +176,11 @@ impl SchemaProvider for OlapSchema {
             .inverted_index_columns()
             .map(Arc::<[String]>::from);
         let bloom_columns = Arc::<[String]>::from(table_meta.bloom_filter_column_names());
+        // Build the per-table index overlay from catalog ground truth so segment
+        // index resolution routes through the shared catalog seam (FLA Phase 1).
+        let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
+            crate::index_catalog::ManifestIndexCatalog::from_table(name, table_meta),
+        );
         drop(catalog);
 
         // Build ParquetSegments with shared inverted and bloom caches.
@@ -212,6 +217,7 @@ impl SchemaProvider for OlapSchema {
                 };
                 let ps = ps
                     .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
+                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), name);
                 Arc::new(ps)
             })
             .collect();
