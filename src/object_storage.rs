@@ -382,21 +382,31 @@ pub async fn download_from_object_store(
 ///
 /// Used by the scan path to build a validity-bitmap [`ParquetAccessPlan`] (which
 /// needs per-row-group row counts) without materializing the segment locally.
-/// `file_size` is the catalog-recorded size — the footer reader uses it to issue
-/// the suffix range request.
+///
+/// The footer offset is derived from the object's REAL size via a `store.head()`
+/// — NOT from the catalog-recorded `size_bytes`. Compaction and the bloom-filter
+/// rewrite both replace an S3 segment in place at the same key with a
+/// different-sized object, and the catalog `size_bytes` can drift from the live
+/// object (FLA-120). Issuing the footer suffix range from a stale size reads past
+/// EOF (HTTP 416) or parses the wrong trailing bytes. Heading the object for its
+/// live size makes the footer read self-healing regardless of catalog drift. This
+/// matches [`read_record_batches`], which already heads for the true size.
 pub async fn load_parquet_metadata(
     config: &ObjectStorageConfig,
     parquet_location: &str,
-    file_size: u64,
 ) -> Result<Arc<parquet::file::metadata::ParquetMetaData>> {
     let store = build_object_store(config)?;
     let key = key_from_s3_url(parquet_location, &config.bucket)
         .with_context(|| format!("malformed S3 parquet_location URL: {parquet_location}"))?;
     let obj_path = ObjPath::from(key);
+    let head = store
+        .head(&obj_path)
+        .await
+        .with_context(|| format!("failed to stat S3 object for {parquet_location}"))?;
     let mut reader = parquet::arrow::async_reader::ParquetObjectReader::new(store, obj_path)
-        .with_file_size(file_size);
+        .with_file_size(head.size);
     let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
-        .load_and_finish(&mut reader, file_size)
+        .load_and_finish(&mut reader, head.size)
         .await
         .with_context(|| format!("failed to load Parquet metadata from {parquet_location}"))?;
     Ok(Arc::new(metadata))
