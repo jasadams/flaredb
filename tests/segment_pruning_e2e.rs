@@ -940,3 +940,238 @@ fn collect_column_as_strings(
     }
     values
 }
+
+// ---------------------------------------------------------------------------
+// Test 6: point_lookup_does_not_load_all_segment_inverted_indexes_s3 (FLA-124)
+// ---------------------------------------------------------------------------
+
+/// FLA-124 CONTRACT TEST (written by verifier before the fix; MUST fail on
+/// `main`, MUST pass only when the bug is fixed).
+///
+/// **The bug:** on split-storage (S3-backed) segments, both cheap plan-time
+/// pre-filters are silently disabled because they read a LOCAL `data.parquet`
+/// that does not exist when the data lives in object storage:
+///   - min/max stats: `SegmentIndexes::load_column_stats` opens
+///     `segment_dir/data.parquet` (computed at segment construction) → `None`
+///     for S3 segments → `stats_prove_no_match` never prunes.
+///   - bloom filters: `SegmentIndexes::bloom` returns `None` when
+///     `segment_dir/data.parquet` is absent (bloom is embedded in the Parquet)
+///     → `bloom_proves_absent` never prunes.
+///
+/// With both disabled, `build_filter` falls through to loading the (multi-MB)
+/// inverted index for EVERY segment to discover which ones match — so a single
+/// high-cardinality point lookup loads all N inverted indexes at plan time.
+/// On the live arcstream stack this is ~5.9s for 122 segments.
+///
+/// **What this asserts (the real metric, per CLAUDE.md "assert the path"):**
+/// a point lookup whose value lives in exactly ONE of N segments must load the
+/// inverted index for ≪ N segments — i.e. the other segments are pruned by a
+/// LOCAL pre-filter (stats and/or bloom) WITHOUT deserializing their inverted
+/// index. We measure this with a single shared `InvertedIndexCache` whose
+/// `miss_count()` counts disk loads.
+///
+/// **Faithful reproduction of split storage:** the Parquet is uploaded to an
+/// in-memory object store and the LOCAL `data.parquet` is DELETED before the
+/// segment is constructed (so `column_stats`/`bloom()` are `None`, exactly as
+/// in production recovery where no local Parquet ever exists). The inverted
+/// index stays LOCAL as an `inverted.idx` sidecar — that is why it works on
+/// `main` while stats/bloom do not. Each segment holds a disjoint, sorted range
+/// of `user_id`, so EITHER a stats-from-footer fix OR a bloom-from-Parquet fix
+/// can satisfy the contract — the test constrains the OUTCOME, not the approach.
+///
+/// On `main`: `miss_count == NUM_SEGMENTS` (all inverted indexes loaded). The
+/// assertion `miss_count <= 2` fails.
+/// With the fix: stats/bloom prune the N-1 non-matching segments locally, only
+/// the matching segment's inverted index is loaded → `miss_count == 1`.
+#[tokio::test]
+async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
+    use rust_olap::index_cache::InvertedIndexCache;
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 8;
+    const ROWS_PER_SEGMENT: usize = 100;
+    // The looked-up value lives only in segment 3 (disjoint sorted ranges).
+    const TARGET_SEGMENT: usize = 3;
+    const TARGET_ROW: usize = 50;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    // One in-memory object store shared by every segment (split-storage mode).
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla124-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    // One shared inverted-index cache: miss_count() counts how many DISTINCT
+    // segments had their inverted index deserialized from disk. usize::MAX
+    // budget means a miss happens exactly once per segment (no eviction noise),
+    // so the count is precisely "how many segments did planning load".
+    let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_segment_without_local_parquet(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+            &shared_inverted,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .unwrap();
+
+    // Sanity: the cache is untouched before the query.
+    assert_eq!(
+        shared_inverted.miss_count(),
+        0,
+        "no inverted index should be loaded before the query runs"
+    );
+
+    let target_value = format!("u{TARGET_SEGMENT}{TARGET_ROW:06}");
+    let sql = format!("SELECT user_id, score FROM events WHERE user_id = '{target_value}'");
+    let results = ctx
+        .sql(&sql)
+        .await
+        .expect("SQL should parse")
+        .collect()
+        .await
+        .expect("query should succeed");
+
+    // Table stakes: the lookup returns exactly the one matching row.
+    assert_eq!(
+        total_rows(&results),
+        1,
+        "point lookup for {target_value} must return exactly 1 row"
+    );
+
+    // THE POINT (FLA-124): a single-value point lookup must NOT deserialize the
+    // inverted index for every segment. With local stats/bloom pruning working
+    // on S3 segments, only the matching segment's inverted index is loaded.
+    let loaded = shared_inverted.miss_count();
+    assert!(
+        loaded <= 2,
+        "FLA-124: point lookup for a value present in only 1 of {NUM_SEGMENTS} segments \
+         loaded the inverted index for {loaded} segments. Expected <= 2 (ideally 1: only \
+         the matching segment). {loaded} == {NUM_SEGMENTS} means stats/bloom pruning is \
+         disabled on S3 segments (both read a local data.parquet that does not exist), so \
+         planning fell through to loading every segment's inverted index. See \
+         segment_indexes.rs::load_column_stats / ::bloom and parquet_segment.rs::build_filter."
+    );
+}
+
+/// Build one purely-S3-backed segment for the FLA-124 contract test: write a
+/// segment with a LOCAL inverted index and bloom-in-Parquet over a disjoint,
+/// lexicographically-sorted `user_id` range, upload the Parquet to the
+/// (config-identified) in-memory object store, then DELETE the local
+/// `data.parquet` so the segment matches production split storage — no local
+/// Parquet (so `load_column_stats`/`bloom()` return `None`), inverted.idx stays
+/// local. All segments share `shared_inverted`, so its `miss_count()` measures
+/// how many segments planning had to deserialize.
+async fn build_s3_segment_without_local_parquet(
+    seg: usize,
+    rows: usize,
+    csv_dir: &Path,
+    data_dir: &Path,
+    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
+    use std::fmt::Write as _;
+
+    use rust_olap::catalog::BloomFilterColumnConfig;
+    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use rust_olap::object_storage;
+
+    let inv_columns = vec!["user_id".to_owned()];
+    let bloom_configs = vec![BloomFilterColumnConfig {
+        column: "user_id".to_owned(),
+        fpp: 0.01,
+        ndv: None,
+    }];
+
+    // Disjoint, lexicographically-sorted user_id ranges per segment:
+    // seg 0 -> "u0000000".."u0000099", seg 1 -> "u1000000".., etc. A lookup for
+    // "u3000050" can only be in segment 3; segments 0-2 have max < target and
+    // 4-7 have min > target, so min/max stats alone prune the 7 non-matches.
+    let mut csv = String::from("user_id,tenant_id,score\n");
+    for row in 0..rows {
+        writeln!(csv, "u{seg}{row:06},acme,{}", seg * 1000 + row)
+            .expect("write to String is infallible");
+    }
+    let csv_path = write_csv(csv_dir, &format!("seg{seg}.csv"), &csv);
+
+    let (schema, seg_dir, row_count) = write_test_segment(
+        &csv_path,
+        "events",
+        data_dir,
+        Some(&inv_columns),
+        Some(&bloom_configs),
+    )
+    .await;
+
+    // Upload the Parquet (with embedded bloom filters), then delete the local
+    // copy. build_object_store caches by config identity, so this is the same
+    // store instance register_s3_object_store wires onto the SessionContext.
+    let store = object_storage::build_object_store(config).expect("build in-memory store");
+    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat data.parquet")
+        .len();
+    let object_key = format!("tables/events/seg{seg}/data.parquet");
+    object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+
+    assert!(
+        seg_dir.join("inverted.idx").exists(),
+        "fixture invariant: inverted index must stay LOCAL (seg {seg})"
+    );
+    assert!(
+        !parquet_path.exists(),
+        "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
+    );
+
+    let s3_url = format!("s3://{}/{object_key}", config.bucket);
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::clone(shared_inverted)),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(config));
+
+    (schema, Arc::new(segment))
+}
