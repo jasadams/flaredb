@@ -23,7 +23,7 @@ Standards for writing performant, maintainable, idiomatic Rust in this codebase.
 - **Prefer zero-copy**: Use `&str`, `&[u8]`, and Arrow's zero-copy slicing over cloning data.
 - **Avoid unnecessary allocations**: Prefer iterators over collecting into `Vec` when possible. Use `with_capacity` when the size is known.
 - **Batch operations**: Work on Arrow `RecordBatch` and columnar arrays, not row-by-row. The entire point of this project is columnar performance.
-- **Async discipline**: Use `tokio` for I/O-bound work. Never block the async runtime with CPU-heavy work — use `tokio::task::spawn_blocking` for expensive computations.
+- **Async discipline**: Use `tokio` for I/O-bound work. Never block the async runtime with CPU-heavy work — use `tokio::task::spawn_blocking` for expensive computations. Never call `std::thread::sleep` (or any blocking sync primitive) from an `async fn` or a function reachable from one — it parks a tokio worker and silently reduces runtime parallelism. For a short-lived lock that may be contended, prefer a non-blocking `try_read()/try_write()` returning `None` over a blocking retry loop.
 - **Minimize string formatting in hot paths**: Pre-compute or cache formatted strings when used repeatedly.
 
 ## Code organization
@@ -81,4 +81,5 @@ Err(format!("bad: {ext}").into())
 - **No `std::process::exit()`**: Return from functions and let `main` handle shutdown.
 - **No string-based dispatch**: Use enums and match arms, not `if input == "thing"` chains as the codebase grows.
 - **No premature optimization**: Profile first, then optimize. But do write code that doesn't fight the optimizer (avoid unnecessary allocations, prefer stack values).
-- **No fallback/degraded-mode code**: Fix the root cause instead of papering over it.
+- **No fallback/degraded-mode code**: Fix the root cause instead of papering over it. A `.unwrap_or(default)` / `.unwrap_or_default()` that coincidentally equals the production default is the most dangerous form — it masks the error instead of surfacing it. When an invariant is established upstream (e.g. an `ensure!`/`is_some_and` guard), make it explicit with `.expect("reason it cannot fail")`, not a silent default.
+- **No lint suppression as a fix**: Resolve clippy findings structurally, never with `#[allow(...)]`. A `too_many_arguments`/`too_many_lines` warning is a signal to extract a context struct or decompose the function — suppressing it just hides growing complexity in a critical path. Reserve `#[expect(..., reason = "...")]` (over `#[allow]`) for the rare genuinely-justified case, and always document why.
