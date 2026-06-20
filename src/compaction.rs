@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -25,6 +26,119 @@ use crate::upsert::PkIndexRegistry;
 /// A list of `(table_name, segment_id)` pairs identifying segments.
 type SegmentList = Vec<(String, String)>;
 
+/// An S3 object that has become unreferenced (superseded by a compaction
+/// rewrite, or belonging to a fully-dead segment) and is queued for deletion
+/// once the grace period elapses.
+///
+/// Deleting the object immediately is the FLA-117 bug: an in-flight query that
+/// planned against the old `parquet_location` lazily GETs row-group byte ranges
+/// at exec time, so removing the object mid-scan produces a Parquet range/decode
+/// error → HTTP 500. We instead record WHEN the object became unreferenced and
+/// only delete it after `eligible_after`, by which point any reader that planned
+/// against it has drained.
+#[derive(Clone, Debug)]
+struct DeferredDelete {
+    /// The `s3://…` URL of the now-unreferenced object.
+    s3_url: String,
+    /// Wall-clock instant after which the object is safe to physically delete.
+    eligible_after: DateTime<Utc>,
+}
+
+/// Shared, lock-light queue of S3 objects awaiting deferred deletion.
+///
+/// Owned by [`BackgroundCompactionTask`] and shared with each scan pass. Queries
+/// never touch it, so its lock never serializes the read path. The lock is held
+/// only to push or to swap out the drained batch — never across an `.await` of
+/// the actual `store.delete`.
+type DeferredDeleteQueue = Arc<Mutex<Vec<DeferredDelete>>>;
+
+/// Enqueue an `s3://` object for deferred deletion `grace` from now.
+///
+/// Non-S3 URLs (or `None`) are ignored — only object-storage objects need the
+/// drain-protection grace; local segment directories are swept separately by
+/// [`remove_orphan_segment_dirs`].
+fn enqueue_deferred_delete(queue: &DeferredDeleteQueue, s3_url: Option<&str>, grace: Duration) {
+    let Some(url) = s3_url else { return };
+    if !url.starts_with("s3://") {
+        return;
+    }
+    let eligible_after = Utc::now()
+        + chrono::Duration::from_std(grace)
+            .expect("grace duration exceeds chrono i64::MAX nanoseconds (~292 years)");
+    match queue.lock() {
+        Ok(mut q) => q.push(DeferredDelete {
+            s3_url: url.to_owned(),
+            eligible_after,
+        }),
+        Err(e) => tracing::warn!(
+            "compaction: deferred-delete queue poisoned, dropping enqueue of '{url}': {e}"
+        ),
+    }
+}
+
+/// Drain and physically delete every queued object whose grace has elapsed.
+///
+/// Called once per scan pass. Entries not yet eligible are retained. A delete
+/// that fails (e.g. the object is already gone) is non-fatal: it is logged and
+/// the entry is dropped, since a failed delete of an unreferenced object never
+/// affects correctness.
+fn drain_deferred_deletes(
+    queue: &DeferredDeleteQueue,
+    config: Option<&ObjectStorageConfig>,
+    now: DateTime<Utc>,
+) {
+    let Some(config) = config else { return };
+
+    // Take only the eligible entries out under the lock; keep the rest. The
+    // lock is released before any `store.delete().await` so scans never block.
+    let due: Vec<DeferredDelete> = {
+        let mut q = match queue.lock() {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::warn!("compaction: deferred-delete queue poisoned, skipping drain: {e}");
+                return;
+            }
+        };
+        let (due, pending): (Vec<_>, Vec<_>) = q.drain(..).partition(|d| d.eligible_after <= now);
+        *q = pending;
+        due
+    };
+
+    if due.is_empty() {
+        return;
+    }
+
+    let store = match crate::object_storage::build_object_store(config) {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!("compaction: failed to build S3 store for deferred deletes: {e:#}");
+            return;
+        }
+    };
+    let handle = tokio::runtime::Handle::current();
+    for entry in due {
+        let Some(key) = crate::object_storage::key_from_s3_url(&entry.s3_url, &config.bucket)
+        else {
+            tracing::warn!(
+                "compaction: malformed deferred-delete URL '{}', dropping",
+                entry.s3_url
+            );
+            continue;
+        };
+        let obj_path = object_store::path::Path::from(key);
+        match handle.block_on(store.delete(&obj_path)) {
+            Ok(()) => tracing::debug!(
+                "compaction: deferred-deleted superseded S3 object '{}'",
+                entry.s3_url
+            ),
+            Err(e) => tracing::warn!(
+                "compaction: deferred delete of '{}' failed (already gone?): {e:#}",
+                entry.s3_url
+            ),
+        }
+    }
+}
+
 /// Shared infrastructure parameters threaded through compaction functions.
 ///
 /// Bundles the catalog, directories, registries, and object storage config
@@ -40,6 +154,13 @@ struct CompactionContext<'a> {
     provider_registry: &'a TableProviderRegistry,
     parquet_metadata_cache: &'a ParquetMetadataCache,
     object_store_config: Option<&'a ObjectStorageConfig>,
+    /// Queue of superseded S3 objects awaiting deferred deletion (FLA-117).
+    /// Enqueues here protect in-flight readers from a mid-scan object delete.
+    deferred_deletes: &'a DeferredDeleteQueue,
+    /// Grace period applied when enqueuing a superseded object: the object is
+    /// not physically deleted until `now + orphan_grace`, by which point readers
+    /// that planned against it have drained.
+    orphan_grace: Duration,
 }
 
 /// Minimum age of an unreferenced segment directory before the orphan
@@ -112,6 +233,14 @@ pub struct BackgroundCompactionTask {
     /// When set, compaction downloads remote Parquet files, compacts them locally,
     /// re-uploads the result, and deletes the old S3 objects.
     object_store_config: Option<Arc<ObjectStorageConfig>>,
+    /// Queue of superseded S3 objects awaiting deferred deletion (FLA-117).
+    /// Shared between the scan body (which enqueues) and the loop (which drains
+    /// eligible entries each pass). Queries never touch this.
+    deferred_deletes: DeferredDeleteQueue,
+    /// Grace period before a superseded S3 object is physically deleted. Defaults
+    /// to [`ORPHAN_DIR_MIN_AGE`] (1h); tests set it near zero. This is the window
+    /// that lets in-flight readers holding the old `parquet_location` drain.
+    orphan_grace: Duration,
 }
 
 impl BackgroundCompactionTask {
@@ -147,6 +276,8 @@ impl BackgroundCompactionTask {
             handle: None,
             policy: CompactionPolicy::default(),
             object_store_config: None,
+            deferred_deletes: Arc::new(Mutex::new(Vec::new())),
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         }
     }
 
@@ -157,6 +288,25 @@ impl BackgroundCompactionTask {
     #[must_use]
     pub fn with_object_store_config(mut self, config: Arc<ObjectStorageConfig>) -> Self {
         self.object_store_config = Some(config);
+        self
+    }
+
+    /// Override the grace period before a superseded S3 object is physically
+    /// deleted (FLA-117). The default ([`ORPHAN_DIR_MIN_AGE`], 1h) protects
+    /// in-flight readers that planned against the old `parquet_location`; tests
+    /// set this near zero to exercise the eventual-delete path quickly.
+    #[must_use]
+    pub const fn with_orphan_grace(mut self, grace: Duration) -> Self {
+        self.orphan_grace = grace;
+        self
+    }
+
+    /// Override the compaction policy (thresholds + scan interval). Mainly for
+    /// tests that need an aggressive policy to force rewrites quickly; production
+    /// uses [`CompactionPolicy::default`].
+    #[must_use]
+    pub const fn with_policy(mut self, policy: CompactionPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -181,8 +331,19 @@ impl BackgroundCompactionTask {
         let scan_interval_secs = self.policy.scan_interval.as_secs();
         let policy = self.policy.clone();
         let object_store_config = self.object_store_config.clone();
+        let deferred_deletes = Arc::clone(&self.deferred_deletes);
+        let orphan_grace = self.orphan_grace;
 
         let handle = tokio::spawn(async move {
+            // Crash backstop (FLA-117): one-shot startup sweep of S3 objects no
+            // longer referenced by the catalog. Safe because a restart killed
+            // every in-flight query, so no reader holds any old object. The
+            // in-memory deferred-delete queue cannot survive a crash, so without
+            // this sweep superseded objects orphaned by the crash would leak.
+            if let Some(ref config) = object_store_config {
+                sweep_orphaned_s3_objects(&catalog, config).await;
+            }
+
             loop {
                 if shutdown.load(Ordering::Relaxed) {
                     break;
@@ -197,6 +358,7 @@ impl BackgroundCompactionTask {
                     let provider_registry_c = Arc::clone(&provider_registry);
                     let cache_c = Arc::clone(&parquet_metadata_cache);
                     let osc_c = object_store_config.clone();
+                    let deferred_c = Arc::clone(&deferred_deletes);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         let ctx = CompactionContext {
                             catalog: &catalog_c,
@@ -206,8 +368,14 @@ impl BackgroundCompactionTask {
                             provider_registry: &provider_registry_c,
                             parquet_metadata_cache: &cache_c,
                             object_store_config: osc_c.as_deref(),
+                            deferred_deletes: &deferred_c,
+                            orphan_grace,
                         };
+                        // Drain superseded objects whose grace has elapsed, then
+                        // run the compaction scan (which may enqueue more).
+                        drain_deferred_deletes(&deferred_c, osc_c.as_deref(), Utc::now());
                         scan_and_compact(&ctx, &policy_c);
+                        drain_deferred_deletes(&deferred_c, osc_c.as_deref(), Utc::now());
                     })
                     .await
                     {
@@ -480,15 +648,9 @@ fn scan_and_compact(ctx: &CompactionContext<'_>, policy: &CompactionPolicy) {
                 .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
                 .and_then(|s| s.parquet_location.clone())
         };
-        if let Err(e) = delete_dead_segment(
-            ctx.catalog,
-            &table_name,
-            &segment_id,
-            ctx.bitmap_registry,
-            ctx.provider_registry,
-            parquet_location.as_deref(),
-            ctx.object_store_config,
-        ) {
+        if let Err(e) =
+            delete_dead_segment(ctx, &table_name, &segment_id, parquet_location.as_deref())
+        {
             tracing::warn!(
                 "compaction: failed to delete dead segment {segment_id} from {table_name}: {e:#}"
             );
@@ -620,6 +782,13 @@ fn live_invalid_count(
 /// The directory itself is NOT deleted here: it becomes unreferenced and is
 /// swept by [`remove_orphan_segment_dirs`] on a later pass, once the
 /// [`ORPHAN_DIR_MIN_AGE`] grace period lets in-flight queries drain.
+///
+/// The S3 object (if remote) is NOT deleted immediately either (FLA-117): it is
+/// enqueued for deferred deletion on the [`CompactionContext::deferred_deletes`]
+/// queue with the configured grace, so an in-flight query that planned against
+/// this `parquet_location` finishes its lazy byte-range GETs before the object
+/// disappears. Deleting it in place here caused HTTP 500s under active
+/// compaction.
 #[expect(
     clippy::significant_drop_tightening,
     reason = "the catalog write lock is deliberately held across remove_segment_bitmap so the \
@@ -628,16 +797,14 @@ fn live_invalid_count(
               comment below describes"
 )]
 fn delete_dead_segment(
-    catalog: &Arc<RwLock<Catalog>>,
+    ctx: &CompactionContext<'_>,
     table_name: &str,
     segment_id: &str,
-    bitmap_registry: &BitmapRegistry,
-    provider_registry: &TableProviderRegistry,
     parquet_location: Option<&str>,
-    object_store_config: Option<&ObjectStorageConfig>,
 ) -> Result<()> {
     {
-        let mut cat = catalog
+        let mut cat = ctx
+            .catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
         cat.remove_segment(table_name, segment_id)?;
@@ -654,58 +821,35 @@ fn delete_dead_segment(
         // directory the orphan sweep then removed — failing the flush and halting
         // the table's consumer. Lock order stays catalog -> registry, matching
         // every other writer, so no deadlock.
-        crate::bitmap_registry::remove_segment_bitmap(bitmap_registry, table_name, segment_id)
+        crate::bitmap_registry::remove_segment_bitmap(ctx.bitmap_registry, table_name, segment_id)
             .with_context(|| {
                 format!("failed to remove bitmap registry entry for segment '{segment_id}'")
             })?;
     }
 
-    // Delete the S3 object when the segment was stored remotely. This is
-    // non-fatal (log a warning on failure) — the catalog entry is already
-    // removed so the orphaned object is no longer reachable, and can be
-    // cleaned up manually.
-    if let Some(url) = parquet_location
-        && url.starts_with("s3://")
-    {
-        if let Some(config) = object_store_config {
-            if let Some(key) = crate::object_storage::key_from_s3_url(url, &config.bucket) {
-                match crate::object_storage::build_object_store(config) {
-                    Ok(store) => {
-                        let obj_path = object_store::path::Path::from(key);
-                        let handle = tokio::runtime::Handle::current();
-                        if let Err(e) = handle.block_on(store.delete(&obj_path)) {
-                            tracing::warn!(
-                                "compaction: failed to delete S3 object '{url}' \
-                                 for dead segment '{segment_id}': {e:#}"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "compaction: failed to build S3 store to delete dead segment \
-                             '{segment_id}' object '{url}': {e:#}"
-                        );
-                    }
-                }
-            } else {
-                tracing::warn!(
-                    "compaction: malformed S3 URL '{url}' for dead segment '{segment_id}', \
-                     skipping S3 object deletion"
-                );
-            }
+    // Enqueue the S3 object for DEFERRED deletion (FLA-117). The catalog entry
+    // is already removed so no NEW query can plan against this object, but an
+    // already-planned in-flight query may still be issuing byte-range GETs
+    // against it — deleting now would fault that scan. The drain pass removes it
+    // once the grace period elapses.
+    if parquet_location.is_some_and(|u| u.starts_with("s3://")) {
+        if ctx.object_store_config.is_some() {
+            enqueue_deferred_delete(ctx.deferred_deletes, parquet_location, ctx.orphan_grace);
         } else {
             tracing::warn!(
-                "compaction: dead segment '{segment_id}' has S3 parquet_location '{url}' \
-                 but no object storage config — S3 object will not be deleted"
+                "compaction: dead segment '{segment_id}' has S3 parquet_location '{}' \
+                 but no object storage config — S3 object will not be deleted",
+                parquet_location.expect("guarded by is_some_and above")
             );
         }
     }
 
-    if let Some(provider) =
-        crate::ingestion::mutable_table_provider::get_table_provider(provider_registry, table_name)
-    {
+    if let Some(provider) = crate::ingestion::mutable_table_provider::get_table_provider(
+        ctx.provider_registry,
+        table_name,
+    ) {
         provider
-            .refresh_immutable_from_catalog(catalog, table_name)
+            .refresh_immutable_from_catalog(ctx.catalog, table_name)
             .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
     }
 
@@ -994,13 +1138,10 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
         // segment has no PK index entries pointing at it (upserts repoint
         // entries as they invalidate rows), so no PK coordination is needed.
         return delete_dead_segment(
-            ctx.catalog,
+            ctx,
             table_name,
             segment_id,
-            ctx.bitmap_registry,
-            ctx.provider_registry,
             original_parquet_location.as_deref(),
-            ctx.object_store_config,
         );
     };
 
@@ -1168,16 +1309,23 @@ fn upload_compacted_segment_to_s3(
     };
 
     let local_parquet = segment_dir.join("data.parquet");
-    let new_key = config.segment_key(table_name, segment_id);
-    let new_s3_url = config.segment_url(table_name, segment_id);
+
+    // Versioned key (FLA-117): upload the compacted Parquet to a FRESH unique
+    // key instead of overwriting the live object in place. In-flight readers
+    // that planned against `old_s3_url` keep reading the old object (lazily
+    // GETting its row-group byte ranges) until the deferred-delete grace
+    // elapses. An in-place overwrite truncated that object mid-scan → HTTP 500.
+    let version = uuid::Uuid::new_v4().simple().to_string();
+    let new_key = config.segment_key_versioned(table_name, segment_id, &version);
+    let new_s3_url = config.segment_url_versioned(table_name, segment_id, &version);
 
     let handle = tokio::runtime::Handle::current();
 
-    // Build the store once, reuse for upload + delete.
     let store = crate::object_storage::build_object_store(config)
         .context("compaction: failed to build S3 object store")?;
 
-    // Upload the compacted Parquet file. No fallback — upload error = error.
+    // Upload the compacted Parquet file to the NEW versioned key. No fallback —
+    // upload error = error. The old object is left untouched here.
     handle
         .block_on(crate::object_storage::upload_to_object_store(
             &store,
@@ -1188,41 +1336,22 @@ fn upload_compacted_segment_to_s3(
             format!("compaction: failed to upload compacted segment '{segment_id}' to S3")
         })?;
 
-    // Delete the old S3 object if the URL changed (the upload above already
-    // replaced it when segment_id is unchanged, but delete defensively if
-    // the URL somehow differs from the new one).
-    if old_s3_url != new_s3_url {
-        let Some(old_key) = crate::object_storage::key_from_s3_url(old_s3_url, &config.bucket)
-        else {
-            tracing::warn!(
-                "compaction: malformed S3 URL '{old_s3_url}', skipping old-object deletion"
-            );
-            return finish_s3_upload(
-                ctx.catalog,
-                table_name,
-                segment_id,
-                &local_parquet,
-                &new_s3_url,
-            );
-        };
-        let old_key = old_key.to_owned();
-        if let Err(e) =
-            handle.block_on(store.delete(&object_store::path::Path::from(old_key.as_str())))
-        {
-            // Non-fatal: the new object is already uploaded and the catalog
-            // will point to the new URL. Log a warning and continue — the old
-            // object becomes an orphan that can be cleaned up manually.
-            tracing::warn!("compaction: failed to delete old S3 object '{old_s3_url}': {e:#}");
-        }
-    }
-
+    // Point the catalog at the new versioned object and remove the local copy.
     finish_s3_upload(
         ctx.catalog,
         table_name,
         segment_id,
         &local_parquet,
         &new_s3_url,
-    )
+    )?;
+
+    // The old object is now unreferenced (the catalog points at the versioned
+    // URL). Enqueue it for deferred deletion rather than deleting in place — a
+    // still-running query may hold the old URL. With versioned keys old != new
+    // always, so we never enqueue (and later delete) the object we just wrote.
+    enqueue_deferred_delete(ctx.deferred_deletes, Some(old_s3_url), ctx.orphan_grace);
+
+    Ok(())
 }
 
 /// Remove the local Parquet copy and update the catalog's `parquet_location`
@@ -1243,9 +1372,9 @@ fn finish_s3_upload(
         )
     })?;
 
-    // Update the catalog entry so parquet_location reflects the new S3 URL
-    // (same value as before when segment_id is unchanged, but written
-    // explicitly to keep catalog state authoritative).
+    // Point the catalog entry at the new versioned S3 URL. The read path derives
+    // the object key from this URL verbatim, so the swap is picked up
+    // transparently by the next query that plans against the table.
     {
         let mut cat = catalog
             .write()
@@ -1269,6 +1398,82 @@ fn finish_s3_upload(
 
     tracing::info!("compaction: uploaded compacted segment '{segment_id}' to {new_s3_url}");
     Ok(())
+}
+
+/// Crash backstop (FLA-117): delete S3 objects under the table prefixes that the
+/// catalog no longer references.
+///
+/// The deferred-delete queue lives only in memory, so a crash/restart leaks any
+/// superseded object that was still awaiting its grace. This one-shot sweep runs
+/// once at startup, where it is SAFE to delete unreferenced objects immediately:
+/// the restart killed every in-flight query, so no reader holds any old URL.
+///
+/// Best-effort: every failure logs and continues — it must never block serving.
+/// Referenced keys are computed from the catalog's `parquet_location`s (which
+/// reload verbatim, including versioned `data-{version}.parquet` URLs).
+async fn sweep_orphaned_s3_objects(catalog: &Arc<RwLock<Catalog>>, config: &ObjectStorageConfig) {
+    use std::collections::HashSet;
+
+    // Snapshot (table, referenced-key-set) under a read lock.
+    let referenced: HashSet<String> = {
+        let cat = match catalog.read() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("compaction: catalog poisoned, skipping S3 orphan sweep: {e}");
+                return;
+            }
+        };
+        cat.list_tables()
+            .iter()
+            .filter_map(|t| cat.get_table(t))
+            .flat_map(crate::catalog::TableMetadata::segments)
+            .filter_map(|s| s.parquet_location.as_deref())
+            .filter_map(|url| {
+                crate::object_storage::key_from_s3_url(url, &config.bucket).map(str::to_owned)
+            })
+            .collect()
+    };
+
+    // Tables to sweep: the catalog's table names define the prefixes.
+    let table_names: Vec<String> = {
+        let Ok(cat) = catalog.read() else { return };
+        cat.list_tables().iter().map(|t| (*t).to_owned()).collect()
+    };
+
+    let mut swept = 0usize;
+    for table in table_names {
+        let prefix = format!("tables/{table}/");
+        let keys = match crate::object_storage::list_object_keys(config, &prefix).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::warn!(
+                    "compaction: S3 orphan sweep failed to list prefix '{prefix}': {e:#}"
+                );
+                continue;
+            }
+        };
+        for key in keys {
+            if referenced.contains(&key) {
+                continue;
+            }
+            let url = format!("s3://{}/{key}", config.bucket);
+            match crate::object_storage::delete_object(config, &key).await {
+                Ok(()) => {
+                    swept += 1;
+                    tracing::info!("compaction: startup sweep deleted orphaned S3 object '{url}'");
+                }
+                Err(e) => tracing::warn!(
+                    "compaction: startup sweep failed to delete orphaned S3 object '{url}': {e:#}"
+                ),
+            }
+        }
+    }
+
+    if swept > 0 {
+        tracing::info!(
+            "compaction: startup S3 orphan sweep deleted {swept} unreferenced object(s)"
+        );
+    }
 }
 
 /// Phase 1 of [`compact_segment`]: snapshot the live validity bitmap, filter
@@ -1532,6 +1737,13 @@ mod tests {
     use datafusion::arrow::record_batch::RecordBatch;
     use tempfile::TempDir;
 
+    /// Helper: a fresh, empty deferred-delete queue for `CompactionContext`
+    /// literals in tests. Local-only tests never enqueue (no S3 config), so the
+    /// queue stays empty.
+    fn test_deferred_queue() -> DeferredDeleteQueue {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
     /// Helper: create a simple schema for testing.
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -1614,6 +1826,57 @@ mod tests {
             .expect("serialize bitmap");
 
         segment_dir
+    }
+
+    // -- deferred-delete queue tests (FLA-117) --
+
+    #[test]
+    fn enqueue_deferred_delete_only_accepts_s3_urls() {
+        let queue = test_deferred_queue();
+        // Non-S3 and None are ignored — only object-storage objects need the
+        // drain-protection grace.
+        enqueue_deferred_delete(&queue, None, Duration::from_secs(1));
+        enqueue_deferred_delete(
+            &queue,
+            Some("file:///tmp/x/data.parquet"),
+            Duration::from_secs(1),
+        );
+        assert!(
+            queue.lock().expect("queue lock").is_empty(),
+            "only s3:// URLs should be enqueued for deferred deletion"
+        );
+
+        enqueue_deferred_delete(
+            &queue,
+            Some("s3://bucket/tables/t/seg/data.parquet"),
+            Duration::from_hours(1),
+        );
+        let (len, eligible_after) = {
+            let q = queue.lock().expect("queue lock");
+            (q.len(), q[0].eligible_after)
+        };
+        assert_eq!(len, 1, "s3:// URL must be enqueued");
+        assert!(
+            eligible_after > Utc::now(),
+            "eligible_after must be set in the future by the grace"
+        );
+    }
+
+    #[test]
+    fn drain_keeps_not_yet_eligible_entries() {
+        // A drain with no object-store config is a no-op (cannot delete).
+        let queue = test_deferred_queue();
+        queue.lock().expect("lock").push(DeferredDelete {
+            s3_url: "s3://bucket/tables/t/seg/data.parquet".to_owned(),
+            // Eligible far in the future — a drain at `now` must retain it.
+            eligible_after: Utc::now() + chrono::Duration::hours(1),
+        });
+        drain_deferred_deletes(&queue, None, Utc::now());
+        assert_eq!(
+            queue.lock().expect("lock").len(),
+            1,
+            "a not-yet-eligible entry (and a None config) must be retained, not dropped"
+        );
     }
 
     // -- collect_compaction_candidates tests --
@@ -2054,6 +2317,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run compaction.
+        let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -2063,6 +2327,8 @@ mod tests {
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-compact").expect("compact should succeed");
 
@@ -2167,6 +2433,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run compaction — should delete the segment.
+        let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -2176,6 +2443,8 @@ mod tests {
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-dead").expect("compact should succeed");
 
@@ -2235,17 +2504,22 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let registry = crate::bitmap_registry::new_bitmap_registry();
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        let cache = crate::parquet_metadata_cache::ParquetMetadataCache::new(0);
+        let pk = crate::upsert::new_pk_index_registry();
+        let dq = test_deferred_queue();
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
+            data_dir,
+            bitmap_registry: &registry,
+            pk_index_registry: &pk,
+            provider_registry: &providers,
+            parquet_metadata_cache: &cache,
+            object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
+        };
 
-        delete_dead_segment(
-            &catalog_arc,
-            "events",
-            "dead-seg",
-            &registry,
-            &providers,
-            None,
-            None,
-        )
-        .expect("delete should succeed");
+        delete_dead_segment(&ctx, "events", "dead-seg", None).expect("delete should succeed");
 
         // Verify removal from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -2300,17 +2574,23 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let registry = crate::bitmap_registry::new_bitmap_registry();
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        let cache = crate::parquet_metadata_cache::ParquetMetadataCache::new(0);
+        let pk = crate::upsert::new_pk_index_registry();
+        let dq = test_deferred_queue();
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
+            data_dir,
+            bitmap_registry: &registry,
+            pk_index_registry: &pk,
+            provider_registry: &providers,
+            parquet_metadata_cache: &cache,
+            object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
+        };
 
-        delete_dead_segment(
-            &catalog_arc,
-            "events",
-            "ghost-seg",
-            &registry,
-            &providers,
-            None,
-            None,
-        )
-        .expect("delete should succeed even if dir is missing");
+        delete_dead_segment(&ctx, "events", "ghost-seg", None)
+            .expect("delete should succeed even if dir is missing");
 
         let cat = catalog_arc.read().expect("read lock");
         assert!(
@@ -2561,6 +2841,7 @@ mod tests {
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
+        let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -2570,6 +2851,8 @@ mod tests {
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-idx").expect("compact should succeed");
 
@@ -2627,17 +2910,22 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let registry = crate::bitmap_registry::new_bitmap_registry();
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        let cache = crate::parquet_metadata_cache::ParquetMetadataCache::new(0);
+        let pk = crate::upsert::new_pk_index_registry();
+        let dq = test_deferred_queue();
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
+            data_dir,
+            bitmap_registry: &registry,
+            pk_index_registry: &pk,
+            provider_registry: &providers,
+            parquet_metadata_cache: &cache,
+            object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
+        };
 
-        delete_dead_segment(
-            &catalog_arc,
-            "events",
-            "deferred-seg",
-            &registry,
-            &providers,
-            None,
-            None,
-        )
-        .expect("delete should succeed");
+        delete_dead_segment(&ctx, "events", "deferred-seg", None).expect("delete should succeed");
 
         // Catalog updated and persisted; directory still present.
         let cat = catalog_arc.read().expect("read lock");
@@ -2783,17 +3071,22 @@ mod tests {
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
         let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+        let cache = crate::parquet_metadata_cache::ParquetMetadataCache::new(0);
+        let pk = crate::upsert::new_pk_index_registry();
+        let dq = test_deferred_queue();
+        let ctx = CompactionContext {
+            catalog: &catalog_arc,
+            data_dir,
+            bitmap_registry: &registry,
+            pk_index_registry: &pk,
+            provider_registry: &providers,
+            parquet_metadata_cache: &cache,
+            object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
+        };
 
-        delete_dead_segment(
-            &catalog_arc,
-            "events",
-            "dead-seg",
-            &registry,
-            &providers,
-            None,
-            None,
-        )
-        .expect("delete should succeed");
+        delete_dead_segment(&ctx, "events", "dead-seg", None).expect("delete should succeed");
 
         // The deleted segment's bitmap must be gone from the registry so the
         // next flush does not try to write into the deleted directory.
@@ -2972,16 +3265,22 @@ mod tests {
         )
         .expect("register provider in registry");
 
-        delete_dead_segment(
-            &catalog_arc,
-            "events",
-            "dead-seg",
-            &registry,
-            &providers,
-            None,
-            None,
-        )
-        .expect("delete should succeed");
+        let cache = crate::parquet_metadata_cache::ParquetMetadataCache::new(0);
+        let pk = crate::upsert::new_pk_index_registry();
+        let dq = test_deferred_queue();
+        let cctx = CompactionContext {
+            catalog: &catalog_arc,
+            data_dir,
+            bitmap_registry: &registry,
+            pk_index_registry: &pk,
+            provider_registry: &providers,
+            parquet_metadata_cache: &cache,
+            object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
+        };
+
+        delete_dead_segment(&cctx, "events", "dead-seg", None).expect("delete should succeed");
 
         // Simulate the post-grace-period state: the orphan sweep physically
         // removes the now-unreferenced directory. If the provider snapshot
@@ -3099,6 +3398,7 @@ mod tests {
         crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
             .expect("register live bitmap");
 
+        let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -3108,6 +3408,8 @@ mod tests {
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
@@ -3138,6 +3440,7 @@ mod tests {
         crate::bitmap_registry::register_bitmap(&registry, "users", "seg-live", live)
             .expect("register live bitmap");
 
+        let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -3147,6 +3450,8 @@ mod tests {
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
@@ -3194,6 +3499,7 @@ mod tests {
             .expect("pk registry lock")
             .insert("users".to_owned(), Arc::clone(&mgr_arc));
 
+        let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -3203,6 +3509,8 @@ mod tests {
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
@@ -3315,6 +3623,7 @@ mod tests {
         )
         .expect("register provider in registry");
 
+        let dq = test_deferred_queue();
         let cctx = CompactionContext {
             catalog: &catalog_arc,
             data_dir,
@@ -3323,6 +3632,8 @@ mod tests {
             provider_registry: &providers,
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             object_store_config: None,
+            deferred_deletes: &dq,
+            orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&cctx, "users", "seg-live").expect("compact should succeed");
 

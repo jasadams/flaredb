@@ -29,15 +29,21 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
+use object_store::path::Path as ObjPath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
+
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::Catalog;
+use rust_olap::compaction::{BackgroundCompactionTask, CompactionPolicy};
 use rust_olap::ingestion::flush::flush_batches;
-use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
+use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::upsert::manager::PartitionUpsertManager;
-use rust_olap::upsert::{UpsertConfig, UpsertMode};
+use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry};
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -630,6 +636,460 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
     assert_eq!(
         grouped_total, expected_profiles_live,
         "profiles GROUP BY counts must sum to the live row total"
+    );
+}
+
+// ─── FLA-117: compaction must not 500 in-flight queries ─────────────────────
+//
+// Root cause: compaction overwrote the live S3 object in place. An in-flight
+// query snapshots `parquet_location` + `file_size` at plan time and lazily GETs
+// row-group byte ranges at exec time. Overwriting the object with a smaller
+// compacted file out from under that reader yields a Parquet range/decode error
+// → QueryError::Execution → HTTP 500. The fix writes compacted output to a NEW
+// versioned key and defers deleting the old object until in-flight readers drain.
+
+/// `store.head` size for a key, or `None` if the object does not exist.
+async fn head_size(store: &Arc<dyn ObjectStore>, key: &str) -> Option<u64> {
+    match store.head(&ObjPath::from(key)).await {
+        Ok(meta) => Some(meta.size),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("unexpected head error for '{key}': {e}"),
+    }
+}
+
+/// Backdate a segment's `created_at` past the compaction age gate so the scan
+/// considers it eligible immediately.
+fn backdate_segment(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) {
+    let mut cat = catalog.write().expect("catalog write");
+    let seg = cat
+        .get_table(table)
+        .expect("table exists")
+        .segments()
+        .iter()
+        .find(|s| s.id == segment_id)
+        .expect("segment exists")
+        .clone();
+    let mut updated = seg;
+    updated.created_at = chrono::Utc::now() - chrono::Duration::try_hours(2).expect("valid");
+    cat.remove_segment(table, segment_id).expect("remove");
+    cat.add_segment(table, updated).expect("re-add");
+    cat.save().expect("save");
+}
+
+fn catalog_parquet_location(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment_id: &str,
+) -> Option<String> {
+    let cat = catalog.read().expect("catalog read");
+    cat.get_table(table)
+        .and_then(|t| t.segments().iter().find(|s| s.id == segment_id).cloned())
+        .and_then(|s| s.parquet_location)
+}
+
+fn catalog_row_count(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment_id: &str,
+) -> Option<usize> {
+    let cat = catalog.read().expect("catalog read");
+    cat.get_table(table)
+        .and_then(|t| t.segments().iter().find(|s| s.id == segment_id).cloned())
+        .map(|s| s.row_count)
+}
+
+/// DETERMINISTIC reproduction of FLA-117 (red on in-place-overwrite `main`).
+///
+/// Forces the exact bug interleave instead of racing for it:
+///   1. flush an S3-backed upsert segment, invalidate enough rows to make it a
+///      compaction candidate;
+///   2. PLAN a scan against the segment (`create_physical_plan` snapshots the
+///      segment's `parquet_location` + `file_size` — the pre-compaction object);
+///   3. run the REAL `BackgroundCompactionTask` to completion (it rewrites the
+///      segment and, on the fixed code, uploads to a NEW versioned key while the
+///      old object is left intact for in-flight readers);
+///   4. EXECUTE the plan from step 2.
+///
+/// On in-place-overwrite `main`, step 3 truncates the object the step-2 plan
+/// holds, so step 4 fails with a Parquet range/decode error (the 500). The fix
+/// keeps the old object alive, so step 4 succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_old_object() {
+    const TOTAL: i64 = 2_000;
+    const INVALID: u32 = 1_500; // 75% ≥ 20% ratio and ≥ 1000 min_invalid_rows
+
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = s3_config("fla117-deterministic");
+    let store = object_storage::build_object_store(&config).expect("build store");
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let bitmaps = bitmap_registry::new_bitmap_registry();
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table_with_config(
+            "profiles",
+            profiles_schema(),
+            None,
+            Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["user_id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+        )
+        .expect("create profiles");
+        cat.save().expect("save");
+    }
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+
+    let segment_id = flush_segment_to_s3(
+        profiles_batch(0),
+        "profiles",
+        &data_dir,
+        &profiles_schema(),
+        &catalog,
+        &bitmaps,
+        Some(&upsert_mgr),
+        &config,
+        0,
+        TOTAL - 1,
+    )
+    .await;
+
+    // The pre-compaction S3 object (the key the in-flight plan will hold).
+    let old_url = catalog_parquet_location(&catalog, "profiles", &segment_id)
+        .expect("segment has a parquet_location");
+    let old_key = object_storage::key_from_s3_url(&old_url, &config.bucket)
+        .expect("parse old key")
+        .to_owned();
+    assert!(
+        head_size(&store, &old_key).await.is_some(),
+        "pre-compaction S3 object must exist"
+    );
+
+    // Make it a compaction candidate.
+    backdate_segment(&catalog, "profiles", &segment_id);
+    {
+        let lock = bitmap_registry::get_bitmap(&bitmaps, "profiles", &segment_id)
+            .expect("segment has a registry bitmap");
+        let mut bm = lock.write().expect("bitmap write");
+        for doc in 0..INVALID {
+            bm.remove(doc);
+        }
+    }
+    let live_rows = i64::from(u32::try_from(TOTAL).expect("fits") - INVALID);
+
+    let ctx = build_session(&catalog, &data_dir, &bitmaps, &config);
+
+    // ── Step 2: PLAN the scan now (snapshots the pre-compaction object). Use a
+    //    GROUP BY so execution must read COLUMN DATA pages (byte-range GETs),
+    //    not just the cached footer — a COUNT(*) can be answered from row-group
+    //    metadata alone and would never touch the data the overwrite corrupts. ──
+    let planned = ctx
+        .sql("SELECT country, COUNT(*) AS c FROM profiles GROUP BY country ORDER BY country")
+        .await
+        .expect("plan parse")
+        .create_physical_plan()
+        .await
+        .expect("create physical plan (snapshots pre-compaction parquet_location)");
+
+    // ── Step 3: run the REAL compaction task. grace ~= 0 so the eventual-delete
+    //    drain can fire, but the swap itself leaves the old object intact for the
+    //    in-flight plan. Wait for the rewrite to COMPLETE — observable on BOTH
+    //    buggy (in-place overwrite) and fixed (versioned) code as the catalog
+    //    row_count dropping to the live count. ──
+    // Short scan_interval so the eventual-delete drain (which runs once per scan
+    // pass) fires within the test; grace ~= 0 so an enqueued object is due by the
+    // next pass. The swap happens on pass 1 and the drain on pass ~2, leaving a
+    // ~1s window where the old object is provably still present.
+    let mut task = BackgroundCompactionTask::new(
+        Arc::clone(&catalog),
+        data_dir.clone(),
+        Arc::clone(&bitmaps),
+        new_pk_index_registry(),
+        new_table_provider_registry(),
+        Arc::new(ParquetMetadataCache::new(256)),
+    )
+    .with_policy(CompactionPolicy {
+        min_segment_age: Duration::from_millis(1),
+        min_invalid_rows: 1,
+        min_invalid_ratio: 0.01,
+        scan_interval: Duration::from_secs(1),
+    })
+    .with_object_store_config(Arc::clone(&config))
+    .with_orphan_grace(Duration::from_millis(1));
+    task.start();
+
+    let live_rows_usize = usize::try_from(live_rows).expect("fits");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut compacted = false;
+    while Instant::now() < deadline {
+        if catalog_row_count(&catalog, "profiles", &segment_id) == Some(live_rows_usize) {
+            compacted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        compacted,
+        "compaction must rewrite the segment to the live row count within 10s"
+    );
+
+    // ── Old-key survival: immediately after the swap, before the next drain
+    //    pass, the pre-swap object must still exist so an in-flight reader can
+    //    GET it. (On in-place-overwrite `main` the catalog URL is unchanged and
+    //    this same key now holds the SMALLER compacted object — the next
+    //    assertion's in-flight read is what faults.) ──
+    assert!(
+        head_size(&store, &old_key).await.is_some(),
+        "pre-swap S3 object must still exist right after the compaction swap"
+    );
+
+    // ── Step 4 (PRIMARY repro — red on in-place-overwrite `main`): EXECUTE the
+    //    plan captured BEFORE compaction. On buggy code the compacted (smaller)
+    //    object replaced the SAME key this plan holds, so the lazy row-group GETs
+    //    fault → Parquet range/decode error → QueryError::Execution → HTTP 500.
+    //    On the fixed code the old object still exists under its own versioned
+    //    key, so the scan succeeds. ──
+    let batches = datafusion::physical_plan::collect(Arc::clone(&planned), ctx.task_ctx())
+        .await
+        .expect("in-flight scan planned before compaction must not fault after the swap");
+    let in_flight_count: i64 = batches
+        .iter()
+        .map(|b| {
+            b.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count Int64")
+                .iter()
+                .map(|v| v.unwrap_or(0))
+                .sum::<i64>()
+        })
+        .sum();
+    assert_eq!(
+        in_flight_count, live_rows,
+        "in-flight scan must return the live (bitmap-applied) row count"
+    );
+
+    // The catalog must now point at a NEW versioned object (the fix); on buggy
+    // in-place code this stays equal to old_url.
+    let new_url = catalog_parquet_location(&catalog, "profiles", &segment_id)
+        .expect("segment still has a parquet_location after compaction");
+    assert_ne!(
+        new_url, old_url,
+        "compaction must repoint parquet_location to a NEW versioned object, not overwrite \
+         the live one in place (FLA-117)"
+    );
+    assert!(
+        new_url.contains("/data-") && new_url.ends_with(".parquet"),
+        "compacted segment must use a versioned data-<version>.parquet key, got {new_url}"
+    );
+
+    // ── Eventual delete (no leak): after the grace elapses, a drain pass must
+    //    physically remove the old object. The task keeps scanning, so poll. ──
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut deleted = false;
+    while Instant::now() < deadline {
+        if head_size(&store, &old_key).await.is_none() {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.shutdown().await;
+    assert!(
+        deleted,
+        "old S3 object must be deferred-deleted after the grace period (no leak)"
+    );
+
+    // ── Correctness: a fresh scan reads the compacted versioned object. ──
+    assert_eq!(
+        scalar_count(&ctx, "SELECT COUNT(*) FROM profiles").await,
+        live_rows,
+        "post-compaction COUNT(*) must still equal the live row count"
+    );
+    // New object exists; physically holds exactly the live rows.
+    let (_, batches) = object_storage::read_record_batches(&config, &new_url, None)
+        .await
+        .expect("read compacted versioned S3 object");
+    let physical_rows: i64 = batches
+        .iter()
+        .map(|b| i64::try_from(b.num_rows()).expect("fits"))
+        .sum();
+    assert_eq!(
+        physical_rows, live_rows,
+        "compacted versioned Parquet must contain exactly the live rows"
+    );
+}
+
+/// Concurrent variant: aggressive compaction running WHILE a scan fan-out hits
+/// the same S3 table. Asserts zero execution errors (no 500s) and that the
+/// compaction path actually ran (parquet_location flipped to a versioned URL).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_compaction_never_500s_active_queries() {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = s3_config("fla117-concurrent");
+
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+    let bitmaps = bitmap_registry::new_bitmap_registry();
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table_with_config(
+            "profiles",
+            profiles_schema(),
+            None,
+            Some(UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["user_id".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            }),
+        )
+        .expect("create profiles");
+        cat.save().expect("save");
+    }
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
+        "user_id".to_owned(),
+    ])));
+
+    // Several S3 segments; invalidate >20% of each so every one is a candidate.
+    const SEGMENTS: i64 = 4;
+    const INVALID_PER_SEG: u32 = 600; // 30% of 2000, ≥ 1000? -> use min_invalid_rows low
+    let mut segment_ids = Vec::new();
+    for s in 0..SEGMENTS {
+        let base = s * ROWS_PER_SEGMENT;
+        let id = flush_segment_to_s3(
+            profiles_batch(base),
+            "profiles",
+            &data_dir,
+            &profiles_schema(),
+            &catalog,
+            &bitmaps,
+            Some(&upsert_mgr),
+            &config,
+            0,
+            base + ROWS_PER_SEGMENT - 1,
+        )
+        .await;
+        backdate_segment(&catalog, "profiles", &id);
+        if let Some(lock) = bitmap_registry::get_bitmap(&bitmaps, "profiles", &id) {
+            let mut bm = lock.write().expect("bitmap write");
+            for doc in 0..INVALID_PER_SEG {
+                bm.remove(doc);
+            }
+        }
+        segment_ids.push(id);
+    }
+
+    let ctx = build_session(&catalog, &data_dir, &bitmaps, &config);
+
+    // Aggressive policy: tiny thresholds + fast scan so rewrites happen during
+    // the query fan-out. The grace is the protection window for in-flight readers
+    // — it MUST exceed any query's plan→exec gap, so set it well past the run
+    // length. (With grace≈0 the protection collapses: an object could be drained
+    // between a query's plan and exec, which is exactly the 500 we're preventing.
+    // The eventual-delete-after-grace path is covered deterministically by
+    // `compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_old_object`.)
+    let policy = CompactionPolicy {
+        min_segment_age: Duration::from_millis(1),
+        min_invalid_rows: 1,
+        min_invalid_ratio: 0.01,
+        scan_interval: Duration::from_millis(20),
+    };
+    let mut task = BackgroundCompactionTask::new(
+        Arc::clone(&catalog),
+        data_dir.clone(),
+        Arc::clone(&bitmaps),
+        new_pk_index_registry(),
+        new_table_provider_registry(),
+        Arc::new(ParquetMetadataCache::new(256)),
+    )
+    .with_policy(policy)
+    .with_object_store_config(Arc::clone(&config))
+    .with_orphan_grace(Duration::from_secs(60));
+    task.start();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let exec_errors = Arc::new(AtomicU64::new(0));
+    let runs = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    for worker in 0..4u64 {
+        let ctx = ctx.clone();
+        let stop = Arc::clone(&stop);
+        let errors = Arc::clone(&exec_errors);
+        let runs = Arc::clone(&runs);
+        handles.push(tokio::spawn(async move {
+            let queries = [
+                "SELECT COUNT(*) FROM profiles",
+                "SELECT country, COUNT(*) AS c FROM profiles GROUP BY country ORDER BY c DESC",
+                "SELECT COUNT(*) FROM profiles WHERE country = 'US'",
+            ];
+            while !stop.load(Ordering::Relaxed) {
+                let sql = queries
+                    [(worker as usize + runs.load(Ordering::Relaxed) as usize) % queries.len()];
+                // Mirror the HTTP handler: plan then collect. Either step erroring
+                // is a 500-equivalent.
+                match ctx.sql(sql).await {
+                    Ok(df) => match df.collect().await {
+                        Ok(_) => {
+                            runs.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            eprintln!("FLA-117 collect error (would be a 500): {sql}: {e:#}");
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("FLA-117 plan error: {sql}: {e:#}");
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    // Let queries and compaction overlap.
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.await.expect("query worker must not panic");
+    }
+    task.shutdown().await;
+
+    assert_eq!(
+        exec_errors.load(Ordering::Relaxed),
+        0,
+        "no query may 500 while compaction rewrites S3 objects (FLA-117)"
+    );
+    assert!(
+        runs.load(Ordering::Relaxed) > 0,
+        "queries should have executed"
+    );
+
+    // Prove the compaction path actually ran: at least one segment's
+    // parquet_location flipped to a versioned data-<version>.parquet URL.
+    let versioned = {
+        let cat = catalog.read().expect("catalog read");
+        cat.get_table("profiles")
+            .expect("profiles table")
+            .segments()
+            .iter()
+            .any(|s| {
+                s.parquet_location
+                    .as_deref()
+                    .is_some_and(|u| u.contains("/data-") && u.ends_with(".parquet"))
+            })
+    };
+    assert!(
+        versioned,
+        "at least one segment must have been compacted to a versioned key (path assertion)"
     );
 }
 
