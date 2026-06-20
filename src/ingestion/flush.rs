@@ -156,6 +156,14 @@ pub async fn flush_batches_with_cube(
             "segment already exists on disk, skipping write (idempotent flush)"
         );
 
+        // Record the inverted/bloom hashes here too. This branch fires after a
+        // crash that wrote data.parquet (with bloom filters inline) and
+        // inverted.idx but did not persist the segment to the catalog. Without
+        // recording the hashes, recovery would hit the `None` arm and rebuild
+        // both indexes on every restart — the exact FLA-122 bug. Recovery's
+        // inverted `Some` arm still re-checks file existence, so recording the
+        // hash is safe even if inverted.idx was not yet written before the
+        // crash (it will rebuild only that segment, not all of them).
         return Ok(Some(SegmentMetadata {
             id: segment_id,
             row_count: on_disk_row_count,
@@ -165,8 +173,12 @@ pub async fn flush_batches_with_cube(
             index_size_bytes: None,
             indexed_at: None,
             invalid_row_count: None,
-            inverted_index_hash: None,
-            bloom_filter_hash: None,
+            inverted_index_hash: inverted_index_columns
+                .filter(|c| !c.is_empty())
+                .map(crate::catalog::compute_inverted_index_hash),
+            bloom_filter_hash: bloom_filter_columns
+                .filter(|c| !c.is_empty())
+                .map(crate::catalog::compute_bloom_filter_hash),
             range_index_hash: None,
             parquet_location: None,
         }));
@@ -240,6 +252,14 @@ pub async fn flush_batches_with_cube(
             )
         })?
         .len();
+
+    // Record the bloom filter config hash whenever bloom filters were written
+    // into the Parquet above (via build_writer_properties). Without this,
+    // recovery sees a `None` hash and rewrites the whole Parquet on every
+    // restart even though the bloom filters are already present (FLA-122).
+    let bloom_filter_hash = bloom_filter_columns
+        .filter(|c| !c.is_empty())
+        .map(crate::catalog::compute_bloom_filter_hash);
 
     // Prepare inverted index build input by zipping the two Options together.
     // Clone the batch before the star-tree/cube closures take ownership.
@@ -336,16 +356,22 @@ pub async fn flush_batches_with_cube(
         .context("cube index build failed during flush")?;
     }
 
-    // Build inverted index if columns are configured.
-    if let Some((inv_cols, batch)) = inv_build_input {
+    // Build inverted index if columns are configured. Record the config hash so
+    // recovery recognizes the on-disk inverted.idx as valid and skips a needless
+    // rebuild on restart (FLA-122).
+    let inverted_index_hash = if let Some((inv_cols, batch)) = inv_build_input {
         let seg_dir = segment_dir.clone();
+        let hash = crate::catalog::compute_inverted_index_hash(&inv_cols);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             inverted_index::build_and_write(&seg_dir, &[batch], &inv_cols)
         })
         .await
         .context("inverted index build task panicked")?
         .context("inverted index build failed during flush")?;
-    }
+        Some(hash)
+    } else {
+        None
+    };
 
     // Build range index if columns are configured.
     if let Some(ri_cols) = range_index_columns.filter(|c| !c.is_empty()) {
@@ -371,8 +397,8 @@ pub async fn flush_batches_with_cube(
         index_size_bytes,
         indexed_at,
         invalid_row_count: None,
-        inverted_index_hash: None,
-        bloom_filter_hash: None,
+        inverted_index_hash,
+        bloom_filter_hash,
         range_index_hash: None,
         parquet_location: None,
     };
@@ -1347,6 +1373,183 @@ mod tests {
 
         // Empty offset.
         assert!(!is_deterministic_segment_id("events", "events__p0__o"));
+    }
+
+    /// FLA-122 root-cause reproduction: the live flush path builds the
+    /// inverted index file inline, so the metadata it returns (and that gets
+    /// persisted to the catalog) MUST record the matching `inverted_index_hash`.
+    /// Otherwise recovery sees `None` and rebuilds the index on every restart
+    /// even though `inverted.idx` is already on disk and the config is unchanged.
+    #[tokio::test]
+    async fn flush_records_inverted_index_hash_when_built_inline() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0]);
+
+        let inverted_columns = vec!["name".to_owned()];
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            Some(&inverted_columns),
+            None,
+            None,
+            None,
+            None,
+            0,
+            10,
+            None,
+        )
+        .await
+        .expect("flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        // The index file was built inline on disk.
+        let seg_dir = tmp.path().join("tables").join("events").join(&meta.id);
+        assert!(
+            seg_dir
+                .join(inverted_index::INVERTED_INDEX_FILENAME)
+                .exists(),
+            "flush must build inverted.idx inline"
+        );
+
+        // The hash MUST be recorded so recovery can skip the rebuild.
+        let expected = crate::catalog::compute_inverted_index_hash(&inverted_columns);
+        assert_eq!(
+            meta.inverted_index_hash.as_deref(),
+            Some(expected.as_str()),
+            "flush built inverted.idx but did not record its hash — recovery will \
+             rebuild on every restart (FLA-122)"
+        );
+    }
+
+    /// FLA-122 root-cause reproduction for bloom: the live flush writes bloom
+    /// filters into the Parquet inline, so the returned metadata MUST record the
+    /// matching `bloom_filter_hash`.
+    #[tokio::test]
+    async fn flush_records_bloom_filter_hash_when_written_inline() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0]);
+
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            Some(&bloom_configs),
+            None,
+            None,
+            None,
+            0,
+            10,
+            None,
+        )
+        .await
+        .expect("flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        let expected = crate::catalog::compute_bloom_filter_hash(&bloom_configs);
+        assert_eq!(
+            meta.bloom_filter_hash.as_deref(),
+            Some(expected.as_str()),
+            "flush wrote bloom filters into Parquet but did not record their hash — \
+             recovery will rewrite the Parquet on every restart (FLA-122)"
+        );
+    }
+
+    /// FLA-122 idempotent-replay path: when `data.parquet` already exists from a
+    /// crash-after-write-before-catalog-commit, flush takes the early-return
+    /// branch. That branch MUST also record the inverted/bloom hashes, otherwise
+    /// the replayed segment is committed with `None` hashes and recovery rebuilds
+    /// both indexes on every restart — the same bug, via a different code path.
+    #[tokio::test]
+    async fn idempotent_flush_records_inverted_and_bloom_hashes() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let inverted_columns = vec!["name".to_owned()];
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+
+        // First flush writes data.parquet (+ inverted.idx, + inline bloom).
+        let first = flush_batches(
+            vec![make_batch(
+                &schema,
+                &[1, 2, 3],
+                &["a", "b", "a"],
+                &[1.0, 2.0, 3.0],
+            )],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            Some(&inverted_columns),
+            Some(&bloom_configs),
+            None,
+            None,
+            None,
+            0,
+            10,
+            None,
+        )
+        .await
+        .expect("first flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        // Second flush at the same offset hits the idempotent early-return
+        // branch because data.parquet already exists on disk.
+        let second = flush_batches(
+            vec![make_batch(
+                &schema,
+                &[1, 2, 3],
+                &["a", "b", "a"],
+                &[1.0, 2.0, 3.0],
+            )],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            Some(&inverted_columns),
+            Some(&bloom_configs),
+            None,
+            None,
+            None,
+            0,
+            10,
+            None,
+        )
+        .await
+        .expect("idempotent flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        assert_eq!(
+            second.id, first.id,
+            "idempotent flush must return the same segment id"
+        );
+        let expected_inverted = crate::catalog::compute_inverted_index_hash(&inverted_columns);
+        let expected_bloom = crate::catalog::compute_bloom_filter_hash(&bloom_configs);
+        assert_eq!(
+            second.inverted_index_hash.as_deref(),
+            Some(expected_inverted.as_str()),
+            "idempotent early-return must record inverted_index_hash (FLA-122)"
+        );
+        assert_eq!(
+            second.bloom_filter_hash.as_deref(),
+            Some(expected_bloom.as_str()),
+            "idempotent early-return must record bloom_filter_hash (FLA-122)"
+        );
     }
 
     #[test]

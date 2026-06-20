@@ -500,7 +500,10 @@ mod tests {
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
     use rust_olap::table_config::TableConfig;
 
-    use crate::recovery::{TableIndexInfo, collect_star_tree_jobs};
+    use crate::recovery::{
+        TableIndexInfo, collect_bloom_filter_jobs, collect_inverted_index_jobs,
+        collect_star_tree_jobs,
+    };
     use crate::repl::ReplState;
     use crate::repl::commands::index::handle_index_set;
     use crate::repl::commands::load::handle_load;
@@ -1344,5 +1347,280 @@ mod tests {
             }
             other => panic!("expected StarTree action, got {other:?}"),
         }
+    }
+
+    /// Build a real Parquet segment on disk plus its `inverted.idx`, then build
+    /// a `Catalog` whose segment carries the committed `inverted_index_hash`,
+    /// save it, and return the *reloaded* catalog. This models the exact state
+    /// at process restart: index files on local disk, hash persisted in
+    /// `catalog.json`.
+    fn build_persisted_inverted_segment(
+        data_dir: &Path,
+        table: &str,
+        seg_id: &str,
+        columns: &[String],
+    ) -> (Arc<RwLock<Catalog>>, String) {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("pop", DataType::Int64, false),
+        ]));
+
+        let seg_dir = data_dir.join("tables").join(table).join(seg_id);
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+
+        // Write a real, readable Parquet so validate_segments keeps the segment.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["nyc", "sf", "nyc"])),
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3])),
+            ],
+        )
+        .expect("create batch");
+        let parquet_path = seg_dir.join("data.parquet");
+        let file = std::fs::File::create(&parquet_path).expect("create parquet");
+        let mut writer =
+            ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("create writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        // Build the REAL inverted index file the same way the indexer does.
+        rust_olap::inverted_index::build_and_write(&seg_dir, std::slice::from_ref(&batch), columns)
+            .expect("build inverted index");
+        assert!(
+            seg_dir
+                .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME)
+                .exists(),
+            "inverted.idx must exist before save/reload"
+        );
+
+        let inverted_hash = rust_olap::catalog::compute_inverted_index_hash(columns);
+
+        let mut cat = Catalog::load(data_dir).expect("load empty catalog");
+        cat.create_table_with_config(table, schema, None, None)
+            .expect("create table");
+        cat.set_inverted_index_columns(table, columns.to_vec())
+            .expect("set inverted columns");
+        cat.add_segment(
+            table,
+            rust_olap::catalog::SegmentMetadata {
+                id: seg_id.to_owned(),
+                row_count: 3,
+                size_bytes: 1024,
+                created_at: chrono::Utc::now(),
+                index_config_hash: None,
+                index_size_bytes: None,
+                indexed_at: None,
+                invalid_row_count: None,
+                inverted_index_hash: None,
+                bloom_filter_hash: None,
+                range_index_hash: None,
+                parquet_location: None,
+            },
+        )
+        .expect("add segment");
+        // Commit the inverted-index hash exactly as the background indexer does
+        // after it finishes building (indexer.rs update_segment_inverted_index +
+        // save).
+        cat.update_segment_inverted_index(table, seg_id, &inverted_hash)
+            .expect("commit inverted hash");
+        cat.save().expect("save catalog");
+
+        // Reload from disk — this is the restart boundary.
+        let reloaded = Catalog::load(data_dir).expect("reload catalog");
+        (Arc::new(RwLock::new(reloaded)), inverted_hash)
+    }
+
+    fn table_index_info(catalog_arc: &Arc<RwLock<Catalog>>, table: &str) -> TableIndexInfo {
+        let cat = catalog_arc.read().unwrap();
+        let meta = cat.get_table(table).unwrap();
+        TableIndexInfo {
+            name: table.to_owned(),
+            star_tree_config: meta.star_tree_config().cloned(),
+            inverted_columns: meta.inverted_index_columns().map(<[String]>::to_vec),
+            bloom_configs: meta
+                .bloom_filter_columns()
+                .map(<[rust_olap::catalog::BloomFilterColumnConfig]>::to_vec),
+            segments: meta.segments().to_vec(),
+        }
+    }
+
+    /// FLA-122: after a restart, a segment whose inverted index file is present
+    /// on disk AND whose `inverted_index_hash` survived a catalog save+reload
+    /// must NOT be queued for a rebuild.
+    #[test]
+    fn inverted_index_skips_rebuild_when_persisted_and_valid() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let columns = vec!["city".to_owned()];
+        let (catalog_arc, inverted_hash) =
+            build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
+
+        // Sanity: the hash actually round-tripped through catalog.json.
+        {
+            let cat = catalog_arc.read().unwrap();
+            let seg = &cat.get_table("events").unwrap().segments()[0];
+            assert_eq!(
+                seg.inverted_index_hash.as_deref(),
+                Some(inverted_hash.as_str()),
+                "inverted_index_hash must survive save+reload"
+            );
+        }
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_inverted_index_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            0,
+            "persisted+valid inverted index must NOT be rebuilt on restart, got {jobs:?}"
+        );
+    }
+
+    /// AC3 guard: a genuinely missing inverted index file (hash present) must
+    /// still be rebuilt.
+    #[test]
+    fn inverted_index_rebuilds_when_file_missing() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let columns = vec!["city".to_owned()];
+        let (catalog_arc, _hash) =
+            build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
+
+        // Delete the index file to simulate a lost/corrupt index.
+        let idx_path = data_dir
+            .join("tables")
+            .join("events")
+            .join("seg_001")
+            .join(rust_olap::inverted_index::INVERTED_INDEX_FILENAME);
+        std::fs::remove_file(&idx_path).expect("remove inverted index");
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_inverted_index_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "missing inverted index file MUST be rebuilt (AC3)"
+        );
+    }
+
+    /// AC3 guard: a hash mismatch (config changed) must still rebuild even when
+    /// the file is present.
+    #[test]
+    fn inverted_index_rebuilds_when_hash_mismatched() {
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let columns = vec!["city".to_owned()];
+        let (catalog_arc, _hash) =
+            build_persisted_inverted_segment(&data_dir, "events", "seg_001", &columns);
+
+        // Change the configured columns so the live config hash no longer
+        // matches the persisted segment hash.
+        {
+            let mut cat = catalog_arc.write().unwrap();
+            cat.set_inverted_index_columns("events", vec!["city".to_owned(), "pop".to_owned()])
+                .expect("update inverted columns");
+        }
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_inverted_index_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "hash-mismatched inverted index MUST be rebuilt (AC3)"
+        );
+    }
+
+    /// FLA-122 bloom path: a segment whose bloom filter hash survived a
+    /// save+reload (and whose Parquet carries the bloom filters) must NOT be
+    /// rebuilt on every restart.
+    #[test]
+    fn bloom_filter_skips_rebuild_when_persisted_and_valid() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use rust_olap::catalog::BloomFilterColumnConfig;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("city", DataType::Utf8, false),
+            Field::new("pop", DataType::Int64, false),
+        ]));
+        let seg_dir = data_dir.join("tables").join("events").join("seg_001");
+        std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["nyc", "sf"])),
+                Arc::new(Int64Array::from(vec![1_i64, 2])),
+            ],
+        )
+        .expect("create batch");
+        let file = std::fs::File::create(seg_dir.join("data.parquet")).expect("create parquet");
+        let mut writer =
+            ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("create writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "city".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let bloom_hash = rust_olap::catalog::compute_bloom_filter_hash(&bloom_configs);
+
+        let mut cat = Catalog::load(&data_dir).expect("load catalog");
+        cat.create_table_with_config("events", schema, None, None)
+            .expect("create table");
+        cat.set_bloom_filter_columns("events", bloom_configs.clone())
+            .expect("set bloom columns");
+        cat.add_segment(
+            "events",
+            rust_olap::catalog::SegmentMetadata {
+                id: "seg_001".to_owned(),
+                row_count: 2,
+                size_bytes: 1024,
+                created_at: chrono::Utc::now(),
+                index_config_hash: None,
+                index_size_bytes: None,
+                indexed_at: None,
+                invalid_row_count: None,
+                inverted_index_hash: None,
+                bloom_filter_hash: None,
+                range_index_hash: None,
+                parquet_location: None,
+            },
+        )
+        .expect("add segment");
+        cat.update_segment_bloom_filter("events", "seg_001", &bloom_hash)
+            .expect("commit bloom hash");
+        cat.save().expect("save catalog");
+
+        let reloaded = Catalog::load(&data_dir).expect("reload catalog");
+        let catalog_arc = Arc::new(RwLock::new(reloaded));
+
+        let table_info = table_index_info(&catalog_arc, "events");
+        let table_dir = data_dir.join("tables").join("events");
+        let jobs = collect_bloom_filter_jobs(&table_info, &table_dir);
+        assert_eq!(
+            jobs.len(),
+            0,
+            "persisted+valid bloom filter must NOT be rebuilt on restart, got {jobs:?}"
+        );
     }
 }
