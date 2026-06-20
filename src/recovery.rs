@@ -192,11 +192,20 @@ pub fn recover_indexes(
     Ok(())
 }
 
-pub fn recover_ingestions(
+/// Recover ingestions, flipping each table's recovery status in the registry as
+/// its pipeline resumes (FLA-121).
+///
+/// After a table's `start_ingestion_pipeline` returns `Ok` (its PK index is
+/// rebuilt), the table is marked [`RecoveryStatus::Ready`] so the query gate
+/// lifts. A per-table failure marks it [`RecoveryStatus::Failed`] and logs, but
+/// never aborts the remaining tables or process startup. Tables without an
+/// ingestion config are left as the registry seeded them (Ready).
+pub fn recover_ingestions_tracked(
     ctx: &SessionContext,
     data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
+    recovery_registry: &rust_olap::health::RecoveryRegistry,
 ) -> Result<()> {
     let tables_to_recover: Vec<(String, IngestionConfig)> = {
         let cat = catalog
@@ -221,9 +230,27 @@ pub fn recover_ingestions(
 
     let mut failures = 0;
     for (table_name, config) in tables_to_recover {
-        if let Err(e) = resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
-            eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
-            failures += 1;
+        match resume_ingestion(ctx, data_dir, catalog, repl_state, &table_name, &config) {
+            Ok(()) => {
+                if let Err(e) = rust_olap::health::mark(
+                    recovery_registry,
+                    &table_name,
+                    rust_olap::health::RecoveryStatus::Ready,
+                ) {
+                    eprintln!("Warning: failed to mark '{table_name}' ready: {e}");
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to recover ingestion for '{table_name}': {e:#}");
+                if let Err(me) = rust_olap::health::mark(
+                    recovery_registry,
+                    &table_name,
+                    rust_olap::health::RecoveryStatus::Failed,
+                ) {
+                    eprintln!("Warning: failed to mark '{table_name}' failed: {me}");
+                }
+                failures += 1;
+            }
         }
     }
 
@@ -232,6 +259,19 @@ pub fn recover_ingestions(
     }
 
     Ok(())
+}
+
+/// Recover ingestions without tracking per-table recovery status (REPL / no-gate
+/// callers). Delegates to [`recover_ingestions_tracked`] with a throwaway no-op
+/// registry so the two paths stay structurally identical.
+pub fn recover_ingestions(
+    ctx: &SessionContext,
+    data_dir: &Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+) -> Result<()> {
+    let noop = rust_olap::health::new_recovery_registry();
+    recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, &noop)
 }
 
 fn resume_ingestion(
