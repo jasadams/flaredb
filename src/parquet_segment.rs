@@ -1337,17 +1337,48 @@ impl Segment for ParquetSegment {
     }
 
     fn can_prune(&self, request: &AggregationRequest) -> bool {
-        // 1. Stats pruning — O(1) check against per-column min/max.
+        // 1. Stats pruning — O(1) check against per-column min/max. ALWAYS
+        //    runs: it is in-memory, free, and orthogonal to the star-tree
+        //    (a value outside this segment's min/max is absent regardless of
+        //    how the request is served).
         if self.stats_prove_no_match(request) {
             return true;
         }
+
+        // FLA-119 Fix C: when this segment can serve the request via its
+        // star-tree, the star-tree itself serves AND prunes the equality
+        // predicate during execution (its descent over the split dimensions
+        // yields an empty result for an absent value), so loading the
+        // multi-MB inverted/bloom index here to prune-probe yields NO
+        // additional pruning — it is pure plan-time cost (the symptom this
+        // ticket fixes: an equality on an inverted-indexed split dimension
+        // loading every segment's inverted.idx during planning). Skip both
+        // the bloom (step 2) and inverted (step 3) prune-probes in that case.
+        //
+        // Correctness-neutral: pruning is purely a plan-time optimization. An
+        // absent split-dimension value descends to an empty star-tree result
+        // whether or not we prune here, so no segment is wrongly included or
+        // excluded and results are byte-identical. `can_use_star_tree` already
+        // verifies (via `all_predicates_covered`) that every equality-predicate
+        // column is a split dimension, so the star-tree genuinely covers the
+        // equality. The stats prune above is intentionally NOT gated by this.
+        //
+        // This uses `can_use_star_tree(request)` directly, NOT the broader
+        // `star_tree_request` (which can additionally make a segment servable by
+        // eliding vacuously-true range predicates). That is deliberate and
+        // conservative: an elision-only-servable request is treated as
+        // non-servable here, so it may still load the index to prune-probe. The
+        // gate can therefore never SUPPRESS legitimate pruning — at worst it
+        // leaves a small optimization gap for the rarer elision case.
+        let star_tree_servable = self.can_use_star_tree(request);
 
         // 2. Bloom pruning — O(1) per predicate hash probe.
         //    Gate the (potentially multi-MB) bloom-filter file load on whether
         //    any predicate column is actually covered by a bloom filter. A
         //    column with no bloom filter can never be pruned by it, so loading
         //    the filter set for such a predicate is pure waste (FLA-119).
-        if !request.predicates.is_empty()
+        if !star_tree_servable
+            && !request.predicates.is_empty()
             && self
                 .indexes
                 .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
@@ -1369,8 +1400,10 @@ impl Segment for ParquetSegment {
         //    Does NOT intersect with the validity bitmap — intentionally
         //    less precise than build_filter() but avoids O(dead-rows) cost.
         //    Gate the (potentially multi-MB) inverted-index file load on
-        //    column membership, same as bloom above (FLA-119).
-        if !request.predicates.is_empty()
+        //    column membership, same as bloom above (FLA-119), and on the
+        //    star-tree serviceability gate (FLA-119 Fix C, see above).
+        if !star_tree_servable
+            && !request.predicates.is_empty()
             && self
                 .indexes
                 .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))

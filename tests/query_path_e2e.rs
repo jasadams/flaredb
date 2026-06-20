@@ -1860,13 +1860,23 @@ async fn can_prune_does_not_load_inverted_for_non_inverted_dimension() {
 }
 
 /// No-regression companion: an equality predicate on the genuinely inverted
-/// dimension `country` MUST still load the inverted index (the gate only skips
-/// non-inverted columns), proving FLA-119 did not disable inverted pruning.
+/// column `country` MUST still load the inverted index when the query is NOT
+/// star-tree-servable (the gate only skips non-inverted columns and
+/// star-tree-servable queries), proving FLA-119 did not disable inverted
+/// pruning.
+///
+/// FLA-119 Fix C note: this table is built WITHOUT a star-tree config so the
+/// filtered `COUNT(*)` routes via the optimizer's `try_inverted_count_star` path
+/// to the `SegmentQuery` (inverted) path with no segment being
+/// star-tree-servable. Were a star-tree config present and the query fully
+/// covered, Fix C would correctly SKIP the inverted prune-probe (the star-tree
+/// would serve and prune the equality at execution time), and there would be no
+/// inverted load to assert. The star-tree-servable skip is covered by
+/// `prune_probe_startree_gate::fix_c_*`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn can_prune_still_loads_inverted_for_inverted_dimension() {
     let h = OptimizationTestHarness::builder()
         .table("t", CLICKSTREAM_CSV)
-        .star_tree_config(clickstream_star_tree_config())
         .inverted_index_columns(vec!["country".to_owned()])
         .extra_segment(CLICKSTREAM_BATCH2)
         .build()
@@ -1875,13 +1885,16 @@ async fn can_prune_still_loads_inverted_for_inverted_dimension() {
     // `country = 'MX'` is absent from every segment but lies WITHIN the column's
     // byte-range stats [BR, US], so stats pruning cannot short the path — the
     // inverted index must be consulted (loaded) to prove absence and prune.
-    let sql = "SELECT browser, SUM(duration_ms) FROM t WHERE country = 'MX' GROUP BY browser";
+    // `COUNT(*)` with no GROUP BY routes via `try_inverted_count_star` (no
+    // star-tree config), so the query is NOT star-tree-servable.
+    let sql = "SELECT COUNT(*) FROM t WHERE country = 'MX'";
     let _ = h.query_path(sql).await;
 
     assert!(
         h.inverted_cache.miss_count() >= 1,
-        "the inverted index MUST be loaded for an inverted predicate column \
-         ('country') — the FLA-119 gate only skips non-inverted columns"
+        "the inverted index MUST be loaded for a NON-servable inverted predicate \
+         column ('country') — the FLA-119 gate only skips non-inverted columns \
+         and star-tree-servable queries"
     );
 }
 
