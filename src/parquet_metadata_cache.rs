@@ -12,7 +12,7 @@ use datafusion::datasource::physical_plan::{ParquetFileMetrics, ParquetFileReade
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::{AsyncFileReader, ParquetObjectReader};
 use parquet::errors::ParquetError;
@@ -49,9 +49,12 @@ struct CacheInner {
 /// - `Local`: a local-filesystem Parquet file, keyed by its absolute path and
 ///   validated on every lookup against the file's current size + mtime
 ///   (compaction/retention can replace a local file in place).
-/// - `Immutable`: an object-store URL (S3/GCS/Azure). The URL names an
-///   immutable object — a new write produces a new key — so there is nothing
-///   to validate and the footer is fetched at most once per node.
+/// - `Immutable`: an object-store URL (S3/GCS/Azure), keyed per-URL with no
+///   per-lookup size/mtime validation — the footer is fetched at most once per
+///   node. The cold fetch derives the footer offset from a live `store.head()`
+///   (NOT the catalog size), so it is correct even when compaction or the
+///   bloom-filter rewrite replaced the object in place at the same key with a
+///   different size (FLA-120).
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 enum CacheKey {
     Local(PathBuf),
@@ -61,8 +64,7 @@ enum CacheKey {
 struct CacheEntry {
     metadata: Arc<ParquetMetaData>,
     /// `Some((size, mtime))` for local entries (validated on lookup); `None`
-    /// for immutable object-store entries (never validated — the URL is the
-    /// identity of an immutable object).
+    /// for object-store entries (keyed per-URL, not re-validated on lookup).
     validation: Option<(u64, SystemTime)>,
 }
 
@@ -253,28 +255,28 @@ impl ParquetMetadataCache {
         Ok(arc)
     }
 
-    /// Load [`ParquetMetaData`] for an immutable object-store segment, serving
-    /// from the cache when an entry for `location_key` already exists.
+    /// Load [`ParquetMetaData`] for an object-store segment, serving from the
+    /// cache when an entry for `location_key` already exists.
     ///
     /// `key` is the object-store path within `store`; `location_key` is the
-    /// stable cache identity (the full `s3://…` URL the segment reports). The
-    /// object is immutable — a new write produces a new URL — so there is no
-    /// size/mtime validation: the footer is fetched at most once per node and
-    /// every subsequent lookup is a hit.
+    /// stable cache identity (the full `s3://…` URL the segment reports), keyed
+    /// per-URL: the footer is fetched at most once per node and every subsequent
+    /// lookup is a hit.
     ///
-    /// On a miss the footer + page indexes are read via `store` and inserted.
-    /// Errors propagate; there is no fall-back to an unpruned scan (CLAUDE.md:
-    /// no fallback code).
-    ///
-    /// INVARIANT: immutable entries are never invalidated, so callers MUST
-    /// guarantee that once a key's object is written it never changes — a new
-    /// write must produce a new URL/key (and therefore a new `location_key`).
+    /// On a cold miss the footer offset is derived from the object's REAL size
+    /// via a `store.head()`, NOT a caller-supplied catalog size. Compaction and
+    /// the bloom-filter rewrite replace an S3 segment in place at the same key
+    /// with a different-sized object (FLA-120), so trusting the catalog
+    /// `size_bytes` would issue the footer suffix range past EOF (HTTP 416) or
+    /// read the wrong bytes. Reading the live size makes the cold load
+    /// self-healing. The footer and page indexes are then read via `store` and
+    /// inserted. Errors propagate; there is no fall-back to an unpruned scan
+    /// (CLAUDE.md: no fallback code).
     pub async fn get_or_load_immutable(
         &self,
         store: &Arc<dyn ObjectStore>,
         key: &object_store::path::Path,
         location_key: &str,
-        file_size: u64,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
         let cache_key = CacheKey::Immutable(location_key.to_owned());
 
@@ -284,12 +286,25 @@ impl ParquetMetadataCache {
 
         self.miss_count.fetch_add(1, Ordering::Relaxed);
 
+        // Derive the footer offset from the object's REAL size via a HEAD, not
+        // the caller-supplied `file_size` (the catalog `size_bytes`). Compaction
+        // and the bloom-filter rewrite replace an S3 segment in place at the same
+        // key with a different-sized object, and the catalog size can drift from
+        // the live object (FLA-120). A stale size issues the footer suffix range
+        // past EOF (HTTP 416) or reads the wrong trailing bytes. One HEAD per
+        // cold load is bounded — the result is cached — and matches the
+        // `read_record_batches` precedent in `object_storage.rs`.
+        let head = store.head(key).await.map_err(|e| {
+            ParquetError::General(format!("head object for {location_key}: {e}"))
+        })?;
+        let real_size = head.size;
+
         let mut reader =
-            ParquetObjectReader::new(Arc::clone(store), key.clone()).with_file_size(file_size);
+            ParquetObjectReader::new(Arc::clone(store), key.clone()).with_file_size(real_size);
 
         let metadata = ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Optional)
-            .load_and_finish(&mut reader, file_size)
+            .load_and_finish(&mut reader, real_size)
             .await
             .map_err(|e| {
                 ParquetError::General(format!("load parquet metadata for {location_key}: {e}"))
@@ -538,7 +553,6 @@ impl AsyncFileReader for CachedParquetReader {
         // not borrow `self` across the await point.
         let cache = Arc::clone(&self.cache);
         let store = Arc::clone(&self.store);
-        let file_size = self.file_size;
         match &self.key {
             ReaderKey::Local(path) => {
                 let path = path.clone();
@@ -549,7 +563,7 @@ impl AsyncFileReader for CachedParquetReader {
                 let location_key = location_key.clone();
                 async move {
                     cache
-                        .get_or_load_immutable(&store, &path, &location_key, file_size)
+                        .get_or_load_immutable(&store, &path, &location_key)
                         .await
                 }
                 .boxed()

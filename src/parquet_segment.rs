@@ -559,20 +559,21 @@ impl ParquetSegment {
     /// scan delivers batches — unlike positional post-filtering of collected
     /// batches, which silently mis-filters when batches arrive out of file
     /// order (FLA-105).
-    /// Footer metadata for this segment, cached on the instance (segments are
-    /// immutable). Loaded via a ranged S3 read for remote segments, or a
-    /// footer-only file read for local ones. Row-group row counts are all the
-    /// validity access plan needs — no page indexes are loaded.
+    /// Footer metadata for this segment, cached on the instance. Loaded via a
+    /// ranged S3 read for remote segments (the footer offset comes from a live
+    /// `store.head()`, NOT the catalog `size_bytes`, so it self-heals if the
+    /// object was rewritten at a different size — FLA-120), or a footer-only file
+    /// read for local ones. Row-group row counts are all the validity access plan
+    /// needs — no page indexes are loaded.
     async fn segment_footer_metadata(
         &self,
         s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
-        file_size: u64,
     ) -> Result<Arc<ParquetMetaData>> {
         if let Some(metadata) = self.parquet_metadata.get() {
             return Ok(Arc::clone(metadata));
         }
         let metadata = if let Some((url, config)) = s3 {
-            crate::object_storage::load_parquet_metadata(config, url, file_size).await?
+            crate::object_storage::load_parquet_metadata(config, url).await?
         } else {
             let path = self.segment_dir.join("data.parquet");
             let file = std::fs::File::open(&path)
@@ -811,7 +812,7 @@ impl ParquetSegment {
         // ranged read for remote segments, the local file otherwise), so
         // repeated queries don't re-fetch it.
         let (validity_plan, footer_metadata) = if self.valid_doc_ids.is_some() {
-            let metadata = self.segment_footer_metadata(s3, file_size).await?;
+            let metadata = self.segment_footer_metadata(s3).await?;
             (
                 self.build_validity_access_plan_from_metadata(&metadata)?,
                 Some(metadata),
@@ -869,7 +870,7 @@ impl ParquetSegment {
             // OnceLock) and hand it to a PreloadedMetadataReaderFactory so the
             // reader never re-fetches it — sharing the scan/collect/MemTable
             // path with the bitmap branch above, but WITHOUT an access plan.
-            let metadata = self.segment_footer_metadata(s3, file_size).await?;
+            let metadata = self.segment_footer_metadata(s3).await?;
             let store = crate::object_storage::build_object_store(config)?;
 
             if let Some(df_rows) = self
@@ -2584,7 +2585,7 @@ mod tests {
 
         // A direct footer fetch must return the SAME Arc — proving no re-read.
         let refetched = segment
-            .segment_footer_metadata(Some((s3_url.as_str(), &config)), file_size)
+            .segment_footer_metadata(Some((s3_url.as_str(), &config)))
             .await
             .expect("segment_footer_metadata should succeed");
         assert!(
