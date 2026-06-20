@@ -41,11 +41,29 @@ bytes = "1"
 object_store = { version = "0.13", features = ["aws"] }
 url = "2"
 tempfile = "3"
+# Iceberg read-path (Phase 0). Git-pinned to iceberg-rust main @ b4c73df because
+# crates.io 0.9.x is built against datafusion-52/arrow-57 and cannot share a
+# SessionContext with FlareDB's datafusion-53/arrow-58 stack. This rev is on
+# datafusion 53.1 / arrow 58 — verified to unify cleanly with zero new FFI.
+# Temporary pin: swap for a crates.io release once one ships on datafusion 53.
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df", default-features = false }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df" }
+iceberg-datafusion = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df" }
+# RestCatalog at this rev REQUIRES an explicit StorageFactory (no built-in S3
+# default) — this OpenDAL-backed S3 factory supplies the FileIO. Pure-Rust:
+# opendal's S3 service + reqsign use reqwest (rustls) with zero new FFI. Not in
+# the original 3-crate plan; added because the rev's RestCatalog mandates it.
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df", default-features = false, features = ["opendal-s3"] }
+# Pinned as a direct dependency (not just transitive) to force the unified TLS
+# backend to rustls — iceberg + iceberg-catalog-rest pull reqwest, and the
+# pure-Rust policy forbids the native-tls/OpenSSL path. Feature unification across
+# the dependency tree resolves all reqwest users onto rustls-tls.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]
 crc32fast = "1"
-reqwest = { version = "0.12", features = ["json"], default-features = false }
 tower = { version = "0.5", features = ["util"] }
+testcontainers = "0.25"
 
 [lints.rust]
 unsafe_code = "forbid"

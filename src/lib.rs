@@ -10,6 +10,7 @@ pub mod compaction;
 pub mod cube_index;
 pub mod health;
 pub mod hll;
+pub mod iceberg_attach;
 pub mod index_cache;
 pub mod index_catalog;
 pub mod index_filter;

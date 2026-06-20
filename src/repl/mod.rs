@@ -415,6 +415,25 @@ async fn handle_input(
         return Ok(false);
     }
 
+    // `ATTACH ICEBERG CATALOG ...` is not in DataFusion's SQL grammar, so
+    // intercept it before the SQL fall-through. Connection/auth errors surface
+    // explicitly via the `?` — no fallback/degraded mode.
+    if let Some(request) = rust_olap::iceberg_attach::parse_attach_iceberg_catalog(input)? {
+        rust_olap::iceberg_attach::attach_iceberg_catalog(
+            ctx,
+            &request,
+            repl_state.object_store_config.as_deref(),
+        )
+        .await?;
+        println!(
+            "Attached Iceberg catalog '{}' ({} namespace(s) available)",
+            request.catalog_name,
+            ctx.catalog(&request.catalog_name)
+                .map_or(0, |c| c.schema_names().len())
+        );
+        return Ok(false);
+    }
+
     let start = Instant::now();
     let df = ctx.sql(input).await?;
     let results = df.collect().await?;
