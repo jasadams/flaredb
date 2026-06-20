@@ -65,21 +65,58 @@ impl std::fmt::Debug for ObjectStorageConfig {
 }
 
 impl ObjectStorageConfig {
-    /// Full S3 URL for a segment's Parquet file.
+    /// Full S3 URL for a segment's Parquet file (initial flush).
     ///
     /// Format: `s3://{bucket}/tables/{table_name}/{segment_id}/data.parquet`
     pub fn segment_url(&self, table_name: &str, segment_id: &str) -> String {
         format!(
-            "s3://{}/tables/{table_name}/{segment_id}/data.parquet",
-            self.bucket
+            "s3://{}/{}",
+            self.bucket,
+            self.segment_key(table_name, segment_id)
         )
     }
 
-    /// Object store key (path within the bucket) for a segment's Parquet file.
+    /// Object store key (path within the bucket) for a segment's Parquet file
+    /// (initial flush).
     ///
     /// Format: `tables/{table_name}/{segment_id}/data.parquet`
     pub fn segment_key(&self, table_name: &str, segment_id: &str) -> String {
         format!("tables/{table_name}/{segment_id}/data.parquet")
+    }
+
+    /// Full S3 URL for a *versioned* compacted Parquet file.
+    ///
+    /// Compaction writes the rewritten segment to a fresh, unique key instead of
+    /// overwriting the live object in place (FLA-117). In-flight readers that
+    /// planned against the previous URL keep reading the old object until the
+    /// deferred-delete grace period elapses, so an in-place overwrite would
+    /// truncate the object out from under them mid-scan.
+    ///
+    /// Format:
+    /// `s3://{bucket}/tables/{table_name}/{segment_id}/data-{version}.parquet`
+    pub fn segment_url_versioned(
+        &self,
+        table_name: &str,
+        segment_id: &str,
+        version: &str,
+    ) -> String {
+        format!(
+            "s3://{}/{}",
+            self.bucket,
+            self.segment_key_versioned(table_name, segment_id, version)
+        )
+    }
+
+    /// Object store key for a *versioned* compacted Parquet file.
+    ///
+    /// Format: `tables/{table_name}/{segment_id}/data-{version}.parquet`
+    pub fn segment_key_versioned(
+        &self,
+        table_name: &str,
+        segment_id: &str,
+        version: &str,
+    ) -> String {
+        format!("tables/{table_name}/{segment_id}/data-{version}.parquet")
     }
 }
 
@@ -273,6 +310,37 @@ pub async fn delete_prefix(config: &ObjectStorageConfig, key_prefix: &str) -> Re
     Ok(deleted)
 }
 
+/// List every object key under `key_prefix` in the bucket.
+///
+/// Used by the startup orphan-sweep crash backstop (FLA-117): after a restart
+/// kills all in-flight queries, list the keys under each table prefix and delete
+/// any not referenced by the catalog's `parquet_location`s.
+///
+/// `object_store::list` matches whole path *segments*, so this lists from the
+/// last complete path segment of `key_prefix` and applies a raw byte-prefix
+/// filter in code (same technique as [`delete_prefix`]).
+pub async fn list_object_keys(
+    config: &ObjectStorageConfig,
+    key_prefix: &str,
+) -> Result<Vec<String>> {
+    use futures::StreamExt as _;
+    let store = build_object_store(config)?;
+    let list_root = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut listing = if list_root.is_empty() {
+        store.list(None)
+    } else {
+        store.list(Some(&ObjPath::from(list_root)))
+    };
+    let mut keys = Vec::new();
+    while let Some(meta) = listing.next().await {
+        let meta = meta.with_context(|| format!("failed to list objects under '{list_root}'"))?;
+        if meta.location.as_ref().starts_with(key_prefix) {
+            keys.push(meta.location.as_ref().to_owned());
+        }
+    }
+    Ok(keys)
+}
+
 // ─── Download ───────────────────────────────────────────────────────────────
 
 /// Download an S3 object to a local path.
@@ -453,6 +521,46 @@ mod tests {
             config.segment_key("sessions", "seg-001"),
             "tables/sessions/seg-001/data.parquet",
             "segment key must not include bucket prefix"
+        );
+    }
+
+    #[test]
+    fn segment_url_versioned_format() {
+        let config = ObjectStorageConfig {
+            endpoint: "http://localhost:9000".to_owned(),
+            bucket: "flaredb".to_owned(),
+            access_key_id: "key".to_owned(),
+            secret_access_key: "secret".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        };
+        assert_eq!(
+            config.segment_url_versioned("sessions", "seg-001", "abc123"),
+            "s3://flaredb/tables/sessions/seg-001/data-abc123.parquet",
+            "versioned segment URL must embed the version in the filename"
+        );
+        assert_eq!(
+            config.segment_key_versioned("sessions", "seg-001", "abc123"),
+            "tables/sessions/seg-001/data-abc123.parquet",
+            "versioned segment key must not include the bucket prefix"
+        );
+        // The versioned key/url MUST differ from the canonical (initial-flush)
+        // key/url so the compaction overwrite never collides with the live
+        // object an in-flight reader still holds (FLA-117).
+        assert_ne!(
+            config.segment_url_versioned("sessions", "seg-001", "abc123"),
+            config.segment_url("sessions", "seg-001"),
+            "versioned URL must differ from the canonical initial-flush URL"
+        );
+        // The read path strips s3://bucket/ from whatever URL the catalog stores,
+        // so a versioned URL round-trips to its versioned key transparently.
+        assert_eq!(
+            key_from_s3_url(
+                &config.segment_url_versioned("sessions", "seg-001", "abc123"),
+                "flaredb"
+            ),
+            Some("tables/sessions/seg-001/data-abc123.parquet"),
+            "versioned URL must round-trip back to the versioned key"
         );
     }
 

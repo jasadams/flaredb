@@ -561,27 +561,40 @@ async fn query_sql(
             }
             (StatusCode::OK, Json(response)).into_response()
         }
-        Err(QueryError::Planning(e)) => (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: format!("SQL planning failed: {e}"),
-            }),
-        )
-            .into_response(),
-        Err(QueryError::Execution(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("SQL execution failed: {e}"),
-            }),
-        )
-            .into_response(),
-        Err(QueryError::Timeout(d)) => (
-            StatusCode::REQUEST_TIMEOUT,
-            Json(ErrorResponse {
-                error: format!("query timed out after {}s", d.as_secs()),
-            }),
-        )
-            .into_response(),
+        Err(QueryError::Planning(e)) => {
+            tracing::warn!(sql = %req.sql, error = %e, "SQL planning failed");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("SQL planning failed: {e}"),
+                }),
+            )
+                .into_response()
+        }
+        Err(QueryError::Execution(e)) => {
+            // Surface execution failures at ERROR with the SQL + underlying cause
+            // — these are the 500s. Before FLA-117 this arm was silent, so a
+            // compaction-induced Parquet range/decode fault produced an opaque
+            // 500 with no server-side breadcrumb.
+            tracing::error!(sql = %req.sql, error = %e, "SQL execution failed (HTTP 500)");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("SQL execution failed: {e}"),
+                }),
+            )
+                .into_response()
+        }
+        Err(QueryError::Timeout(d)) => {
+            tracing::warn!(sql = %req.sql, timeout_s = d.as_secs(), "SQL query timed out (HTTP 408)");
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(ErrorResponse {
+                    error: format!("query timed out after {}s", d.as_secs()),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 

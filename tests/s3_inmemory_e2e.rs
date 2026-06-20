@@ -32,7 +32,7 @@ use tempfile::TempDir;
 
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::catalog::Catalog;
-use rust_olap::compaction::BackgroundCompactionTask;
+use rust_olap::compaction::{BackgroundCompactionTask, CompactionPolicy};
 use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
 use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
@@ -254,6 +254,7 @@ async fn run_compaction_until<F>(
     data_dir: &Path,
     bitmaps: &BitmapRegistry,
     config: &Arc<ObjectStorageConfig>,
+    grace: Duration,
     description: &str,
     mut predicate: F,
 ) where
@@ -267,7 +268,8 @@ async fn run_compaction_until<F>(
         new_table_provider_registry(),
         Arc::new(ParquetMetadataCache::new(256)),
     )
-    .with_object_store_config(Arc::clone(config));
+    .with_object_store_config(Arc::clone(config))
+    .with_orphan_grace(grace);
 
     // start() runs the FIRST scan immediately on loop entry, then sleeps.
     task.start();
@@ -417,11 +419,13 @@ fn upsert_config() -> UpsertConfig {
 
 // ─── AC4: compact a remote (S3-backed) segment ────────────────────────────────
 
-/// Partial compaction (75% invalid): the segment id is unchanged, so the
-/// compacted Parquet is re-uploaded to the SAME S3 key (overwrite in place;
-/// the explicit old-object delete branch is correctly skipped). Asserts the
-/// catalog now records the live row count, the local file is gone, and the S3
-/// object is a clean compacted Parquet holding exactly the live rows.
+/// Partial compaction (75% invalid): the compacted Parquet is uploaded to a NEW
+/// VERSIONED S3 key (`data-<version>.parquet`) rather than overwriting the live
+/// object in place (FLA-117). Asserts the catalog now points at the versioned
+/// URL with the live row count, the OLD object still exists (deferred deletion —
+/// the default 1h grace protects in-flight readers), the local file is gone, and
+/// the new versioned object is a clean compacted Parquet holding exactly the live
+/// rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_partial_overwrites_s3_object_with_live_rows() {
     const TOTAL: i64 = 2_000;
@@ -488,15 +492,18 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
             &data_dir,
             &bitmaps,
             &config,
+            // Long grace so the pre-compaction object survives for the old-key
+            // survival assertion (in-flight readers are protected for the grace).
+            Duration::from_secs(3600),
             "partial compaction should rewrite row_count to the live count",
             move || catalog_row_count(&catalog_probe, "profiles", &seg) == Some(LIVE),
         )
         .await;
     }
 
-    // AFTER: the catalog segment still points at the same S3 URL, now with the
-    // live row count; the local cache copy never reappears.
-    {
+    // AFTER: the catalog segment now points at a NEW versioned S3 URL (FLA-117),
+    // with the live row count; the local cache copy never reappears.
+    let new_url = {
         let cat = catalog.read().expect("catalog read");
         let seg = cat
             .get_table("profiles")
@@ -504,17 +511,26 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
             .segments()
             .iter()
             .find(|s| s.id == segment_id)
-            .expect("segment still present after partial compaction");
-        assert_eq!(
-            seg.parquet_location.as_deref(),
-            Some(url.as_str()),
-            "compacted segment must keep its S3 parquet_location"
+            .expect("segment still present after partial compaction")
+            .clone();
+        let loc = seg
+            .parquet_location
+            .clone()
+            .expect("compacted segment must keep an S3 parquet_location");
+        assert_ne!(
+            loc, url,
+            "compaction must repoint to a NEW versioned object, not overwrite in place (FLA-117)"
+        );
+        assert!(
+            loc.contains("/data-") && loc.ends_with(".parquet"),
+            "compacted segment must use a versioned data-<version>.parquet key, got {loc}"
         );
         assert_eq!(
             seg.row_count, LIVE,
             "catalog row_count must equal live rows"
         );
-    }
+        loc
+    };
     let local_parquet = data_dir
         .join("tables")
         .join("profiles")
@@ -525,21 +541,31 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
         "compaction must remove the local Parquet after re-uploading to S3"
     );
 
-    // Strongest assertion: read the compacted object back from S3 and count the
-    // PHYSICAL rows — proves a clean compacted Parquet was actually uploaded.
-    let (_, batches) = object_storage::read_record_batches(&config, &url, None)
+    // Strongest assertion: read the NEW versioned object back from S3 and count
+    // the PHYSICAL rows — proves a clean compacted Parquet was actually uploaded.
+    let (_, batches) = object_storage::read_record_batches(&config, &new_url, None)
         .await
-        .expect("read compacted S3 object");
+        .expect("read compacted versioned S3 object");
     let physical_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(
         physical_rows, LIVE,
-        "compacted S3 Parquet must contain exactly the live rows"
+        "compacted versioned S3 Parquet must contain exactly the live rows"
     );
 
-    // The overwritten object should be smaller than the original (500 < 2000 rows).
-    let size_after = head_size(&store, &key)
+    // Old-key survival: the pre-compaction object is NOT deleted in place. With
+    // the default 1h grace it remains until a future drain pass, so an in-flight
+    // reader that planned against it can still GET it (FLA-117).
+    assert!(
+        head_size(&store, &key).await.is_some(),
+        "pre-compaction S3 object must survive the swap (deferred deletion, not in-place)"
+    );
+
+    // The new versioned object is smaller than the original (500 < 2000 rows).
+    let new_key =
+        object_storage::key_from_s3_url(&new_url, &config.bucket).expect("parse versioned key");
+    let size_after = head_size(&store, new_key)
         .await
-        .expect("compacted S3 object must still exist (overwritten in place)");
+        .expect("compacted versioned S3 object must exist");
     assert!(
         size_after < size_before,
         "compacted object ({size_after} bytes) should be smaller than the original \
@@ -603,27 +629,49 @@ async fn compaction_fully_dead_deletes_s3_object() {
     backdate_segment(&catalog, "profiles", &segment_id);
     invalidate_rows(&bitmaps, "profiles", &segment_id, INVALID);
 
-    // Drive compaction; wait for the segment to disappear from the catalog
-    // (the observable result of delete_dead_segment).
-    {
-        let catalog_probe = Arc::clone(&catalog);
-        let seg = segment_id.clone();
-        run_compaction_until(
-            &catalog,
-            &data_dir,
-            &bitmaps,
-            &config,
-            "fully-dead segment should be removed from the catalog",
-            move || !segment_in_catalog(&catalog_probe, "profiles", &seg),
-        )
-        .await;
-    }
+    // Drive compaction with a near-zero grace and a short scan interval so the
+    // deferred-delete drain (which runs once per scan pass, AFTER the pass that
+    // enqueues the object) physically removes the dead object within the test.
+    let mut task = BackgroundCompactionTask::new(
+        Arc::clone(&catalog),
+        data_dir.clone(),
+        Arc::clone(&bitmaps),
+        new_pk_index_registry(),
+        new_table_provider_registry(),
+        Arc::new(ParquetMetadataCache::new(256)),
+    )
+    .with_policy(CompactionPolicy {
+        // Short scan interval so the drain pass that follows the delete pass runs
+        // within the test (the default 1-minute interval would be far too slow).
+        scan_interval: Duration::from_millis(50),
+        ..CompactionPolicy::default()
+    })
+    .with_object_store_config(Arc::clone(&config))
+    .with_orphan_grace(Duration::from_millis(1));
+    task.start();
 
-    // AFTER: the S3 object is genuinely deleted, and the catalog no longer
-    // lists the segment.
+    // First observable result: the segment leaves the catalog (delete_dead_segment
+    // is catalog-first). Then the next drain pass removes the now-unreferenced
+    // S3 object (deferred deletion — NOT an in-place delete).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut object_deleted = false;
+    while Instant::now() < deadline {
+        if !segment_in_catalog(&catalog, "profiles", &segment_id)
+            && head_size(&store, &key).await.is_none()
+        {
+            object_deleted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.shutdown().await;
+
+    // AFTER: the S3 object is genuinely deleted (via the deferred-delete drain),
+    // and the catalog no longer lists the segment.
     assert!(
-        head_size(&store, &key).await.is_none(),
-        "fully-dead compaction must delete the S3 object (head → NotFound)"
+        object_deleted,
+        "fully-dead compaction must eventually delete the S3 object via the deferred-delete \
+         drain (head → NotFound)"
     );
     assert!(
         !segment_in_catalog(&catalog, "profiles", &segment_id),
