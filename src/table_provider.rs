@@ -305,10 +305,15 @@ impl SegmentTable {
     /// for a single homogeneous group of surviving segments that all resolve to
     /// `store_url`.
     ///
-    /// `is_local` is `true` when `store_url` is the local filesystem: only then
-    /// do we wire the [`CachedParquetFileReaderFactory`] and build per-file
-    /// [`ParquetAccessPlan`]s from the inverted-index bitmap (S3 groups get
-    /// neither, matching the metadata cache's local-only scope).
+    /// `is_local` selects how footer metadata is sourced, not *whether* we
+    /// optimize: both local and S3 groups wire a [`CachedParquetFileReaderFactory`]
+    /// and build per-file [`ParquetAccessPlan`]s from the inverted-index bitmap.
+    /// Local groups load metadata via [`ParquetMetadataCache::get_or_load`]
+    /// (size/mtime-validated, keyed by path); S3 groups load via
+    /// [`ParquetMetadataCache::get_or_load_immutable`] (per-URL cache, footer
+    /// offset derived from a live-size `HEAD`). The inverted-index bitmap holds
+    /// global row positions within the segment's Parquet file, which align with
+    /// the file's row groups identically for local and S3 segments.
     ///
     /// `statistics` is `Some((total_rows, filters_empty))` only in the
     /// single-group case; in the multi-store case it is `None` because the
@@ -334,31 +339,36 @@ impl SegmentTable {
             source = source.with_predicate(pred);
         }
 
-        if is_local {
-            // Wire the metadata cache as the file reader factory so footer reads
-            // are served from the in-process LRU on all queries after the first.
-            // Clone the store so it is available both for the factory and for the
-            // access-plan builder below — planning pre-warms the cache so that
-            // execution's get_metadata call always gets a hit.
-            let store = state
+        // Resolve the object store once: it is needed both to wire the file
+        // reader factory and to load footer metadata in the per-file loop below.
+        // Local groups use the local filesystem store; S3 groups use the store
+        // registered on the runtime env for `store_url` (via
+        // register_s3_object_store in production).
+        let store = if is_local {
+            state
                 .runtime_env()
-                .object_store(ObjectStoreUrl::local_filesystem())?;
+                .object_store(ObjectStoreUrl::local_filesystem())?
+        } else {
+            state.runtime_env().object_store(store_url)?
+        };
+
+        // Wire the metadata cache as the file reader factory so footer reads are
+        // served from the in-process cache on all queries after the first.
+        // Planning pre-warms the cache (see the per-file loop) so that
+        // execution's get_metadata call always gets a hit. Local groups validate
+        // by size/mtime; S3 groups use immutable mode (keyed by the object URL,
+        // no size/mtime validation) since remote segments are replaced in place
+        // under a new key.
+        if is_local {
             let factory = CachedParquetFileReaderFactory::new(
                 Arc::clone(&self.parquet_metadata_cache),
                 Arc::clone(&store),
             );
             source = source.with_parquet_file_reader_factory(Arc::new(factory));
         } else {
-            // Immutable S3 group: wire the metadata cache in immutable mode so
-            // the Parquet footer for each remote segment is fetched at most once
-            // per node (keyed by the object URL, no size/mtime validation) —
-            // DataFusion would otherwise re-read the S3 footer on every query.
-            // The S3 store is registered on the runtime env in production via
-            // register_s3_object_store; resolve it here for the reader factory.
-            let store = state.runtime_env().object_store(store_url)?;
             let factory = CachedParquetFileReaderFactory::new_immutable(
                 Arc::clone(&self.parquet_metadata_cache),
-                store,
+                Arc::clone(&store),
                 store_url.as_str().to_owned(),
             );
             source = source.with_parquet_file_reader_factory(Arc::new(factory));
@@ -374,29 +384,43 @@ impl SegmentTable {
             // "s3://bucket/" prefix — the object store path is relative to
             // the bucket root.
             let obj_path = url_to_object_store_path(url);
-            let mut file = PartitionedFile::new(obj_path, *file_size);
+            // clone: PartitionedFile::new takes ownership; obj_path is reused below for the S3 metadata key
+            let mut file = PartitionedFile::new(obj_path.clone(), *file_size);
 
             // If the inverted index produced a match bitmap for this segment,
-            // and the segment is local, load metadata from the cache
-            // (pre-warming it for execution) and build a ParquetAccessPlan
-            // that skips row groups with zero matches.
-            // S3 segments skip this optimization (metadata not cached locally).
-            if let Some(bm) = bitmap
-                && is_local
-            {
-                let local_path = Path::new(url);
-                let store = state
-                    .runtime_env()
-                    .object_store(ObjectStoreUrl::local_filesystem())?;
-                let metadata = self
-                    .parquet_metadata_cache
-                    .get_or_load(&store, local_path)
-                    .await
-                    .map_err(|e| {
-                        datafusion::common::DataFusionError::Execution(format!(
-                            "load parquet metadata for {url}: {e}"
-                        ))
-                    })?;
+            // load the Parquet footer metadata (pre-warming the cache for
+            // execution) and build a ParquetAccessPlan that skips row groups
+            // with zero matches. The bitmap holds global row positions within
+            // the segment's Parquet file, which align with the file's row groups
+            // identically for local and S3 segments — so both attach the access
+            // plan. They differ only in how footer metadata is sourced: local
+            // segments validate by path size/mtime; S3 segments load via the
+            // per-URL immutable cache (footer offset from a live-size HEAD).
+            if let Some(bm) = bitmap {
+                let metadata = if is_local {
+                    self.parquet_metadata_cache
+                        .get_or_load(&store, Path::new(url))
+                        .await
+                } else {
+                    let key = object_store::path::Path::from(obj_path.as_str());
+                    // The location_key MUST be byte-identical to the one
+                    // CachedParquetFileReaderFactory::create_reader builds at
+                    // execution time (format!("{store_authority}|{path}") where
+                    // store_authority == store_url.as_str() and path ==
+                    // obj_location.as_ref()). Deriving it from key.as_ref()
+                    // matches that path normalisation exactly, so this planning
+                    // pre-warm lands a cache hit at execution instead of fetching
+                    // the footer a second time.
+                    let location_key = format!("{}|{}", store_url.as_str(), key.as_ref());
+                    self.parquet_metadata_cache
+                        .get_or_load_immutable(&store, &key, &location_key)
+                        .await
+                }
+                .map_err(|e| {
+                    datafusion::common::DataFusionError::Execution(format!(
+                        "load parquet metadata for {url}: {e}"
+                    ))
+                })?;
                 if let Some(access_plan) = build_access_plan_from_bitmap(&metadata, bm) {
                     file = file.with_extensions(Arc::new(access_plan));
                 }

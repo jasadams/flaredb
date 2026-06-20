@@ -171,6 +171,101 @@ fn count_scan_partitions(plan: &dyn ExecutionPlan) -> Option<usize> {
     None
 }
 
+/// Outcome of [`build_target_segment_with_inverted_index`].
+struct TargetSegment {
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    /// Total rows written (60).
+    num_rows: usize,
+    /// Number of Parquet row groups produced (>= 5 with `row_group_size=10`).
+    num_row_groups: usize,
+    /// On-disk size of the written `data.parquet` (the catalog `size_bytes`).
+    parquet_size: u64,
+}
+
+/// Write `data.parquet` into `seg_dir` with 60 rows across multiple row groups
+/// (`row_group_size=10`), placing `"TARGET"` in the `city` column only for rows
+/// 0-4 (the first row group), and build a LOCAL inverted index on `city`.
+///
+/// Shared by the local and S3 row-group-pruning tests so both exercise the
+/// identical fixture — the only difference between them is whether the Parquet
+/// data is read from the local file or from object storage.
+fn build_target_segment_with_inverted_index(seg_dir: &Path) -> TargetSegment {
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringBuilder};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::file::properties::WriterProperties;
+
+    let parquet_path = seg_dir.join("data.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("city", DataType::Utf8, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("population", DataType::Int64, false),
+    ]));
+
+    let num_rows = 60;
+    let mut city_builder = StringBuilder::with_capacity(num_rows, num_rows * 10);
+    let mut country_builder = StringBuilder::with_capacity(num_rows, num_rows * 12);
+    let mut pop_values = Vec::with_capacity(num_rows);
+
+    for i in 0..num_rows {
+        if i < 5 {
+            city_builder.append_value("TARGET");
+        } else {
+            city_builder.append_value(format!("Other_{i}"));
+        }
+        country_builder.append_value(format!("Country_{i}"));
+        pop_values.push(1_000_000_i64 + i64::try_from(i).expect("i < 60, fits in i64"));
+    }
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(city_builder.finish()),
+            Arc::new(country_builder.finish()),
+            Arc::new(Int64Array::from(pop_values)),
+        ],
+    )
+    .expect("build RecordBatch");
+
+    // row_group_size=10 forces multiple row groups so the access plan has
+    // something to skip.
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10))
+        .build();
+    let file = std::fs::File::create(&parquet_path).expect("create parquet file");
+    let mut writer =
+        ArrowWriter::try_new(file, Arc::clone(&schema), Some(props)).expect("create ArrowWriter");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close writer");
+
+    let parquet_file = std::fs::File::open(&parquet_path).expect("open parquet file");
+    let reader = datafusion::parquet::file::reader::SerializedFileReader::new(parquet_file)
+        .expect("create parquet reader");
+    let num_row_groups = reader.metadata().num_row_groups();
+    assert!(
+        num_row_groups >= 5,
+        "with row_group_size=10 and 60 rows, expected at least 5 row groups, got {num_row_groups}"
+    );
+
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat parquet")
+        .len();
+
+    // Build the inverted index on "city" LOCALLY in the segment dir. Index
+    // files are always local — this is how the match bitmap is obtained, for
+    // both local and S3 segments.
+    let inv_columns = vec!["city".to_owned()];
+    rust_olap::inverted_index::build_and_write(seg_dir, &[batch], &inv_columns)
+        .expect("build inverted index");
+
+    TargetSegment {
+        schema,
+        num_rows,
+        num_row_groups,
+        parquet_size,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test data
 // ---------------------------------------------------------------------------
@@ -462,74 +557,16 @@ async fn inverted_index_prunes_segments() {
 
 #[tokio::test]
 async fn inverted_index_row_group_pruning() {
-    use datafusion::arrow::array::{Int64Array, RecordBatch, StringBuilder};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::parquet::arrow::ArrowWriter;
-    use datafusion::parquet::file::properties::WriterProperties;
-
     let tmp = TempDir::new().expect("create temp dir");
     let seg_dir = tmp.path().join("segment");
     std::fs::create_dir_all(&seg_dir).unwrap();
-    let parquet_path = seg_dir.join("data.parquet");
 
-    // Build 60 rows as RecordBatches. Place "TARGET" city only in rows 0-4
-    // (first row group when row_group_size=10).
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("city", DataType::Utf8, false),
-        Field::new("country", DataType::Utf8, false),
-        Field::new("population", DataType::Int64, false),
-    ]));
-
-    let num_rows = 60;
-    let mut city_builder = StringBuilder::with_capacity(num_rows, num_rows * 10);
-    let mut country_builder = StringBuilder::with_capacity(num_rows, num_rows * 12);
-    let mut pop_values = Vec::with_capacity(num_rows);
-
-    for i in 0..num_rows {
-        let country = format!("Country_{i}");
-        if i < 5 {
-            city_builder.append_value("TARGET");
-        } else {
-            city_builder.append_value(format!("Other_{i}"));
-        }
-        country_builder.append_value(&country);
-        pop_values.push(1_000_000_i64 + i64::try_from(i).expect("i < 60, fits in i64"));
-    }
-
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(city_builder.finish()),
-            Arc::new(country_builder.finish()),
-            Arc::new(Int64Array::from(pop_values)),
-        ],
-    )
-    .expect("build RecordBatch");
-
-    // Write Parquet with row_group_size=10 to force multiple row groups.
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(10))
-        .build();
-    let file = std::fs::File::create(&parquet_path).expect("create parquet file");
-    let mut writer =
-        ArrowWriter::try_new(file, Arc::clone(&schema), Some(props)).expect("create ArrowWriter");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-
-    // Verify we got multiple row groups.
-    let parquet_file = std::fs::File::open(&parquet_path).expect("open parquet file");
-    let reader = datafusion::parquet::file::reader::SerializedFileReader::new(parquet_file)
-        .expect("create parquet reader");
-    let num_row_groups = reader.metadata().num_row_groups();
-    assert!(
-        num_row_groups >= 5,
-        "with row_group_size=10 and 60 rows, expected at least 5 row groups, got {num_row_groups}"
-    );
-
-    // Build inverted index on "city" column from the batch.
-    let inv_columns = vec!["city".to_owned()];
-    rust_olap::inverted_index::build_and_write(&seg_dir, &[batch], &inv_columns)
-        .expect("build inverted index");
+    let TargetSegment {
+        schema,
+        num_rows,
+        num_row_groups,
+        parquet_size: _,
+    } = build_target_segment_with_inverted_index(&seg_dir);
 
     // Create SegmentTable and query for TARGET.
     let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(ParquetSegment::new(
@@ -588,6 +625,146 @@ async fn inverted_index_row_group_pruning() {
         "expected at least 4 row groups skipped by inverted index access plan \
          (only first row group has TARGET), but only {access_plan_skipped} were skipped. \
          total={num_row_groups}, stats_evaluated={stats_evaluated} (matched={matched}, pruned={stats_pruned})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4b: inverted_index_row_group_pruning_s3 (FLA-123)
+// ---------------------------------------------------------------------------
+
+/// FLA-123: prove that S3-backed segments attach the inverted-index
+/// `ParquetAccessPlan` in the row-returning scan path, exactly like local
+/// segments do.
+///
+/// This mirrors [`inverted_index_row_group_pruning`] but backs the segment with
+/// an in-memory object store (so `is_local == false` in
+/// `build_group_scan_config`). The inverted index file stays LOCAL in the
+/// segment dir — that is how the match bitmap is obtained for S3 segments;
+/// index files are always local. The Parquet data lives in object storage.
+///
+/// The assertion is identical: at least 4 of the file's row groups are skipped
+/// by the access plan (only the first row group holds TARGET). On `main`, the
+/// per-file access-plan block is gated behind `is_local`, so an S3 segment gets
+/// NO `ParquetAccessPlan` and `access_plan_skipped == 0` — this test fails.
+/// With the FLA-123 fix the S3 branch loads footer metadata via
+/// `get_or_load_immutable` and attaches the plan, so the assertion passes.
+/// Per CLAUDE.md, this asserts the query PATH (row groups skipped), not just
+/// result correctness.
+#[tokio::test]
+async fn inverted_index_row_group_pruning_s3() {
+    use rust_olap::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let seg_dir = tmp.path().join("segment");
+    std::fs::create_dir_all(&seg_dir).expect("create segment dir");
+
+    // Identical fixture to the local test (data.parquet + LOCAL inverted index).
+    let TargetSegment {
+        schema,
+        num_rows,
+        num_row_groups,
+        parquet_size,
+    } = build_target_segment_with_inverted_index(&seg_dir);
+    let parquet_path = seg_dir.join("data.parquet");
+
+    // Wire an in-memory object store (S3 mode). Use a unique bucket so this
+    // test's store does not collide with other tests sharing the process-global
+    // store cache. build_object_store caches by config identity, so the store
+    // we upload to here is the SAME instance register_s3_object_store wires onto
+    // the SessionContext below.
+    let bucket = format!("fla123-{}", std::process::id());
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: bucket.clone(),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+    let store = object_storage::build_object_store(&config).expect("build in-memory store");
+
+    // Upload the Parquet to object storage; the segment's parquet_location is
+    // the s3:// URL (NO local data.parquet is read for S3 segments).
+    let object_key = "tables/t/seg/data.parquet";
+    object_storage::upload_to_object_store(&store, &parquet_path, object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    let s3_url = format!("s3://{bucket}/{object_key}");
+
+    // Construct an S3-backed ParquetSegment: parquet_location = Some(s3 URL),
+    // wired with the object store config. The inverted cache (Some) lets the
+    // pruning path load the local inverted index and produce the bitmap.
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir.clone(),
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        num_rows,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url.clone()),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(&config));
+
+    // Sanity: the segment must report the s3 URL so build_group_scan_config sees
+    // is_local == false. (parquet_path is exercised indirectly via scan below.)
+    let segments: Vec<Arc<ParquetSegment>> = vec![Arc::new(segment)];
+    let segment_table = SegmentTable::new(
+        schema,
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    // Register the in-memory store under s3://{bucket}/ so DataFusion can
+    // resolve the segment's s3:// URL during planning and execution.
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("t", Arc::new(segment_table)).unwrap();
+
+    let df = ctx
+        .sql("SELECT city, country FROM t WHERE city = 'TARGET'")
+        .await
+        .expect("SQL should parse");
+
+    let task_ctx = Arc::new(df.task_ctx());
+    let plan = df
+        .create_physical_plan()
+        .await
+        .expect("should create physical plan");
+    let results = collect(Arc::clone(&plan), task_ctx)
+        .await
+        .expect("query should succeed");
+
+    // Correctness: exactly 5 TARGET rows (table stakes, not the point).
+    assert_eq!(
+        total_rows(&results),
+        5,
+        "should return exactly 5 TARGET rows from the S3-backed segment"
+    );
+
+    // The point: the inverted-index ParquetAccessPlan must be attached for the
+    // S3 segment, pre-filtering row groups BEFORE statistics evaluation. The
+    // difference between total row groups and stats-evaluated row groups is the
+    // count skipped by our access plan. On main this is 0 (S3 gated out).
+    let (matched, stats_pruned) =
+        find_pruning_metric(plan.as_ref(), "row_groups_pruned_statistics")
+            .expect("should find row_groups_pruned_statistics metric in execution plan");
+    let stats_evaluated = matched + stats_pruned;
+    let access_plan_skipped = num_row_groups - stats_evaluated;
+    assert!(
+        access_plan_skipped >= 4,
+        "FLA-123: expected at least 4 row groups skipped by the inverted-index access plan \
+         on the S3-backed segment (only the first row group has TARGET), but only \
+         {access_plan_skipped} were skipped. This means no ParquetAccessPlan was threaded \
+         through the S3 branch. total={num_row_groups}, stats_evaluated={stats_evaluated} \
+         (matched={matched}, pruned={stats_pruned})"
     );
 }
 
