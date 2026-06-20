@@ -499,14 +499,37 @@ impl SegmentQueryExec {
             && self.segments.iter().all(|s| s.row_count().is_some())
     }
 
+    /// Whether any segment can serve this request via the star-tree/cube index.
+    ///
+    /// When `true`, [`SegmentQueryExec::execute`] routes the request to the
+    /// star-tree fan-out rather than the inverted `INDEX_COUNT` short-circuit,
+    /// so the inverted index is never loaded. Shared by the runtime gate in
+    /// `execute()` and the plan-time mirror [`Self::is_inverted_count`] so the
+    /// two stay in lock-step.
+    pub(crate) fn star_tree_servable(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|seg| seg.can_use_index(&self.request))
+    }
+
     /// Whether this exec will take the inverted-index `COUNT(*)` short-circuit.
     ///
-    /// Returns `true` when the request is a filtered `COUNT(*)` and every
-    /// segment can produce an `IndexFilter` that supports `count()`.
+    /// Returns `true` when the request is a filtered `COUNT(*)`, NO segment is
+    /// star-tree-servable, and every segment can produce an `IndexFilter` that
+    /// supports `count()`. Mirrors the runtime gate in
+    /// [`SegmentQueryExec::execute`]: a star-tree-servable filtered `COUNT(*)`
+    /// is answered by the star-tree fan-out, not the inverted `INDEX_COUNT`
+    /// fast-path, so it must NOT be classified as `InvertedCount`.
     /// Used by [`crate::query_path::extract_query_path`] for plan
     /// introspection.
     pub(crate) fn is_inverted_count(&self) -> bool {
-        crate::segment_query::is_filtered_count_star(&self.request)
+        // FLA-119: if any segment is star-tree-servable, execute() routes to the
+        // star-tree fan-out, not the inverted INDEX_COUNT short-circuit. Check
+        // the cheap in-memory predicate FIRST so the expensive per-segment
+        // build_filter() (which deserialises the inverted index) is skipped for
+        // star-tree-servable shapes — mirrors the runtime gate in execute().
+        !self.star_tree_servable()
+            && crate::segment_query::is_filtered_count_star(&self.request)
             && self.segments.iter().all(|s| {
                 s.build_filter(&self.request)
                     .is_some_and(|f| f.can_optimize_count())
@@ -614,7 +637,18 @@ impl ExecutionPlan for SegmentQueryExec {
 
         // Index-filtered COUNT(*): use build_filter() to count matching rows
         // without scanning Parquet data.
-        if crate::segment_query::is_filtered_count_star(&self.request) {
+        //
+        // FLA-119: when the equality column is a star-tree split dimension (and
+        // COUNT is a star-tree metric), the star-tree/cube fan-out below answers
+        // the filtered count from the in-memory index with no inverted-index
+        // load. Only take this inverted INDEX_COUNT fast-path when NO segment can
+        // serve the request via the star-tree/cube index (genuine inverted-only
+        // columns, e.g. a high-cardinality id, or tables with no star-tree) —
+        // otherwise fall through to the star-tree fan-out below, which is the
+        // exact path a non-inverted split dimension already takes. Same family
+        // as #97 (gate the inverted load on star-tree serviceability).
+        if crate::segment_query::is_filtered_count_star(&self.request) && !self.star_tree_servable()
+        {
             let total: Option<i64> = self.segments.iter().try_fold(0i64, |acc, seg| {
                 let filter = seg.build_filter(&self.request)?;
                 if !filter.can_optimize_count() {

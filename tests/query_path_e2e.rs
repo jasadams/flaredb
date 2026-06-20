@@ -2043,6 +2043,40 @@ globex,click,800
     );
 }
 
+/// FLA-119 (plan-time mirror): a filtered `COUNT(*)` whose equality column is
+/// an inverted-indexed STAR-TREE SPLIT DIMENSION must NOT be classified as
+/// `InvertedCount`.
+///
+/// `country` is BOTH the leading star-tree split dimension AND inverted-indexed,
+/// and `COUNT(*)` is a configured star-tree metric, so every segment is
+/// star-tree-servable. At runtime `SegmentQueryExec::execute` routes this to the
+/// star-tree fan-out (NOT the inverted INDEX_COUNT fast-path) and loads zero
+/// inverted indexes; `extract_query_path()` / `is_inverted_count()` must report
+/// the matching plan-time classification.
+///
+/// HOW THIS FAILS WITHOUT THE FIX: pre-fix, `is_inverted_count()` ignored
+/// star-tree serviceability and called `build_filter()` for every segment of
+/// this shape — both deserialising the inverted index at plan time AND reporting
+/// `QueryPath::InvertedCount`, diverging from the runtime path that the staged
+/// `execute()` gate now sends to the star-tree. The fix adds the same
+/// `!star_tree_servable()` gate FIRST, so the classification matches the runtime
+/// path and the expensive `build_filter()` is short-circuited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startree_servable_filtered_count_not_inverted_count_path() {
+    let h = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .inverted_index_columns(vec!["country".to_owned()])
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await;
+
+    // country='US' is a star-tree split dimension AND inverted-indexed; with
+    // COUNT(*) a configured metric the query is fully star-tree-servable, so it
+    // must NOT classify as InvertedCount.
+    h.assert_not_inverted_count("SELECT COUNT(*) FROM t WHERE country = 'US'")
+        .await;
+}
+
 // ---------------------------------------------------------------------------
 // Tests: TopK pushdown optimizer (FLA-61)
 // ---------------------------------------------------------------------------
