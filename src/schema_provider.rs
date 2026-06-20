@@ -8,6 +8,7 @@ use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::common::DataFusionError;
 
 use crate::catalog::Catalog;
+use crate::health::{RecoveryRegistry, RecoveryStatus};
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
@@ -43,6 +44,12 @@ pub struct OlapSchema {
     /// remote segment resolves correctly instead of looking for a local
     /// `data.parquet` that was removed after flush (FLA-108 bug #2).
     object_store_config: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Per-table recovery status, consulted (non-blocking) at the start of
+    /// [`SchemaProvider::table`] so a query against an upsert table whose
+    /// PK-index rebuild has not finished returns a clear "recovering" error
+    /// instead of a silently-wrong (un-deduplicated) result (FLA-121). `None`
+    /// when no recovery is in flight — every table serves immediately.
+    recovery_registry: Option<RecoveryRegistry>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -71,7 +78,16 @@ impl OlapSchema {
             range_cache,
             parquet_metadata_cache,
             object_store_config: None,
+            recovery_registry: None,
         }
+    }
+
+    /// Attach a per-table recovery registry so the query path gates queries
+    /// against not-yet-recovered upsert tables with a clear error (FLA-121).
+    #[must_use]
+    pub fn with_recovery_registry(mut self, registry: RecoveryRegistry) -> Self {
+        self.recovery_registry = Some(registry);
+        self
     }
 
     /// Attach an S3 object storage config so S3-backed segments served via the
@@ -118,6 +134,21 @@ impl SchemaProvider for OlapSchema {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        // Recovery gate (FLA-121): an upsert table whose PK-index rebuild has
+        // not finished must NOT serve a query — without the rebuilt index the
+        // dead-row dedup is incomplete, so the result would be silently wrong.
+        // Reject with a clear, retryable error. The read is non-blocking and
+        // holds the lock only long enough to copy one entry, so a query can
+        // never wedge behind the recovery writer. Absent / Ready / Failed tables
+        // proceed as normal (append/config-less tables are seeded Ready).
+        if let Some(ref registry) = self.recovery_registry
+            && crate::health::status_nonblocking(registry, name) == Some(RecoveryStatus::Recovering)
+        {
+            return Err(DataFusionError::Plan(format!(
+                "table '{name}' is recovering; retry shortly"
+            )));
+        }
+
         // Check overrides first — an explicitly registered provider (e.g. a
         // MutableTableProvider during streaming ingestion) takes precedence
         // over the catalog-backed SegmentTable.
@@ -413,6 +444,91 @@ mod tests {
             provider.schema(),
             test_schema(),
             "returned provider should have the table's schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn table_error_when_recovering() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("orders", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("orders", test_segment("seg001"))
+            .expect("should add segment");
+
+        let registry = crate::health::new_recovery_registry();
+        crate::health::mark(&registry, "orders", RecoveryStatus::Recovering)
+            .expect("mark recovering");
+
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        )
+        .with_recovery_registry(registry);
+
+        let err = schema
+            .table("orders")
+            .await
+            .expect_err("recovering table must be gated with an error");
+        assert!(
+            err.to_string().contains("recovering"),
+            "gate error should mention recovering, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn table_passes_through_when_failed_or_absent() {
+        let tmp = TempDir::new().expect("should create temp dir");
+        let mut catalog = Catalog::load(tmp.path()).expect("should load");
+        catalog
+            .create_table("failed_table", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("failed_table", test_segment("seg001"))
+            .expect("should add segment");
+        catalog
+            .create_table("absent_table", test_schema())
+            .expect("should create table");
+        catalog
+            .add_segment("absent_table", test_segment("seg002"))
+            .expect("should add segment");
+
+        // Only failed_table is marked (Failed); absent_table is left out of the
+        // registry entirely — both must serve.
+        let registry = crate::health::new_recovery_registry();
+        crate::health::mark(&registry, "failed_table", RecoveryStatus::Failed)
+            .expect("mark failed");
+
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        )
+        .with_recovery_registry(registry);
+
+        let failed = schema
+            .table("failed_table")
+            .await
+            .expect("failed table must not be gated");
+        assert!(
+            failed.is_some(),
+            "a Failed table proceeds and returns its provider"
+        );
+
+        let absent = schema
+            .table("absent_table")
+            .await
+            .expect("absent table must not be gated");
+        assert!(
+            absent.is_some(),
+            "a table absent from the registry proceeds and returns its provider"
         );
     }
 

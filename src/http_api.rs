@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use rust_olap::catalog::Catalog;
 pub use rust_olap::health::{
-    BackgroundTaskHealth, HealthRegistry, TableHealth, TaskHealthRegistry,
+    BackgroundTaskHealth, HealthRegistry, RecoveryRegistry, RecoveryStatus, TableHealth,
+    TaskHealthRegistry,
 };
 
 /// Shared application state for all HTTP handlers.
@@ -31,6 +32,7 @@ pub struct AppState {
     pub(crate) start_time: Instant,
     pub(crate) ingestion_health: HealthRegistry,
     pub(crate) task_health: TaskHealthRegistry,
+    pub(crate) recovery: RecoveryRegistry,
     pub(crate) query_timeout: Duration,
     pub(crate) metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
 }
@@ -417,6 +419,9 @@ struct HealthResponse {
     total_segments: usize,
     ingestion: HashMap<String, TableHealth>,
     background_tasks: HashMap<String, BackgroundTaskHealth>,
+    /// Per-table recovery status during the startup recovery window (FLA-121).
+    /// Empty once all tables are recovered.
+    recovery: HashMap<String, RecoveryStatus>,
 }
 
 async fn health_check(
@@ -449,13 +454,23 @@ async fn health_check(
     let task_health_snapshot = task_health.clone();
     drop(task_health);
 
-    // Derive overall status: "degraded" if any ingestion has an error OR
-    // any background task has panicked/errored; "healthy" otherwise.
+    // Snapshot the recovery registry non-blocking — /health must never wedge
+    // behind the recovery writer. `None` (contended/poisoned) is treated as an
+    // empty snapshot so liveness still responds (FLA-121).
+    let recovery_snapshot =
+        rust_olap::health::snapshot_nonblocking(&state.recovery).unwrap_or_default();
+
+    // Derive overall status: "degraded" if any table is still recovering, any
+    // ingestion has an error, OR any background task has panicked/errored;
+    // "healthy" otherwise.
+    let has_recovering = recovery_snapshot
+        .values()
+        .any(|s| *s == RecoveryStatus::Recovering);
     let has_ingestion_error = ingestion_snapshot.values().any(|h| h.status == "error");
     let has_task_error = task_health_snapshot
         .values()
         .any(|h| h.status == "panicked" || h.status == "error");
-    let status = if has_ingestion_error || has_task_error {
+    let status = if has_recovering || has_ingestion_error || has_task_error {
         "degraded".to_owned()
     } else {
         "healthy".to_owned()
@@ -470,6 +485,7 @@ async fn health_check(
         total_segments,
         ingestion: ingestion_snapshot,
         background_tasks: task_health_snapshot,
+        recovery: recovery_snapshot,
     }))
 }
 
@@ -668,6 +684,7 @@ mod tests {
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
+            recovery: rust_olap::health::new_recovery_registry(),
             query_timeout: Duration::from_secs(30),
             metrics_handle: None,
         }
@@ -899,6 +916,7 @@ mod tests {
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
+            recovery: rust_olap::health::new_recovery_registry(),
             query_timeout: Duration::from_secs(30),
             metrics_handle: None,
         };

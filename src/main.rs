@@ -74,6 +74,14 @@ async fn main() -> Result<()> {
     let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
 
+    // Recovery registry (FLA-121): the HTTP listener binds BEFORE synchronous
+    // recovery completes, so it can serve degraded during the recovery window.
+    // Seed it from the catalog now: a table whose PK index must be rebuilt (has
+    // an ingestion_config AND an upsert config) is gated `Recovering` until its
+    // pipeline resumes; every other table (append-only, config-less) carries no
+    // recovery-dependent state and is seeded `Ready` so it serves immediately.
+    let recovery_registry = seed_recovery_registry(&catalog_arc)?;
+
     let inverted_cache_bytes =
         parse_memory_size(&cli.inverted_index_cache_size).with_context(|| {
             format!(
@@ -157,7 +165,9 @@ async fn main() -> Result<()> {
     // rewrite to SegmentQuery) S3-aware: segments carry their parquet_location
     // and store config so remote Parquet resolves correctly. Applied here since
     // `object_store_config` is built above.
-    let olap_schema = olap_schema.with_object_store_config(object_store_config.clone());
+    let olap_schema = olap_schema
+        .with_object_store_config(object_store_config.clone())
+        .with_recovery_registry(Arc::clone(&recovery_registry));
 
     let mut repl_state = ReplState::new(
         &catalog_arc,
@@ -293,21 +303,13 @@ async fn main() -> Result<()> {
         repl_state.memory_pressure_monitor = Some(monitor);
     }
 
-    recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state)?;
-
-    if let Some(ref tables_dir) = cli.load_tables {
-        load_table_configs(
-            &ctx,
-            tables_dir,
-            &data_dir,
-            &catalog_arc,
-            &mut repl_state,
-            cli.brokers.as_deref(),
-        )?;
-    }
-
-    recover_indexes(&catalog_arc, &data_dir, &repl_state)?;
-
+    // NOTE (FLA-121): recovery used to run synchronously HERE, before the HTTP
+    // listener bound — so the whole DB was connection-refused for the entire
+    // recovery window (the upsert PK-index rebuild streams every S3 segment,
+    // which scales with data). The listener is now bound first (below) and
+    // recovery runs afterwards: in the server/no-REPL branch it runs in a
+    // background task (serve-during-recovery), in the REPL branch it stays
+    // synchronous but after the listener spawns.
     let http_addr: Option<SocketAddr> = cli
         .http
         .as_ref()
@@ -336,6 +338,7 @@ async fn main() -> Result<()> {
                 start_time,
                 ingestion_health: Arc::clone(&health_registry),
                 task_health: Arc::clone(&task_health),
+                recovery: Arc::clone(&recovery_registry),
                 query_timeout: Duration::from_secs(cli.query_timeout_secs),
                 metrics_handle: metrics_handle.clone(),
             };
@@ -357,6 +360,33 @@ async fn main() -> Result<()> {
                 }
             });
         }
+
+        // REPL branch asymmetry (FLA-121): the local REPL borrows `repl_state`
+        // via `repl_loop`, so recovery cannot be moved into a task that owns it.
+        // Recovery stays SYNCHRONOUS here — but the listener already spawned
+        // above, so /health and the HTTP API are reachable during recovery.
+        // Seed every table `Ready` so the local REPL itself is never gated; the
+        // production serve-during-recovery target is the server branch below.
+        mark_all_ready(&recovery_registry, &catalog_arc);
+        if let Err(e) = recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state) {
+            eprintln!("Recovery error (continuing): {e:#}");
+        }
+        if let Some(ref tables_dir) = cli.load_tables
+            && let Err(e) = load_table_configs(
+                &ctx,
+                tables_dir,
+                &data_dir,
+                &catalog_arc,
+                &mut repl_state,
+                cli.brokers.as_deref(),
+            )
+        {
+            eprintln!("Table config load error (continuing): {e:#}");
+        }
+        if let Err(e) = recover_indexes(&catalog_arc, &data_dir, &repl_state) {
+            eprintln!("Index recovery error (continuing): {e:#}");
+        }
+        mark_all_ready(&recovery_registry, &catalog_arc);
 
         println!("rust-olap v{}", env!("CARGO_PKG_VERSION"));
         println!("Data directory: {}", data_dir.display());
@@ -413,6 +443,7 @@ async fn main() -> Result<()> {
         println!();
 
         repl_loop(&ctx, &data_dir, &catalog_arc, &mut repl_state).await?;
+        shutdown_repl_state(&mut repl_state).await;
     } else if http_addr.is_some() || flight_addr.is_some() {
         println!("FlareDB server mode");
         println!("Data directory: {}", data_dir.display());
@@ -425,6 +456,7 @@ async fn main() -> Result<()> {
                 start_time,
                 ingestion_health: Arc::clone(&health_registry),
                 task_health: Arc::clone(&task_health),
+                recovery: Arc::clone(&recovery_registry),
                 query_timeout: Duration::from_secs(cli.query_timeout_secs),
                 metrics_handle: metrics_handle.clone(),
             };
@@ -447,16 +479,140 @@ async fn main() -> Result<()> {
             });
         }
 
-        tokio::signal::ctrl_c()
-            .await
-            .context("failed to listen for Ctrl+C")?;
-        println!("Shutting down...");
+        // Serve-during-recovery (FLA-121): the listener is already bound above.
+        // Run recovery in a background task that OWNS `repl_state` — this both
+        // satisfies the `&mut ReplState` requirement and keeps `repl_state`
+        // (and its spawned IngestionTasks) alive for the lifetime of the
+        // process. The task marks each table `Ready` as its pipeline resumes
+        // (`Failed` on a per-table error, without aborting the others), then
+        // awaits Ctrl+C and performs the orderly shutdown.
+        let recovery_ctx = ctx.clone();
+        let recovery_catalog = Arc::clone(&catalog_arc);
+        let recovery_data_dir = data_dir.clone();
+        let recovery_reg = Arc::clone(&recovery_registry);
+        let load_tables = cli.load_tables.clone();
+        let brokers = cli.brokers.clone();
+        let recovery_handle = tokio::spawn(async move {
+            run_background_recovery(
+                &recovery_ctx,
+                &recovery_data_dir,
+                &recovery_catalog,
+                &mut repl_state,
+                &recovery_reg,
+                load_tables.as_deref(),
+                brokers.as_deref(),
+            );
+
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                eprintln!("failed to listen for Ctrl+C: {e:#}");
+            }
+            println!("Shutting down...");
+            shutdown_repl_state(&mut repl_state).await;
+        });
+
+        if let Err(e) = recovery_handle.await {
+            eprintln!("background recovery/shutdown task failed: {e}");
+        }
     } else {
         bail!(
             "stdin is not a terminal and neither --http nor --flight was specified. Nothing to do."
         );
     }
 
+    Ok(())
+}
+
+/// Seed the recovery registry from the catalog (FLA-121).
+///
+/// A table whose PK index must be rebuilt on restart (has an `ingestion_config`
+/// AND an upsert config) is gated `Recovering`; every other table is seeded
+/// `Ready` so it serves immediately.
+fn seed_recovery_registry(
+    catalog: &Arc<RwLock<Catalog>>,
+) -> Result<rust_olap::health::RecoveryRegistry> {
+    let registry = rust_olap::health::new_recovery_registry();
+    // Snapshot table→status under the catalog read lock, then release it before
+    // writing the registry (avoids holding two locks at once).
+    let statuses: Vec<(String, rust_olap::health::RecoveryStatus)> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.list_tables()
+            .into_iter()
+            .filter_map(|name| {
+                let table = cat.get_table(name)?;
+                let needs_recovery =
+                    table.ingestion_config().is_some() && table.upsert_config().is_some();
+                let status = if needs_recovery {
+                    rust_olap::health::RecoveryStatus::Recovering
+                } else {
+                    rust_olap::health::RecoveryStatus::Ready
+                };
+                Some((name.to_owned(), status))
+            })
+            .collect()
+    };
+    for (name, status) in statuses {
+        rust_olap::health::mark(&registry, &name, status)
+            .context("failed to seed recovery registry")?;
+    }
+    Ok(registry)
+}
+
+/// Mark every table currently in the catalog `Ready` (used by the REPL branch,
+/// which is never gated).
+fn mark_all_ready(registry: &rust_olap::health::RecoveryRegistry, catalog: &Arc<RwLock<Catalog>>) {
+    let names: Vec<String> = {
+        let Ok(cat) = catalog.read() else {
+            eprintln!("BUG: catalog lock poisoned while marking tables ready");
+            return;
+        };
+        cat.list_tables().into_iter().map(str::to_owned).collect()
+    };
+    for name in names {
+        if let Err(e) =
+            rust_olap::health::mark(registry, &name, rust_olap::health::RecoveryStatus::Ready)
+        {
+            eprintln!("Warning: failed to mark '{name}' ready: {e}");
+        }
+    }
+}
+
+/// Run startup recovery in the background, flipping each table to `Ready` as its
+/// ingestion pipeline resumes (`Failed` on a per-table error). A single table's
+/// failure never aborts the others or process startup (FLA-121).
+fn run_background_recovery(
+    ctx: &SessionContext,
+    data_dir: &std::path::Path,
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &mut ReplState,
+    recovery_registry: &rust_olap::health::RecoveryRegistry,
+    load_tables: Option<&std::path::Path>,
+    brokers: Option<&str>,
+) {
+    if let Err(e) =
+        recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, recovery_registry)
+    {
+        eprintln!("Recovery error (continuing): {e:#}");
+    }
+
+    if let Some(tables_dir) = load_tables
+        && let Err(e) = load_table_configs(ctx, tables_dir, data_dir, catalog, repl_state, brokers)
+    {
+        eprintln!("Table config load error (continuing): {e:#}");
+    }
+    // Tables newly created from configs are not gated (absent from the registry
+    // is treated as Ready), but seed them explicitly so /health reports Ready.
+    mark_all_ready(recovery_registry, catalog);
+
+    if let Err(e) = recover_indexes(catalog, data_dir, repl_state) {
+        eprintln!("Index recovery error (continuing): {e:#}");
+    }
+}
+
+/// Orderly shutdown of ingestion tasks and background workers owned by
+/// `repl_state`.
+async fn shutdown_repl_state(repl_state: &mut ReplState) {
     for (table_name, mut ingestion) in repl_state.active_ingestions.drain() {
         for (i, task) in ingestion.tasks.iter_mut().enumerate() {
             if let Err(e) = task.shutdown().await {
@@ -477,7 +633,6 @@ async fn main() -> Result<()> {
     if let Some(ref monitor) = repl_state.memory_pressure_monitor {
         monitor.shutdown();
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -513,6 +668,26 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, content).expect("failed to write CSV file");
         path
+    }
+
+    /// Poll `/health` until the freshly-spawned server accepts connections, so
+    /// server tests don't flake on a loaded machine where a single
+    /// `yield_now()` isn't enough for `axum::serve` to start listening. Bounded
+    /// (~20 tries × 5 ms) and only gates the readiness wait, never the
+    /// assertions.
+    async fn wait_for_server_ready(client: &reqwest::Client, addr: std::net::SocketAddr) {
+        for _ in 0..20 {
+            if client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("server at {addr} did not become ready within the readiness window");
     }
 
     fn test_repl_state(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> ReplState {
@@ -1087,6 +1262,232 @@ mod tests {
         repl_state.indexer.shutdown().await;
     }
 
+    /// FLA-121: the HTTP listener binds and serves degraded *during* recovery.
+    ///
+    /// Drives the real `AppState` / `OlapSchema` / `start_http_server` path with
+    /// two catalog-backed tables: a `ready_table` (seeded Ready) and a
+    /// `recovering_table` (seeded `Recovering`, simulating an upsert table whose
+    /// PK-index rebuild has not finished). Asserts:
+    ///   - AC1/AC4: `/health` returns 200 immediately (before any recovery) and
+    ///     reports the recovering table with overall status `degraded`.
+    ///   - AC2: a query against the ready table returns 200 with correct rows
+    ///     while the other table is still recovering.
+    ///   - AC3: a query against the recovering table returns a clear error
+    ///     (HTTP 4xx/5xx with a "recovering" message) — not connection-refused,
+    ///     not a silently-wrong result.
+    ///   - AC5: after flipping the recovering table to Ready, the same query
+    ///     returns 200 with complete rows.
+    #[tokio::test]
+    async fn serves_degraded_during_recovery() {
+        use crate::http_api;
+
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        // Load two real, queryable tables into the catalog.
+        let catalog = Catalog::load(&data_dir).expect("load catalog");
+        let catalog_arc = Arc::new(RwLock::new(catalog));
+        let mut repl_state = test_repl_state(&catalog_arc, &data_dir);
+
+        let ready_csv = write_csv(&csv_dir, "ready.csv", "id,name\n1,alice\n2,bob\n3,carol\n");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            ready_csv.to_str().unwrap(),
+            "ready_table",
+            &repl_state.indexer,
+            None,
+        )
+        .await
+        .expect("load ready_table");
+
+        let recovering_csv = write_csv(&csv_dir, "recovering.csv", "id,name\n10,dave\n20,erin\n");
+        handle_load(
+            &catalog_arc,
+            &data_dir,
+            recovering_csv.to_str().unwrap(),
+            "recovering_table",
+            &repl_state.indexer,
+            None,
+        )
+        .await
+        .expect("load recovering_table");
+
+        repl_state.indexer.shutdown().await;
+
+        // Recovery registry seeded BEFORE the server binds: ready_table is Ready
+        // (serve immediately), recovering_table is Recovering (gate it).
+        let recovery = rust_olap::health::new_recovery_registry();
+        rust_olap::health::mark(
+            &recovery,
+            "ready_table",
+            rust_olap::health::RecoveryStatus::Ready,
+        )
+        .expect("mark ready");
+        rust_olap::health::mark(
+            &recovery,
+            "recovering_table",
+            rust_olap::health::RecoveryStatus::Recovering,
+        )
+        .expect("mark recovering");
+
+        // Build the real OlapSchema (with the recovery gate) + SessionContext.
+        let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+            64 * 1024 * 1024,
+        ));
+        let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+            16 * 1024 * 1024,
+        ));
+        let olap_schema = OlapSchema::new(
+            Arc::clone(&catalog_arc),
+            inverted_cache,
+            bloom_cache,
+            None,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        )
+        .with_recovery_registry(Arc::clone(&recovery));
+
+        let session_state = SessionStateBuilder::new()
+            .with_config(rust_olap::default_session_config().with_information_schema(true))
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(session_state);
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("public", Arc::new(olap_schema))
+            .expect("register schema");
+
+        // Bind the server on an ephemeral port and serve — recovery is NOT
+        // complete (recovering_table is still gated), proving the listener
+        // serves during recovery (AC1).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let state = http_api::AppState {
+            ctx,
+            catalog: Arc::clone(&catalog_arc),
+            start_time: Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(HashMap::new())),
+            task_health: Arc::new(RwLock::new(HashMap::new())),
+            recovery: Arc::clone(&recovery),
+            query_timeout: Duration::from_secs(30),
+            metrics_handle: None,
+        };
+        let router = http_api::create_router(state);
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("server runs");
+        });
+
+        let client = reqwest::Client::new();
+        wait_for_server_ready(&client, addr).await;
+
+        // AC1/AC4: /health responds 200 immediately and reports the recovering
+        // table with overall status "degraded".
+        let health = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("health request should succeed");
+        assert_eq!(health.status(), 200, "AC1: /health serves during recovery");
+        let health_body: serde_json::Value = health.json().await.expect("parse health JSON");
+        assert_eq!(
+            health_body["status"], "degraded",
+            "AC4: overall status degraded while a table recovers"
+        );
+        assert_eq!(
+            health_body["recovery"]["recovering_table"], "recovering",
+            "AC4: /health reports recovering_table as recovering"
+        );
+
+        // AC2: query the ready table — 200 with correct rows.
+        let ready_resp = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({
+                "sql": "SELECT COUNT(*) AS cnt FROM ready_table"
+            }))
+            .send()
+            .await
+            .expect("ready query request should succeed");
+        assert_eq!(ready_resp.status(), 200, "AC2: ready table serves");
+        let ready_json: serde_json::Value = ready_resp.json().await.expect("parse ready JSON");
+        assert_eq!(
+            ready_json["result_table"]["rows"][0][0],
+            serde_json::json!(3),
+            "AC2: ready_table returns its 3 rows"
+        );
+
+        // AC3: query the recovering table — clear error (not 200, not refused).
+        let recovering_resp = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({
+                "sql": "SELECT COUNT(*) AS cnt FROM recovering_table"
+            }))
+            .send()
+            .await
+            .expect("recovering query request should reach the server (not refused)");
+        assert!(
+            !recovering_resp.status().is_success(),
+            "AC3: recovering table must NOT return a (silently-wrong) 200"
+        );
+        let recovering_status = recovering_resp.status();
+        let recovering_body = recovering_resp.text().await.expect("read error body");
+        assert!(
+            recovering_status.is_client_error() || recovering_status.is_server_error(),
+            "AC3: recovering table returns a 4xx/5xx, got {recovering_status}"
+        );
+        assert!(
+            recovering_body.contains("recovering"),
+            "AC3: error message should mention recovering, got: {recovering_body}"
+        );
+
+        // AC5: flip recovering_table to Ready (recovery completed) — same query
+        // now returns 200 with complete results.
+        rust_olap::health::mark(
+            &recovery,
+            "recovering_table",
+            rust_olap::health::RecoveryStatus::Ready,
+        )
+        .expect("mark ready after recovery");
+        let recovered_resp = client
+            .post(format!("http://{addr}/query/sql"))
+            .json(&serde_json::json!({
+                "sql": "SELECT COUNT(*) AS cnt FROM recovering_table"
+            }))
+            .send()
+            .await
+            .expect("post-recovery query request should succeed");
+        assert_eq!(
+            recovered_resp.status(),
+            200,
+            "AC5: table serves after recovery"
+        );
+        let recovered_json: serde_json::Value =
+            recovered_resp.json().await.expect("parse recovered JSON");
+        assert_eq!(
+            recovered_json["result_table"]["rows"][0][0],
+            serde_json::json!(2),
+            "AC5: recovering_table returns its 2 rows after recovery completes"
+        );
+
+        // /health should now report healthy (no table recovering).
+        let health2 = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("second health request should succeed");
+        let health2_body: serde_json::Value = health2.json().await.expect("parse health2 JSON");
+        assert_eq!(
+            health2_body["status"], "healthy",
+            "AC5: status healthy once all tables recovered"
+        );
+
+        server_handle.abort();
+    }
+
     #[tokio::test]
     async fn http_server_stays_alive_and_serves_queries() {
         use crate::http_api;
@@ -1104,6 +1505,7 @@ mod tests {
             start_time: Instant::now(),
             ingestion_health: Arc::new(RwLock::new(HashMap::new())),
             task_health: Arc::new(RwLock::new(HashMap::new())),
+            recovery: rust_olap::health::new_recovery_registry(),
             query_timeout: Duration::from_secs(30),
             metrics_handle: None,
         };
@@ -1113,8 +1515,8 @@ mod tests {
                 .await
                 .expect("server should run");
         });
-        tokio::task::yield_now().await;
         let client = reqwest::Client::new();
+        wait_for_server_ready(&client, addr).await;
         let response = client
             .post(format!("http://{addr}/query/sql"))
             .json(&serde_json::json!({ "sql": "SELECT 42 AS answer" }))
