@@ -19,6 +19,15 @@
 //!        leave both caches' miss counts at zero (no file ever loaded).
 //! Fix B: a repeated query whose predicate column IS inverted-indexed must add
 //!        zero NEW misses on the second plan (the budgeted cache retained).
+//!
+//! FLA-119 Fix C interaction: Fix C additionally skips BOTH prune-probes when a
+//! segment can serve the request via its star-tree (the star-tree serves and
+//! prunes the equality at execution time, so the probe load is redundant). The
+//! Fix B / inverted-pruning tests here therefore build the table WITHOUT a
+//! star-tree config and use filtered `COUNT(*)` queries, which route via the
+//! optimizer's `try_inverted_count_star` path so every segment is
+//! NON-star-tree-servable and the inverted prune-probe genuinely runs. The
+//! star-tree-servable skip itself is covered by `prune_probe_startree_gate.rs`.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -96,16 +105,26 @@ impl Harness {
     /// sets the catalog reports are `["country"]` — so an equality predicate on
     /// any OTHER column must NOT trigger an index-file load (Fix A).
     async fn build() -> Self {
-        Self::build_with_bloom_gate(true).await
+        Self::build_with(true, true).await
     }
 
-    /// Like [`Self::build`], but when `register_bloom_columns` is `false` the
-    /// catalog reports an EMPTY bloom-column set even though the segments are
-    /// written with bloom filters on disk. This gates the bloom stage OFF in
-    /// `can_prune` (the FLA-119 membership gate sees no bloom-covered column),
-    /// forcing an absent-but-in-stats-range `country` value to reach and be
-    /// pruned by the INVERTED index rather than short-circuited by bloom.
-    async fn build_with_bloom_gate(register_bloom_columns: bool) -> Self {
+    /// Build the table with NO star-tree config registered (and bloom gated
+    /// off). Without a star-tree config the optimizer cannot route a query to
+    /// the star-tree path, so a filtered `COUNT(*)` instead routes via
+    /// `try_inverted_count_star` and every segment is NON-star-tree-servable —
+    /// the only shape that exercises the inverted prune-probe under FLA-119
+    /// Fix C (which skips the probe for star-tree-servable queries). The bloom
+    /// set is gated off so the INVERTED index — not bloom — does the pruning.
+    async fn build_without_star_tree() -> Self {
+        Self::build_with(false, false).await
+    }
+
+    /// Core builder. `register_bloom_columns` controls whether the catalog
+    /// reports the on-disk bloom columns; `register_star_tree` controls whether
+    /// a star-tree config (and on-disk star-tree files) are built. Toggling the
+    /// star-tree off is what makes a query NON-star-tree-servable so the FLA-119
+    /// Fix C gate does not skip the inverted prune-probe.
+    async fn build_with(register_bloom_columns: bool, register_star_tree: bool) -> Self {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
         let csv_dir = tmp.path().join("csv");
@@ -165,15 +184,19 @@ impl Harness {
                 cat.set_bloom_filter_columns("t", bloom_cfgs)
                     .expect("set bloom filter columns");
             }
-            cat.set_star_tree_config("t", star_tree_config())
-                .expect("set star-tree config");
+            if register_star_tree {
+                cat.set_star_tree_config("t", star_tree_config())
+                    .expect("set star-tree config");
+            }
             cat.save().expect("save catalog");
         }
 
-        for seg_dir in &seg_ids {
-            build_star_tree_for_segment(seg_dir, &star_tree_config(), None)
-                .await
-                .expect("build star-tree should succeed");
+        if register_star_tree {
+            for seg_dir in &seg_ids {
+                build_star_tree_for_segment(seg_dir, &star_tree_config(), None)
+                    .await
+                    .expect("build star-tree should succeed");
+            }
         }
 
         let caches = Caches {
@@ -249,20 +272,27 @@ fn build_session(
     ctx
 }
 
-/// FIX A: an equality predicate on a column that is NOT inverted/bloom-indexed
-/// must never load the inverted or bloom index files during plan-time pruning.
+/// FLA-119 end-to-end: planning a query that needs neither index must leave
+/// both the inverted and bloom cache miss counts at zero — no multi-MB index
+/// file is loaded during plan-time pruning.
 ///
 /// `device` has neither an inverted index nor a bloom filter (only `country`
-/// does). The query is shaped so the star-tree does NOT cover it (a non-grouped
-/// SUM filtered by a non-dimension-leading equality still reaches `can_prune`),
-/// and `device='mobile'` is present in every segment so stats pruning never
-/// fires — the ONLY thing that could load an index here is the prune probe.
+/// does). `SELECT SUM(value) FROM t WHERE device = 'mobile'` is FULLY covered by
+/// the star-tree (`SUM(value)` is a configured metric, `device` is a split
+/// dimension) so it routes to `SegmentQueryExec` and every segment is
+/// star-tree-servable — meaning the FLA-119 Fix C gate skips both prune-probes.
+/// `device='mobile'` is present in every segment so stats pruning never fires —
+/// the ONLY thing that could load an index here is a prune probe, and none runs.
 ///
-/// HOW THIS FAILS WITHOUT FIX A: pre-fix, `can_prune` calls
+/// HOW THIS FAILS WITHOUT THE GATES: pre-FLA-119, `can_prune` calls
 /// `bloom_proves_absent` and `inverted_match_internal` unconditionally for any
 /// equality predicate. Each of the two segments would deserialize its inverted
-/// index AND its bloom filter from disk, so `inverted.miss_count()` would be 2
-/// and `bloom.miss_count()` would be 2. The gate makes both stay 0.
+/// index AND its bloom filter from disk, so both miss counts would be 2. Here
+/// EITHER gate alone suffices: Fix A skips both probes because `device` is in
+/// neither index's column set, and Fix C independently skips them because the
+/// query is star-tree-servable. The Fix A column-membership gate is isolated by
+/// the `can_prune_does_not_load_*_for_non_indexed_column` unit tests; the Fix C
+/// serviceability gate is isolated in `prune_probe_startree_gate.rs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_a_non_indexed_predicate_never_loads_index() {
     let h = Harness::build().await;
@@ -306,11 +336,20 @@ async fn fix_a_non_indexed_predicate_never_loads_index() {
 /// index, which has no rows for it → all segments prune. This mirrors the
 /// `can_prune_still_probes_inverted_for_indexed_column` unit test and proves
 /// the inverted load+prune genuinely happened (miss_count > 0).
+///
+/// FLA-119 Fix C note: this must be a NON-star-tree-servable query, otherwise
+/// Fix C correctly skips the inverted prune-probe (the star-tree would serve and
+/// prune the equality at execution time) and there is no inverted load to
+/// assert. The table is built WITHOUT a star-tree config and the query is a
+/// filtered `COUNT(*)`, so it routes via the optimizer's
+/// `try_inverted_count_star` path to `SegmentQueryExec` with no segment being
+/// star-tree-servable. (The servable case is covered by
+/// `prune_probe_startree_gate::fix_c_*`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_a_indexed_predicate_still_prunes_absent_value() {
-    let h = Harness::build_with_bloom_gate(false).await;
+    let h = Harness::build_without_star_tree().await;
 
-    let info = plan_to_segment_count(&h, "SELECT SUM(value) FROM t WHERE country = 'EE'").await;
+    let info = plan_to_segment_count(&h, "SELECT COUNT(*) FROM t WHERE country = 'EE'").await;
     assert_eq!(
         info, 0,
         "FLA-119 Fix A correctness: an inverted-indexed equality on a value \
@@ -337,13 +376,18 @@ async fn fix_a_indexed_predicate_still_prunes_absent_value() {
 /// cache (or a private, non-shared one), the second plan would re-load every
 /// segment's index from disk and `miss_count()` would grow on the second plan.
 /// With the budgeted shared cache, the second plan produces no new misses.
+///
+/// FLA-119 Fix C note: the query must be NON-star-tree-servable for the inverted
+/// prune-probe to run at all (Fix C skips it for servable queries). The table is
+/// built WITHOUT a star-tree config and the query is a filtered `COUNT(*)`, so it
+/// routes via `try_inverted_count_star` and genuinely loads the inverted index.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_b_indexed_predicate_cache_retains_across_plans() {
-    let h = Harness::build().await;
+    let h = Harness::build_without_star_tree().await;
 
     // 'US' is present in BOTH segments, so neither is stats-pruned and the
     // inverted index of each is loaded the first time.
-    let sql = "SELECT SUM(value) FROM t WHERE country = 'US'";
+    let sql = "SELECT COUNT(*) FROM t WHERE country = 'US'";
     h.plan(sql).await;
     let after_first = h.caches.inverted.miss_count();
     assert!(
@@ -370,17 +414,21 @@ async fn fix_b_indexed_predicate_cache_retains_across_plans() {
 /// FIX B — sharing identity: the cache the live query path populates is the
 /// SAME `Arc` instance the test holds (mirrors the FLA-113 sharing test). We
 /// observe population through an independent clone and confirm `Arc::ptr_eq`.
+///
+/// FLA-119 Fix C note: the query must be NON-star-tree-servable so the inverted
+/// prune-probe actually loads the index for the observer to record (Fix C skips
+/// the load for servable queries). Built WITHOUT a star-tree config; the
+/// filtered `COUNT(*)` routes via `try_inverted_count_star`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_b_inverted_cache_arc_is_shared() {
-    let h = Harness::build().await;
+    let h = Harness::build_without_star_tree().await;
     let observer = Arc::clone(&h.caches.inverted);
     assert!(
         Arc::ptr_eq(&observer, &h.caches.inverted),
         "test setup: observer must be the same Arc as the harness cache"
     );
 
-    h.plan("SELECT SUM(value) FROM t WHERE country = 'US'")
-        .await;
+    h.plan("SELECT COUNT(*) FROM t WHERE country = 'US'").await;
 
     assert!(
         observer.miss_count() > 0,
