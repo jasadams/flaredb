@@ -60,10 +60,19 @@ cb118ad  (main) FLA-123 point lookups (#99)
    name, the minio container name, and its on-network DNS alias (referenced by mc + rest). Verified live:
    `startree_serves_foreign_iceberg_aggregation` + `startree_not_yet_built_falls_back` pass together with
    `--test-threads=2` (16.7s, genuinely concurrent). The suite is now CI-runnable (modulo loose-end #2).
-2. **MoR-refuse live fixture is a `panic!` stub** — `apply_delete_on_events` in the e2e can't author an
-   Iceberg delete file (iceberg-rest delete-writer API at rev `b4c73df` is version-sensitive). The MoR
-   **rejection logic** is implemented, unit-tested, and rejects at DDL + build time (no silent wrong
-   aggregate ships) — only the live e2e delete-authoring fixture is unwired. This is Phase 2b work.
+2. ~~**MoR-refuse live fixture is a `panic!` stub**~~ — **Phase 2b production path LANDED** (commit
+   `b602c34`); live MoR e2e **BLOCKED on the dep** (not our code). What shipped: `classify_delete`
+   fail-closed gate (position-Parquet + scalar-equality deletes are APPLIED by iceberg-rust's reader;
+   Puffin deletion vectors + list/map equality deletes REFUSED; 6 unit tests), `resolve_supported_snapshot`
+   (gates + reports MoR), and `read_postdelete_batches` (MoR snapshots build from POST-DELETE rows via
+   `TableScan::to_arrow()`, which applies pos+eq deletes unconditionally at `b4c73df`). Binding/invalidation
+   needed NO new machinery — a delete addition mints a new snapshot id and the registry already keys on
+   `(qualified, snapshot_id)`. Verified: unit suite green; append-only e2e passes LIVE through the changed
+   resolver (no 2a regression). **Blocked:** the MoR serve/refuse *container* e2e can't run — iceberg-rust
+   `b4c73df` has **no delete-commit API** (`FastAppendAction` rejects non-`Data`; no `RowDelta`/`add_delete_files`).
+   Tracked by upstream PR #2203/#2678; e2e MoR tests are `#[ignore]` with honest blocked-notes. A future
+   `rev` bump (when #2203 merges) is version-safe — main still pins arrow 58 / datafusion 53.1.0. See
+   `2026-06-21-phase2b-startree-mor-deletes-design.md` §7-A.
 
 ## Build / run / verify notes (this branch)
 
@@ -87,9 +96,12 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
 ## Next (in priority order)
 
 1. ~~**Fix the Phase 2a e2e harness**~~ — DONE (commit `049456a`); see loose-end #1 above.
-2. **Phase 2b — MoR deletes** (loose end #2 + parent Open Decision 3): wire the iceberg-rest delete-writer
-   fixture, then build star-trees post-delete-application bound to the snapshot's delete-file set, with
-   delete-change invalidation. Design lives in `2026-06-21-phase2-startree-on-iceberg-design.md`.
+2. ~~**Phase 2b — MoR deletes** (production path)~~ — DONE (commit `b602c34`); see loose-end #2 above.
+   Design: `2026-06-21-phase2b-startree-mor-deletes-design.md`. **Remaining (dep-gated):** when iceberg-rust
+   PR #2203/#2678 (delete-commit) merges to main, bump the `rev`, wire `apply_delete_on_events`, and
+   un-`#[ignore]` the MoR serve/refuse container e2e. Until then the deterministic `classify_delete` unit
+   tests carry the safety proof. (Optional A3: author the MoR fixture out-of-band with PyIceberg to light
+   the live e2e sooner — needs Jason's pure-Rust-policy OK for test-fixture generation.)
 3. **Phase 3 — seal → Iceberg commit**: sealed mutable segments become Iceberg snapshots via
    `Transaction::fast_append().add_data_files(...)` (verified to exist on rev `b4c73df`); stamp the Kafka
    offset watermark into the snapshot summary. The real fork (parent Open Decision 2): write sealed
