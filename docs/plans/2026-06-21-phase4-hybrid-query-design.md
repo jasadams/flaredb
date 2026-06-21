@@ -52,6 +52,26 @@ For an owned table with a sink, classify every sealed segment, then assemble thr
 
 > **Why not just trust reconciliation to keep Iceberg caught up?** Reconciliation runs at startup; a transient commit failure mid-run leaves a segment local-only until the next restart. Query-time correctness cannot assume Iceberg is current — hence the per-segment classifier + local-tail.
 
+### Refinement (found during 4a implementation): gate the hybrid on the **owned star-tree being Ready for the current snapshot**, which makes `committed == covered`
+
+The naïve "exclude *all* committed segments from local, serve them from the Iceberg star-tree" has a **lag hole**: the Phase-2 `IcebergStarTreeSegment` is bound to a *specific* snapshot `S_indexed`. If commits advanced the table past `S_indexed` (the star-tree hasn't rebuilt yet), the segments in `(S_indexed, current]` are *committed* (so the classifier would drop them from local) but *not covered* by the star-tree → **undercount**.
+
+The clean fix reuses the Phase-2 SEAM-1 rewrite gate (`IcebergStarTreeRegistry::should_rewrite`, which only fires when a `Ready` artifact is bound to the table's **current** snapshot):
+
+```
+  if owned table T has a sink AND an owned Iceberg star-tree is Ready for T's CURRENT snapshot:
+     # star-tree covers EXACTLY the current snapshot = ALL committed segments, so committed == covered
+     cold_iceberg = IcebergSegmentSource.segments_for(owned_ref(T))   # the Ready star-tree segment
+     local_tail   = local_tail_segments(local sealed, committed_segment_ids(T))   # uncommitted only
+     hot_mutable  = MutableSegmentsRegistry[T]
+     segments = cold_iceberg ++ local_tail ++ hot_mutable             # disjoint, no lag hole
+  else:
+     # no current owned star-tree → today's path, byte-for-byte (all local sealed ++ mutable)
+     segments = build_cached_segments(all local sealed) ++ hot_mutable
+```
+
+Because the hybrid only engages when the star-tree is Ready **for the current snapshot**, `committed_segment_ids` (all stamped ids) equals the star-tree's covered set — so `local_tail_segments` is exactly right and the lag hole cannot occur. When the star-tree lags or is absent, the engine cleanly falls back to today's all-local path (correct, just unaccelerated). **This also means 4a's cold tier is star-tree-only** (no new scanning Iceberg segment needed) — the un-accelerated cold case stays on the local `data.parquet` until a later phase adds an Iceberg *scan* segment (and drops local). The `committed_segment_ids` primitive + `local_tail_segments` classifier (both landed in Increment 1) are the building blocks; the gate is the existing `should_rewrite`.
+
 ---
 
 ## 4. The new seam: reading an owned table from Iceberg

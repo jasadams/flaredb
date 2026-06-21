@@ -146,7 +146,24 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    from Iceberg (crash window) by re-reading their Parquet → `commit_segment`. Runs at startup in main.rs.
    Container-free tests: `parse_segment_offset`, bucket routing, and `reconcile_candidates_commits_missing_
    segment` (real Parquet → in-memory store → reconcile over `MemoryCatalog`, idempotent). Full suite 1336/0/10.
-   Then Phase 4 (hybrid query time boundary using the watermark written here; also where a2 lands), Phase 5
+4. **Phase 4 — hybrid query (mutable hot ∪ Iceberg cold)** — IN PROGRESS. Design DONE + reviewed/approved
+   (`2026-06-21-phase4-hybrid-query-design.md`; 4a scope + recommended defaults approved). **Increment 1
+   (foundational primitives) DONE** (commit `59aa772`, container-free): `IcebergSink::committed_segment_ids`
+   (per-segment membership set), `current_watermark` (first READER of `flaredb.kafka.offsets`),
+   `local_tail_segments` classifier (keeps an uncommitted hole below a committed segment → no gap), and
+   `catalog()`/`namespace()` read accessors. **Also fixed a real bug** the single-segment e2e missed: a
+   SECOND seal of the same table collided on the data-file path (fixed prefix) — now keyed on the unique
+   segment id. **DESIGN REFINEMENT found during impl (added to §3):** gate the hybrid on the owned star-tree
+   being **Ready for the CURRENT snapshot** (reuse `should_rewrite`), which makes `committed == covered` and
+   sidesteps the star-tree-lag undercount hole; 4a cold tier is therefore star-tree-only (no new scanning
+   Iceberg segment), falling back to all-local when the star-tree lags/absent.
+   **REMAINING (Increment 2 — the hot-path integration, NOT yet started):** register the sink catalog for
+   reads (`register_catalog("flaredb-owned", sink.catalog())` in main.rs); owned table→`IcebergTableRef`
+   mapping; the owned-hybrid branch in `SegmentQueryPlanner::plan_extension` (gated on `should_rewrite`:
+   cold = `IcebergSegmentSource.segments_for(owned_ref)` ++ `local_tail` ++ mutable; else today's path);
+   the headline container e2e (`hybrid_no_double_count_across_seal`). This touches the query hot path +
+   couples the local and Iceberg star-tree routings for owned tables — a focused next increment.
+   Then Phase 4b (drop local `data.parquet` for committed segments — the cleanly-deferred a2), Phase 5
    (stateless multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
