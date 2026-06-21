@@ -220,6 +220,18 @@ async fn main() -> Result<()> {
             "Iceberg sink configured for owned-table seal commits"
         );
 
+        // Phase 4: register the sink's catalog on the read-side registry under
+        // the reserved owned name so the `IcebergSegmentSource` (and the
+        // `CREATE STARTREE INDEX` DDL) can resolve owned tables for cold reads.
+        repl_state
+            .iceberg_startree_registry
+            .register_catalog(
+                rust_olap::iceberg_sink::OWNED_CATALOG_NAME,
+                sink.catalog(),
+                object_store_config.clone(),
+            )
+            .context("failed to register owned Iceberg catalog for reads")?;
+
         // Reconcile any locally-sealed segments missing from Iceberg (the
         // dual-write crash window). Collect candidates under a brief catalog read
         // lock, then commit them without holding the lock across the awaits.
@@ -293,6 +305,11 @@ async fn main() -> Result<()> {
     if let Some(ref s3_config) = object_store_config {
         segment_query_planner =
             segment_query_planner.with_object_store_config(std::sync::Arc::clone(s3_config));
+    }
+    // Phase 4: thread the owned Iceberg sink so the planner serves an owned
+    // table's committed sealed data from its Iceberg star-tree (cold tier).
+    if let Some(sink) = repl_state.iceberg_sink.as_ref() {
+        segment_query_planner = segment_query_planner.with_iceberg_sink(Arc::clone(sink));
     }
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],

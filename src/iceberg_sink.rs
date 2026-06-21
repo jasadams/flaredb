@@ -54,6 +54,15 @@ use parquet::file::properties::WriterProperties;
 use crate::iceberg_attach::file_io_props_from_object_store;
 use crate::object_storage::ObjectStorageConfig;
 
+/// Reserved catalog name under which the owned Iceberg sink is registered for
+/// reads (Phase 4).
+///
+/// The sink's catalog is registered on the read-side `IcebergStarTreeRegistry`
+/// under this name so the foreign `IcebergSegmentSource` serves owned cold reads
+/// with no new source code. Provenance collapse: "owned" is just a catalog that
+/// happens to be ours.
+pub const OWNED_CATALOG_NAME: &str = "flaredb-owned";
+
 /// Snapshot-summary property carrying the Kafka offset watermark of a sealed
 /// segment (`<topic>:<partition>=<offset>,…`). Drives Phase 4's hot/cold boundary.
 pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";

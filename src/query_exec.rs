@@ -1144,6 +1144,12 @@ pub struct SegmentQueryPlanner {
     /// `SegmentQueryNode` naming a foreign catalog routes here instead of the
     /// owned `build_cached_segments` path.
     iceberg_segment_source: Option<Arc<crate::iceberg_startree::IcebergSegmentSource>>,
+    /// Phase 4: the owned-table Iceberg sink. When set (alongside the segment
+    /// source), an owned table's **committed** sealed segments are served from
+    /// the owned Iceberg star-tree (cold tier) and only the uncommitted tail +
+    /// mutable segments are served locally (hot tier). `None` → today's all-local
+    /// path.
+    iceberg_sink: Option<Arc<crate::iceberg_sink::IcebergSink>>,
 }
 
 /// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
@@ -1184,6 +1190,62 @@ impl SegmentQueryPlanner {
             range_cache,
             object_store_config: None,
             iceberg_segment_source: None,
+            iceberg_sink: None,
+        }
+    }
+
+    /// Attach the owned-table Iceberg sink (Phase 4 hybrid read). Owned tables
+    /// whose committed sealed segments live in Iceberg are served from the owned
+    /// Iceberg star-tree (cold) + the uncommitted local tail + mutable (hot).
+    #[must_use]
+    pub fn with_iceberg_sink(mut self, sink: Arc<crate::iceberg_sink::IcebergSink>) -> Self {
+        self.iceberg_sink = Some(sink);
+        self
+    }
+
+    /// Phase 4 hybrid split for an owned table's sealed segments.
+    ///
+    /// If the table has a sink AND a Ready owned Iceberg star-tree for its
+    /// CURRENT snapshot (so `committed == covered`), returns `(cold_iceberg,
+    /// local_tail)`: the Iceberg star-tree segment(s) for the committed data plus
+    /// only the uncommitted local-tail metas. Otherwise returns
+    /// `(empty, all_metas)` — today's all-local path. Never undercounts: the
+    /// star-tree only serves when bound to the current snapshot, so excluding the
+    /// committed local copies can never drop data Iceberg isn't covering.
+    async fn owned_hybrid_split(
+        &self,
+        table_name: &str,
+        segment_metas: Vec<crate::catalog::SegmentMetadata>,
+    ) -> (Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>) {
+        let (Some(sink), Some(source)) = (
+            self.iceberg_sink.as_ref(),
+            self.iceberg_segment_source.as_ref(),
+        ) else {
+            return (Vec::new(), segment_metas);
+        };
+        let owned_ref = crate::iceberg_startree::source::IcebergTableRef {
+            catalog: crate::iceberg_sink::OWNED_CATALOG_NAME.to_owned(),
+            namespace: sink.namespace().to_url_string(),
+            table: table_name.to_owned(),
+        };
+        match source.segments_for(&owned_ref).await {
+            Ok(cold) if !cold.is_empty() => {
+                let committed = sink.committed_segment_ids(table_name).await;
+                let tail = crate::iceberg_sink::local_tail_segments(&segment_metas, &committed)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                (cold, tail)
+            }
+            Ok(_) => (Vec::new(), segment_metas), // no current owned star-tree → all local
+            Err(e) => {
+                tracing::debug!(
+                    table = %table_name,
+                    error = %format!("{e:#}"),
+                    "owned Iceberg cold read unavailable; serving all sealed locally",
+                );
+                (Vec::new(), segment_metas)
+            }
         }
     }
 
@@ -1503,9 +1565,15 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             )
         };
 
+        // Phase 4 hybrid split: committed sealed segments → owned Iceberg
+        // star-tree (cold); only the uncommitted tail stays local.
+        let (cold_iceberg, local_metas) = self
+            .owned_hybrid_split(query_node.table_name(), segment_metas)
+            .await;
+
         let mut segments: Vec<Arc<dyn Segment>> = self.build_cached_segments(
             query_node.table_name(),
-            &segment_metas,
+            &local_metas,
             &table_schema,
             &TableIndexInputs {
                 star_tree_config: star_tree_config.as_ref(),
@@ -1514,6 +1582,8 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                 index_catalog: &index_catalog,
             },
         )?;
+        // Cold tier: the owned Iceberg star-tree segment(s) for committed data.
+        segments.extend(cold_iceberg);
 
         // Also add mutable segments if available for this table.
         if let Some(ms_registry) = &self.mutable_segments
