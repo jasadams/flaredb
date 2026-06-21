@@ -1202,7 +1202,16 @@ impl IngestionTask {
             Self::post_flush_updates(ctx, meta, latest_offset)?;
             // Phase 3: after the local catalog commit, commit the sealed segment
             // to the owned Iceberg sink (best-effort — never fails the seal).
-            Self::maybe_commit_to_iceberg(ctx, &segment_id, &frozen, latest_offset).await;
+            Self::maybe_commit_to_iceberg(
+                ctx.iceberg_sink.as_deref(),
+                &ctx.config.topic,
+                &ctx.config.table_name,
+                ctx.partition,
+                &segment_id,
+                &frozen,
+                latest_offset,
+            )
+            .await;
         }
 
         // Update segment count gauge after successful flush.
@@ -1225,13 +1234,19 @@ impl IngestionTask {
     /// Runs AFTER the local catalog commit, so a sink failure can never block or
     /// fail the seal — the segment is already durable and queryable locally; a
     /// missing Iceberg commit is reconciled later. Idempotent on the segment id.
+    ///
+    /// Takes its inputs explicitly (rather than a `LoopContext`) so the seal→sink
+    /// path is directly testable without standing up a full ingestion loop.
     async fn maybe_commit_to_iceberg(
-        ctx: &LoopContext,
+        sink: Option<&crate::iceberg_sink::IcebergSink>,
+        topic: &str,
+        table_name: &str,
+        partition: i32,
         segment_id: &str,
         frozen: &[RecordBatch],
         latest_offset: i64,
     ) {
-        let Some(sink) = ctx.iceberg_sink.as_ref() else {
+        let Some(sink) = sink else {
             return;
         };
         let Some(first) = frozen.first() else {
@@ -1242,12 +1257,12 @@ impl IngestionTask {
         // so the owned Iceberg table matches exactly what we write.
         let arrow_schema = first.schema();
         let watermark = crate::iceberg_sink::OffsetWatermark::new(
-            ctx.config.topic.clone(),
-            vec![(ctx.partition, latest_offset)],
+            topic.to_owned(),
+            vec![(partition, latest_offset)],
         );
         match sink
             .commit_segment(
-                &ctx.config.table_name,
+                table_name,
                 arrow_schema.as_ref(),
                 frozen,
                 segment_id,
@@ -1257,18 +1272,18 @@ impl IngestionTask {
             .await
         {
             Ok(Some(snapshot_id)) => tracing::info!(
-                table = %ctx.config.table_name,
+                table = %table_name,
                 segment = %segment_id,
                 snapshot_id,
                 "committed sealed segment to Iceberg sink",
             ),
             Ok(None) => tracing::debug!(
-                table = %ctx.config.table_name,
+                table = %table_name,
                 segment = %segment_id,
                 "sealed segment already in Iceberg sink (idempotent skip)",
             ),
             Err(e) => tracing::warn!(
-                table = %ctx.config.table_name,
+                table = %table_name,
                 segment = %segment_id,
                 error = %format!("{e:#}"),
                 "Iceberg sink commit failed; segment remains locally sealed, will reconcile",
@@ -1944,5 +1959,125 @@ mod tests {
         // Setup: create a topic with 4 partitions, produce messages to all 4
         // Verify: after ingestion, row counts match across all partitions
         todo!("integration test requires running Kafka broker")
+    }
+
+    /// Phase 3 (container-free): the exact seal→sink helper `flush_segment`
+    /// invokes commits the sealed segment to an Iceberg catalog, stamped with the
+    /// offset watermark, and is idempotent.
+    ///
+    /// Uses an in-process `MemoryCatalog` (in-memory `FileIO`) so it runs in the
+    /// normal suite — no podman/MinIO. This closes the seal→sink integration gap
+    /// without a live Kafka loop: it drives the real `maybe_commit_to_iceberg`
+    /// end-to-end (write data file → `fast_append` → readback).
+    #[tokio::test]
+    async fn maybe_commit_to_iceberg_commits_sealed_segment_to_memory_catalog() {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use futures::TryStreamExt as _;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
+
+        use crate::iceberg_sink::{IcebergSink, PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID};
+
+        // In-process Iceberg catalog (default `MemoryStorageFactory` → in-memory
+        // `FileIO`); the warehouse path is just a key prefix.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let warehouse = tmp.path().to_str().expect("utf8 path").to_owned();
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse)]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
+
+        // A sealed segment's captured batch (post-capture schema).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["US", "DE", "US"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        let frozen = vec![batch];
+        let segment_id = "events__p0__o7";
+
+        // Drive the EXACT helper `flush_segment` calls after the local commit.
+        IngestionTask::maybe_commit_to_iceberg(
+            Some(&sink),
+            "events",
+            "events",
+            0,
+            segment_id,
+            &frozen,
+            7,
+        )
+        .await;
+
+        // The segment was committed with the watermark + segment id in the summary.
+        let ident = TableIdent::new(
+            NamespaceIdent::new("flaredb".to_owned()),
+            "events".to_owned(),
+        );
+        let table = memcat.load_table(&ident).await.expect("committed table");
+        let snap = table
+            .metadata()
+            .snapshots()
+            .find(|s| {
+                s.summary().additional_properties.get(PROP_SEGMENT_ID)
+                    == Some(&segment_id.to_owned())
+            })
+            .expect("a snapshot for the sealed segment");
+        assert_eq!(
+            snap.summary().additional_properties.get(PROP_KAFKA_OFFSETS),
+            Some(&"events:0=7".to_owned()),
+            "the snapshot must carry the offset watermark"
+        );
+
+        // Idempotent: re-committing the same segment id adds no new snapshot.
+        IngestionTask::maybe_commit_to_iceberg(
+            Some(&sink),
+            "events",
+            "events",
+            0,
+            segment_id,
+            &frozen,
+            7,
+        )
+        .await;
+        let reloaded = memcat.load_table(&ident).await.expect("reload");
+        let count = reloaded
+            .metadata()
+            .snapshots()
+            .filter(|s| {
+                s.summary().additional_properties.get(PROP_SEGMENT_ID)
+                    == Some(&segment_id.to_owned())
+            })
+            .count();
+        assert_eq!(
+            count, 1,
+            "re-committing the same segment id must be a no-op"
+        );
+
+        // The sealed rows are readable back from the Iceberg commit.
+        let scan = reloaded.scan().build().expect("scan");
+        let batches: Vec<RecordBatch> = scan
+            .to_arrow()
+            .await
+            .expect("to_arrow")
+            .try_collect()
+            .await
+            .expect("collect");
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3, "all sealed rows must be readable from Iceberg");
     }
 }
