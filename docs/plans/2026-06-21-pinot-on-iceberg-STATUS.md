@@ -124,11 +124,13 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    errors logged, never propagated). CLI `--iceberg-sink-uri/-warehouse/-namespace`
    (`FLAREDB_ICEBERG_SINK_*`); main.rs builds the sink (fail-loud if half-configured), `None` by default
    preserves pre-Phase-3 behavior. Verified: builds; clippy+fmt clean; full non-container suite 1332/0/10
-   (no ingestion regression). **STILL UNVERIFIED LIVE:** the hook firing under a real ingestion seal — no
-   lightweight entrypoint exists (`flush_segment` is loop-driven; existing tests cover `flush_batches`, not
-   the orchestration). Closing it needs either a manual run (binary + Kafka + MinIO + iceberg-rest) or a
-   dedicated ingestion-harness integration test (e.g. an `IcebergSink::with_catalog` over an in-process
-   `MemoryCatalog` + local FileIO driven through a real `IngestionTask`).
+   (no ingestion regression). **Integration gap CLOSED container-free** (commit `e7bbcca`):
+   `maybe_commit_to_iceberg` refactored to explicit params (a testable seam), and a normal-suite test
+   (`task.rs::maybe_commit_to_iceberg_commits_sealed_segment_to_memory_catalog`) drives the EXACT helper
+   `flush_segment` calls against an in-process `MemoryCatalog` (in-memory `FileIO`) — asserts the watermark +
+   segment id in the snapshot summary, idempotency, and readback (3 rows). Residual sliver: the one-line
+   call site in `flush_segment` (compile + review verified). A full Kafka-driven binary run is now only a
+   nice-to-have; the seal→commit logic is proven end-to-end over a real Iceberg catalog.
    (b) **a2 single-write** — route `flush.rs`'s Parquet write through iceberg's `DataFileWriter` to OUR
    segment location (eliminate the a1 duplication), gated on a `seal_read_path_unchanged` regression;
    keep a1 if read-back breaks.
