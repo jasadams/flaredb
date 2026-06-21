@@ -188,21 +188,33 @@ async fn startree_serves_foreign_iceberg_aggregation() {
     );
 }
 
-/// `MoR` safety contract: defining a star-tree on a table with delete files is
-/// rejected at DDL time, and a snapshot that becomes `MoR` after indexing never
-/// serves the stale artifact.
+/// Phase 2b safety contract: a star-tree may serve a snapshot whose deletes
+/// iceberg-rust *applies* (position-Parquet / scalar-equality), but must REFUSE a
+/// snapshot carrying a delete kind it does not apply — a Puffin **deletion
+/// vector** — so a deleted row can never reach the index (`classify_delete`'s
+/// fail-closed gate). Defining a star-tree on such a table must error at DDL
+/// time, and the aggregation must scan (correct, unaccelerated).
+///
+/// BLOCKED LIVE on the same limitation as [`IcebergTestEnv::apply_delete_on_events`]:
+/// authoring a *committed* delete (let alone a deletion vector — there is no
+/// position-delete/DV writer at `b4c73df`) is not possible through iceberg-rust's
+/// public API at this rev. The fail-closed classifier itself is proven by the
+/// `classify_delete` unit tests in `src/iceberg_startree/build.rs`. Un-`#[ignore]`
+/// and wire the DV fixture when upstream PR #2203/#2678 lands (Phase 2b design §7-A).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
-async fn startree_refuses_mor_iceberg_table() {
-    let env = IcebergTestEnv::start("refuses-mor").await;
+#[ignore = "BLOCKED: iceberg-rust b4c73df cannot commit a deletion vector (no DV/position-delete \
+            writer, no delete-commit). Covered by classify_delete unit tests until the dep unblocks."]
+async fn startree_refuses_deletion_vector_table() {
+    let env = IcebergTestEnv::start("refuses-dv").await;
     env.seed_events().await;
-    // Apply a delete so the current snapshot is merge-on-read.
+    // Make the current snapshot carry a deletion vector (BLOCKED — see above).
     env.apply_delete_on_events().await;
 
     let engine = Engine::build(&env);
     engine.attach(&env).await;
 
-    // DDL-time gate: CREATE STARTREE INDEX must error with the `MoR` message.
+    // DDL-time gate: CREATE STARTREE INDEX must error citing the unsupported
+    // delete kind (deletion vector), never silently accept it.
     let ddl = parse_startree_ddl(
         "CREATE STARTREE INDEX ON lake.bench.events \
          DIMENSIONS (country, device) METRICS (SUM(duration_ms), COUNT(*))",
@@ -211,11 +223,11 @@ async fn startree_refuses_mor_iceberg_table() {
     .expect("is ddl");
     let err = execute_startree_ddl(&ddl, &engine.registry)
         .await
-        .expect_err("`MoR` table must be refused at DDL time");
+        .expect_err("deletion-vector table must be refused at DDL time");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("merge-on-read") || msg.contains("delete file"),
-        "`MoR` rejection must be explicit, got: {msg}"
+        msg.contains("deletion vector") || msg.contains("not supported"),
+        "deletion-vector rejection must be explicit, got: {msg}"
     );
 
     // Query-time gate: the aggregation still scans (correct, unaccelerated).
@@ -225,7 +237,7 @@ async fn startree_refuses_mor_iceberg_table() {
     assert_eq!(
         info.path,
         QueryPath::DataFusionScan,
-        "`MoR` table must never serve a star-tree: {info:?}"
+        "a refused (deletion-vector) table must never serve a star-tree: {info:?}"
     );
 }
 
@@ -532,23 +544,26 @@ impl IcebergTestEnv {
 
     /// Apply a row delete to `bench.events` so the current snapshot is `MoR`.
     ///
-    /// Uses an equality delete writer through iceberg-rust to produce a delete
-    /// file, then commits it — making the table merge-on-read.
+    /// BLOCKED at the pinned iceberg-rust rev (`b4c73df`): there is **no public
+    /// API to commit a delete file**. `FastAppendAction` is the only snapshot
+    /// producer and it hard-rejects non-`Data` content
+    /// (`transaction/snapshot.rs:144`); there is no `RowDelta` / `add_delete_files`
+    /// / `MergeAppend` / `RewriteFiles`. (The equality-delete *writer* exists, but
+    /// the authored delete file cannot be committed into a snapshot.) Delete-commit
+    /// support is in-flight upstream — iceberg-rust PR #2203 (`RowDelta`) + #2678
+    /// (deletion vectors), both OPEN/unmerged as of 2026-06-21. When that lands on
+    /// `main`, bump the `rev` (version-safe — main still pins arrow 58 /
+    /// datafusion 53.1.0) and wire this helper to author + commit the delete.
+    ///
+    /// Left as an explicit failure so a silent no-op can never mask a `MoR` test.
+    /// See `docs/plans/2026-06-21-phase2b-startree-mor-deletes-design.md` §7-A.
     async fn apply_delete_on_events(&self) {
-        // Equality-delete authoring through iceberg-rust's writer stack is
-        // version-sensitive; the `MoR`-detection contract only requires that the
-        // current snapshot carry a delete file. This helper is intentionally a
-        // thin wrapper that the orchestrator wires to the available delete-writer
-        // API for the pinned iceberg-rust rev. Left as an explicit failure so a
-        // silent no-op can never mask the `MoR` test.
-        //
-        // The real implementation awaits the writer/commit I/O against the live
-        // catalog (`self.seed_catalog()`); the yield keeps this an honest async
-        // stub until that is wired in.
         let _catalog = self.seed_catalog().await;
         panic!(
-            "apply_delete_on_events: wire the equality-delete writer for the pinned \
-             iceberg-rust rev (b4c73df) before running the `MoR` contract test live"
+            "apply_delete_on_events: BLOCKED — iceberg-rust {} has no delete-commit API \
+             (FastAppendAction rejects non-Data content). Tracked by upstream PR #2203/#2678; \
+             bump the rev when merged. See the Phase 2b design §7-A.",
+            "b4c73df"
         );
     }
 }

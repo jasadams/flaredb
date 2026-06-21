@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::iceberg_startree::build::{IcebergStarTreeBuildJob, resolve_append_only_snapshot};
+use crate::iceberg_startree::build::{IcebergStarTreeBuildJob, resolve_supported_snapshot};
 use crate::iceberg_startree::registry::IcebergStarTreeRegistry;
 use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
@@ -305,16 +305,18 @@ fn find_keyword_ci(haystack: &str, keyword: &str) -> Option<usize> {
 /// Execute a parsed [`StarTreeDdl`] against the registry.
 ///
 /// For `Create`: validate the table exists in the attached Iceberg catalog,
-/// **reject merge-on-read** (loud DDL-time gate), register the config as
-/// `Pending` for the current snapshot, and spawn the async build (so queries are
-/// served-by-scan until the build completes — queryable-before-indexed). Returns
-/// the spawned build job's qualified name on success.
+/// **gate its delete files** (loud DDL-time half of the fail-closed gate —
+/// refuses deletion vectors / list-map equality deletes, accepts append-only and
+/// applied merge-on-read), register the config as `Pending` for the current
+/// snapshot, and spawn the async build (so queries are served-by-scan until the
+/// build completes — queryable-before-indexed). Returns the spawned build job's
+/// qualified name on success.
 ///
 /// For `Drop`: remove the registry entry. Idempotent.
 ///
 /// # Errors
 /// - The named catalog is not an attached Iceberg catalog.
-/// - The table is missing / empty / merge-on-read.
+/// - The table is missing / empty / carries an unsupported delete kind.
 /// - A named dimension or metric column is not in the table schema.
 pub async fn execute_startree_ddl(
     ddl: &StarTreeDdl,
@@ -342,10 +344,11 @@ pub async fn execute_startree_ddl(
                 .catalog(catalog)?
                 .with_context(|| format!("Iceberg catalog '{catalog}' is not attached"))?;
 
-            // Validate the table exists, is append-only (DDL-time `MoR` gate), and
-            // pin the current snapshot. `resolve_append_only_snapshot` bails with
-            // the `MoR`-rejection message when delete files are present.
-            let snapshot = resolve_append_only_snapshot(&iceberg_catalog, namespace, table)
+            // Validate the table exists, gate its delete files (DDL-time half of
+            // the fail-closed gate — refuses deletion vectors / list-map equality
+            // deletes), and pin the current snapshot. Append-only and applied
+            // (merge-on-read) snapshots are accepted.
+            let snapshot = resolve_supported_snapshot(&iceberg_catalog, namespace, table)
                 .await
                 .with_context(|| format!("cannot define star-tree on '{qualified}'"))?;
 
