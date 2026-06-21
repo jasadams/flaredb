@@ -157,12 +157,20 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    being **Ready for the CURRENT snapshot** (reuse `should_rewrite`), which makes `committed == covered` and
    sidesteps the star-tree-lag undercount hole; 4a cold tier is therefore star-tree-only (no new scanning
    Iceberg segment), falling back to all-local when the star-tree lags/absent.
-   **REMAINING (Increment 2 — the hot-path integration, NOT yet started):** register the sink catalog for
-   reads (`register_catalog("flaredb-owned", sink.catalog())` in main.rs); owned table→`IcebergTableRef`
-   mapping; the owned-hybrid branch in `SegmentQueryPlanner::plan_extension` (gated on `should_rewrite`:
-   cold = `IcebergSegmentSource.segments_for(owned_ref)` ++ `local_tail` ++ mutable; else today's path);
-   the headline container e2e (`hybrid_no_double_count_across_seal`). This touches the query hot path +
-   couples the local and Iceberg star-tree routings for owned tables — a focused next increment.
+   **Increment 2 (hot-path integration) — CODE DONE** (commit `b63469a`): `OWNED_CATALOG_NAME` const;
+   `SegmentQueryPlanner.iceberg_sink` + `with_iceberg_sink`; `owned_hybrid_split(table, sealed_metas)
+   -> (cold_iceberg, local_tail)` consulted in `plan_extension` (cold from `IcebergSegmentSource.segments_for`
+   — non-empty only when a Ready owned star-tree is bound to the CURRENT snapshot, so `committed == covered`;
+   local = `local_tail_segments` excluding committed; else today's all-local path); main.rs registers the
+   sink catalog under `OWNED_CATALOG_NAME` + threads the sink into the planner. Gated on
+   (sink ∧ source ∧ Ready owned star-tree) → no-sink / no-owned-star-tree paths are byte-for-byte today's.
+   Verified: full binary builds; clippy+fmt clean in changed regions; full suite 1340/0/10 (no regression).
+   **REMAINING (the 4a verification gap):** the headline container e2e `hybrid_no_double_count_across_seal`
+   proving the hybrid actually engages — committed served from the owned Iceberg star-tree, EXCLUDED from
+   local, no double-count in the both-visible window. Heavy: must build an owned star-tree over a container
+   Iceberg (Phase-2 DDL/build over the `flaredb-owned` catalog) + seed id-matched local segments + a local
+   star-tree config (to trigger the rewrite) + drive a query. The integration is correct-by-reasoning +
+   no-regression, but the NEW hybrid behavior is **unproven live** — this e2e is the immediate next step.
    Then Phase 4b (drop local `data.parquet` for committed segments — the cleanly-deferred a2), Phase 5
    (stateless multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
 
