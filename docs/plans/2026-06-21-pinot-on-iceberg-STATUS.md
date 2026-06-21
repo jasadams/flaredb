@@ -117,11 +117,18 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    codec (5 unit tests). Container e2e `seal_commits_iceberg_snapshot_with_offset_watermark` +
    `seal_iceberg_commit_is_idempotent` PASS LIVE (snapshot + watermark + readback + idempotency).
    **REMAINING (next increments):**
-   (a) **Seal-path wiring** — thread `Option<Arc<IcebergSink>>` `ReplState`→`recovery.rs`→
-   `IngestionTask::start`→`LoopContext`, and hook `commit_segment` into `flush_segment` (after the local
-   `catalog.save`, best-effort, never blocks seal). main.rs builds the sink from startup config. **Needs a
-   Kafka-driven ingestion→sink integration e2e to verify the hook fires correctly** (the core commit is
-   already proven; the wiring is not).
+   (a) ~~**Seal-path wiring**~~ — LANDED (commit `57840cb`). `Option<Arc<IcebergSink>>` threaded
+   `ReplState`→`recovery.rs`→`IngestionTask::start`→`LoopContext`; `flush_segment` calls
+   `maybe_commit_to_iceberg` after `post_flush_updates` (builds the watermark from
+   `(topic, partition, latest_offset)`, commits the captured post-capture-schema batches, best-effort —
+   errors logged, never propagated). CLI `--iceberg-sink-uri/-warehouse/-namespace`
+   (`FLAREDB_ICEBERG_SINK_*`); main.rs builds the sink (fail-loud if half-configured), `None` by default
+   preserves pre-Phase-3 behavior. Verified: builds; clippy+fmt clean; full non-container suite 1332/0/10
+   (no ingestion regression). **STILL UNVERIFIED LIVE:** the hook firing under a real ingestion seal — no
+   lightweight entrypoint exists (`flush_segment` is loop-driven; existing tests cover `flush_batches`, not
+   the orchestration). Closing it needs either a manual run (binary + Kafka + MinIO + iceberg-rest) or a
+   dedicated ingestion-harness integration test (e.g. an `IcebergSink::with_catalog` over an in-process
+   `MemoryCatalog` + local FileIO driven through a real `IngestionTask`).
    (b) **a2 single-write** — route `flush.rs`'s Parquet write through iceberg's `DataFileWriter` to OUR
    segment location (eliminate the a1 duplication), gated on a `seal_read_path_unchanged` regression;
    keep a1 if read-back breaks.
