@@ -27,7 +27,7 @@
 //!   when the read path unifies onto Iceberg in Phase 4). The single-write "a2"
 //!   optimization is a separate, regression-gated step.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -284,7 +284,7 @@ impl IcebergSink {
             return Ok(None);
         }
 
-        let data_files = write_batches_as_data_files(&tbl, batches)
+        let data_files = write_batches_as_data_files(&tbl, batches, segment_id)
             .await
             .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
@@ -323,6 +323,61 @@ impl IcebergSink {
             .await
             .ok()?;
         snapshot_id_for_segment(&tbl, segment_id)
+    }
+
+    /// The shared writable catalog handle. Phase 4 registers this on the read-side
+    /// `IcebergStarTreeRegistry` (under a reserved owned-catalog name) so the
+    /// existing `IcebergSegmentSource` can serve owned cold reads.
+    #[must_use]
+    pub fn catalog(&self) -> Arc<dyn Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
+    /// The owned namespace under which tables are created.
+    #[must_use]
+    pub const fn namespace(&self) -> &NamespaceIdent {
+        &self.namespace
+    }
+
+    /// The set of segment ids already committed to Iceberg for `table` (from the
+    /// `flaredb.segment_id` stamped in each snapshot summary).
+    ///
+    /// The Phase-4 hybrid classifier uses this to decide which local sealed
+    /// segments are redundant (read from Iceberg) vs the local-tail (not yet
+    /// committed). Empty if the table does not exist yet. Membership is
+    /// per-segment-id, so it is robust to non-contiguous commits (a committed
+    /// segment above an uncommitted hole does not mask the hole).
+    pub async fn committed_segment_ids(&self, table: &str) -> HashSet<String> {
+        let Ok(tbl) = self.catalog.load_table(&self.table_ident(table)).await else {
+            return HashSet::new();
+        };
+        tbl.metadata()
+            .snapshots()
+            .filter_map(|s| {
+                s.summary()
+                    .additional_properties
+                    .get(PROP_SEGMENT_ID)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// The current Kafka offset watermark for `table` (the `flaredb.kafka.offsets`
+    /// of its latest snapshot), if present. The Phase-4 hot/cold boundary and an
+    /// observability handle. `None` for an unknown table or a snapshot with no
+    /// watermark.
+    pub async fn current_watermark(&self, table: &str) -> Option<OffsetWatermark> {
+        let tbl = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .ok()?;
+        let snapshot = tbl.metadata().current_snapshot()?;
+        let encoded = snapshot
+            .summary()
+            .additional_properties
+            .get(PROP_KAFKA_OFFSETS)?;
+        OffsetWatermark::decode(encoded).ok()
     }
 
     /// Reconcile a set of locally-sealed segments that may be missing from
@@ -467,6 +522,24 @@ pub fn collect_reconcile_candidates(
     out
 }
 
+/// Phase-4 hybrid classifier: return a table's **local-tail** sealed segments.
+///
+/// The local-tail = sealed segments NOT yet committed to Iceberg, which must
+/// still be read from the local catalog; the committed ones are read from
+/// Iceberg instead. Membership is per-segment-id (not an offset cut), so a
+/// committed segment above an uncommitted hole never masks the hole: the hole
+/// stays in the tail and is served locally → no gap.
+#[must_use]
+pub fn local_tail_segments<'a, S: std::hash::BuildHasher>(
+    sealed: &'a [crate::catalog::SegmentMetadata],
+    committed: &HashSet<String, S>,
+) -> Vec<&'a crate::catalog::SegmentMetadata> {
+    sealed
+        .iter()
+        .filter(|s| !committed.contains(&s.id))
+        .collect()
+}
+
 /// Parse `(partition, offset)` from a deterministic segment id of the form
 /// `<table>__p<partition>__o<offset>`. Returns `None` for legacy (e.g. ULID) ids.
 fn parse_segment_offset(segment_id: &str) -> Option<(i32, i64)> {
@@ -521,11 +594,16 @@ fn snapshot_id_for_segment(table: &Table, segment_id: &str) -> Option<i64> {
 async fn write_batches_as_data_files(
     table: &Table,
     batches: &[RecordBatch],
+    file_prefix: &str,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let location_generator =
         DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
+    // The file name prefix is the (unique) segment id so a second seal of the
+    // same table never collides on the data-file path. (`DefaultFileNameGenerator`
+    // names files `<prefix>-<counter>.parquet`, and each commit resets the
+    // counter — so a fixed prefix would re-emit the same path.)
     let file_name_generator =
-        DefaultFileNameGenerator::new("flaredb".to_owned(), None, DataFileFormat::Parquet);
+        DefaultFileNameGenerator::new(file_prefix.to_owned(), None, DataFileFormat::Parquet);
     let parquet_writer_builder = ParquetWriterBuilder::new(
         WriterProperties::builder().build(),
         table.metadata().current_schema().clone(),
@@ -743,5 +821,128 @@ mod tests {
             n2, 0,
             "an already-reconciled segment must not be re-committed"
         );
+    }
+
+    fn seg(id: &str) -> crate::catalog::SegmentMetadata {
+        use chrono::{TimeZone as _, Utc};
+        crate::catalog::SegmentMetadata {
+            id: id.to_owned(),
+            row_count: 100,
+            size_bytes: 1000,
+            created_at: Utc.with_ymd_and_hms(2026, 6, 22, 0, 0, 0).unwrap(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+            range_index_hash: None,
+            parquet_location: None,
+        }
+    }
+
+    #[test]
+    fn local_tail_excludes_committed_segments() {
+        let sealed = vec![
+            seg("events__p0__o100"),
+            seg("events__p0__o200"),
+            seg("events__p0__o300"),
+        ];
+        let committed: HashSet<String> =
+            ["events__p0__o100".to_owned(), "events__p0__o300".to_owned()]
+                .into_iter()
+                .collect();
+        let tail = local_tail_segments(&sealed, &committed);
+        // Only o200 is uncommitted → it is the local-tail (served locally). The
+        // committed o100/o300 are read from Iceberg, not double-counted.
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, "events__p0__o200");
+    }
+
+    #[test]
+    fn local_tail_keeps_hole_below_a_committed_segment() {
+        // o200 is an uncommitted HOLE below the committed o300. A naive
+        // watermark cut ("<= 300 is in Iceberg") would wrongly drop it; the
+        // per-segment-id classifier keeps it in the tail → no gap.
+        let sealed = vec![seg("t__p0__o100"), seg("t__p0__o200"), seg("t__p0__o300")];
+        let committed: HashSet<String> = ["t__p0__o100".to_owned(), "t__p0__o300".to_owned()]
+            .into_iter()
+            .collect();
+        let tail = local_tail_segments(&sealed, &committed);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(
+            tail[0].id, "t__p0__o200",
+            "the hole must remain in the tail"
+        );
+    }
+
+    #[test]
+    fn local_tail_all_committed_is_empty() {
+        let sealed = vec![seg("t__p0__o1"), seg("t__p0__o2")];
+        let committed: HashSet<String> = ["t__p0__o1".to_owned(), "t__p0__o2".to_owned()]
+            .into_iter()
+            .collect();
+        assert!(local_tail_segments(&sealed, &committed).is_empty());
+    }
+
+    /// `committed_segment_ids` + `current_watermark` read back what
+    /// `commit_segment` stamped (container-free, over a `MemoryCatalog`).
+    #[tokio::test]
+    async fn reads_committed_ids_and_watermark_from_memory_catalog() {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let warehouse = tmp.path().to_str().expect("utf8").to_owned();
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse)]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["US"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        // Commit two segments at increasing offsets.
+        for (id, off) in [("events__p0__o10", 10), ("events__p0__o20", 20)] {
+            let w = OffsetWatermark::new("events", vec![(0, off)]);
+            sink.commit_segment("events", &schema, std::slice::from_ref(&batch), id, &w, 0)
+                .await
+                .expect("commit")
+                .expect("snapshot");
+        }
+
+        let committed = sink.committed_segment_ids("events").await;
+        assert_eq!(committed.len(), 2);
+        assert!(committed.contains("events__p0__o10"));
+        assert!(committed.contains("events__p0__o20"));
+
+        // The current watermark reflects the latest snapshot (offset 20).
+        let wm = sink.current_watermark("events").await.expect("watermark");
+        assert_eq!(wm, OffsetWatermark::new("events", vec![(0, 20)]));
+
+        // An unknown table yields an empty set / no watermark.
+        assert!(sink.committed_segment_ids("nope").await.is_empty());
+        assert!(sink.current_watermark("nope").await.is_none());
     }
 }
