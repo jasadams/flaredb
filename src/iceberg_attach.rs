@@ -289,6 +289,27 @@ pub async fn attach_iceberg_catalog(
     request: &AttachIcebergRequest,
     object_store_config: Option<&ObjectStorageConfig>,
 ) -> Result<()> {
+    attach_iceberg_catalog_with_registry(ctx, request, object_store_config, None).await
+}
+
+/// Like [`attach_iceberg_catalog`], but registry-aware.
+///
+/// Also registers the raw Iceberg `Catalog` handle into the foreign-Iceberg
+/// star-tree registry (Phase 2a) so `CREATE STARTREE INDEX` and the segment
+/// source can `load_table` without re-deriving connection props.
+///
+/// Registering the same `Arc<dyn Catalog>` here AND wrapping a clone of it in
+/// the `DataFusion` provider keeps a single connection/credential source — the
+/// star-tree path and the scan path never drift.
+pub async fn attach_iceberg_catalog_with_registry(
+    ctx: &SessionContext,
+    request: &AttachIcebergRequest,
+    object_store_config: Option<&ObjectStorageConfig>,
+    registry: Option<(
+        &Arc<crate::iceberg_startree::IcebergStarTreeRegistry>,
+        Option<Arc<ObjectStorageConfig>>,
+    )>,
+) -> Result<()> {
     let props = build_catalog_props(request, object_store_config);
 
     let uri = props
@@ -318,7 +339,17 @@ pub async fn attach_iceberg_catalog(
             )
         })?;
 
-    let provider = IcebergCatalogProvider::try_new(Arc::new(catalog))
+    // Keep one shared handle: the registry and the DataFusion provider both
+    // reference the same connected catalog.
+    let catalog: Arc<dyn iceberg::Catalog> = Arc::new(catalog);
+
+    if let Some((registry, store)) = registry {
+        registry
+            .register_catalog(&request.catalog_name, Arc::clone(&catalog), store)
+            .context("failed to register Iceberg catalog into star-tree registry")?;
+    }
+
+    let provider = IcebergCatalogProvider::try_new(catalog)
         .await
         .with_context(|| {
             format!(

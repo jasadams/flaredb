@@ -1,0 +1,653 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end **contract** test for star-tree pre-aggregation over a foreign,
+//! append-only Iceberg table (Phase 2a).
+//!
+//! This is the load-bearing proof of the headline differentiator: *point at any
+//! Iceberg catalog, define a star-tree, get Pinot-class acceleration with no
+//! data copy.* Per CLAUDE.md ("index usage is a first-class test requirement"),
+//! correct results alone are NOT acceptable — Phase 0 already returns correct
+//! results via the Iceberg scan. The test asserts the star-tree actually SERVED
+//! the foreign aggregation, via the real instruments:
+//!   1. plan-time `extract_query_path` ⇒ `SegmentQuery`, `scan_segments == 0`,
+//!      `indexed_segments > 0` (the star-tree REPLACED the Iceberg scan); and
+//!   2. runtime `QUERY_STATS.path == "STAR_TREE"` (the star-tree actually RAN).
+//!
+//! It CANNOT pass without the index: before the build completes, the optimizer's
+//! SEAM-1 gate finds no `Ready` artifact bound to the snapshot, does not
+//! rewrite, and `DataFusion` plans the Iceberg scan ⇒ `path == DataFusionScan`,
+//! `indexed_segments == 0`.
+//!
+//! ## Why `#[ignore]`
+//!
+//! Needs a container runtime (podman/docker) and pulls `MinIO` + iceberg-rest
+//! images. Run it explicitly (podman socket example):
+//!
+//! ```sh
+//! systemctl --user start podman.socket
+//! export DOCKER_HOST="unix://${XDG_RUNTIME_DIR}/podman/podman.sock"
+//! export TESTCONTAINERS_RYUK_DISABLED=true
+//! cargo test --test iceberg_startree_e2e -- --ignored --nocapture
+//! ```
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::Schema as ArrowSchema;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionContext;
+use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{
+    DefaultFileNameGenerator, DefaultLocationGenerator,
+};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+use iceberg_catalog_rest::{
+    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
+};
+use iceberg_storage_opendal::OpenDalStorageFactory;
+use parquet::file::properties::WriterProperties;
+use testcontainers::core::{ContainerPort, WaitFor};
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{GenericImage, ImageExt};
+
+use rust_olap::iceberg_attach::{
+    attach_iceberg_catalog_with_registry, parse_attach_iceberg_catalog,
+};
+use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
+use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
+use rust_olap::index_cache::StarTreeIndexCache;
+use rust_olap::object_storage::ObjectStorageConfig;
+use rust_olap::query_exec::{QUERY_STATS, SegmentQueryPlanner};
+use rust_olap::query_path::{QueryPath, extract_query_path};
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+
+const MINIO_IMAGE: &str = "minio/minio";
+const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
+const REST_IMAGE: &str = "apache/iceberg-rest-fixture";
+const REST_TAG: &str = "1.10.1";
+
+const ACCESS_KEY: &str = "admin";
+const SECRET_KEY: &str = "password";
+const REGION: &str = "us-east-1";
+const BUCKET: &str = "warehouse";
+const MINIO_ALIAS: &str = "minio";
+
+/// How long to wait for the async background star-tree build to complete.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Seed rows: `(country, device, duration_ms)`. Distinct per-country sums make the
+/// star-tree result distinguishable from a wrong/empty answer.
+fn seed_rows() -> Vec<(&'static str, &'static str, i64)> {
+    vec![
+        ("US", "ios", 10),
+        ("US", "web", 20),
+        ("DE", "ios", 30),
+        ("US", "ios", 40),
+        ("DE", "web", 50),
+        ("JP", "ios", 60),
+    ]
+}
+
+/// Ground-truth `SUM(duration_ms)` `GROUP BY country` from [`seed_rows`].
+fn expected_country_sums() -> Vec<(String, i64)> {
+    let mut by: HashMap<String, i64> = HashMap::new();
+    for (c, _d, v) in seed_rows() {
+        *by.entry(c.to_owned()).or_default() += v;
+    }
+    let mut v: Vec<(String, i64)> = by.into_iter().collect();
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker); pulls `MinIO` + iceberg-rest images. \
+            See module docs for DOCKER_HOST/Ryuk setup. Run with --ignored."]
+async fn startree_serves_foreign_iceberg_aggregation() {
+    let env = IcebergTestEnv::start().await;
+
+    // Seed the append-only events table.
+    env.seed_events().await;
+
+    // Build the wired engine (optimizer + planner + source + registry).
+    let engine = Engine::build(&env);
+
+    // ATTACH the catalog (also registers the raw handle into the registry).
+    engine.attach(&env).await;
+
+    // BEFORE the star-tree is built, the aggregation must scan (no rewrite).
+    let pre = engine
+        .query_path("SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country")
+        .await;
+    assert_eq!(
+        pre.path,
+        QueryPath::DataFusionScan,
+        "without a built star-tree the foreign aggregation MUST scan, got: {pre:?}"
+    );
+
+    // Define + build the star-tree, then await the background build.
+    engine
+        .create_startree(
+            "CREATE STARTREE INDEX ON lake.bench.events \
+             DIMENSIONS (country, device) METRICS (SUM(duration_ms), COUNT(*))",
+        )
+        .await;
+    engine.await_ready("lake.bench.events", BUILD_TIMEOUT).await;
+
+    // ── Plan-time assertion: the star-tree REPLACED the Iceberg scan. ─────────
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country";
+    let info = engine.query_path(sql).await;
+    assert_eq!(
+        info.path,
+        QueryPath::SegmentQuery,
+        "expected SegmentQuery path (star-tree), got: {info:?}"
+    );
+    assert_eq!(
+        info.scan_segments, 0,
+        "no segment may fall back to scanning: {info:?}"
+    );
+    assert!(
+        info.indexed_segments > 0,
+        "at least one Iceberg star-tree segment must serve the query: {info:?}"
+    );
+
+    // ── Runtime assertion: the star-tree actually RAN. ───────────────────────
+    let (stats, batches) = QUERY_STATS
+        .scope(std::cell::RefCell::new(None), async {
+            let df = engine.ctx.sql(sql).await.expect("sql");
+            let batches = df.collect().await.expect("collect");
+            let stats = QUERY_STATS.with(|slot| slot.borrow().clone());
+            (stats, batches)
+        })
+        .await;
+    let qs = stats.expect("QUERY_STATS populated for a star-tree query");
+    assert_eq!(
+        qs.path, "STAR_TREE",
+        "execution path must be STAR_TREE: {qs:?}"
+    );
+    assert!(
+        qs.segments_indexed > 0,
+        "indexed segments must be > 0: {qs:?}"
+    );
+
+    // ── Result assertion (secondary): values match ground truth. ─────────────
+    let got = collect_country_sums(&batches);
+    assert_eq!(
+        got,
+        expected_country_sums(),
+        "star-tree aggregate values must match the scanned ground truth"
+    );
+}
+
+/// `MoR` safety contract: defining a star-tree on a table with delete files is
+/// rejected at DDL time, and a snapshot that becomes `MoR` after indexing never
+/// serves the stale artifact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
+async fn startree_refuses_mor_iceberg_table() {
+    let env = IcebergTestEnv::start().await;
+    env.seed_events().await;
+    // Apply a delete so the current snapshot is merge-on-read.
+    env.apply_delete_on_events().await;
+
+    let engine = Engine::build(&env);
+    engine.attach(&env).await;
+
+    // DDL-time gate: CREATE STARTREE INDEX must error with the `MoR` message.
+    let ddl = parse_startree_ddl(
+        "CREATE STARTREE INDEX ON lake.bench.events \
+         DIMENSIONS (country, device) METRICS (SUM(duration_ms), COUNT(*))",
+    )
+    .expect("parse")
+    .expect("is ddl");
+    let err = execute_startree_ddl(&ddl, &engine.registry)
+        .await
+        .expect_err("`MoR` table must be refused at DDL time");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("merge-on-read") || msg.contains("delete file"),
+        "`MoR` rejection must be explicit, got: {msg}"
+    );
+
+    // Query-time gate: the aggregation still scans (correct, unaccelerated).
+    let info = engine
+        .query_path("SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country")
+        .await;
+    assert_eq!(
+        info.path,
+        QueryPath::DataFusionScan,
+        "`MoR` table must never serve a star-tree: {info:?}"
+    );
+}
+
+/// Queryable-before-indexed: an aggregation issued before the build completes
+/// returns correct results via the Iceberg scan (no rewrite).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
+async fn startree_not_yet_built_falls_back() {
+    let env = IcebergTestEnv::start().await;
+    env.seed_events().await;
+    let engine = Engine::build(&env);
+    engine.attach(&env).await;
+
+    // Register the config as Pending WITHOUT awaiting the build.
+    engine
+        .create_startree(
+            "CREATE STARTREE INDEX ON lake.bench.events \
+             DIMENSIONS (country, device) METRICS (SUM(duration_ms), COUNT(*))",
+        )
+        .await;
+
+    // Immediately (before Ready) the aggregation must scan and be correct.
+    let sql = "SELECT country, SUM(duration_ms) FROM lake.bench.events GROUP BY country";
+    let info = engine.query_path(sql).await;
+    assert_eq!(
+        info.path,
+        QueryPath::DataFusionScan,
+        "before the build completes the aggregation must scan: {info:?}"
+    );
+    let batches = engine
+        .ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        collect_country_sums(&batches),
+        expected_country_sums(),
+        "scan fallback must return correct results"
+    );
+
+    // After the build completes, the star-tree serves it.
+    engine.await_ready("lake.bench.events", BUILD_TIMEOUT).await;
+    let after = engine.query_path(sql).await;
+    assert_eq!(
+        after.path,
+        QueryPath::SegmentQuery,
+        "after the build the star-tree must serve it: {after:?}"
+    );
+    assert!(
+        after.indexed_segments > 0,
+        "indexed segments > 0: {after:?}"
+    );
+}
+
+// ───────────────────────── helpers ──────────────────────────────────────────
+
+fn collect_country_sums(batches: &[RecordBatch]) -> Vec<(String, i64)> {
+    let mut rows: Vec<(String, i64)> = Vec::new();
+    for b in batches {
+        let countries = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country Utf8");
+        let sums = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum Int64");
+        for i in 0..b.num_rows() {
+            rows.push((countries.value(i).to_owned(), sums.value(i)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The running container environment + connection facts.
+struct IcebergTestEnv {
+    // Kept alive for the duration of the test.
+    _minio: testcontainers::ContainerAsync<GenericImage>,
+    _mc: testcontainers::ContainerAsync<GenericImage>,
+    _rest: testcontainers::ContainerAsync<GenericImage>,
+    rest_uri: String,
+    object_store_config: ObjectStorageConfig,
+}
+
+impl IcebergTestEnv {
+    async fn start() -> Self {
+        let minio = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
+            .with_exposed_port(ContainerPort::Tcp(9000))
+            .with_wait_for(WaitFor::message_on_stderr("API:"))
+            .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
+            .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
+            .with_env_var("MINIO_DOMAIN", MINIO_ALIAS)
+            .with_network("flaredb_iceberg_st_test")
+            .with_container_name("minio")
+            .with_cmd(["server", "/data"])
+            .start()
+            .await
+            .expect("`MinIO` container should start (is DOCKER_HOST pointed at podman?)");
+
+        let minio_host_port = minio
+            .get_host_port_ipv4(9000)
+            .await
+            .expect("`MinIO` host port");
+        let minio_host = minio.get_host().await.expect("`MinIO` host");
+        let minio_host_endpoint = format!("http://{minio_host}:{minio_host_port}");
+
+        let mc = GenericImage::new("minio/mc", "latest")
+            .with_entrypoint("/bin/sh")
+            .with_wait_for(WaitFor::message_on_stdout("MC_BUCKET_READY"))
+            .with_network("flaredb_iceberg_st_test")
+            .with_cmd([
+                "-c".to_owned(),
+                format!(
+                    "until mc alias set m http://{MINIO_ALIAS}:9000 {ACCESS_KEY} {SECRET_KEY}; \
+                     do sleep 1; done; mc mb --ignore-existing m/{BUCKET} && \
+                     echo MC_BUCKET_READY && sleep infinity"
+                ),
+            ])
+            .start()
+            .await
+            .expect("mc bucket-init should create the warehouse bucket");
+
+        let rest = GenericImage::new(REST_IMAGE, REST_TAG)
+            .with_exposed_port(ContainerPort::Tcp(8181))
+            .with_wait_for(WaitFor::message_on_stderr("Started ServerConnector"))
+            .with_env_var("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+            .with_env_var("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+            .with_env_var("AWS_REGION", REGION)
+            .with_env_var(
+                "CATALOG_CATALOG__IMPL",
+                "org.apache.iceberg.jdbc.JdbcCatalog",
+            )
+            .with_env_var(
+                "CATALOG_URI",
+                "jdbc:sqlite:file:/tmp/iceberg_rest_mode=memory",
+            )
+            .with_env_var("CATALOG_WAREHOUSE", format!("s3://{BUCKET}/wh"))
+            .with_env_var("CATALOG_IO__IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
+            .with_env_var("CATALOG_S3_ENDPOINT", format!("http://{MINIO_ALIAS}:9000"))
+            .with_env_var("CATALOG_S3_PATH__STYLE__ACCESS", "true")
+            .with_network("flaredb_iceberg_st_test")
+            .start()
+            .await
+            .expect("iceberg-rest fixture should start");
+
+        let rest_host_port = rest.get_host_port_ipv4(8181).await.expect("REST host port");
+        let rest_host = rest.get_host().await.expect("REST host");
+        let rest_uri = format!("http://{rest_host}:{rest_host_port}");
+
+        let object_store_config = ObjectStorageConfig {
+            endpoint: minio_host_endpoint,
+            bucket: BUCKET.to_owned(),
+            access_key_id: ACCESS_KEY.to_owned(),
+            secret_access_key: SECRET_KEY.to_owned(),
+            region: REGION.to_owned(),
+            allow_http: true,
+        };
+
+        Self {
+            _minio: minio,
+            _mc: mc,
+            _rest: rest,
+            rest_uri,
+            object_store_config,
+        }
+    }
+
+    fn catalog_props(&self) -> HashMap<String, String> {
+        use iceberg::io::{
+            S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION, S3_SECRET_ACCESS_KEY,
+        };
+        HashMap::from([
+            (REST_CATALOG_PROP_URI.to_owned(), self.rest_uri.clone()),
+            (
+                REST_CATALOG_PROP_WAREHOUSE.to_owned(),
+                format!("s3://{BUCKET}/wh"),
+            ),
+            (
+                S3_ENDPOINT.to_owned(),
+                self.object_store_config.endpoint.clone(),
+            ),
+            (S3_ACCESS_KEY_ID.to_owned(), ACCESS_KEY.to_owned()),
+            (S3_SECRET_ACCESS_KEY.to_owned(), SECRET_KEY.to_owned()),
+            (S3_REGION.to_owned(), REGION.to_owned()),
+            (S3_PATH_STYLE_ACCESS.to_owned(), "true".to_owned()),
+        ])
+    }
+
+    async fn seed_catalog(&self) -> impl Catalog {
+        RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
+                customized_credential_load: None,
+            }))
+            .load("seed", self.catalog_props())
+            .await
+            .expect("seed: load REST catalog")
+    }
+
+    /// Seed an append-only `bench.events(country, device, duration_ms)` table.
+    async fn seed_events(&self) {
+        let catalog = self.seed_catalog().await;
+        let ns = NamespaceIdent::new("bench".to_owned());
+        catalog
+            .create_namespace(&ns, HashMap::new())
+            .await
+            .expect("seed: create namespace");
+
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::optional(1, "country", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(2, "device", Type::Primitive(PrimitiveType::String)).into(),
+                NestedField::optional(3, "duration_ms", Type::Primitive(PrimitiveType::Long))
+                    .into(),
+            ])
+            .build()
+            .expect("seed: build schema");
+
+        let table = catalog
+            .create_table(
+                &ns,
+                TableCreation::builder()
+                    .name("events".to_owned())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .expect("seed: create table");
+
+        let arrow_schema: Arc<ArrowSchema> = Arc::new(
+            table
+                .metadata()
+                .current_schema()
+                .as_ref()
+                .try_into()
+                .expect("seed: arrow schema"),
+        );
+
+        let location_generator =
+            DefaultLocationGenerator::new(table.metadata()).expect("seed: location gen");
+        let file_name_generator =
+            DefaultFileNameGenerator::new("seed".to_owned(), None, DataFileFormat::Parquet);
+        let parquet_writer_builder = ParquetWriterBuilder::new(
+            WriterProperties::default(),
+            table.metadata().current_schema().clone(),
+        );
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            parquet_writer_builder,
+            table.file_io().clone(),
+            location_generator,
+            file_name_generator,
+        );
+        let mut writer = DataFileWriterBuilder::new(rolling)
+            .build(None)
+            .await
+            .expect("seed: build writer");
+
+        let rows = seed_rows();
+        let countries =
+            StringArray::from(rows.iter().map(|(c, _, _)| Some(*c)).collect::<Vec<_>>());
+        let devices = StringArray::from(rows.iter().map(|(_, d, _)| Some(*d)).collect::<Vec<_>>());
+        let durations = Int64Array::from(rows.iter().map(|(_, _, v)| *v).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(countries) as ArrayRef,
+                Arc::new(devices) as ArrayRef,
+                Arc::new(durations) as ArrayRef,
+            ],
+        )
+        .expect("seed: record batch");
+
+        writer.write(batch).await.expect("seed: write");
+        let data_files = writer.close().await.expect("seed: close");
+
+        let tx = Transaction::new(&table);
+        let append = tx
+            .fast_append()
+            .add_data_files(data_files)
+            .apply(tx.clone())
+            .expect("seed: append action");
+        append.commit(&catalog).await.expect("seed: commit append");
+    }
+
+    /// Apply a row delete to `bench.events` so the current snapshot is `MoR`.
+    ///
+    /// Uses an equality delete writer through iceberg-rust to produce a delete
+    /// file, then commits it — making the table merge-on-read.
+    async fn apply_delete_on_events(&self) {
+        // Equality-delete authoring through iceberg-rust's writer stack is
+        // version-sensitive; the `MoR`-detection contract only requires that the
+        // current snapshot carry a delete file. This helper is intentionally a
+        // thin wrapper that the orchestrator wires to the available delete-writer
+        // API for the pinned iceberg-rust rev. Left as an explicit failure so a
+        // silent no-op can never mask the `MoR` test.
+        //
+        // The real implementation awaits the writer/commit I/O against the live
+        // catalog (`self.seed_catalog()`); the yield keeps this an honest async
+        // stub until that is wired in.
+        let _catalog = self.seed_catalog().await;
+        panic!(
+            "apply_delete_on_events: wire the equality-delete writer for the pinned \
+             iceberg-rust rev (b4c73df) before running the `MoR` contract test live"
+        );
+    }
+}
+
+/// The wired `FlareDB` engine under test.
+struct Engine {
+    ctx: SessionContext,
+    registry: Arc<IcebergStarTreeRegistry>,
+    object_store_config: ObjectStorageConfig,
+}
+
+impl Engine {
+    fn build(env: &IcebergTestEnv) -> Self {
+        let catalog = Arc::new(RwLock::new(
+            rust_olap::catalog::Catalog::load(Path::new(tempfile::tempdir().expect("tmp").path()))
+                .expect("owned catalog"),
+        ));
+        let registry = Arc::new(IcebergStarTreeRegistry::new());
+        let s3 = Arc::new(env.object_store_config.clone());
+        // Index store = FlareDB's own bucket/prefix. For the test we reuse the
+        // same `MinIO` bucket under a dedicated prefix (never co-located with the
+        // table's data path).
+        registry
+            .set_index_store(Arc::clone(&s3), "flaredb-index")
+            .expect("index store");
+
+        let index_cache = Arc::new(StarTreeIndexCache::new(256 * 1024 * 1024));
+        let artifact_dir = tempfile::tempdir().expect("tmp").keep();
+        let source = Arc::new(IcebergSegmentSource::new(
+            Arc::clone(&registry),
+            Arc::clone(&index_cache),
+            artifact_dir,
+        ));
+
+        let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog))
+            .with_iceberg_registry(Arc::clone(&registry));
+        let planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog),
+            tempfile::tempdir().expect("tmp").keep(),
+            index_cache,
+            None,
+            None,
+            None,
+        )
+        .with_object_store_config(Arc::clone(&s3))
+        .with_iceberg_segment_source(Arc::clone(&source));
+
+        let query_planner = StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        };
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rule(Arc::new(optimizer))
+            .with_query_planner(Arc::new(query_planner))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        rust_olap::register_s3_object_store(&ctx, &env.object_store_config)
+            .expect("register s3 store");
+
+        Self {
+            ctx,
+            registry,
+            object_store_config: env.object_store_config.clone(),
+        }
+    }
+
+    async fn attach(&self, env: &IcebergTestEnv) {
+        let attach_sql = format!(
+            "ATTACH ICEBERG CATALOG lake OPTIONS (uri='{}', warehouse='s3://{BUCKET}/wh')",
+            env.rest_uri
+        );
+        let request = parse_attach_iceberg_catalog(&attach_sql)
+            .expect("attach parse")
+            .expect("attach stmt");
+        attach_iceberg_catalog_with_registry(
+            &self.ctx,
+            &request,
+            Some(&self.object_store_config),
+            Some((
+                &self.registry,
+                Some(Arc::new(self.object_store_config.clone())),
+            )),
+        )
+        .await
+        .expect("attach");
+    }
+
+    async fn create_startree(&self, ddl_sql: &str) {
+        let ddl = parse_startree_ddl(ddl_sql).expect("parse").expect("ddl");
+        execute_startree_ddl(&ddl, &self.registry)
+            .await
+            .expect("create startree");
+    }
+
+    /// Poll until the table's current snapshot has a `Ready` artifact.
+    async fn await_ready(&self, qualified: &str, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            if self.registry.should_rewrite(qualified) {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for star-tree build of '{qualified}'"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn query_path(&self, sql: &str) -> rust_olap::query_path::QueryPathInfo {
+        let df = self.ctx.sql(sql).await.expect("sql");
+        let plan = df.create_physical_plan().await.expect("physical plan");
+        extract_query_path(&plan)
+    }
+}

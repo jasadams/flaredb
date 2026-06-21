@@ -127,36 +127,50 @@ pub type MutableSegmentsRegistry =
 
 // ─── SegmentQueryNode (custom logical plan node) ───────────────────────
 
-/// A custom logical plan node that carries an [`AggregationRequest`] and
-/// table name. This is the logical representation of a pushed-down
-/// aggregation query that will be executed against one or more segments.
+/// A custom logical plan node that carries an [`AggregationRequest`] and a
+/// (possibly qualified) [`TableReference`]. This is the logical representation
+/// of a pushed-down aggregation query that will be executed against one or more
+/// segments.
+///
+/// The reference is **bare** for owned native tables (`events`) and **fully
+/// qualified** (`lake.demo.events`) for foreign Iceberg tables, so the physical
+/// planner can route foreign tables to the Iceberg segment source without a
+/// foreign `events` colliding with an owned `events` (Phase-2 Decision 1).
 ///
 /// This node carries no filesystem paths or segment directories — the
 /// physical planner resolves those from the catalog at planning time.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct SegmentQueryNode {
-    table_name: String,
+    table_ref: datafusion::common::TableReference,
     request: AggregationRequest,
     schema: DFSchemaRef,
 }
 
 impl SegmentQueryNode {
-    /// Create a new `SegmentQueryNode`.
+    /// Create a new `SegmentQueryNode` from a (bare or qualified) table
+    /// reference.
     pub(crate) const fn new(
-        table_name: String,
+        table_ref: datafusion::common::TableReference,
         request: AggregationRequest,
         schema: DFSchemaRef,
     ) -> Self {
         Self {
-            table_name,
+            table_ref,
             request,
             schema,
         }
     }
 
-    /// The name of the table this query targets.
+    /// The bare table name (last component). Owned native tables look up by this
+    /// name in the local catalog, exactly as before.
     pub(crate) fn table_name(&self) -> &str {
-        &self.table_name
+        self.table_ref.table()
+    }
+
+    /// The full (possibly qualified) reference. Used by the planner to detect a
+    /// foreign Iceberg table (3-part reference whose catalog is attached).
+    pub(crate) const fn table_ref(&self) -> &datafusion::common::TableReference {
+        &self.table_ref
     }
 
     /// The aggregation request to execute against each segment.
@@ -172,7 +186,9 @@ impl SegmentQueryNode {
 
 impl PartialOrd for SegmentQueryNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.table_name.partial_cmp(&other.table_name)
+        self.table_ref
+            .to_string()
+            .partial_cmp(&other.table_ref.to_string())
     }
 }
 
@@ -199,7 +215,7 @@ impl UserDefinedLogicalNodeCore for SegmentQueryNode {
         write!(
             f,
             "SegmentQuery: table={}, group_by=[{}], aggregates={}, predicates={}",
-            self.table_name,
+            self.table_ref,
             self.request.group_by.join(", "),
             self.request.aggregates.len(),
             self.request.predicates.len(),
@@ -1123,6 +1139,11 @@ pub struct SegmentQueryPlanner {
     /// `SegmentQueryExec` and on each `ParquetSegment` that has a remote
     /// `parquet_location`.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// SEAM 2: resolves foreign Iceberg tables to index-only star-tree segments.
+    /// `None` until an Iceberg catalog is attached. When set, a qualified
+    /// `SegmentQueryNode` naming a foreign catalog routes here instead of the
+    /// owned `build_cached_segments` path.
+    iceberg_segment_source: Option<Arc<crate::iceberg_startree::IcebergSegmentSource>>,
 }
 
 /// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
@@ -1162,7 +1183,20 @@ impl SegmentQueryPlanner {
             bloom_cache,
             range_cache,
             object_store_config: None,
+            iceberg_segment_source: None,
         }
+    }
+
+    /// Attach the foreign-Iceberg segment source (SEAM 2) so qualified
+    /// `SegmentQueryNode`s naming an attached Iceberg catalog resolve to
+    /// index-only star-tree segments.
+    #[must_use]
+    pub fn with_iceberg_segment_source(
+        mut self,
+        source: Arc<crate::iceberg_startree::IcebergSegmentSource>,
+    ) -> Self {
+        self.iceberg_segment_source = Some(source);
+        self
     }
 
     /// Attach an S3 object storage configuration so S3-backed segments are
@@ -1380,6 +1414,26 @@ impl SegmentQueryPlanner {
     }
 }
 
+/// If `table_ref` is a fully-qualified `catalog.namespace.table` whose catalog
+/// is an attached Iceberg catalog, return the foreign reference for SEAM 2.
+///
+/// Owned native tables are bare (no catalog component) and never match.
+fn foreign_iceberg_ref(
+    source: &crate::iceberg_startree::IcebergSegmentSource,
+    table_ref: &datafusion::common::TableReference,
+) -> Option<crate::iceberg_startree::source::IcebergTableRef> {
+    let catalog = table_ref.catalog()?;
+    let namespace = table_ref.schema()?;
+    if !source.is_foreign_catalog(catalog) {
+        return None;
+    }
+    Some(crate::iceberg_startree::source::IcebergTableRef {
+        catalog: catalog.to_owned(),
+        namespace: namespace.to_owned(),
+        table: table_ref.table().to_owned(),
+    })
+}
+
 #[async_trait]
 impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
     #[allow(clippy::significant_drop_tightening)]
@@ -1394,6 +1448,28 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
         let Some(query_node) = node.as_any().downcast_ref::<SegmentQueryNode>() else {
             return Ok(None); // Not our node — delegate to another planner.
         };
+
+        // SEAM 2: a qualified node naming an attached Iceberg catalog resolves to
+        // index-only star-tree segments via the foreign source — never the owned
+        // catalog path (which has no row for a foreign table).
+        if let Some(source) = self.iceberg_segment_source.as_ref()
+            && let Some(foreign) = foreign_iceberg_ref(source, query_node.table_ref())
+        {
+            let segments = source.segments_for(&foreign).await.map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "failed to resolve Iceberg star-tree segments for '{}': {e:#}",
+                    foreign.qualified()
+                ))
+            })?;
+            let exec = SegmentQueryExec::new(
+                foreign.qualified(),
+                segments,
+                query_node.request().clone(),
+                query_node.output_arrow_schema(),
+                self.object_store_config.as_deref(),
+            );
+            return Ok(Some(Arc::new(exec)));
+        }
 
         let (
             table_schema,
@@ -1507,7 +1583,11 @@ mod tests {
 
     #[test]
     fn segment_query_node_accessors() {
-        let node = SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare("cities"),
+            test_request(),
+            test_df_schema(),
+        );
 
         assert_eq!(node.table_name(), "cities", "table_name should match");
         assert_eq!(
@@ -1524,7 +1604,11 @@ mod tests {
 
     #[test]
     fn segment_query_node_is_leaf() {
-        let node = SegmentQueryNode::new("cities".to_owned(), test_request(), test_df_schema());
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare("cities"),
+            test_request(),
+            test_df_schema(),
+        );
 
         assert!(
             <SegmentQueryNode as UserDefinedLogicalNodeCore>::inputs(&node).is_empty(),
@@ -1538,8 +1622,16 @@ mod tests {
 
     #[test]
     fn segment_query_node_partial_ord_by_table_name() {
-        let node_a = SegmentQueryNode::new("alpha".to_owned(), test_request(), test_df_schema());
-        let node_b = SegmentQueryNode::new("beta".to_owned(), test_request(), test_df_schema());
+        let node_a = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare("alpha"),
+            test_request(),
+            test_df_schema(),
+        );
+        let node_b = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare("beta"),
+            test_request(),
+            test_df_schema(),
+        );
 
         assert!(node_a < node_b, "alpha should be ordered before beta");
     }

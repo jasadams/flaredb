@@ -202,7 +202,26 @@ async fn main() -> Result<()> {
         "Star-tree index LRU cache configured"
     );
 
-    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc));
+    // Phase 2a: share the foreign-Iceberg star-tree registry from ReplState with
+    // the optimizer (SEAM 1) and the segment source (SEAM 2). Configure the
+    // separate index store (FlareDB's own bucket — NEVER the user's data bucket)
+    // when S3 is available, so `CREATE STARTREE INDEX` can write artifacts.
+    let iceberg_registry = Arc::clone(&repl_state.iceberg_startree_registry);
+    if let Some(ref s3_config) = object_store_config {
+        let prefix = std::env::var("FLAREDB_ICEBERG_INDEX_PREFIX")
+            .unwrap_or_else(|_| "flaredb-iceberg-startree".to_owned());
+        iceberg_registry
+            .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
+            .context("failed to configure Iceberg star-tree index store")?;
+    }
+    let iceberg_source = Arc::new(rust_olap::iceberg_startree::IcebergSegmentSource::new(
+        Arc::clone(&iceberg_registry),
+        Arc::clone(&index_cache),
+        data_dir.join("iceberg_startree_cache"),
+    ));
+
+    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog_arc))
+        .with_iceberg_registry(Arc::clone(&iceberg_registry));
     let mut segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(&catalog_arc),
         data_dir.clone(),
@@ -212,7 +231,8 @@ async fn main() -> Result<()> {
         Some(Arc::clone(&range_cache)),
     )
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
-    .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
+    .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
+    .with_iceberg_segment_source(Arc::clone(&iceberg_source));
     if let Some(ref s3_config) = object_store_config {
         segment_query_planner =
             segment_query_planner.with_object_store_config(std::sync::Arc::clone(s3_config));

@@ -775,15 +775,118 @@ fn all_exclusion_predicates_covered(
 /// BY columns, and filter predicates are covered by the config, the
 /// optimizer rewrites the plan to a [`SegmentQueryNode`] extension node.
 /// The physical planner resolves actual segments at planning time.
+/// Outcome of resolving a table scan's star-tree config (owned or foreign).
+enum ConfigLookup {
+    /// A star-tree config applies; rewrite to the star-tree path.
+    StarTree {
+        config: StarTreeConfig,
+        transforms: Option<Vec<TransformConfig>>,
+        table_ref: datafusion::common::TableReference,
+    },
+    /// Owned table without a star-tree config; try the non-star-tree rewrites
+    /// (upsert/inverted COUNT(*)).
+    NonStarTree { is_upsert: bool },
+    /// No applicable config (owned miss + not a built foreign table); do not
+    /// rewrite — the normal scan path serves it.
+    None,
+}
+
 #[derive(Debug)]
 pub struct StarTreeOptimizer {
     catalog: Arc<RwLock<Catalog>>,
+    /// Star-tree configs defined on FOREIGN Iceberg tables, keyed by the
+    /// fully-qualified `catalog.namespace.table`. Consulted (SEAM 1) only on an
+    /// owned-catalog miss. `None` when no Iceberg catalog has been attached —
+    /// the optimizer then behaves exactly as before (owned-only).
+    iceberg_registry: Option<Arc<crate::iceberg_startree::IcebergStarTreeRegistry>>,
 }
 
 impl StarTreeOptimizer {
     /// Create a new `StarTreeOptimizer` with access to the catalog.
+    #[must_use]
     pub const fn new(catalog: Arc<RwLock<Catalog>>) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            iceberg_registry: None,
+        }
+    }
+
+    /// Attach the foreign-Iceberg star-tree registry (SEAM 1 source) so the
+    /// optimizer can rewrite aggregations over attached Iceberg tables.
+    #[must_use]
+    pub fn with_iceberg_registry(
+        mut self,
+        registry: Arc<crate::iceberg_startree::IcebergStarTreeRegistry>,
+    ) -> Self {
+        self.iceberg_registry = Some(registry);
+        self
+    }
+
+    /// SEAM 1 foreign-table lookup + rewrite gate.
+    ///
+    /// Returns the star-tree config for a foreign Iceberg table ONLY when:
+    /// - the registry is attached,
+    /// - `table_ref` is a fully-qualified `catalog.namespace.table` whose
+    ///   catalog is an attached Iceberg catalog, AND
+    /// - a `Ready` artifact is bound to the table's current snapshot
+    ///   (`should_rewrite`, the Decision-3 correctness-over-freshness gate).
+    ///
+    /// Otherwise `None` ⇒ no rewrite ⇒ normal Iceberg scan (Phase 0) returns
+    /// correct, unaccelerated results.
+    fn iceberg_star_tree_config(
+        &self,
+        table_ref: &datafusion::common::TableReference,
+    ) -> Option<StarTreeConfig> {
+        let registry = self.iceberg_registry.as_ref()?;
+        // Only a fully-qualified 3-part reference can name a foreign table.
+        let catalog = table_ref.catalog()?;
+        if !registry.has_catalog(catalog) {
+            return None;
+        }
+        let qualified = table_ref.to_string();
+        if !registry.should_rewrite(&qualified) {
+            return None;
+        }
+        registry.config_for(&qualified)
+    }
+
+    /// Resolve the star-tree config (and node table reference) for a table scan,
+    /// consulting the owned catalog first and the foreign Iceberg registry on a
+    /// miss (SEAM 1).
+    fn resolve_star_tree_config(&self, table_scan: &TableScan) -> Result<ConfigLookup> {
+        let table_name = table_scan.table_name.table();
+        let catalog = self.catalog.read().map_err(|_| {
+            DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
+        })?;
+        if let Some(table_meta) = catalog.get_table(table_name) {
+            if let Some(config) = table_meta.star_tree_config.clone() {
+                let transforms = table_meta
+                    .transform_configs()
+                    .map(<[TransformConfig]>::to_vec);
+                return Ok(ConfigLookup::StarTree {
+                    config,
+                    transforms,
+                    table_ref: table_scan.table_name.clone(),
+                });
+            }
+            let is_upsert = table_meta.upsert_config().is_some();
+            drop(catalog);
+            return Ok(ConfigLookup::NonStarTree { is_upsert });
+        }
+        // Owned-catalog miss: try the foreign Iceberg registry (SEAM 1). Only
+        // rewrite when a Ready artifact is bound to the table's CURRENT snapshot;
+        // otherwise the normal (correct, unaccelerated) Iceberg scan serves it.
+        drop(catalog);
+        self.iceberg_star_tree_config(&table_scan.table_name)
+            .map_or(Ok(ConfigLookup::None), |config| {
+                Ok(ConfigLookup::StarTree {
+                    config,
+                    // Foreign Iceberg snapshots are append-only (Phase 2a) with
+                    // no derived-column transforms.
+                    transforms: None,
+                    table_ref: table_scan.table_name.clone(),
+                })
+            })
     }
 
     /// Attempt to rewrite an `Aggregate` plan node into a `SegmentQuery`
@@ -823,31 +926,29 @@ impl StarTreeOptimizer {
         // ── Step 4: Look up the table's star-tree config ────────────
         let table_name = table_scan.table_name.table();
 
-        let (star_tree_config, transform_configs) = {
-            let catalog = self.catalog.read().map_err(|_| {
-                DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
-            })?;
-            let Some(table_meta) = catalog.get_table(table_name) else {
-                return Ok(None);
+        // `node_table_ref` is BARE for owned native tables (looked up by the
+        // bare name in the local catalog, unchanged) and FULLY QUALIFIED for
+        // foreign Iceberg tables (so SEAM 2 routes to the Iceberg source and a
+        // foreign `events` never collides with an owned `events` — Decision 1).
+        let (star_tree_config, transform_configs, node_table_ref) =
+            match self.resolve_star_tree_config(table_scan)? {
+                ConfigLookup::StarTree {
+                    config,
+                    transforms,
+                    table_ref,
+                } => (config, transforms, table_ref),
+                ConfigLookup::NonStarTree { is_upsert } => {
+                    return Ok(self.try_non_star_tree_rewrite(
+                        table_name,
+                        is_upsert,
+                        &agg_funcs,
+                        &group_by,
+                        &extracted,
+                        &aggregate.schema,
+                    ));
+                }
+                ConfigLookup::None => return Ok(None),
             };
-            if let Some(config) = table_meta.star_tree_config.clone() {
-                let t = table_meta
-                    .transform_configs()
-                    .map(<[TransformConfig]>::to_vec);
-                (config, t)
-            } else {
-                let upsert = table_meta.upsert_config().is_some();
-                drop(catalog);
-                return Ok(self.try_non_star_tree_rewrite(
-                    table_name,
-                    upsert,
-                    &agg_funcs,
-                    &group_by,
-                    &extracted,
-                    &aggregate.schema,
-                ));
-            }
-        };
 
         // ── Step 5: Check that the query is fully covered ───────────
         if !all_aggs_covered(&agg_funcs, &star_tree_config)
@@ -898,11 +999,11 @@ impl StarTreeOptimizer {
                 .collect(),
         };
 
-        tracing::debug!(table = table_name, "query rewritten to use star-tree index");
+        tracing::debug!(table = %node_table_ref, "query rewritten to use star-tree index");
 
         Ok(Some(LogicalPlan::Extension(Extension {
             node: Arc::new(SegmentQueryNode::new(
-                table_name.to_owned(),
+                node_table_ref,
                 request,
                 Arc::clone(&aggregate.schema),
             )),
@@ -981,7 +1082,11 @@ impl StarTreeOptimizer {
             exclusion_predicates: vec![],
         };
 
-        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare(table_name.to_owned()),
+            request,
+            schema.clone(),
+        );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         }))
@@ -1050,7 +1155,11 @@ impl StarTreeOptimizer {
                 .collect(),
         };
 
-        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare(table_name.to_owned()),
+            request,
+            schema.clone(),
+        );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         }))
@@ -1122,7 +1231,11 @@ impl StarTreeOptimizer {
             exclusion_predicates: vec![],
         };
 
-        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare(table_name.to_owned()),
+            request,
+            schema.clone(),
+        );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         }))
@@ -1213,7 +1326,11 @@ impl StarTreeOptimizer {
             exclusion_predicates: vec![],
         };
 
-        let node = SegmentQueryNode::new(table_name.to_owned(), request, schema.clone());
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare(table_name.to_owned()),
+            request,
+            schema.clone(),
+        );
         Some(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
         }))
@@ -3112,5 +3229,140 @@ mod tests {
         );
         assert_eq!(predicates[0].lower, Some("2026-05-25 14:30:00".to_owned()));
         assert!(!predicates[0].lower_inclusive);
+    }
+
+    // ─── SEAM 1: foreign-Iceberg rewrite decision (container-free) ───────
+
+    use crate::iceberg_startree::IcebergStarTreeRegistry;
+
+    fn foreign_events_config() -> StarTreeConfig {
+        StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned(), "device".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        }
+    }
+
+    /// Parse `SUM(duration_ms) GROUP BY country` over a foreign, fully-qualified
+    /// `lake.demo.events` table and return the (unoptimized) `Aggregate` node —
+    /// so we can call `try_rewrite_aggregate` on it directly. No container.
+    async fn foreign_aggregate() -> Aggregate {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
+        use datafusion::catalog::{CatalogProvider, SchemaProvider};
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("device", DataType::Utf8, true),
+            Field::new("duration_ms", DataType::Int64, true),
+        ]));
+        let ctx = SessionContext::new();
+        let provider = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]]).unwrap());
+        let demo = Arc::new(MemorySchemaProvider::new());
+        demo.register_table("events".to_owned(), provider)
+            .expect("register table");
+        let lake = Arc::new(MemoryCatalogProvider::new());
+        lake.register_schema("demo", demo).expect("register schema");
+        ctx.register_catalog("lake", lake);
+
+        let logical = ctx
+            .sql("SELECT country, SUM(duration_ms) FROM lake.demo.events GROUP BY country")
+            .await
+            .expect("sql")
+            .logical_plan()
+            .clone();
+        extract_aggregate(&logical).expect("aggregate in plan")
+    }
+
+    /// Find the (first) `Aggregate` node in a logical plan tree.
+    fn extract_aggregate(plan: &LogicalPlan) -> Option<Aggregate> {
+        if let LogicalPlan::Aggregate(agg) = plan {
+            return Some(agg.clone());
+        }
+        plan.inputs().into_iter().find_map(extract_aggregate)
+    }
+
+    /// Build an in-memory Iceberg catalog handle for `lake`.
+    async fn lake_catalog() -> Arc<dyn iceberg::Catalog> {
+        use iceberg::CatalogBuilder as _;
+        Arc::new(
+            iceberg::memory::MemoryCatalogBuilder::default()
+                .load(
+                    "lake".to_owned(),
+                    std::collections::HashMap::from([(
+                        iceberg::memory::MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                        "memory:///wh".to_owned(),
+                    )]),
+                )
+                .await
+                .expect("memory catalog"),
+        )
+    }
+
+    fn empty_owned_catalog() -> Arc<RwLock<Catalog>> {
+        Arc::new(RwLock::new(
+            Catalog::load(TempDir::new().expect("tmp").path()).expect("catalog"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn foreign_rewrite_fires_only_when_ready_artifact_bound_to_current_snapshot() {
+        let registry = Arc::new(IcebergStarTreeRegistry::new());
+        // A catalog must be attached for the qualified ref to be considered by
+        // SEAM 1 (`has_catalog`).
+        registry
+            .register_catalog("lake", lake_catalog().await, None)
+            .expect("register catalog");
+        registry.register_config("lake.demo.events", foreign_events_config(), 100);
+        registry.observe_current_snapshot("lake.demo.events", 100);
+
+        let optimizer = StarTreeOptimizer::new(empty_owned_catalog())
+            .with_iceberg_registry(Arc::clone(&registry));
+        let agg = foreign_aggregate().await;
+
+        // Before the artifact is Ready, the optimizer must NOT rewrite (scan
+        // fallback) — this is what makes the e2e contract test fail without the
+        // index.
+        assert!(
+            optimizer
+                .try_rewrite_aggregate(&agg)
+                .expect("rewrite ok (pending)")
+                .is_none(),
+            "no Ready artifact ⇒ no rewrite (correct scan fallback)"
+        );
+
+        // Once a Ready artifact is bound to the current snapshot, the optimizer
+        // rewrites to a SegmentQueryNode carrying the QUALIFIED reference.
+        registry.mark_ready("lake.demo.events", 100, Arc::from("s3://idx/a.idx"));
+        let after = optimizer
+            .try_rewrite_aggregate(&agg)
+            .expect("rewrite ok (ready)")
+            .expect("Ready artifact ⇒ rewrite fires");
+        let LogicalPlan::Extension(ext) = after else {
+            panic!("expected Extension(SegmentQueryNode)");
+        };
+        let display = format!("{ext:?}");
+        assert!(
+            display.contains("lake.demo.events"),
+            "SegmentQueryNode must carry the fully-qualified foreign reference, got: {display}"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_rewrite_does_not_fire_without_registry() {
+        // No registry attached ⇒ owned-only behavior ⇒ owned-catalog miss bails.
+        let optimizer = StarTreeOptimizer::new(empty_owned_catalog());
+        let agg = foreign_aggregate().await;
+        assert!(
+            optimizer
+                .try_rewrite_aggregate(&agg)
+                .expect("rewrite ok")
+                .is_none(),
+            "without an iceberg registry the foreign table is unknown ⇒ no rewrite"
+        );
     }
 }

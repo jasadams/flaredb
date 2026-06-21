@@ -119,6 +119,12 @@ pub struct ReplState {
     /// Kafka ingestion are uploaded to S3 so the catalog remains in a
     /// consistent all-local or all-remote state.
     pub object_store_config: Option<std::sync::Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+    /// Shared foreign-Iceberg star-tree registry (Phase 2a). Threaded into the
+    /// `StarTreeOptimizer` (SEAM 1), the `IcebergSegmentSource` (SEAM 2), the
+    /// `ATTACH ICEBERG CATALOG` handler (catalog registration), and the
+    /// `CREATE/DROP STARTREE INDEX` DDL handler from this single construction
+    /// point so they all see the same state.
+    pub iceberg_startree_registry: Arc<rust_olap::iceberg_startree::IcebergStarTreeRegistry>,
 }
 
 impl ReplState {
@@ -182,6 +188,9 @@ impl ReplState {
             inverted_cache,
             bloom_cache,
             range_cache,
+            iceberg_startree_registry: Arc::new(
+                rust_olap::iceberg_startree::IcebergStarTreeRegistry::new(),
+            ),
         }
     }
 }
@@ -417,12 +426,17 @@ async fn handle_input(
 
     // `ATTACH ICEBERG CATALOG ...` is not in DataFusion's SQL grammar, so
     // intercept it before the SQL fall-through. Connection/auth errors surface
-    // explicitly via the `?` — no fallback/degraded mode.
+    // explicitly via the `?` — no fallback/degraded mode. The registry is also
+    // handed the raw catalog handle so foreign star-trees can resolve it.
     if let Some(request) = rust_olap::iceberg_attach::parse_attach_iceberg_catalog(input)? {
-        rust_olap::iceberg_attach::attach_iceberg_catalog(
+        rust_olap::iceberg_attach::attach_iceberg_catalog_with_registry(
             ctx,
             &request,
             repl_state.object_store_config.as_deref(),
+            Some((
+                &repl_state.iceberg_startree_registry,
+                repl_state.object_store_config.clone(),
+            )),
         )
         .await?;
         println!(
@@ -431,6 +445,29 @@ async fn handle_input(
             ctx.catalog(&request.catalog_name)
                 .map_or(0, |c| c.schema_names().len())
         );
+        return Ok(false);
+    }
+
+    // `CREATE/DROP STARTREE INDEX ...` is likewise not in DataFusion's grammar.
+    // Intercept it before the SQL fall-through. The build runs asynchronously
+    // (queryable-before-indexed); MoR tables are rejected loudly here.
+    if let Some(ddl) = rust_olap::iceberg_startree::ddl::parse_startree_ddl(input)? {
+        let qualified = rust_olap::iceberg_startree::ddl::execute_startree_ddl(
+            &ddl,
+            &repl_state.iceberg_startree_registry,
+        )
+        .await?;
+        match ddl {
+            rust_olap::iceberg_startree::ddl::StarTreeDdl::Create { .. } => {
+                println!(
+                    "Defined star-tree on '{qualified}' (building in background; \
+                     queries scan until the build completes)"
+                );
+            }
+            rust_olap::iceberg_startree::ddl::StarTreeDdl::Drop { .. } => {
+                println!("Dropped star-tree on '{qualified}'");
+            }
+        }
         return Ok(false);
     }
 

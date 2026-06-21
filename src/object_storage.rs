@@ -264,6 +264,27 @@ pub async fn put_object_bytes(
     Ok(())
 }
 
+/// Download an object's full byte contents from storage at the given key.
+///
+/// Used by the foreign-Iceberg star-tree source to fetch a built index artifact
+/// from `FlareDB`'s separate index store before materializing it as a local
+/// cache file. The star-tree index is small (1–5% of raw data) and is meant to
+/// live locally for microsecond reads — unlike raw segment Parquet, which is
+/// always streamed and never cached locally.
+pub async fn get_object_bytes(config: &ObjectStorageConfig, key: &str) -> Result<Vec<u8>> {
+    let store = build_object_store(config)?;
+    let obj_path = ObjPath::from(key);
+    let result = store
+        .get(&obj_path)
+        .await
+        .with_context(|| format!("failed to download S3 key '{key}'"))?;
+    let bytes = result
+        .bytes()
+        .await
+        .with_context(|| format!("failed to read body for S3 key '{key}'"))?;
+    Ok(bytes.to_vec())
+}
+
 /// Delete an object from storage at the given key. Used to clean up segments
 /// (e.g. after compaction supersedes one, or by tests tearing down fixtures).
 pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()> {

@@ -83,17 +83,49 @@ impl DataBinding {
         }
     }
 
-    /// The local segment directory that holds this binding's index sidecars.
+    /// Construct a binding for a foreign Iceberg snapshot (Phase 2a).
+    ///
+    /// `data_files` are the snapshot's live data-file URLs; they are sorted so
+    /// the binding hashes and compares deterministically regardless of manifest
+    /// enumeration order.
+    #[must_use]
+    pub fn iceberg_snapshot(
+        catalog: Arc<str>,
+        namespace: Arc<str>,
+        table: Arc<str>,
+        snapshot: SnapshotId,
+        mut data_files: Vec<String>,
+    ) -> Self {
+        data_files.sort_unstable();
+        // The `table` field of the binding is the fully-qualified reference so
+        // it never collides with an owned single-name table.
+        let qualified: Arc<str> = Arc::from(format!("{catalog}.{namespace}.{table}").as_str());
+        Self {
+            table: qualified,
+            data_file: DataFileRef::IcebergSnapshot {
+                catalog,
+                namespace,
+                table,
+                data_files: Arc::from(data_files),
+            },
+            snapshot: Some(snapshot),
+        }
+    }
+
+    /// The local segment directory that holds this binding's index sidecars, or
+    /// `None` for bindings with no local sidecar dir (foreign Iceberg snapshots,
+    /// whose artifacts live remotely in the separate index store).
     ///
     /// In Phase 1 the index artifacts are always local sidecars next to the
-    /// (possibly remote) `data.parquet`, so both `DataFileRef` variants carry
-    /// the local directory.
+    /// (possibly remote) `data.parquet`, so the local/object variants carry the
+    /// local directory.
     #[must_use]
-    pub fn segment_dir(&self) -> &Path {
+    pub fn segment_dir(&self) -> Option<&Path> {
         match &self.data_file {
             DataFileRef::Local { segment_dir } | DataFileRef::Object { segment_dir, .. } => {
-                segment_dir
+                Some(segment_dir)
             }
+            DataFileRef::IcebergSnapshot { .. } => None,
         }
     }
 }
@@ -107,6 +139,31 @@ pub enum DataFileRef {
     /// Object-store-backed `data.parquet` (`s3://…`). The `segment_dir` still
     /// locates the local index sidecars (Phase 1 keeps them on disk).
     Object { segment_dir: PathBuf, url: Arc<str> },
+    /// A foreign Iceberg snapshot's data-file set (Phase 2a).
+    ///
+    /// Unlike [`Self::Local`]/[`Self::Object`], there is **no local segment
+    /// directory**: foreign Iceberg data lives in the user's warehouse bucket
+    /// (which we never write to) and the star-tree artifact lives remotely in
+    /// `FlareDB`'s separate index store. This makes "no local dir, remote
+    /// artifact" a first-class binding shape rather than overloading `Object`
+    /// with an optional sidecar dir (Phase-2 design Decision 2).
+    ///
+    /// The `data_files` set, paired with the binding's `snapshot`, is the
+    /// immutable identity the index is bound to: a new snapshot produces new
+    /// data-file paths, so the binding for it is simply absent (scan fallback +
+    /// lazy rebuild) rather than a "bytes changed under me" invalidation.
+    IcebergSnapshot {
+        /// The catalog the table was attached under (first part of the
+        /// fully-qualified `catalog.namespace.table`).
+        catalog: Arc<str>,
+        /// The Iceberg namespace.
+        namespace: Arc<str>,
+        /// The Iceberg table name.
+        table: Arc<str>,
+        /// The snapshot's live data-file URLs (`s3://…`). Sorted at
+        /// construction so the binding hashes/compares deterministically.
+        data_files: Arc<[String]>,
+    },
 }
 
 /// Iceberg snapshot id (`i64` to match Iceberg). Newtype so it can't be
@@ -327,14 +384,23 @@ impl ManifestIndexCatalog {
 
     /// The on-disk sidecar path for `kind` under `binding`'s segment dir,
     /// matching today's accessor filename conventions exactly.
-    fn sidecar_path(binding: &DataBinding, kind: IndexKind, column: Option<&str>) -> PathBuf {
-        let dir = binding.segment_dir();
-        match kind {
+    ///
+    /// Returns `None` for bindings with no local sidecar dir (foreign Iceberg
+    /// snapshots): the manifest catalog only governs owned local sidecars, so a
+    /// non-local binding resolves to nothing here and is handled by the foreign
+    /// index catalog instead.
+    fn sidecar_path(
+        binding: &DataBinding,
+        kind: IndexKind,
+        column: Option<&str>,
+    ) -> Option<PathBuf> {
+        let dir = binding.segment_dir()?;
+        Some(match kind {
             IndexKind::StarTree => dir.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
             IndexKind::Inverted => dir.join(crate::inverted_index::INVERTED_INDEX_FILENAME),
             IndexKind::Bloom => dir.join("data.parquet"),
             IndexKind::Range => dir.join(format!("range_{}.idx", column.unwrap_or_default())),
-        }
+        })
     }
 
     /// Whether the table's config permits `kind` to resolve at all, BEFORE the
@@ -373,7 +439,11 @@ impl IndexCatalog for ManifestIndexCatalog {
             return Ok(None);
         }
 
-        let path = Self::sidecar_path(binding, kind, column);
+        let Some(path) = Self::sidecar_path(binding, kind, column) else {
+            // Non-local binding (foreign Iceberg snapshot): the manifest catalog
+            // governs only owned local sidecars. Scan fallback from here.
+            return Ok(None);
+        };
         if !path.exists() {
             return Ok(None);
         }

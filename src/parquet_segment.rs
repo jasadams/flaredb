@@ -29,11 +29,8 @@ use crate::segment_query::{
     build_empty_result_schema, compute_hll_sketches_for_scan, hll_column_names,
 };
 use crate::star_tree::builder::StarTreeIndex;
-use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
+use crate::star_tree::config::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-use crate::star_tree::query::{
-    DimensionExclusionPredicate, DimensionPredicate, DimensionRangePredicate, StarTreeQuerier,
-};
 use crate::table_provider::build_access_plan_from_bitmap;
 
 // ─── Constants ──────────────────────────────────────────────────────────
@@ -477,9 +474,9 @@ impl ParquetSegment {
             return false;
         }
 
-        all_aggs_covered(request, config)
-            && all_group_by_covered(request, config)
-            && all_predicates_covered(request, config)
+        crate::star_tree::serve::all_aggs_covered(request, config)
+            && crate::star_tree::serve::all_group_by_covered(request, config)
+            && crate::star_tree::serve::all_predicates_covered(request, config)
     }
 
     fn query_via_cube(&self, request: &AggregationRequest) -> Result<RecordBatch> {
@@ -521,54 +518,10 @@ impl ParquetSegment {
         let index = self.get_star_tree_index()?;
         let load_us = t_load.elapsed().as_micros();
 
-        let querier = StarTreeQuerier::new(&index);
-
-        let predicates: Vec<DimensionPredicate> = request
-            .predicates
-            .iter()
-            .map(|p| DimensionPredicate {
-                dimension: p.column.clone(),
-                value: p.value.clone(),
-            })
-            .collect();
-
-        let range_predicates: Vec<DimensionRangePredicate> = request
-            .range_predicates
-            .iter()
-            .map(|rp| DimensionRangePredicate {
-                dimension: rp.column.clone(),
-                lower: rp.lower.clone(),
-                lower_inclusive: rp.lower_inclusive,
-                upper: rp.upper.clone(),
-                upper_inclusive: rp.upper_inclusive,
-            })
-            .collect();
-
-        let exclusion_predicates: Vec<DimensionExclusionPredicate> = request
-            .exclusion_predicates
-            .iter()
-            .map(|ep| DimensionExclusionPredicate {
-                dimension: ep.column.clone(),
-                values: ep.values.clone(),
-            })
-            .collect();
-
-        let agg_funcs: Vec<(String, AggregationFunction)> = request
-            .aggregates
-            .iter()
-            .map(|a| (a.column.clone(), a.function.into()))
-            .collect();
-
+        // Delegate to the shared serve path so the owned and foreign-Iceberg
+        // segments answer with identical star-tree semantics (DRY).
         let t_query = std::time::Instant::now();
-        let result = querier
-            .query(
-                &predicates,
-                &range_predicates,
-                &exclusion_predicates,
-                &request.group_by,
-                &agg_funcs,
-            )
-            .context("star-tree query failed");
+        let result = crate::star_tree::serve::query_star_tree_index(&index, request);
         tracing::debug!(
             target: "query_profile",
             segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(),
@@ -1139,45 +1092,6 @@ pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
 // ─── Coverage checking ──────────────────────────────────────────────────
 
 /// Check whether all aggregations in the request are covered by the config.
-fn all_aggs_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
-    let configured: HashSet<(&str, AggregationFunction)> = config
-        .metric_aggregations
-        .iter()
-        .flat_map(|ma| ma.functions.iter().map(move |f| (ma.column.as_str(), *f)))
-        .collect();
-
-    request.aggregates.iter().all(|agg| {
-        let func: AggregationFunction = agg.function.into();
-        configured.contains(&(agg.column.as_str(), func))
-    })
-}
-
-/// Check whether all GROUP BY columns are among the star-tree dimensions.
-fn all_group_by_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
-    let dims: HashSet<&str> = config
-        .dimensions_split_order
-        .iter()
-        .map(String::as_str)
-        .collect();
-    request
-        .group_by
-        .iter()
-        .all(|col| dims.contains(col.as_str()))
-}
-
-/// Check whether all predicate columns are among the star-tree dimensions.
-fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
-    let dims: HashSet<&str> = config
-        .dimensions_split_order
-        .iter()
-        .map(String::as_str)
-        .collect();
-    request
-        .predicates
-        .iter()
-        .all(|p| dims.contains(p.column.as_str()))
-}
-
 // ─── Segment trait implementation ───────────────────────────────────────
 
 #[async_trait::async_trait]
@@ -1518,11 +1432,7 @@ impl ParquetSegment {
             return false;
         }
 
-        all_aggs_covered(request, config)
-            && all_group_by_covered(request, config)
-            && all_predicates_covered(request, config)
-            && all_range_predicates_covered(request, config)
-            && all_exclusion_predicates_covered(request, config)
+        crate::star_tree::serve::can_serve_star_tree(config, request)
     }
 
     /// The request this segment should serve through the star-tree, if any
@@ -1609,32 +1519,6 @@ impl ParquetSegment {
             ..request.clone()
         })
     }
-}
-
-/// Check whether all range predicate columns are among the star-tree dimensions.
-fn all_range_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
-    let dims: HashSet<&str> = config
-        .dimensions_split_order
-        .iter()
-        .map(String::as_str)
-        .collect();
-    request
-        .range_predicates
-        .iter()
-        .all(|rp| dims.contains(rp.column.as_str()))
-}
-
-/// Check whether all exclusion predicate columns are among the star-tree dimensions.
-fn all_exclusion_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
-    let dims: HashSet<&str> = config
-        .dimensions_split_order
-        .iter()
-        .map(String::as_str)
-        .collect();
-    request
-        .exclusion_predicates
-        .iter()
-        .all(|ep| dims.contains(ep.column.as_str()))
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────
