@@ -16,14 +16,16 @@ Backup branches retained (subsumed into `pinot-on-iceberg`, safe to delete once 
 `worktree-agent-a5a7a83074c6837fa` (Phase 0), `worktree-agent-ab8ff4ebfc2e93c93` (Phase 1),
 `worktree-agent-adc83a0ac1172fc5c` (abandoned Phase 0 dep-gate attempt).
 
-## Branch history
+## Branch history (linear on `pinot-on-iceberg`)
 
 ```
 cb118ad  (main) FLA-123 point lookups (#99)
   └─ 526b6ab  Phase 1: IndexCatalog seam
        └─ ce7f360  Phase 0: ATTACH ICEBERG CATALOG (Iceberg REST read)
             └─ 75fd15d  docs: target architecture + Phase 0/1 design notes
-                 └─ (this STATUS doc)
+                 └─ 454d5ad  docs: this STATUS doc (initial)
+                      └─ e09c6a2  docs: Phase 2 (star-tree over Iceberg) design
+                           └─ 8b50ed7  Phase 2a: star-tree over foreign Iceberg (TIP)
 ```
 
 ## Phase status
@@ -37,9 +39,30 @@ cb118ad  (main) FLA-123 point lookups (#99)
   FLA-119 gating + Fix C stay above it. `DataBinding{table, data_file: DataFileRef::{Local,Object},
   snapshot: Option<SnapshotId>}` is migration-ready. FLA-119 zero-load `miss_count()` assertions verified
   through the new seam.
-- **Combined verification (both phases together on `cb118ad`):** `cargo test -j 2 --lib` + index-path
-  suites all green — lib 1030 passed; query_path_e2e 106; prune_probe_startree_gate (Fix C) 3;
-  index_count_startree_gate 2; prune_probe_cache 4; mutable_provider_index_cache 4.
+- **Phase 2a — DONE + VERIFIED (append-only).** Star-tree acceleration over foreign Iceberg tables.
+  `src/iceberg_startree/{registry,source,segment,build,ddl,mod}.rs` + extracted `src/star_tree/serve.rs`
+  (shared by `ParquetSegment` + `IcebergStarTreeSegment`). Two seams: SEAM 1 (registry consulted on
+  owned-catalog miss, keyed by qualified `TableReference`, rewrite gated on a Ready artifact bound to the
+  CURRENT snapshot — TTL-cached); SEAM 2 (`IcebergSegmentSource` → index-only segment serving from the
+  in-memory `StarTreeIndex`, Iceberg Parquet never read). DDL `CREATE/DROP STARTREE INDEX ON cat.ns.table`,
+  async build, artifact in a separate index store keyed `(table, snapshot)`. New types: `SegmentQueryNode`
+  carries a 3-part `TableReference`; `DataFileRef::IcebergSnapshot`. Verified: live contract test
+  `startree_serves_foreign_iceberg_aggregation` (plan-time `assert_uses_index` + runtime
+  `QUERY_STATS.path==STAR_TREE` + pre-build `DataFusionScan` proof) PASSES; `startree_not_yet_built_falls_back`
+  PASSES; 1320 non-container tests; owned star-tree + FLA-119 preserved; clippy/fmt clean.
+- **Combined verification:** full `cargo test -j 2` (non-container) on the consolidated branch — 1320 passed,
+  0 failed.
+
+## Phase 2a loose ends (DEFERRED — pick up next session)
+
+1. **E2E harness container-name collision** — `tests/iceberg_startree_e2e.rs` gives every test the FIXED
+   container name `minio`, so the 3 tests collide when run as a suite (libtest parallelizes). They PASS
+   individually. Fix: per-test unique container names (suffix) before this is CI-runnable as a suite.
+   To run today: `cargo test -j 2 --test iceberg_startree_e2e -- --ignored --exact <one_test_name>`.
+2. **MoR-refuse live fixture is a `panic!` stub** — `apply_delete_on_events` in the e2e can't author an
+   Iceberg delete file (iceberg-rest delete-writer API at rev `b4c73df` is version-sensitive). The MoR
+   **rejection logic** is implemented, unit-tested, and rejects at DDL + build time (no silent wrong
+   aggregate ships) — only the live e2e delete-authoring fixture is unwired. This is Phase 2b work.
 
 ## Build / run / verify notes (this branch)
 
@@ -60,10 +83,25 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
 **newest** base and cherry-pick only the additive phase onto it. A naïve cherry-pick onto the older base
 3-way-merged Phase 1's edits onto files missing #99 — silent corruption that still passed tests.
 
-## Next
+## Next (in priority order)
 
-**Phase 2 — star-tree over foreign Iceberg data** (the headline differentiator). Builds on this branch.
-Sharp edge to design around: MoR (merge-on-read) deletes — pre-aggregation must be computed
-post-delete-application and bound to the snapshot including its delete files (parent doc Open Decision 3).
-Implementation should follow the **contract-test-first** loop: write the failing, deterministic
-star-tree-usage contract test first, then implement until PASS.
+1. **Fix the Phase 2a e2e harness** (loose end #1) — per-test unique container names so the suite runs.
+   Small, test-only.
+2. **Phase 2b — MoR deletes** (loose end #2 + parent Open Decision 3): wire the iceberg-rest delete-writer
+   fixture, then build star-trees post-delete-application bound to the snapshot's delete-file set, with
+   delete-change invalidation. Design lives in `2026-06-21-phase2-startree-on-iceberg-design.md`.
+3. **Phase 3 — seal → Iceberg commit**: sealed mutable segments become Iceberg snapshots via
+   `Transaction::fast_append().add_data_files(...)` (verified to exist on rev `b4c73df`); stamp the Kafka
+   offset watermark into the snapshot summary. The real fork (parent Open Decision 2): write sealed
+   segments THROUGH iceberg-rust's writer stack vs construct `DataFile` manually. Then Phase 4 (hybrid
+   query time boundary), Phase 5 (stateless multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
+
+## Running the Iceberg e2e tests (gotchas)
+
+- Bring up podman socket: `systemctl --user start podman.socket`; export
+  `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock` and `TESTCONTAINERS_RYUK_DISABLED=true`.
+- Ryuk is disabled, so testcontainers leaves containers on a crash/collision — **clean leftovers between
+  runs**: `podman ps -a --format '{{.Names}}' | grep -iE 'minio|iceberg|/mc' | xargs -r podman rm -f`
+  and `podman network ls --format '{{.Name}}' | grep -i flaredb | xargs -r podman network rm -f`.
+- Run the star-tree e2e tests ONE AT A TIME (`--exact <name>`) until loose-end #1 is fixed.
+- Builds need `CARGO_NET_GIT_FETCH_WITH_CLI=true` (git-pinned iceberg-rust dep).
