@@ -131,12 +131,23 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    segment id in the snapshot summary, idempotency, and readback (3 rows). Residual sliver: the one-line
    call site in `flush_segment` (compile + review verified). A full Kafka-driven binary run is now only a
    nice-to-have; the seal→commit logic is proven end-to-end over a real Iceberg catalog.
-   (b) **a2 single-write** — route `flush.rs`'s Parquet write through iceberg's `DataFileWriter` to OUR
-   segment location (eliminate the a1 duplication), gated on a `seal_read_path_unchanged` regression;
-   keep a1 if read-back breaks.
-   (c) **Reconciliation pass** — re-commit locally-sealed-but-Iceberg-missing segments on startup/periodic.
-   Then Phase 4 (hybrid query time boundary using the watermark written here), Phase 5 (stateless
-   multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
+   (b) **a2 single-write** — **DEFERRED to Phase 4 (investigated 2026-06-21).** Eliminating the a1
+   duplication two ways, both rejected for now: *a2-manual* (register our existing `data.parquet` as an
+   Iceberg `DataFile`) would commit a **field-id-less file** — `flush.rs` writes via a plain `ArrowWriter`
+   with no Iceberg field-id metadata — which Iceberg engines can't reliably read, **defeating the
+   interoperability that is the entire point of Phase 3**; *a2-flush-surgery* (route `flush.rs` through
+   iceberg's `DataFileWriter`) is risky hot-path surgery with read-back-compat risk (bloom/sort/dict +
+   the inline range-index read-back). a1's duplication is the correct price for **interoperable**
+   (field-id'd) data files without that risk, and **Phase 4 removes the duplication cleanly** by unifying
+   the read path (stop writing our own `data.parquet`, read Iceberg's). So a2 is best done as part of
+   Phase 4, not a standalone step now.
+   (c) ~~**Reconciliation pass**~~ — DONE (commit `080cdb0`). `collect_reconcile_candidates` (sync, brief
+   lock) + `IcebergSink::reconcile_candidates` (async, lock-free) re-commit locally-sealed segments missing
+   from Iceberg (crash window) by re-reading their Parquet → `commit_segment`. Runs at startup in main.rs.
+   Container-free tests: `parse_segment_offset`, bucket routing, and `reconcile_candidates_commits_missing_
+   segment` (real Parquet → in-memory store → reconcile over `MemoryCatalog`, idempotent). Full suite 1336/0/10.
+   Then Phase 4 (hybrid query time boundary using the watermark written here; also where a2 lands), Phase 5
+   (stateless multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
