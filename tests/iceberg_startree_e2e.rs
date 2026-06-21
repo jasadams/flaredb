@@ -81,7 +81,6 @@ const ACCESS_KEY: &str = "admin";
 const SECRET_KEY: &str = "password";
 const REGION: &str = "us-east-1";
 const BUCKET: &str = "warehouse";
-const MINIO_ALIAS: &str = "minio";
 
 /// How long to wait for the async background star-tree build to complete.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(90);
@@ -114,7 +113,7 @@ fn expected_country_sums() -> Vec<(String, i64)> {
 #[ignore = "requires a container runtime (podman/docker); pulls `MinIO` + iceberg-rest images. \
             See module docs for DOCKER_HOST/Ryuk setup. Run with --ignored."]
 async fn startree_serves_foreign_iceberg_aggregation() {
-    let env = IcebergTestEnv::start().await;
+    let env = IcebergTestEnv::start("serves").await;
 
     // Seed the append-only events table.
     env.seed_events().await;
@@ -195,7 +194,7 @@ async fn startree_serves_foreign_iceberg_aggregation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
 async fn startree_refuses_mor_iceberg_table() {
-    let env = IcebergTestEnv::start().await;
+    let env = IcebergTestEnv::start("refuses-mor").await;
     env.seed_events().await;
     // Apply a delete so the current snapshot is merge-on-read.
     env.apply_delete_on_events().await;
@@ -235,7 +234,7 @@ async fn startree_refuses_mor_iceberg_table() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
 async fn startree_not_yet_built_falls_back() {
-    let env = IcebergTestEnv::start().await;
+    let env = IcebergTestEnv::start("not-built").await;
     env.seed_events().await;
     let engine = Engine::build(&env);
     engine.attach(&env).await;
@@ -318,15 +317,29 @@ struct IcebergTestEnv {
 }
 
 impl IcebergTestEnv {
-    async fn start() -> Self {
+    /// Start a fully isolated container environment for ONE test.
+    ///
+    /// `token` must be unique per test in the suite. Ryuk is disabled in this
+    /// project (see module docs), so the 3 tests run in the same process and
+    /// libtest parallelizes them — a fixed `minio` container name / network /
+    /// DNS alias would collide. We derive a per-test, per-process-unique id from
+    /// `token` + the PID so the suite runs concurrently and a crashed run's
+    /// leftovers don't collide with the next run's containers.
+    async fn start(token: &str) -> Self {
+        let uid = format!("{}-{token}", std::process::id());
+        let network = format!("flaredb_iceberg_st_test_{uid}");
+        // The minio container name doubles as its on-network DNS alias; the mc
+        // and rest containers reach it by this name.
+        let minio_alias = format!("minio-{uid}");
+
         let minio = GenericImage::new(MINIO_IMAGE, MINIO_TAG)
             .with_exposed_port(ContainerPort::Tcp(9000))
             .with_wait_for(WaitFor::message_on_stderr("API:"))
             .with_env_var("MINIO_ROOT_USER", ACCESS_KEY)
             .with_env_var("MINIO_ROOT_PASSWORD", SECRET_KEY)
-            .with_env_var("MINIO_DOMAIN", MINIO_ALIAS)
-            .with_network("flaredb_iceberg_st_test")
-            .with_container_name("minio")
+            .with_env_var("MINIO_DOMAIN", &minio_alias)
+            .with_network(&network)
+            .with_container_name(&minio_alias)
             .with_cmd(["server", "/data"])
             .start()
             .await
@@ -342,11 +355,11 @@ impl IcebergTestEnv {
         let mc = GenericImage::new("minio/mc", "latest")
             .with_entrypoint("/bin/sh")
             .with_wait_for(WaitFor::message_on_stdout("MC_BUCKET_READY"))
-            .with_network("flaredb_iceberg_st_test")
+            .with_network(&network)
             .with_cmd([
                 "-c".to_owned(),
                 format!(
-                    "until mc alias set m http://{MINIO_ALIAS}:9000 {ACCESS_KEY} {SECRET_KEY}; \
+                    "until mc alias set m http://{minio_alias}:9000 {ACCESS_KEY} {SECRET_KEY}; \
                      do sleep 1; done; mc mb --ignore-existing m/{BUCKET} && \
                      echo MC_BUCKET_READY && sleep infinity"
                 ),
@@ -371,9 +384,9 @@ impl IcebergTestEnv {
             )
             .with_env_var("CATALOG_WAREHOUSE", format!("s3://{BUCKET}/wh"))
             .with_env_var("CATALOG_IO__IMPL", "org.apache.iceberg.aws.s3.S3FileIO")
-            .with_env_var("CATALOG_S3_ENDPOINT", format!("http://{MINIO_ALIAS}:9000"))
+            .with_env_var("CATALOG_S3_ENDPOINT", format!("http://{minio_alias}:9000"))
             .with_env_var("CATALOG_S3_PATH__STYLE__ACCESS", "true")
-            .with_network("flaredb_iceberg_st_test")
+            .with_network(&network)
             .start()
             .await
             .expect("iceberg-rest fixture should start");
