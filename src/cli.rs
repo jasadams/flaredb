@@ -92,6 +92,25 @@ pub struct Cli {
     /// `MinIO` without TLS. Do NOT set in production.
     #[arg(long, env = "FLAREDB_S3_ALLOW_HTTP")]
     pub s3_allow_http: bool,
+
+    /// Iceberg REST catalog URI for the owned-table sink (Phase 3). When set,
+    /// each sealed segment is also committed as an Iceberg snapshot (best-effort,
+    /// never blocking the seal). Requires the S3 object store to be configured.
+    #[arg(long, env = "FLAREDB_ICEBERG_SINK_URI")]
+    pub iceberg_sink_uri: Option<String>,
+
+    /// Warehouse location for the owned Iceberg sink (e.g. `s3://bucket/wh`).
+    /// Required when `--iceberg-sink-uri` is set.
+    #[arg(long, env = "FLAREDB_ICEBERG_SINK_WAREHOUSE")]
+    pub iceberg_sink_warehouse: Option<String>,
+
+    /// Namespace under which owned tables are created in the Iceberg sink.
+    #[arg(
+        long,
+        env = "FLAREDB_ICEBERG_SINK_NAMESPACE",
+        default_value = "flaredb"
+    )]
+    pub iceberg_sink_namespace: String,
 }
 
 /// Parse a human-readable memory size string into bytes.

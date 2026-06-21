@@ -188,6 +188,39 @@ async fn main() -> Result<()> {
         },
     );
 
+    // Phase 3: build the owned-table Iceberg sink if configured. When set, each
+    // sealed segment is also committed as an Iceberg snapshot (best-effort, never
+    // blocking the seal). Requires the S3 object store + a warehouse; fail loudly
+    // if half-configured (no degraded mode).
+    if let Some(uri) = cli.iceberg_sink_uri.clone() {
+        let warehouse = cli.iceberg_sink_warehouse.clone().context(
+            "--iceberg-sink-warehouse (FLAREDB_ICEBERG_SINK_WAREHOUSE) is required when \
+             --iceberg-sink-uri is set",
+        )?;
+        let store = object_store_config.as_ref().context(
+            "the Iceberg sink requires the S3 object store: set \
+             --s3-endpoint/--s3-bucket and credentials",
+        )?;
+        let sink = rust_olap::iceberg_sink::IcebergSink::connect(
+            &rust_olap::iceberg_sink::IcebergSinkConfig {
+                catalog_name: "flaredb-owned".to_owned(),
+                uri: uri.clone(),
+                warehouse: warehouse.clone(),
+                namespace: cli.iceberg_sink_namespace.clone(),
+                object_store: store.as_ref().clone(),
+            },
+        )
+        .await
+        .context("failed to connect the owned Iceberg sink")?;
+        repl_state.iceberg_sink = Some(Arc::new(sink));
+        tracing::info!(
+            %uri,
+            %warehouse,
+            namespace = %cli.iceberg_sink_namespace,
+            "Iceberg sink configured for owned-table seal commits"
+        );
+    }
+
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
         format!(
             "invalid --index-cache-size value: '{}'",

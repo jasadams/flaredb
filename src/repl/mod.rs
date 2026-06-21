@@ -125,6 +125,11 @@ pub struct ReplState {
     /// `CREATE/DROP STARTREE INDEX` DDL handler from this single construction
     /// point so they all see the same state.
     pub iceberg_startree_registry: Arc<rust_olap::iceberg_startree::IcebergStarTreeRegistry>,
+    /// Optional owned-table Iceberg sink (Phase 3). When `Some`, sealed segments
+    /// are committed as Iceberg snapshots (best-effort, never blocking the seal).
+    /// `None` (the default) preserves the pre-Phase-3 local-only seal behavior.
+    /// Built from startup config in `main.rs` and set after construction.
+    pub iceberg_sink: Option<Arc<rust_olap::iceberg_sink::IcebergSink>>,
 }
 
 impl ReplState {
@@ -191,6 +196,7 @@ impl ReplState {
             iceberg_startree_registry: Arc::new(
                 rust_olap::iceberg_startree::IcebergStarTreeRegistry::new(),
             ),
+            iceberg_sink: None,
         }
     }
 }

@@ -178,6 +178,11 @@ struct LoopContext {
     /// uploaded to S3 and the local Parquet file is removed. `None` for
     /// local-only deployments.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Optional owned-table Iceberg sink (Phase 3). When set, each sealed
+    /// segment is committed as an Iceberg snapshot after the local catalog
+    /// commit — best-effort, never blocking the seal. `None` preserves the
+    /// pre-Phase-3 local-only behavior.
+    iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
 }
 
 /// Fetch the number of partitions for the configured topic.
@@ -255,6 +260,7 @@ impl IngestionTask {
         segments_registry: crate::query_exec::MutableSegmentsRegistry,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
         object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+        iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -311,6 +317,7 @@ impl IngestionTask {
             segments_registry,
             bitmap_registry,
             object_store_config,
+            iceberg_sink,
         };
 
         let inner_handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -1191,7 +1198,11 @@ impl IngestionTask {
         };
 
         if let Some(meta) = segment_meta {
+            let segment_id = meta.id.clone();
             Self::post_flush_updates(ctx, meta, latest_offset)?;
+            // Phase 3: after the local catalog commit, commit the sealed segment
+            // to the owned Iceberg sink (best-effort — never fails the seal).
+            Self::maybe_commit_to_iceberg(ctx, &segment_id, &frozen, latest_offset).await;
         }
 
         // Update segment count gauge after successful flush.
@@ -1206,6 +1217,63 @@ impl IngestionTask {
         }
 
         Ok(())
+    }
+
+    /// Best-effort (Phase 3): commit the just-sealed segment to the owned
+    /// Iceberg sink, if one is configured.
+    ///
+    /// Runs AFTER the local catalog commit, so a sink failure can never block or
+    /// fail the seal — the segment is already durable and queryable locally; a
+    /// missing Iceberg commit is reconciled later. Idempotent on the segment id.
+    async fn maybe_commit_to_iceberg(
+        ctx: &LoopContext,
+        segment_id: &str,
+        frozen: &[RecordBatch],
+        latest_offset: i64,
+    ) {
+        let Some(sink) = ctx.iceberg_sink.as_ref() else {
+            return;
+        };
+        let Some(first) = frozen.first() else {
+            return;
+        };
+        // The committed schema is the post-capture batch schema (`freeze_capture`
+        // has already cast dictionary columns to Utf8 and dropped invalid rows),
+        // so the owned Iceberg table matches exactly what we write.
+        let arrow_schema = first.schema();
+        let watermark = crate::iceberg_sink::OffsetWatermark::new(
+            ctx.config.topic.clone(),
+            vec![(ctx.partition, latest_offset)],
+        );
+        match sink
+            .commit_segment(
+                &ctx.config.table_name,
+                arrow_schema.as_ref(),
+                frozen,
+                segment_id,
+                &watermark,
+                0,
+            )
+            .await
+        {
+            Ok(Some(snapshot_id)) => tracing::info!(
+                table = %ctx.config.table_name,
+                segment = %segment_id,
+                snapshot_id,
+                "committed sealed segment to Iceberg sink",
+            ),
+            Ok(None) => tracing::debug!(
+                table = %ctx.config.table_name,
+                segment = %segment_id,
+                "sealed segment already in Iceberg sink (idempotent skip)",
+            ),
+            Err(e) => tracing::warn!(
+                table = %ctx.config.table_name,
+                segment = %segment_id,
+                error = %format!("{e:#}"),
+                "Iceberg sink commit failed; segment remains locally sealed, will reconcile",
+            ),
+        }
     }
 
     /// Update catalog, upsert index, offset checkpoint, and table provider
