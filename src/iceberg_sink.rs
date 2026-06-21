@@ -1,0 +1,421 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 3: committing sealed segments to an **owned** Iceberg catalog.
+//!
+//! On seal of a mutable segment, the [`IcebergSink`] appends it to an
+//! Iceberg table as an append-only snapshot (`fast_append` — the only snapshot
+//! producer at the pinned iceberg-rust rev, and a natural fit since sealed
+//! segments never mutate). The snapshot summary is stamped with the Kafka offset
+//! watermark ([`OffsetWatermark`]) so the hot/cold boundary becomes
+//! catalog-driven, plus the deterministic segment id (the **idempotency key**)
+//! and the schema id.
+//!
+//! This is **additive** (Phase 3): the local `catalog.json` remains the source of
+//! truth for reads; Iceberg is a parallel, interoperable record. The sink never
+//! gates ingestion liveness — a commit failure is the caller's to retry /
+//! reconcile, never a seal blocker.
+//!
+//! ## What this module does NOT do
+//! - It does not read sealed data back for queries (Phase 4 hybrid read).
+//! - It does not commit deletes/updates (`fast_append` is append-only).
+//! - It does not unify the write with `flush.rs`'s own Parquet write yet; for now
+//!   the sink writes the segment's rows as its own Iceberg data file from the
+//!   captured batches (the parent doc's "a1" — a transient duplication removed
+//!   when the read path unifies onto Iceberg in Phase 4). The single-write "a2"
+//!   optimization is a separate, regression-gated step.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use datafusion::arrow::datatypes::Schema as ArrowSchema;
+use datafusion::arrow::record_batch::RecordBatch;
+use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
+use iceberg::spec::DataFileFormat;
+use iceberg::table::Table;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{
+    DefaultFileNameGenerator, DefaultLocationGenerator,
+};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+use iceberg_catalog_rest::{
+    REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
+};
+use iceberg_storage_opendal::OpenDalStorageFactory;
+use parquet::file::properties::WriterProperties;
+
+use crate::iceberg_attach::file_io_props_from_object_store;
+use crate::object_storage::ObjectStorageConfig;
+
+/// Snapshot-summary property carrying the Kafka offset watermark of a sealed
+/// segment (`<topic>:<partition>=<offset>,…`). Drives Phase 4's hot/cold boundary.
+pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";
+/// Snapshot-summary property carrying the sealed segment's deterministic id.
+/// The **idempotency key**: a seal is committed at most once.
+pub const PROP_SEGMENT_ID: &str = "flaredb.segment_id";
+/// Snapshot-summary property carrying the schema id the segment was written with.
+pub const PROP_SCHEMA_ID: &str = "flaredb.schema_id";
+
+/// The highest Kafka offset, per partition, included in a sealed segment.
+///
+/// Stamped into the snapshot summary so recovery and the Phase-4 hot/cold
+/// boundary are catalog-driven rather than file-driven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffsetWatermark {
+    pub topic: String,
+    /// `(partition, last_offset)` pairs, sorted by partition for a deterministic
+    /// encoding.
+    pub offsets: Vec<(i32, i64)>,
+}
+
+impl OffsetWatermark {
+    /// Construct a watermark, sorting the offsets by partition.
+    #[must_use]
+    pub fn new(topic: impl Into<String>, mut offsets: Vec<(i32, i64)>) -> Self {
+        offsets.sort_unstable_by_key(|(p, _)| *p);
+        Self {
+            topic: topic.into(),
+            offsets,
+        }
+    }
+
+    /// Encode as `<topic>:<partition>=<offset>,<partition>=<offset>`.
+    ///
+    /// Kafka topic names never contain `:` `=` or `,`, so the delimiters are
+    /// unambiguous.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let pairs = self
+            .offsets
+            .iter()
+            .map(|(p, o)| format!("{p}={o}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}:{pairs}", self.topic)
+    }
+
+    /// Parse the encoding produced by [`OffsetWatermark::encode`].
+    ///
+    /// # Errors
+    /// Malformed input (missing `:`, a non-numeric partition/offset, or an empty
+    /// pair) is rejected — there is no lenient fallback.
+    pub fn decode(s: &str) -> Result<Self> {
+        let (topic, rest) = s
+            .split_once(':')
+            .with_context(|| format!("watermark missing ':' separator: {s:?}"))?;
+        let mut offsets = Vec::new();
+        if !rest.is_empty() {
+            for pair in rest.split(',') {
+                let (p, o) = pair
+                    .split_once('=')
+                    .with_context(|| format!("watermark pair missing '=': {pair:?}"))?;
+                let partition: i32 = p
+                    .parse()
+                    .with_context(|| format!("watermark partition not an i32: {p:?}"))?;
+                let offset: i64 = o
+                    .parse()
+                    .with_context(|| format!("watermark offset not an i64: {o:?}"))?;
+                offsets.push((partition, offset));
+            }
+        }
+        Ok(Self::new(topic.to_owned(), offsets))
+    }
+}
+
+/// Connection + placement config for the owned-table Iceberg sink.
+#[derive(Debug, Clone)]
+pub struct IcebergSinkConfig {
+    /// Catalog name used when loading the REST catalog.
+    pub catalog_name: String,
+    /// Iceberg REST catalog URI.
+    pub uri: String,
+    /// Warehouse location (e.g. `s3://bucket/wh`).
+    pub warehouse: String,
+    /// Namespace under which owned tables are created.
+    pub namespace: String,
+    /// Object store backing the warehouse's data files.
+    pub object_store: ObjectStorageConfig,
+}
+
+/// Commits sealed segments to an owned Iceberg catalog as append-only snapshots.
+///
+/// One sink instance per process; tables are created lazily on first seal.
+/// Holds a single writable `Arc<dyn Catalog>` (the same handle shape the
+/// foreign attach path uses, but used here for writes).
+pub struct IcebergSink {
+    catalog: Arc<dyn Catalog>,
+    namespace: NamespaceIdent,
+}
+
+impl std::fmt::Debug for IcebergSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergSink")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IcebergSink {
+    /// Connect to the owned Iceberg REST catalog.
+    ///
+    /// # Errors
+    /// Connection / credential failures are surfaced explicitly (no degraded mode).
+    pub async fn connect(config: &IcebergSinkConfig) -> Result<Self> {
+        let mut props = file_io_props_from_object_store(&config.object_store);
+        props.insert(REST_CATALOG_PROP_URI.to_owned(), config.uri.clone());
+        props.insert(
+            REST_CATALOG_PROP_WAREHOUSE.to_owned(),
+            config.warehouse.clone(),
+        );
+
+        let catalog = RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
+                customized_credential_load: None,
+            }))
+            .load(config.catalog_name.clone(), props)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect owned Iceberg sink catalog at uri='{}' (warehouse='{}')",
+                    config.uri, config.warehouse
+                )
+            })?;
+
+        Ok(Self {
+            catalog: Arc::new(catalog),
+            namespace: NamespaceIdent::new(config.namespace.clone()),
+        })
+    }
+
+    /// Construct over an already-connected catalog handle (used by tests and by
+    /// callers that share one connection).
+    #[must_use]
+    pub fn with_catalog(catalog: Arc<dyn Catalog>, namespace: &str) -> Self {
+        Self {
+            catalog,
+            namespace: NamespaceIdent::new(namespace.to_owned()),
+        }
+    }
+
+    fn table_ident(&self, table: &str) -> TableIdent {
+        TableIdent::new(self.namespace.clone(), table.to_owned())
+    }
+
+    /// Ensure the namespace and table exist; load and return the table.
+    ///
+    /// Idempotent — concurrent creators (or a re-seal) converge on the existing
+    /// table. The table is created from `arrow_schema` with auto-assigned field
+    /// ids.
+    async fn ensure_table(&self, table: &str, arrow_schema: &ArrowSchema) -> Result<Table> {
+        if !self
+            .catalog
+            .namespace_exists(&self.namespace)
+            .await
+            .context("namespace_exists failed")?
+        {
+            // Ignore an AlreadyExists race with another creator.
+            let _ = self
+                .catalog
+                .create_namespace(&self.namespace, HashMap::new())
+                .await;
+        }
+
+        let ident = self.table_ident(table);
+        if self
+            .catalog
+            .table_exists(&ident)
+            .await
+            .context("table_exists failed")?
+        {
+            return self
+                .catalog
+                .load_table(&ident)
+                .await
+                .with_context(|| format!("failed to load owned Iceberg table '{table}'"));
+        }
+
+        let schema = arrow_schema_to_schema_auto_assign_ids(arrow_schema)
+            .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
+        let creation = TableCreation::builder()
+            .name(table.to_owned())
+            .schema(schema)
+            .build();
+        match self.catalog.create_table(&self.namespace, creation).await {
+            Ok(t) => Ok(t),
+            // Lost a create race — load the table the winner created.
+            Err(_) => self
+                .catalog
+                .load_table(&ident)
+                .await
+                .with_context(|| format!("failed to load owned Iceberg table '{table}'")),
+        }
+    }
+
+    /// Commit a sealed segment: write its rows as an Iceberg data file and append
+    /// a snapshot stamped with the watermark, segment id, and schema id.
+    ///
+    /// **Idempotent on `segment_id`**: if a snapshot already carries this segment
+    /// id, returns `Ok(None)` without committing. Otherwise returns
+    /// `Ok(Some(snapshot_id))`.
+    ///
+    /// # Errors
+    /// Table creation, data-file write, or commit failures (incl. OCC conflicts —
+    /// the caller may retry).
+    pub async fn commit_segment(
+        &self,
+        table: &str,
+        arrow_schema: &ArrowSchema,
+        batches: &[RecordBatch],
+        segment_id: &str,
+        watermark: &OffsetWatermark,
+        schema_id: i32,
+    ) -> Result<Option<i64>> {
+        let tbl = self.ensure_table(table, arrow_schema).await?;
+
+        if snapshot_id_for_segment(&tbl, segment_id).is_some() {
+            // Already committed (re-seal / retry after a crash) — skip.
+            return Ok(None);
+        }
+
+        let data_files = write_batches_as_data_files(&tbl, batches)
+            .await
+            .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+
+        let mut props = HashMap::new();
+        props.insert(PROP_KAFKA_OFFSETS.to_owned(), watermark.encode());
+        props.insert(PROP_SEGMENT_ID.to_owned(), segment_id.to_owned());
+        props.insert(PROP_SCHEMA_ID.to_owned(), schema_id.to_string());
+
+        let tx = Transaction::new(&tbl);
+        let applied = tx
+            .fast_append()
+            .add_data_files(data_files)
+            .set_snapshot_properties(props)
+            .apply(tx.clone())
+            .context("failed to build fast-append action")?;
+        applied
+            .commit(self.catalog.as_ref())
+            .await
+            .with_context(|| format!("failed to commit Iceberg snapshot for '{table}'"))?;
+
+        // Reload to surface the committed snapshot id.
+        let reloaded = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .context("failed to reload owned table after commit")?;
+        Ok(reloaded.metadata().current_snapshot_id())
+    }
+
+    /// The snapshot id that committed `segment_id`, if any (idempotency lookup).
+    #[must_use]
+    pub async fn committed_snapshot_for(&self, table: &str, segment_id: &str) -> Option<i64> {
+        let tbl = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .ok()?;
+        snapshot_id_for_segment(&tbl, segment_id)
+    }
+}
+
+/// Find the snapshot whose summary carries `flaredb.segment_id == segment_id`.
+fn snapshot_id_for_segment(table: &Table, segment_id: &str) -> Option<i64> {
+    table.metadata().snapshots().find_map(|snap| {
+        (snap.summary().additional_properties.get(PROP_SEGMENT_ID) == Some(&segment_id.to_owned()))
+            .then(|| snap.snapshot_id())
+    })
+}
+
+/// Write `batches` as one (or more) Iceberg data file(s) under the table's
+/// warehouse location via iceberg-rust's `DataFileWriter` (which derives the
+/// `DataFile` descriptor + column stats for us).
+async fn write_batches_as_data_files(
+    table: &Table,
+    batches: &[RecordBatch],
+) -> Result<Vec<iceberg::spec::DataFile>> {
+    let location_generator =
+        DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
+    let file_name_generator =
+        DefaultFileNameGenerator::new("flaredb".to_owned(), None, DataFileFormat::Parquet);
+    let parquet_writer_builder = ParquetWriterBuilder::new(
+        WriterProperties::builder().build(),
+        table.metadata().current_schema().clone(),
+    );
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        parquet_writer_builder,
+        table.file_io().clone(),
+        location_generator,
+        file_name_generator,
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling)
+        .build(None)
+        .await
+        .context("build data writer")?;
+
+    // Re-wrap each batch with the table's arrow schema so field-id metadata and
+    // nullability match what the writer expects (the columns/types are identical;
+    // only the schema object differs).
+    let table_arrow: Arc<ArrowSchema> = Arc::new(
+        table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .try_into()
+            .context("derive arrow schema from table")?,
+    );
+    for batch in batches {
+        let aligned = RecordBatch::try_new(table_arrow.clone(), batch.columns().to_vec())
+            .context("align batch to table schema")?;
+        writer.write(aligned).await.context("write batch")?;
+    }
+    writer.close().await.context("close data writer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watermark_round_trips_single_partition() {
+        let w = OffsetWatermark::new("events", vec![(0, 12_345)]);
+        assert_eq!(w.encode(), "events:0=12345");
+        assert_eq!(OffsetWatermark::decode(&w.encode()).unwrap(), w);
+    }
+
+    #[test]
+    fn watermark_round_trips_multi_partition_sorted() {
+        // Out-of-order input is sorted by partition for a deterministic encoding.
+        let w = OffsetWatermark::new("t", vec![(2, 30), (0, 10), (1, 20)]);
+        assert_eq!(w.encode(), "t:0=10,1=20,2=30");
+        assert_eq!(OffsetWatermark::decode("t:0=10,1=20,2=30").unwrap(), w);
+    }
+
+    #[test]
+    fn watermark_topic_with_dots_and_dashes() {
+        let w = OffsetWatermark::new("orders.v2-raw", vec![(3, 99)]);
+        assert_eq!(OffsetWatermark::decode(&w.encode()).unwrap(), w);
+    }
+
+    #[test]
+    fn watermark_rejects_malformed() {
+        assert!(OffsetWatermark::decode("no-colon").is_err());
+        assert!(OffsetWatermark::decode("t:0").is_err()); // missing '='
+        assert!(OffsetWatermark::decode("t:x=1").is_err()); // partition not int
+        assert!(OffsetWatermark::decode("t:0=y").is_err()); // offset not int
+    }
+
+    #[test]
+    fn watermark_empty_offsets_ok() {
+        let w = OffsetWatermark::new("t", vec![]);
+        assert_eq!(w.encode(), "t:");
+        assert_eq!(OffsetWatermark::decode("t:").unwrap(), w);
+    }
+}
