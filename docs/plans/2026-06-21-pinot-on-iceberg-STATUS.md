@@ -53,12 +53,13 @@ cb118ad  (main) FLA-123 point lookups (#99)
 - **Combined verification:** full `cargo test -j 2` (non-container) on the consolidated branch — 1320 passed,
   0 failed.
 
-## Phase 2a loose ends (DEFERRED — pick up next session)
+## Phase 2a loose ends
 
-1. **E2E harness container-name collision** — `tests/iceberg_startree_e2e.rs` gives every test the FIXED
-   container name `minio`, so the 3 tests collide when run as a suite (libtest parallelizes). They PASS
-   individually. Fix: per-test unique container names (suffix) before this is CI-runnable as a suite.
-   To run today: `cargo test -j 2 --test iceberg_startree_e2e -- --ignored --exact <one_test_name>`.
+1. ~~**E2E harness container-name collision**~~ — **FIXED** (commit `049456a`). `IcebergTestEnv::start`
+   now takes a per-test token and derives a per-test, per-process-unique id (token + PID) for the network
+   name, the minio container name, and its on-network DNS alias (referenced by mc + rest). Verified live:
+   `startree_serves_foreign_iceberg_aggregation` + `startree_not_yet_built_falls_back` pass together with
+   `--test-threads=2` (16.7s, genuinely concurrent). The suite is now CI-runnable (modulo loose-end #2).
 2. **MoR-refuse live fixture is a `panic!` stub** — `apply_delete_on_events` in the e2e can't author an
    Iceberg delete file (iceberg-rest delete-writer API at rev `b4c73df` is version-sensitive). The MoR
    **rejection logic** is implemented, unit-tested, and rejects at DDL + build time (no silent wrong
@@ -85,8 +86,7 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
 
 ## Next (in priority order)
 
-1. **Fix the Phase 2a e2e harness** (loose end #1) — per-test unique container names so the suite runs.
-   Small, test-only.
+1. ~~**Fix the Phase 2a e2e harness**~~ — DONE (commit `049456a`); see loose-end #1 above.
 2. **Phase 2b — MoR deletes** (loose end #2 + parent Open Decision 3): wire the iceberg-rest delete-writer
    fixture, then build star-trees post-delete-application bound to the snapshot's delete-file set, with
    delete-change invalidation. Design lives in `2026-06-21-phase2-startree-on-iceberg-design.md`.
