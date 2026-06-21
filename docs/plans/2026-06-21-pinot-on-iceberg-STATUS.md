@@ -107,11 +107,27 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    un-`#[ignore]` the MoR serve/refuse container e2e. Until then the deterministic `classify_delete` unit
    tests carry the safety proof. (Optional A3: author the MoR fixture out-of-band with PyIceberg to light
    the live e2e sooner — needs Jason's pure-Rust-policy OK for test-fixture generation.)
-3. **Phase 3 — seal → Iceberg commit**: sealed mutable segments become Iceberg snapshots via
-   `Transaction::fast_append().add_data_files(...)` (verified to exist on rev `b4c73df`); stamp the Kafka
-   offset watermark into the snapshot summary. The real fork (parent Open Decision 2): write sealed
-   segments THROUGH iceberg-rust's writer stack vs construct `DataFile` manually. Then Phase 4 (hybrid
-   query time boundary), Phase 5 (stateless multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
+3. **Phase 3 — seal → Iceberg commit** — IN PROGRESS. Design DONE + reviewed/approved
+   (`2026-06-21-phase3-seal-to-iceberg-commit-design.md`; defaults approved: startup config, fail-loud
+   schema, 1:1 cadence, a2-with-a1-fallback, local-first). **Core machinery DONE + LIVE-PROVEN** (commit
+   `0e135ec`, `src/iceberg_sink.rs`): `IcebergSink::commit_segment` writes a sealed segment's batches as an
+   Iceberg data file (via iceberg's `DataFileWriter` — the "a1" path, writes its own copy from the captured
+   batches) and `fast_append`s a snapshot stamping `flaredb.kafka.offsets` / `.segment_id` / `.schema_id`;
+   lazy `create_namespace`/`create_table`; idempotent on the deterministic segment id. `OffsetWatermark`
+   codec (5 unit tests). Container e2e `seal_commits_iceberg_snapshot_with_offset_watermark` +
+   `seal_iceberg_commit_is_idempotent` PASS LIVE (snapshot + watermark + readback + idempotency).
+   **REMAINING (next increments):**
+   (a) **Seal-path wiring** — thread `Option<Arc<IcebergSink>>` `ReplState`→`recovery.rs`→
+   `IngestionTask::start`→`LoopContext`, and hook `commit_segment` into `flush_segment` (after the local
+   `catalog.save`, best-effort, never blocks seal). main.rs builds the sink from startup config. **Needs a
+   Kafka-driven ingestion→sink integration e2e to verify the hook fires correctly** (the core commit is
+   already proven; the wiring is not).
+   (b) **a2 single-write** — route `flush.rs`'s Parquet write through iceberg's `DataFileWriter` to OUR
+   segment location (eliminate the a1 duplication), gated on a `seal_read_path_unchanged` regression;
+   keep a1 if read-back breaks.
+   (c) **Reconciliation pass** — re-commit locally-sealed-but-Iceberg-missing segments on startup/periodic.
+   Then Phase 4 (hybrid query time boundary using the watermark written here), Phase 5 (stateless
+   multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
