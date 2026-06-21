@@ -324,6 +324,187 @@ impl IcebergSink {
             .ok()?;
         snapshot_id_for_segment(&tbl, segment_id)
     }
+
+    /// Reconcile a set of locally-sealed segments that may be missing from
+    /// Iceberg (build the set with [`collect_reconcile_candidates`]).
+    ///
+    /// Handles the dual-write crash window: a segment can be committed to the
+    /// local `catalog.json` (and thus durable + queryable) but absent from
+    /// Iceberg — because the best-effort commit failed transiently, or the
+    /// process died between the local save and the Iceberg commit. For each
+    /// candidate not already present in the sink, this re-reads the segment's
+    /// Parquet from object storage and commits it (so the Iceberg data file gets
+    /// proper field-id metadata — the same path the seal-time commit takes).
+    /// Idempotent on the segment id; per-segment errors are logged, not fatal.
+    /// Returns the number of segments re-committed.
+    ///
+    /// Takes an owned candidate list (not a `&Catalog`) so the caller never holds
+    /// the catalog lock across the awaits here.
+    pub async fn reconcile_candidates(
+        &self,
+        candidates: Vec<ReconcileCandidate>,
+        object_store: &ObjectStorageConfig,
+    ) -> usize {
+        let mut recommitted = 0usize;
+        for c in candidates {
+            if self
+                .committed_snapshot_for(&c.table, &c.segment_id)
+                .await
+                .is_some()
+            {
+                continue; // already in Iceberg.
+            }
+            match self.reconcile_one(&c, object_store).await {
+                Ok(true) => {
+                    recommitted += 1;
+                    tracing::info!(
+                        table = %c.table,
+                        segment = %c.segment_id,
+                        "reconciled locally-sealed segment into Iceberg",
+                    );
+                }
+                Ok(false) => {} // raced / empty — fine.
+                Err(e) => tracing::warn!(
+                    table = %c.table,
+                    segment = %c.segment_id,
+                    error = %format!("{e:#}"),
+                    "reconcile commit failed; will retry on the next startup",
+                ),
+            }
+        }
+        recommitted
+    }
+
+    /// Re-read one candidate's Parquet and commit it. Returns whether a snapshot
+    /// was appended (`false` if it was already present / empty).
+    async fn reconcile_one(
+        &self,
+        c: &ReconcileCandidate,
+        base_store: &ObjectStorageConfig,
+    ) -> Result<bool> {
+        let store = object_store_for_url(base_store, &c.url)?;
+        let (schema, batches) = crate::object_storage::read_record_batches(&store, &c.url, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to re-read Parquet for reconcile of '{}'",
+                    c.segment_id
+                )
+            })?;
+        if batches.is_empty() {
+            return Ok(false);
+        }
+        let watermark = OffsetWatermark::new(c.topic.clone(), vec![(c.partition, c.offset)]);
+        let snapshot = self
+            .commit_segment(
+                &c.table,
+                schema.as_ref(),
+                &batches,
+                &c.segment_id,
+                &watermark,
+                0,
+            )
+            .await?;
+        Ok(snapshot.is_some())
+    }
+}
+
+/// A locally-sealed segment that is a candidate for reconciliation into the
+/// Iceberg sink. Built synchronously from the local catalog so the async
+/// reconcile never holds the catalog lock.
+#[derive(Debug, Clone)]
+pub struct ReconcileCandidate {
+    pub table: String,
+    pub topic: String,
+    pub segment_id: String,
+    pub url: String,
+    pub partition: i32,
+    pub offset: i64,
+}
+
+/// Synchronously collect the sealed segments eligible for reconciliation.
+///
+/// Eligible = those with an object-store `parquet_location` and a deterministic
+/// segment id. Call this while holding the catalog read lock briefly; then drop
+/// the lock and pass the result to [`IcebergSink::reconcile_candidates`].
+#[must_use]
+pub fn collect_reconcile_candidates(
+    catalog: &crate::catalog::Catalog,
+    data_dir: &std::path::Path,
+) -> Vec<ReconcileCandidate> {
+    let mut out = Vec::new();
+    for table_name in catalog.list_tables() {
+        let Some(table) = catalog.get_table(table_name) else {
+            continue;
+        };
+        // The watermark topic for reconciled segments comes from the table's
+        // offset checkpoint; fall back to the table name if it is unreadable.
+        let topic =
+            read_offsets_topic(data_dir, table_name).unwrap_or_else(|| table_name.to_owned());
+        for seg in table.segments() {
+            let Some(url) = seg.parquet_location.as_deref() else {
+                continue; // local-only segment — not eligible for the sink.
+            };
+            let Some((partition, offset)) = parse_segment_offset(&seg.id) else {
+                tracing::warn!(
+                    table = %table_name,
+                    segment = %seg.id,
+                    "skipping reconcile: segment id is not the deterministic \
+                     '<table>__p<part>__o<offset>' form",
+                );
+                continue;
+            };
+            out.push(ReconcileCandidate {
+                table: table_name.to_owned(),
+                topic: topic.clone(),
+                segment_id: seg.id.clone(),
+                url: url.to_owned(),
+                partition,
+                offset,
+            });
+        }
+    }
+    out
+}
+
+/// Parse `(partition, offset)` from a deterministic segment id of the form
+/// `<table>__p<partition>__o<offset>`. Returns `None` for legacy (e.g. ULID) ids.
+fn parse_segment_offset(segment_id: &str) -> Option<(i32, i64)> {
+    let (left, offset_str) = segment_id.rsplit_once("__o")?;
+    let (_, partition_str) = left.rsplit_once("__p")?;
+    let partition = partition_str.parse().ok()?;
+    let offset = offset_str.parse().ok()?;
+    Some((partition, offset))
+}
+
+/// Read the Kafka topic recorded in a table's offset checkpoint
+/// (`{data_dir}/tables/{table}/offsets.json`), if present.
+fn read_offsets_topic(data_dir: &std::path::Path, table: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct TopicOnly {
+        topic: String,
+    }
+    let path = data_dir.join("tables").join(table).join("offsets.json");
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice::<TopicOnly>(&bytes)
+        .ok()
+        .map(|t| t.topic)
+}
+
+/// Derive an [`ObjectStorageConfig`] targeting the bucket of an `s3://bucket/key`
+/// URL, reusing the base creds/endpoint (the segment may live in a bucket that
+/// differs from the sink's index bucket).
+fn object_store_for_url(base: &ObjectStorageConfig, url: &str) -> Result<ObjectStorageConfig> {
+    let rest = url
+        .strip_prefix("s3://")
+        .with_context(|| format!("segment parquet_location is not an s3:// URL: {url}"))?;
+    let (bucket, _key) = rest
+        .split_once('/')
+        .with_context(|| format!("segment parquet_location has no key: {url}"))?;
+    Ok(ObjectStorageConfig {
+        bucket: bucket.to_owned(),
+        ..base.clone()
+    })
 }
 
 /// Find the snapshot whose summary carries `flaredb.segment_id == segment_id`.
@@ -417,5 +598,150 @@ mod tests {
         let w = OffsetWatermark::new("t", vec![]);
         assert_eq!(w.encode(), "t:");
         assert_eq!(OffsetWatermark::decode("t:").unwrap(), w);
+    }
+
+    #[test]
+    fn parse_segment_offset_deterministic_and_legacy() {
+        assert_eq!(parse_segment_offset("events__p0__o4242"), Some((0, 4242)));
+        assert_eq!(parse_segment_offset("a_b__p3__o100"), Some((3, 100)));
+        // Legacy / non-deterministic ids → None (skipped by reconcile).
+        assert_eq!(parse_segment_offset("01JABCDEF0123456789"), None);
+        assert_eq!(parse_segment_offset("events__p0"), None);
+        assert_eq!(parse_segment_offset("events__pX__oY"), None);
+    }
+
+    #[test]
+    fn object_store_for_url_targets_segment_bucket() {
+        let base = ObjectStorageConfig {
+            endpoint: "memory://".to_owned(),
+            bucket: "index".to_owned(),
+            access_key_id: "k".to_owned(),
+            secret_access_key: "s".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        };
+        let cfg = object_store_for_url(&base, "s3://warehouse/tables/t/seg/data.parquet")
+            .expect("derive");
+        assert_eq!(cfg.bucket, "warehouse");
+        assert_eq!(cfg.endpoint, "memory://");
+    }
+
+    /// Reconciliation (container-free): a locally-sealed segment missing from
+    /// Iceberg is re-read from object storage and committed, idempotently.
+    ///
+    /// Writes a real segment Parquet to the in-process in-memory object store,
+    /// then drives `reconcile_candidates` against an in-process `MemoryCatalog`.
+    #[tokio::test]
+    async fn reconcile_candidates_commits_missing_segment() {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder};
+
+        use crate::object_storage::IN_MEMORY_ENDPOINT;
+
+        // In-memory object store (shared per bucket within the process).
+        let store = ObjectStorageConfig {
+            endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+            bucket: "warehouse".to_owned(),
+            access_key_id: "k".to_owned(),
+            secret_access_key: "s".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        };
+
+        // Write a real segment Parquet to the in-memory store via the flush path.
+        let data_dir = tempfile::tempdir().expect("tmp");
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["US", "DE", "US"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        let meta = crate::ingestion::flush::flush_batches(
+            vec![batch],
+            "events",
+            data_dir.path(),
+            schema,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            100,
+            Some(&store),
+        )
+        .await
+        .expect("flush")
+        .expect("segment metadata");
+        let url = meta
+            .parquet_location
+            .expect("segment uploaded to object store");
+        assert_eq!(meta.id, "events__p0__o100");
+
+        // Sink over an in-process Iceberg catalog (in-memory FileIO).
+        let warehouse = data_dir
+            .path()
+            .join("wh")
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse)]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
+
+        // The segment is NOT yet in Iceberg.
+        assert!(
+            sink.committed_snapshot_for("events", &meta.id)
+                .await
+                .is_none(),
+            "precondition: segment must be missing from Iceberg"
+        );
+
+        let candidate = ReconcileCandidate {
+            table: "events".to_owned(),
+            topic: "events-topic".to_owned(),
+            segment_id: meta.id.clone(),
+            url,
+            partition: 0,
+            offset: 100,
+        };
+
+        // Reconcile re-commits the missing segment.
+        let n = sink
+            .reconcile_candidates(vec![candidate.clone()], &store)
+            .await;
+        assert_eq!(n, 1, "the missing segment must be reconciled");
+        assert!(
+            sink.committed_snapshot_for("events", &meta.id)
+                .await
+                .is_some(),
+            "segment must now be present in Iceberg"
+        );
+
+        // Idempotent: a second reconcile re-commits nothing.
+        let n2 = sink.reconcile_candidates(vec![candidate], &store).await;
+        assert_eq!(
+            n2, 0,
+            "an already-reconciled segment must not be re-committed"
+        );
     }
 }

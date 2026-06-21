@@ -212,13 +212,37 @@ async fn main() -> Result<()> {
         )
         .await
         .context("failed to connect the owned Iceberg sink")?;
-        repl_state.iceberg_sink = Some(Arc::new(sink));
+        let sink = Arc::new(sink);
         tracing::info!(
             %uri,
             %warehouse,
             namespace = %cli.iceberg_sink_namespace,
             "Iceberg sink configured for owned-table seal commits"
         );
+
+        // Reconcile any locally-sealed segments missing from Iceberg (the
+        // dual-write crash window). Collect candidates under a brief catalog read
+        // lock, then commit them without holding the lock across the awaits.
+        let candidates = {
+            let cat = catalog_arc
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            rust_olap::iceberg_sink::collect_reconcile_candidates(&cat, &data_dir)
+        };
+        if !candidates.is_empty() {
+            let store = object_store_config
+                .as_ref()
+                .expect("sink path validated object store above");
+            let reconciled = sink.reconcile_candidates(candidates, store).await;
+            if reconciled > 0 {
+                tracing::info!(
+                    reconciled,
+                    "reconciled locally-sealed segments into the Iceberg sink at startup"
+                );
+            }
+        }
+
+        repl_state.iceberg_sink = Some(sink);
     }
 
     let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
