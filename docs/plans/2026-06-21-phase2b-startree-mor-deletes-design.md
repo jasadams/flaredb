@@ -135,6 +135,15 @@ The equality-delete **writer** exists at `b4c73df` (`writer/base_writer/equality
 
 **My recommendation (A2 now spiked): A1 now; A2 is the future unblock, not a current option.** Ship the real production capability with deterministic proof (6.1); leave the live container e2e (6.2) `#[ignore]`-with-honest-note. Watch iceberg-rust PR #2203 (+ #2678); when it merges to `main`, bump the `rev` (version-safe) and light up the live e2e. A3 (out-of-band PyIceberg fixture) is the only way to get the live e2e *before* #2203 merges, and needs your explicit pure-Rust-policy OK for test-fixture generation.
 
+**RESOLUTION (2026-06-21): A1 + the 6.1 proof landed (commit `a5e5035`); A3-via-PyIceberg ruled out.**
+PyIceberg *also* cannot author a committed merge-on-read delete (it falls back to copy-on-write — no delete
+file; iceberg-python issue #1078 still OPEN), so "use Python" does not unblock the live e2e. The only engine
+that can author a committed MoR delete at these versions is Spark (JVM) — declined as too heavy for one test.
+Instead the container-free `tests/iceberg_mor_postdelete.rs` (the 6.1 `mor_postdelete_rows_feed_builder`,
+implemented as `star_tree_over_post_delete_rows_excludes_deleted`) proves the reader applies the delete and a
+star-tree over the post-delete rows answers the post-delete aggregate — the strongest deterministic proof
+achievable without a JVM. The full ATTACH→serve container e2e (6.2) stays `#[ignore]` until iceberg-rust #2203 lands.
+
 ### B. **Consolidate the append-only read onto `to_arrow()`?** (§3.1) — RECOMMEND **no** for 2b (keep 2a's verified raw path; add `to_arrow()` only for MoR), revisit as a cleanup once MoR is proven. Cheap to flip later.
 
 ### C. **Add `delete_files` to `DataFileRef::IcebergSnapshot`?** (§4) — RECOMMEND **yes but low-priority** (observability only; correctness doesn't need it). Can land in a follow-up.

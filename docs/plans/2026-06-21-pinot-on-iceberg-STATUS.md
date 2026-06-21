@@ -72,7 +72,12 @@ cb118ad  (main) FLA-123 point lookups (#99)
    `b4c73df` has **no delete-commit API** (`FastAppendAction` rejects non-`Data`; no `RowDelta`/`add_delete_files`).
    Tracked by upstream PR #2203/#2678; e2e MoR tests are `#[ignore]` with honest blocked-notes. A future
    `rev` bump (when #2203 merges) is version-safe — main still pins arrow 58 / datafusion 53.1.0. See
-   `2026-06-21-phase2b-startree-mor-deletes-design.md` §7-A.
+   `2026-06-21-phase2b-startree-mor-deletes-design.md` §7-A. **The MoR-specific gap is otherwise closed by a
+   container-free proof** (commit `a5e5035`, `tests/iceberg_mor_postdelete.rs`): authors a data + equality-delete
+   Parquet via iceberg-rust's writers to local-FS `FileIO`, drives `ArrowReaderBuilder` (the engine
+   `to_arrow()` uses), and asserts the reader DROPS deleted rows AND a star-tree over the post-delete rows
+   answers the post-delete aggregate (DE=80, US=70, JP gone). Runs in the normal `cargo test` suite. (PyIceberg
+   was ruled out — it also can't write MoR deletes, issue #1078 still open; Spark would work but is a JVM dep.)
 
 ## Build / run / verify notes (this branch)
 
