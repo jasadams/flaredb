@@ -165,14 +165,18 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    sink catalog under `OWNED_CATALOG_NAME` + threads the sink into the planner. Gated on
    (sink ∧ source ∧ Ready owned star-tree) → no-sink / no-owned-star-tree paths are byte-for-byte today's.
    Verified: full binary builds; clippy+fmt clean in changed regions; full suite 1340/0/10 (no regression).
-   **REMAINING (the 4a verification gap):** the headline container e2e `hybrid_no_double_count_across_seal`
-   proving the hybrid actually engages — committed served from the owned Iceberg star-tree, EXCLUDED from
-   local, no double-count in the both-visible window. Heavy: must build an owned star-tree over a container
-   Iceberg (Phase-2 DDL/build over the `flaredb-owned` catalog) + seed id-matched local segments + a local
-   star-tree config (to trigger the rewrite) + drive a query. The integration is correct-by-reasoning +
-   no-regression, but the NEW hybrid behavior is **unproven live** — this e2e is the immediate next step.
-   Then Phase 4b (drop local `data.parquet` for committed segments — the cleanly-deferred a2), Phase 5
-   (stateless multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
+   **Headline e2e — DONE + PASSES LIVE** (commit `99ffaf7`, `tests/iceberg_hybrid_e2e.rs`):
+   `hybrid_no_double_count_across_seal` puts the SAME segment id in both tiers — committed to the owned
+   Iceberg catalog (canonical rows) + a built owned star-tree, AND in the local catalog with a local
+   star-tree + a sentinel `("ZZ", 999)` row absent from Iceberg. Before the owned star-tree is Ready the
+   result carries `ZZ` (local serves); after Ready the result is the Iceberg rows ONLY — no `ZZ` (local
+   excluded) and no doubled countries (no double-count). The sentinel makes "hybrid never engaged",
+   "double-count", and "correct" all distinguishable. Verified live (MinIO + iceberg-rest, 15.8s).
+   **Phase 4a is COMPLETE + VERIFIED.**
+   **REMAINING — Phase 4b (separate):** drop the local `data.parquet` for committed segments (the cleanly-
+   deferred a2) — eliminate the duplication once the cold read is proven (it now is); add an Iceberg *scan*
+   segment for the un-accelerated cold case (owned tables without a star-tree). Then Phase 5 (stateless
+   multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
