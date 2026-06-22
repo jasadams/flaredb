@@ -1237,16 +1237,76 @@ impl SegmentQueryPlanner {
                     .collect();
                 (cold, tail)
             }
-            Ok(_) => (Vec::new(), segment_metas), // no current owned star-tree → all local
+            // No Ready owned star-tree. Phase 5d: serve the committed set from a
+            // plain Iceberg scan (append-only only) so committed data is always
+            // Iceberg-served and only the uncommitted tail stays local.
+            Ok(_) => {
+                self.owned_iceberg_scan_split(table_name, sink, segment_metas)
+                    .await
+            }
             Err(e) => {
                 tracing::debug!(
                     table = %table_name,
                     error = %format!("{e:#}"),
-                    "owned Iceberg cold read unavailable; serving all sealed locally",
+                    "owned Iceberg cold star-tree unavailable; trying cold scan",
                 );
-                (Vec::new(), segment_metas)
+                self.owned_iceberg_scan_split(table_name, sink, segment_metas)
+                    .await
             }
         }
+    }
+
+    /// Phase 5d cold-scan split: when no owned star-tree serves, serve the
+    /// committed set from an [`IcebergScanSegment`] (the current snapshot covers
+    /// all committed data) and keep only the uncommitted tail local.
+    ///
+    /// Gated to **append-only** tables: `to_arrow` does not apply the upsert
+    /// validity bitmap, so an upsert table falls back to today's all-local path
+    /// until a validity-aware cold scan exists. Also all-local when nothing is
+    /// committed yet (everything is the uncommitted tail) or the snapshot id is
+    /// unavailable.
+    async fn owned_iceberg_scan_split(
+        &self,
+        table_name: &str,
+        sink: &Arc<crate::iceberg_sink::IcebergSink>,
+        segment_metas: Vec<crate::catalog::SegmentMetadata>,
+    ) -> (Vec<Arc<dyn Segment>>, Vec<crate::catalog::SegmentMetadata>) {
+        if self.table_is_upsert(table_name) {
+            return (Vec::new(), segment_metas);
+        }
+        let committed = sink.committed_segment_ids(table_name).await;
+        if committed.is_empty() {
+            return (Vec::new(), segment_metas);
+        }
+        let Some(snapshot_id) = sink.current_snapshot_id(table_name).await else {
+            return (Vec::new(), segment_metas);
+        };
+        let qualified = format!(
+            "{}.{}.{table_name}",
+            crate::iceberg_sink::OWNED_CATALOG_NAME,
+            sink.namespace().to_url_string()
+        );
+        let scan = crate::iceberg_startree::IcebergScanSegment::new(
+            sink.catalog(),
+            sink.namespace().to_url_string(),
+            table_name.to_owned(),
+            crate::index_catalog::SnapshotId(snapshot_id),
+            Arc::from(qualified.as_str()),
+        );
+        let tail = crate::iceberg_sink::local_tail_segments(&segment_metas, &committed)
+            .into_iter()
+            .cloned()
+            .collect();
+        (vec![Arc::new(scan) as Arc<dyn Segment>], tail)
+    }
+
+    /// Whether `table_name` is an upsert table (per the local catalog config).
+    /// Cold-scan serving is gated off for these (validity not applied by scan).
+    fn table_is_upsert(&self, table_name: &str) -> bool {
+        self.catalog.read().is_ok_and(|cat| {
+            cat.get_table(table_name)
+                .is_some_and(|t| t.upsert_config().is_some())
+        })
     }
 
     /// Attach the foreign-Iceberg segment source (SEAM 2) so qualified

@@ -32,8 +32,10 @@
 pub mod build;
 pub mod ddl;
 pub mod registry;
+pub mod scan_segment;
 pub mod segment;
 pub mod source;
 
 pub use registry::{IcebergStarTreeRegistry, IcebergStarTreeStatus};
+pub use scan_segment::IcebergScanSegment;
 pub use source::IcebergSegmentSource;

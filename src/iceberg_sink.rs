@@ -327,6 +327,20 @@ impl IcebergSink {
         Ok(reloaded.metadata().current_snapshot_id())
     }
 
+    /// The owned table's current snapshot id, if the table exists and is
+    /// non-empty. Phase 5d: the cold-scan segment is bound to this snapshot — it
+    /// references all committed data files cumulatively, so scanning it serves
+    /// exactly the committed set.
+    #[must_use]
+    pub async fn current_snapshot_id(&self, table: &str) -> Option<i64> {
+        let tbl = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .ok()?;
+        tbl.metadata().current_snapshot_id()
+    }
+
     /// The snapshot id that committed `segment_id`, if any (idempotency lookup).
     #[must_use]
     pub async fn committed_snapshot_for(&self, table: &str, segment_id: &str) -> Option<i64> {
