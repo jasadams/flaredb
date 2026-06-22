@@ -194,8 +194,20 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    recovery via the watermark), then the multi-writer track 5c (shared index artifacts via the Phase-1
    `IndexCatalog`) → 5d (Iceberg-as-authoritative-segment-list + OCC — `catalog.json` dies) → 5e (partition
    ownership via Kafka consumer-group `subscribe`); **4b folds into the multi-writer track**. Decisions
-   flagged (config-store shape, OCC, partition assignment, replica scope, sequencing) — awaiting Jason.
-   Then Phase 6 (migrate the index overlay onto Iceberg's secondary-index spec).
+   flagged + APPROVED (Iceberg properties / Iceberg OCC / Kafka subscribe / committed-cold-only /
+   read-replica-first).
+   **5a — DONE + VERIFIED LIVE** (commits `56a65e2`, `f129eee`): a stateless cold read replica serves an
+   owned table's committed data purely from shared Iceberg + the shared index store, **no local `catalog.json`**.
+   New `IcebergSink`: `set/get_table_star_tree_config` (config as the Iceberg TABLE property
+   `flaredb.config.star_tree`), `table_arrow_schema`, `list_owned_tables`, `hydrate_replica_catalog`
+   (builds a catalog from Iceberg alone — schema + config + empty segments, cold served by the star-tree).
+   New `IcebergStarTreeRegistry::discover_ready_artifact` rebuilds in-memory readiness from the shared index
+   store (the artifact is the source of truth). Writer auto-publishes the config on seal. Container e2e
+   `read_replica_serves_committed_from_iceberg` PASSES LIVE (fresh sink/registry/temp-dir, asserts no
+   `catalog.json`, matches the writer); the auto-publish round-trip is covered container-free. **Remaining
+   5a:** the `--read-replica` CLI mode (operator plumbing). Then 5b (catalog-driven recovery via the
+   watermark), the multi-writer track (5c→5d→5e), and Phase 6 (migrate the index overlay onto Iceberg's
+   secondary-index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
