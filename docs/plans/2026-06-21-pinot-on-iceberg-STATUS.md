@@ -272,8 +272,20 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    another's committed segments. Fix = **`IcebergScanSegment`** (serve committed Iceberg data files directly,
    no star-tree) so the committed set is ALWAYS Iceberg-served (star-tree ∪ plain scan) and only the
    uncommitted tail is local — *that* is the catalog.json demotion. Folds in Phase 4b (drop a1 copy after
-   serving is proven). **Decision E5 for Jason:** accept committed-non-star-tree serving becoming a plain
-   Iceberg scan (indexed-local → Iceberg-scan; perf-for-correctness on the cold tier). 5e swaps the
+   serving is proven). **Decision E5 APPROVED** by Jason. **IcebergScanSegment DONE + VERIFIED LIVE**
+   (commits `fd3d69a` + `89041d4`): `src/iceberg_startree/scan_segment.rs` scans a committed snapshot's data
+   files (`TableScan::to_arrow`, no local copy) and aggregates via the SAME path the local scan uses
+   (`execute_scan_query_public` over a `MemTable` view — predicates/range/aggs/HLL identical). Wired into
+   `owned_hybrid_split`: when no Ready owned star-tree, serve committed from `IcebergScanSegment`
+   (current snapshot covers all committed data) + keep only the uncommitted tail local. APPEND-ONLY gate
+   (`to_arrow` doesn't apply the upsert validity bitmap — upsert cold scan is a follow-up).
+   `IcebergSink::current_snapshot_id` added. Verified: container-free contract test
+   (`scans_committed_append_only_data_from_iceberg`); **2 live planner-path e2e** PASS
+   (`cold_scan_serves_committed_without_startree` proves the cold scan serves committed without a star-tree
+   and excludes the local copy; `hybrid_no_double_count_across_seal` updated — its pre-star-tree phase now
+   serves via the scan, post phase still via the star-tree). Full non-container suite green; clippy/fmt
+   clean. **Next 5d increment = Phase 4b** (drop the a1 2×-S3 copy now that committed serving from Iceberg
+   is proven). 5e swaps the
    per-partition `assign()` model for Kafka consumer-group `subscribe()` + rebalance callbacks (a real
    ingestion-bootstrap rewrite; 5b's watermark-seeding becomes load-bearing for per-partition-on-assign
    resume). Flagged for Jason: D1 spike iceberg-rust commit-conflict semantics; **D2 defer multi-writer
