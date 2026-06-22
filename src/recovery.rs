@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
+use rust_olap::iceberg_sink::OffsetWatermark;
 use rust_olap::indexer::{IndexAction, IndexJob};
 use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
@@ -316,6 +317,31 @@ fn resume_ingestion(
     Ok(())
 }
 
+/// Merge the shared Iceberg offset watermark into the local offset checkpoint,
+/// taking the per-partition maximum (Phase 5b: catalog-driven recovery).
+///
+/// The Iceberg watermark is the durable, shared source of truth for committed
+/// segment offsets; the local `offsets.json` checkpoint is a fast-path cache.
+/// Both are written at flush time from the same `latest_offset`, so they agree
+/// in steady state. They diverge only transiently: the best-effort Iceberg
+/// commit can lag a local flush (startup reconciliation later closes the gap),
+/// leaving `offsets.json` briefly ahead. Taking the max means a fresh / failover
+/// node with no `offsets.json` resumes from the watermark, while the
+/// reconciliation crash-window never re-consumes locally-persisted data. Neither
+/// store ever records an offset beyond durably-flushed data, so the max can
+/// never advance past persisted data — no skip, no data loss.
+fn merge_resume_offsets(checkpoint: &mut OffsetCheckpoint, watermark: Option<&OffsetWatermark>) {
+    let Some(watermark) = watermark else {
+        return;
+    };
+    for &(partition, offset) in &watermark.offsets {
+        let merged = checkpoint
+            .get(partition)
+            .map_or(offset, |local| local.max(offset));
+        checkpoint.update(partition, merged);
+    }
+}
+
 #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
 pub fn start_ingestion_pipeline(
     ctx: &SessionContext,
@@ -364,8 +390,21 @@ pub fn start_ingestion_pipeline(
         .join("tables")
         .join(table_name)
         .join("offsets.json");
-    let checkpoint = OffsetCheckpoint::load(&checkpoint_path, &config.topic)
+    let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &config.topic)
         .context("failed to load offset checkpoint")?;
+
+    // Phase 5b: catalog-driven recovery. Seed the resume point from the shared
+    // Iceberg offset watermark merged with the local `offsets.json` cache. This
+    // lets a fresh/failover node recover its resume offsets from Iceberg alone
+    // (no `offsets.json`). The watermark fetch runs on the multi-threaded
+    // runtime's main worker — the same context as the PK-index rebuild below —
+    // where `block_in_place` + `block_on` is valid.
+    if let Some(sink) = repl_state.iceberg_sink.as_ref() {
+        let watermark = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(sink.current_watermark(table_name))
+        });
+        merge_resume_offsets(&mut checkpoint, watermark.as_ref());
+    }
 
     let partition_count =
         rust_olap::ingestion::task::fetch_partition_count(config).with_context(|| {
@@ -595,4 +634,102 @@ pub fn start_ingestion_pipeline(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OffsetCheckpoint, OffsetWatermark, merge_resume_offsets};
+
+    const TOPIC: &str = "events";
+
+    /// The seed offset `start_ingestion_pipeline` would compute for a partition:
+    /// `checkpoint.get(p) + 1`, or 0 (`Offset::Beginning`) when absent. The tests
+    /// assert this real resume metric, not the raw stored value.
+    fn resume(checkpoint: &OffsetCheckpoint, partition: i32) -> i64 {
+        checkpoint.get(partition).map_or(0, |o| o + 1)
+    }
+
+    /// Phase 5b: a fresh / failover node with NO `offsets.json` (empty checkpoint)
+    /// must recover its resume point from the shared Iceberg watermark alone.
+    #[test]
+    fn fresh_node_resumes_from_iceberg_watermark() {
+        let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
+        let watermark = OffsetWatermark::new(TOPIC, vec![(0, 100), (1, 250)]);
+        merge_resume_offsets(&mut checkpoint, Some(&watermark));
+        assert_eq!(
+            resume(&checkpoint, 0),
+            101,
+            "p0 must resume from watermark+1"
+        );
+        assert_eq!(
+            resume(&checkpoint, 1),
+            251,
+            "p1 must resume from watermark+1"
+        );
+    }
+
+    /// When Iceberg is ahead of a stale local cache, the watermark wins.
+    #[test]
+    fn iceberg_ahead_of_local_cache_wins() {
+        let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
+        checkpoint.update(0, 50);
+        merge_resume_offsets(
+            &mut checkpoint,
+            Some(&OffsetWatermark::new(TOPIC, vec![(0, 100)])),
+        );
+        assert_eq!(
+            resume(&checkpoint, 0),
+            101,
+            "the higher Iceberg offset wins"
+        );
+    }
+
+    /// Reconciliation crash-window: `offsets.json` is briefly ahead of a
+    /// best-effort Iceberg commit that lagged. The local cache must win so we
+    /// never re-consume data already persisted locally (no double-count).
+    #[test]
+    fn local_cache_ahead_of_iceberg_is_preserved() {
+        let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
+        checkpoint.update(0, 100);
+        merge_resume_offsets(
+            &mut checkpoint,
+            Some(&OffsetWatermark::new(TOPIC, vec![(0, 50)])),
+        );
+        assert_eq!(
+            resume(&checkpoint, 0),
+            101,
+            "the higher local offset must be preserved (crash window)"
+        );
+    }
+
+    /// No sink / no committed snapshot yet → no watermark → the local cache is
+    /// used unchanged (today's behavior preserved).
+    #[test]
+    fn no_watermark_leaves_local_cache_unchanged() {
+        let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
+        checkpoint.update(0, 42);
+        merge_resume_offsets(&mut checkpoint, None);
+        assert_eq!(
+            resume(&checkpoint, 0),
+            43,
+            "no watermark must not alter the cache"
+        );
+    }
+
+    /// Per-partition merge is independent: each partition takes its own max, and
+    /// a partition present only in the watermark (fresh) or only locally (no
+    /// Iceberg commit yet) is handled correctly.
+    #[test]
+    fn per_partition_merge_is_independent() {
+        let mut checkpoint = OffsetCheckpoint::new(TOPIC.to_owned());
+        checkpoint.update(0, 10); // local ahead
+        checkpoint.update(1, 5); // iceberg ahead
+        checkpoint.update(3, 99); // local only (no watermark entry)
+        let watermark = OffsetWatermark::new(TOPIC, vec![(0, 7), (1, 80), (2, 30)]);
+        merge_resume_offsets(&mut checkpoint, Some(&watermark));
+        assert_eq!(resume(&checkpoint, 0), 11, "p0: local 10 > iceberg 7");
+        assert_eq!(resume(&checkpoint, 1), 81, "p1: iceberg 80 > local 5");
+        assert_eq!(resume(&checkpoint, 2), 31, "p2: watermark-only");
+        assert_eq!(resume(&checkpoint, 3), 100, "p3: local-only, untouched");
+    }
 }

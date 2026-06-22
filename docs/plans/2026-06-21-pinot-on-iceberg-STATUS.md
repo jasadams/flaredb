@@ -216,7 +216,22 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    `rust_olap::read_replica::build_engine`** so it exercises the exact code the binary runs (not a test-only
    re-implementation) and PASSES LIVE (19.8s). Verified: full non-container suite green (0 failed); clippy
    clean (0 new findings in authored regions); fmt clean; binary `--help` + fail-loud paths smoke-tested.
-   Then 5b (catalog-driven recovery via the watermark), the multi-writer track (5c→5d→5e), and Phase 6
+   **5b — DONE + VERIFIED (container-free)** — catalog-driven recovery. `start_ingestion_pipeline`
+   (`src/recovery.rs`) now seeds resume offsets from the shared Iceberg watermark
+   (`IcebergSink::current_watermark`, fetched via the existing `block_in_place`+`block_on` precedent) merged
+   into the local `offsets.json` checkpoint via a new pure `merge_resume_offsets` helper that takes the
+   **per-partition max**. Rationale (verified against the flush ordering catalog.json → offsets.json →
+   best-effort Iceberg watermark): neither store ever records an offset beyond durably-flushed data, so max
+   can't skip (no data loss); a fresh/failover node with no `offsets.json` recovers purely from Iceberg
+   (the 5b goal); and the reconciliation crash-window (offsets.json briefly ahead of a lagged Iceberg
+   commit) never re-consumes locally-persisted data. The single merged `checkpoint` seeds BOTH the
+   `MutableSegment` initial offset and `IngestionTask::start`'s Kafka seek, so they can't diverge.
+   `offsets.json` is kept as the fast-path cache (not dropped). 5 deterministic contract tests on
+   `merge_resume_offsets` (fresh-node, iceberg-ahead, local-ahead crash-window, no-watermark no-op,
+   per-partition independence) — they assert the real resume metric (`checkpoint.get(p)+1`), not a proxy;
+   all pass. Full non-container suite green; clippy/fmt clean. No container e2e needed — the logic is
+   container-free and the watermark read path is already proven by Phase 4a/5a live e2e.
+   Then the multi-writer track (5c→5d→5e — write the detailed 5d/5e design first), and Phase 6
    (migrate the index overlay onto Iceberg's secondary-index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
