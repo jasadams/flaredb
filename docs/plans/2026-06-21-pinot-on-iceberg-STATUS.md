@@ -205,7 +205,7 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    store (the artifact is the source of truth). Writer auto-publishes the config on seal. Container e2e
    `read_replica_serves_committed_from_iceberg` PASSES LIVE (fresh sink/registry/temp-dir, asserts no
    `catalog.json`, matches the writer); the auto-publish round-trip is covered container-free.
-   **5a COMPLETE + VERIFIED LIVE** — the `--read-replica` CLI mode landed (commit `34c9f12`). New lib module
+   **5a COMPLETE + VERIFIED LIVE** — the `--read-replica` CLI mode landed (commit `0c37482`). New lib module
    `src/read_replica.rs` (`ReadReplicaConfig` + `build_engine`) is the **single source of truth** for the
    replica query engine: registers the owned catalog + shared index store on a fresh registry, hydrates the
    catalog from Iceberg alone (`hydrate_replica_catalog`), and wires the Phase-4a cold-read planner path
