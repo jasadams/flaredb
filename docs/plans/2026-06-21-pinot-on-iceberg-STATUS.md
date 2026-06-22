@@ -231,8 +231,19 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    per-partition independence) — they assert the real resume metric (`checkpoint.get(p)+1`), not a proxy;
    all pass. Full non-container suite green; clippy/fmt clean. No container e2e needed — the logic is
    container-free and the watermark read path is already proven by Phase 4a/5a live e2e.
-   Then the multi-writer track (5c→5d→5e — write the detailed 5d/5e design first), and Phase 6
-   (migrate the index overlay onto Iceberg's secondary-index spec).
+   **Multi-writer track (5c→5d→5e) — DESIGNED** (`2026-06-22-phase5de-multiwriter-design.md`, awaiting
+   Jason's review). Key grounded findings: Iceberg ALREADY provides the authoritative committed segment
+   list (`committed_segment_ids` from snapshot summaries) + OCC (`Transaction`+`fast_append().commit()`
+   detects conflicts) + idempotency (`snapshot_id_for_segment` guard), so 5d is mostly *retry-on-conflict*
+   + demoting `catalog.json` to a per-writer cache, NOT building OCC from scratch. 5c (shared owned-segment
+   indexes+bitmaps via the Phase-1 `IndexCatalog`) is the prerequisite; the immutable-bitmap model (Open
+   Decision 6) is the gnarliest open piece → recommend the **5c sub-design next**. 5e swaps the
+   per-partition `assign()` model for Kafka consumer-group `subscribe()` + rebalance callbacks (a real
+   ingestion-bootstrap rewrite; 5b's watermark-seeding becomes load-bearing for per-partition-on-assign
+   resume). Flagged for Jason: D1 spike iceberg-rust commit-conflict semantics; **D2 defer multi-writer
+   retention/compaction** (segment *removal* is dep-blocked — same no-delete-commit-API blocker as Phase 2b
+   MoR); 4b (drop a1 copy + `IcebergScanSegment`) folds in after 5c+5d. Then Phase 6 (migrate the index
+   overlay onto Iceberg's secondary-index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
