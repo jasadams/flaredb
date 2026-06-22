@@ -28,32 +28,23 @@
 //! ```
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionContext;
 use testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
 
-use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OWNED_CATALOG_NAME, OffsetWatermark,
 };
+use rust_olap::iceberg_startree::IcebergStarTreeRegistry;
 use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
-use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
-use rust_olap::index_cache::{
-    BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
-};
 use rust_olap::object_storage::ObjectStorageConfig;
-use rust_olap::query_exec::SegmentQueryPlanner;
-use rust_olap::schema_provider::OlapSchema;
+use rust_olap::read_replica::{ReadReplicaConfig, build_engine};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
-use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
 const MINIO_IMAGE: &str = "minio/minio";
 const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
@@ -194,23 +185,15 @@ async fn read_replica_serves_committed_from_iceberg() {
         .await
         .expect("publish star-tree config");
 
-    // ── Replica: a FRESH sink + registry + empty temp dir — NO catalog.json. ──
+    // ── Replica: a FRESH sink + empty temp dir — NO catalog.json. Build the
+    //    engine via the SAME production builder the `--read-replica` binary mode
+    //    uses (`rust_olap::read_replica::build_engine`), so this contract test
+    //    exercises the real code path, not a test-only re-implementation. ──
     let replica_sink = Arc::new(
         IcebergSink::connect(&env.sink_config())
             .await
             .expect("replica sink"),
     );
-    let replica_registry = Arc::new(IcebergStarTreeRegistry::new());
-    replica_registry
-        .register_catalog(
-            OWNED_CATALOG_NAME,
-            replica_sink.catalog(),
-            Some(Arc::clone(&s3)),
-        )
-        .expect("register owned catalog (replica)");
-    replica_registry
-        .set_index_store(Arc::clone(&s3), "flaredb-index")
-        .expect("index store (replica)");
 
     let replica_data_dir = tempfile::tempdir().expect("tmp").keep();
     assert!(
@@ -218,21 +201,20 @@ async fn read_replica_serves_committed_from_iceberg() {
         "replica must start with NO local catalog.json"
     );
 
-    // Hydrate the entire catalog from Iceberg (schema + config + readiness).
-    let replica_catalog = Arc::new(RwLock::new(
-        replica_sink
-            .hydrate_replica_catalog(&replica_registry, &replica_data_dir)
-            .await
-            .expect("hydrate replica catalog from Iceberg"),
-    ));
-
-    let replica_ctx = build_query_engine(
-        &env,
-        &replica_catalog,
-        &replica_registry,
-        &replica_sink,
-        &replica_data_dir,
-    );
+    // `index_prefix` MUST match the writer's shared index-store prefix above
+    // ("flaredb-index") or the replica cannot rediscover the committed star-tree.
+    let replica_config = ReadReplicaConfig {
+        index_cache_bytes: 256 * 1024 * 1024,
+        inverted_cache_bytes: 64 * 1024 * 1024,
+        bloom_cache_bytes: 64 * 1024 * 1024,
+        range_cache_bytes: 64 * 1024 * 1024,
+        memory_limit_bytes: 0,
+        index_prefix: "flaredb-index".to_owned(),
+    };
+    let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
+        .await
+        .expect("build read-replica engine purely from Iceberg");
+    let replica_ctx = replica.ctx;
 
     // ── The contract: the replica answers the committed cold query from Iceberg,
     //    identical to the writer's data, with no local catalog or segments. ──
@@ -251,65 +233,6 @@ async fn read_replica_serves_committed_from_iceberg() {
         expected_sums(),
         "the stateless replica must serve committed data from Iceberg (no catalog.json)"
     );
-}
-
-/// Build a query engine (`OlapSchema` + optimizer + planner wired with the sink,
-/// segment source, and owned catalog) over the given catalog.
-fn build_query_engine(
-    env: &IcebergTestEnv,
-    catalog: &Arc<RwLock<Catalog>>,
-    registry: &Arc<IcebergStarTreeRegistry>,
-    sink: &Arc<IcebergSink>,
-    data_dir: &Path,
-) -> SessionContext {
-    let s3 = Arc::new(env.object_store_config.clone());
-    let index_cache = Arc::new(StarTreeIndexCache::new(256 * 1024 * 1024));
-    let inverted_cache = Arc::new(InvertedIndexCache::new(64 * 1024 * 1024));
-    let bloom_cache = Arc::new(BloomFilterCache::new(64 * 1024 * 1024));
-    let range_cache = Arc::new(RangeIndexCache::new(64 * 1024 * 1024));
-    let artifact_dir = tempfile::tempdir().expect("tmp").keep();
-    let source = Arc::new(IcebergSegmentSource::new(
-        Arc::clone(registry),
-        Arc::clone(&index_cache),
-        artifact_dir,
-    ));
-
-    let olap_schema = OlapSchema::new(
-        Arc::clone(catalog),
-        Arc::clone(&inverted_cache),
-        Arc::clone(&bloom_cache),
-        Some(Arc::clone(&range_cache)),
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-    );
-    let optimizer =
-        StarTreeOptimizer::new(Arc::clone(catalog)).with_iceberg_registry(Arc::clone(registry));
-    let planner = SegmentQueryPlanner::new(
-        Arc::clone(catalog),
-        data_dir.to_path_buf(),
-        index_cache,
-        Some(Arc::clone(&inverted_cache)),
-        Some(bloom_cache),
-        Some(range_cache),
-    )
-    .with_object_store_config(Arc::clone(&s3))
-    .with_iceberg_segment_source(Arc::clone(&source))
-    .with_iceberg_sink(Arc::clone(sink));
-
-    let query_planner = StarTreeQueryPlanner {
-        extension_planners: vec![Arc::new(planner)],
-    };
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
-    rust_olap::register_s3_object_store(&ctx, &env.object_store_config).expect("register s3");
-    ctx.catalog("datafusion")
-        .expect("default catalog")
-        .register_schema("public", Arc::new(olap_schema))
-        .expect("register schema");
-    ctx
 }
 
 async fn await_ready(registry: &IcebergStarTreeRegistry, qualified: &str, timeout: Duration) {

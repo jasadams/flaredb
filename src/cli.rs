@@ -111,6 +111,15 @@ pub struct Cli {
         default_value = "flaredb"
     )]
     pub iceberg_sink_namespace: String,
+
+    /// Run as a stateless cold READ replica (Phase 5a). The node serves owned
+    /// tables' committed cold data purely from the shared Iceberg catalog + the
+    /// shared index store — it hydrates its catalog from Iceberg (NO local
+    /// `catalog.json`), does NOT ingest, and has no mutable/hot tier. Requires
+    /// the Iceberg sink (`--iceberg-sink-uri`/`-warehouse`) + the S3 object store,
+    /// and `--http` and/or `--flight`. Incompatible with `--load-tables`.
+    #[arg(long, env = "FLAREDB_READ_REPLICA")]
+    pub read_replica: bool,
 }
 
 /// Parse a human-readable memory size string into bytes.

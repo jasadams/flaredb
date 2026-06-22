@@ -204,10 +204,20 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    New `IcebergStarTreeRegistry::discover_ready_artifact` rebuilds in-memory readiness from the shared index
    store (the artifact is the source of truth). Writer auto-publishes the config on seal. Container e2e
    `read_replica_serves_committed_from_iceberg` PASSES LIVE (fresh sink/registry/temp-dir, asserts no
-   `catalog.json`, matches the writer); the auto-publish round-trip is covered container-free. **Remaining
-   5a:** the `--read-replica` CLI mode (operator plumbing). Then 5b (catalog-driven recovery via the
-   watermark), the multi-writer track (5c→5d→5e), and Phase 6 (migrate the index overlay onto Iceberg's
-   secondary-index spec).
+   `catalog.json`, matches the writer); the auto-publish round-trip is covered container-free.
+   **5a COMPLETE + VERIFIED LIVE** — the `--read-replica` CLI mode landed (commit `34c9f12`). New lib module
+   `src/read_replica.rs` (`ReadReplicaConfig` + `build_engine`) is the **single source of truth** for the
+   replica query engine: registers the owned catalog + shared index store on a fresh registry, hydrates the
+   catalog from Iceberg alone (`hydrate_replica_catalog`), and wires the Phase-4a cold-read planner path
+   (no ingestion/recovery/mutable tier). `main.rs` gained an early `run_read_replica` branch — fail-loud if
+   the Iceberg sink / S3 store / a `--http`/`--flight` listener is missing, and `--load-tables` is rejected
+   — plus extracted `build_object_store_config` / `iceberg_sink_config` helpers shared with the writer path.
+   The container e2e `read_replica_serves_committed_from_iceberg` was **refactored to drive
+   `rust_olap::read_replica::build_engine`** so it exercises the exact code the binary runs (not a test-only
+   re-implementation) and PASSES LIVE (19.8s). Verified: full non-container suite green (0 failed); clippy
+   clean (0 new findings in authored regions); fmt clean; binary `--help` + fail-loud paths smoke-tested.
+   Then 5b (catalog-driven recovery via the watermark), the multi-writer track (5c→5d→5e), and Phase 6
+   (migrate the index overlay onto Iceberg's secondary-index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
