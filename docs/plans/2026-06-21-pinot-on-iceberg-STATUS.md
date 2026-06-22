@@ -173,10 +173,16 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    excluded) and no doubled countries (no double-count). The sentinel makes "hybrid never engaged",
    "double-count", and "correct" all distinguishable. Verified live (MinIO + iceberg-rest, 15.8s).
    **Phase 4a is COMPLETE + VERIFIED.**
-   **REMAINING — Phase 4b (separate):** drop the local `data.parquet` for committed segments (the cleanly-
-   deferred a2) — eliminate the duplication once the cold read is proven (it now is); add an Iceberg *scan*
-   segment for the un-accelerated cold case (owned tables without a star-tree). Then Phase 5 (stateless
-   multi-binary), Phase 6 (migrate overlay onto Iceberg index spec).
+5. **Phase 4b — eliminate the a1 duplication** — DESIGNED; **recommend folding into Phase 5**
+   (`2026-06-22-phase4b-drop-duplication-design.md`). The duplication is 2× S3 storage for committed
+   sealed segments (our `tables/…` copy + the Iceberg `wh/…` copy; the local-disk copy is already removed
+   on upload, FLA-108). Deleting our copy requires a new `IcebergScanSegment` (committed data must be
+   servable from Iceberg WITHOUT a star-tree, else undercount when it's absent/lagging) — and standalone in
+   Phase 4 that (a) inverts Phase 3's "Iceberg never gates serving" into an Iceberg-read-dependency on
+   committed data, and (b) replaces an *indexed* local read with a plain Iceberg scan for non-star-tree'd
+   tables — a query-path perf regression for a storage win. Both are resolved by Phase 5 (local-as-cache)
+   + the index overlay, so 4b rides on Phase 5. The duplication is a bounded, transient cold-storage cost.
+   Then Phase 5 (stateless multi-binary; absorbs 4b), Phase 6 (migrate overlay onto Iceberg index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
