@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use datafusion::arrow::datatypes::Schema as ArrowSchema;
+use datafusion::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::spec::DataFileFormat;
@@ -53,6 +53,7 @@ use parquet::file::properties::WriterProperties;
 
 use crate::iceberg_attach::file_io_props_from_object_store;
 use crate::object_storage::ObjectStorageConfig;
+use crate::star_tree::config::StarTreeConfig;
 
 /// Reserved catalog name under which the owned Iceberg sink is registered for
 /// reads (Phase 4).
@@ -71,6 +72,9 @@ pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";
 pub const PROP_SEGMENT_ID: &str = "flaredb.segment_id";
 /// Snapshot-summary property carrying the schema id the segment was written with.
 pub const PROP_SCHEMA_ID: &str = "flaredb.schema_id";
+/// Iceberg **table** property carrying the table's star-tree config (JSON), so a
+/// stateless read replica (Phase 5a) can learn it without a local `catalog.json`.
+pub const PROP_STAR_TREE_CONFIG: &str = "flaredb.config.star_tree";
 
 /// The highest Kafka offset, per partition, included in a sealed segment.
 ///
@@ -387,6 +391,117 @@ impl IcebergSink {
             .additional_properties
             .get(PROP_KAFKA_OFFSETS)?;
         OffsetWatermark::decode(encoded).ok()
+    }
+
+    /// Persist a table's star-tree config to its Iceberg **table** properties so a
+    /// stateless read replica can learn it (Phase 5a). Idempotent: a no-op when
+    /// the stored value already matches (avoids a property-commit per seal).
+    ///
+    /// # Errors
+    /// Table load / property-commit failures.
+    pub async fn set_table_star_tree_config(
+        &self,
+        table: &str,
+        config: &StarTreeConfig,
+    ) -> Result<()> {
+        let json = serde_json::to_string(config).context("serialize star-tree config")?;
+        let tbl = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .with_context(|| format!("load owned table '{table}' for config sync"))?;
+        if tbl.metadata().properties().get(PROP_STAR_TREE_CONFIG) == Some(&json) {
+            return Ok(()); // unchanged — no extra commit.
+        }
+        let tx = Transaction::new(&tbl);
+        let applied = tx
+            .update_table_properties()
+            .set(PROP_STAR_TREE_CONFIG.to_owned(), json)
+            .apply(tx.clone())
+            .context("build update-properties action")?;
+        applied
+            .commit(self.catalog.as_ref())
+            .await
+            .with_context(|| format!("commit star-tree config property for '{table}'"))?;
+        Ok(())
+    }
+
+    /// Read a table's star-tree config from its Iceberg table properties.
+    /// `None` for an unknown table or a table with no config property.
+    pub async fn get_table_star_tree_config(&self, table: &str) -> Option<StarTreeConfig> {
+        let tbl = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .ok()?;
+        let json = tbl.metadata().properties().get(PROP_STAR_TREE_CONFIG)?;
+        serde_json::from_str(json).ok()
+    }
+
+    /// The table's Arrow schema, derived from its current Iceberg schema — what a
+    /// replica registers the table with (no local `catalog.json` needed).
+    pub async fn table_arrow_schema(&self, table: &str) -> Option<SchemaRef> {
+        let tbl = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .ok()?;
+        let arrow: ArrowSchema = tbl.metadata().current_schema().as_ref().try_into().ok()?;
+        Some(Arc::new(arrow))
+    }
+
+    /// List the owned tables in the sink's namespace (replica table discovery).
+    ///
+    /// # Errors
+    /// Catalog listing failure.
+    pub async fn list_owned_tables(&self) -> Result<Vec<String>> {
+        let idents = self
+            .catalog
+            .list_tables(&self.namespace)
+            .await
+            .context("list owned Iceberg tables")?;
+        Ok(idents.into_iter().map(|t| t.name).collect())
+    }
+
+    /// Build an in-memory catalog for a stateless READ replica purely from the
+    /// shared Iceberg catalog — **no local `catalog.json`** (Phase 5a).
+    ///
+    /// Each owned table is registered with its Iceberg schema + star-tree config
+    /// property and an **empty** segment list: committed cold data is served from
+    /// the owned Iceberg star-tree (Phase 4a), not from local segments, so the
+    /// replica needs no local segment metadata. Append-only / star-tree tables
+    /// only (the 5a scope — no hot tier, no uncommitted local-tail).
+    ///
+    /// # Errors
+    /// Catalog init, table listing, or table creation failures.
+    pub async fn hydrate_replica_catalog(
+        &self,
+        registry: &crate::iceberg_startree::IcebergStarTreeRegistry,
+        data_dir: &std::path::Path,
+    ) -> Result<crate::catalog::Catalog> {
+        let mut catalog =
+            crate::catalog::Catalog::load(data_dir).context("init replica catalog")?;
+        let namespace = self.namespace.to_url_string();
+        for table in self.list_owned_tables().await? {
+            let Some(schema) = self.table_arrow_schema(&table).await else {
+                continue; // unreadable schema — skip.
+            };
+            catalog
+                .create_table(&table, schema)
+                .with_context(|| format!("replica: create table '{table}'"))?;
+            if let Some(cfg) = self.get_table_star_tree_config(&table).await {
+                catalog
+                    .set_star_tree_config(&table, cfg.clone())
+                    .with_context(|| format!("replica: set star-tree config for '{table}'"))?;
+                // Rebuild the registry's readiness from the shared index store so
+                // the planner serves committed cold data from the owned star-tree.
+                registry
+                    .discover_ready_artifact(OWNED_CATALOG_NAME, &namespace, &table, cfg)
+                    .await
+                    .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
+            }
+        }
+        Ok(catalog)
     }
 
     /// Reconcile a set of locally-sealed segments that may be missing from

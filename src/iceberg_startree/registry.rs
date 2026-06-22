@@ -41,8 +41,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
-use iceberg::Catalog;
+use anyhow::{Context, Result, anyhow};
+use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
 use crate::object_storage::ObjectStorageConfig;
 use crate::star_tree::config::StarTreeConfig;
@@ -345,6 +345,62 @@ impl IcebergStarTreeRegistry {
         if let Ok(mut cache) = self.snapshot_cache.write() {
             cache.insert(qualified.to_owned(), (snapshot_id, Instant::now()));
         }
+    }
+
+    /// Rebuild this registry's in-memory readiness for one owned table from the
+    /// **shared index store**: if a star-tree artifact exists for the table's
+    /// CURRENT snapshot, register the config + mark it `Ready` + observe the
+    /// snapshot. Returns whether an artifact was found.
+    ///
+    /// This is how a stateless read replica (and a restarted writer) learns that
+    /// an owned star-tree is built without re-running the DDL — the artifact in
+    /// the shared store is the source of truth, the in-memory `Ready` flag is
+    /// derived. Existence is checked by fetching the artifact key (no `head`
+    /// helper exists yet; a small startup cost).
+    ///
+    /// # Errors
+    /// Catalog load failure. A missing index store / catalog / snapshot returns
+    /// `Ok(false)` (nothing to discover), not an error.
+    pub async fn discover_ready_artifact(
+        &self,
+        catalog_name: &str,
+        namespace: &str,
+        table: &str,
+        config: StarTreeConfig,
+    ) -> Result<bool> {
+        let Some((catalog, _)) = self.catalog(catalog_name)? else {
+            return Ok(false);
+        };
+        let Some(store) = self.index_store()? else {
+            return Ok(false);
+        };
+        let ident = TableIdent::new(NamespaceIdent::new(namespace.to_owned()), table.to_owned());
+        let loaded = catalog
+            .load_table(&ident)
+            .await
+            .with_context(|| format!("discover: load owned table '{namespace}.{table}'"))?;
+        let Some(snapshot_id) = loaded.metadata().current_snapshot_id() else {
+            return Ok(false); // empty table → nothing to serve.
+        };
+        let key = crate::iceberg_startree::build::artifact_key(
+            &store.prefix,
+            catalog_name,
+            namespace,
+            table,
+            snapshot_id,
+        );
+        if crate::object_storage::get_object_bytes(&store.config, &key)
+            .await
+            .is_err()
+        {
+            return Ok(false); // no artifact for the current snapshot.
+        }
+        let qualified = format!("{catalog_name}.{namespace}.{table}");
+        let url = crate::iceberg_startree::build::artifact_url(&store, &key);
+        self.register_config(&qualified, config, snapshot_id);
+        self.mark_ready(&qualified, snapshot_id, Arc::from(url.as_str()));
+        self.observe_current_snapshot(&qualified, snapshot_id);
+        Ok(true)
     }
 }
 
