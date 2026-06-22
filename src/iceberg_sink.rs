@@ -1069,4 +1069,102 @@ mod tests {
         assert!(sink.committed_segment_ids("nope").await.is_empty());
         assert!(sink.current_watermark("nope").await.is_none());
     }
+
+    /// Phase 5d spike (Decision D1): two writers sharing one catalog append
+    /// concurrently to the SAME table from the same base snapshot. Both segments
+    /// must land with **no manual retry on our side** — proving iceberg-rust's
+    /// `Transaction::commit` handles OCC internally (it refreshes + re-applies the
+    /// `fast_append` on the latest snapshot and retries a retryable
+    /// `CatalogCommitConflicts` with backoff, up to `commit_num_retries`=4). This
+    /// is why `commit_segment` needs no OCC retry loop of its own; a conflict only
+    /// surfaces if those internal retries are exhausted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_appends_from_same_base_both_land() {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let warehouse = tmp.path().to_str().expect("utf8").to_owned();
+        // ONE shared in-process catalog — two writers point at it.
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse)]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink_a = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
+        let sink_b = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["US"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        // Establish a common base snapshot (table created + one segment) so the
+        // two concurrent commits below genuinely race from the same starting point.
+        sink_a
+            .commit_segment(
+                "events",
+                &schema,
+                std::slice::from_ref(&batch),
+                "events__p0__o0",
+                &OffsetWatermark::new("events", vec![(0, 0)]),
+                0,
+            )
+            .await
+            .expect("base commit")
+            .expect("base snapshot");
+
+        // Two writers append DIFFERENT segments concurrently. Neither does any
+        // retry — iceberg-rust must reconcile the second onto the first internally.
+        let wm_a = OffsetWatermark::new("events", vec![(1, 0)]);
+        let wm_b = OffsetWatermark::new("events", vec![(2, 0)]);
+        let fa = sink_a.commit_segment(
+            "events",
+            &schema,
+            std::slice::from_ref(&batch),
+            "events__p1__o0",
+            &wm_a,
+            0,
+        );
+        let fb = sink_b.commit_segment(
+            "events",
+            &schema,
+            std::slice::from_ref(&batch),
+            "events__p2__o0",
+            &wm_b,
+            0,
+        );
+        let (ra, rb) = tokio::join!(fa, fb);
+        ra.expect("writer A commit (no manual retry)")
+            .expect("snapshot A");
+        rb.expect("writer B commit (no manual retry)")
+            .expect("snapshot B");
+
+        // Both concurrent appends landed — neither clobbered the other.
+        let committed = sink_a.committed_segment_ids("events").await;
+        assert_eq!(
+            committed.len(),
+            3,
+            "base + both concurrent appends must all be present (got {committed:?})"
+        );
+        assert!(committed.contains("events__p1__o0"));
+        assert!(committed.contains("events__p2__o0"));
+    }
 }
