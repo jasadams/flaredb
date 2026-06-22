@@ -236,8 +236,13 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    list (`committed_segment_ids` from snapshot summaries) + OCC (`Transaction`+`fast_append().commit()`
    detects conflicts) + idempotency (`snapshot_id_for_segment` guard), so 5d is mostly *retry-on-conflict*
    + demoting `catalog.json` to a per-writer cache, NOT building OCC from scratch. 5c (shared owned-segment
-   indexes+bitmaps via the Phase-1 `IndexCatalog`) is the prerequisite; the immutable-bitmap model (Open
-   Decision 6) is the gnarliest open piece → recommend the **5c sub-design next**. 5e swaps the
+   indexes+bitmaps via the Phase-1 `IndexCatalog`) is the prerequisite — **5c sub-design DRAFTED**
+   (`2026-06-22-phase5c-shared-index-artifacts-design.md`, awaiting review): splits into **5c.1 immutable
+   sidecars** (star-tree/inverted/range — upload-on-flush + bind + Object cache-load, low-risk, do first,
+   unblocks append-only) and **5c.2 validity bitmap** (the hard part — immutable versioned blobs resolving
+   Open Decision 6; hinges on **Decision C2: require PK-co-partitioning for multi-writer upsert** so bitmap
+   mutation stays single-writer-per-segment). The one genuinely-new cross-cutting capability is loading an
+   `ArtifactLocation::Object` (download-and-cache, generalize the foreign-star-tree pattern). 5e swaps the
    per-partition `assign()` model for Kafka consumer-group `subscribe()` + rebalance callbacks (a real
    ingestion-bootstrap rewrite; 5b's watermark-seeding becomes load-bearing for per-partition-on-assign
    resume). Flagged for Jason: D1 spike iceberg-rust commit-conflict semantics; **D2 defer multi-writer
