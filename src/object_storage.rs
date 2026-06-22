@@ -285,6 +285,26 @@ pub async fn get_object_bytes(config: &ObjectStorageConfig, key: &str) -> Result
     Ok(bytes.to_vec())
 }
 
+/// Whether an object exists at the given key.
+///
+/// Distinguishes "genuinely absent" (`Ok(false)`) from a transient I/O error
+/// (`Err`) — unlike probing with [`get_object_bytes`] and treating any error as
+/// absent, which would mask a real failure as "missing." Callers that must not
+/// confuse "no data yet" with "couldn't reach the store" (e.g. resolving the
+/// current validity version — a false "absent" would resurrect deleted rows)
+/// use this instead.
+pub async fn object_exists(config: &ObjectStorageConfig, key: &str) -> Result<bool> {
+    let store = build_object_store(config)?;
+    let obj_path = ObjPath::from(key);
+    match store.head(&obj_path).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(e) => {
+            Err(anyhow::Error::new(e).context(format!("failed to head object at key '{key}'")))
+        }
+    }
+}
+
 /// Delete an object from storage at the given key. Used to clean up segments
 /// (e.g. after compaction supersedes one, or by tests tearing down fixtures).
 pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()> {
