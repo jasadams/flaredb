@@ -191,14 +191,16 @@ async fn hybrid_no_double_count_across_seal() {
     // is Ready.
     engine.add_local_segment().await;
 
-    // Before the owned star-tree is built, the hybrid is inert → the query is
-    // served LOCALLY, so the sentinel `ZZ` row IS present.
+    // Phase 5d: even BEFORE the owned star-tree is built, committed data is
+    // served from the Iceberg cold SCAN (`IcebergScanSegment`) and the local copy
+    // (ZZ sentinel) is already excluded — so the result is the Iceberg rows only,
+    // no `ZZ`. (Pre-5d this fell back to all-local and showed `ZZ`.)
     let sql = "SELECT country, SUM(v) FROM events GROUP BY country";
     let pre = engine.query_sums(sql).await;
     assert_eq!(
         pre,
-        sums_of(&local_rows()),
-        "before the owned star-tree, the local copy (with the ZZ sentinel) serves"
+        sums_of(&iceberg_rows()),
+        "5d: before the star-tree, the committed cold SCAN serves (local ZZ excluded)"
     );
 
     // Build the owned Iceberg star-tree and await it becoming Ready for the
@@ -227,6 +229,60 @@ async fn hybrid_no_double_count_across_seal() {
         sums_of(&iceberg_rows()),
         "committed data must be served from the Iceberg cold tier exactly once \
          (no ZZ sentinel = local excluded; no doubling = no double-count)"
+    );
+}
+
+/// Phase 5d planner-path contract: with the segment committed to Iceberg but
+/// **no owned star-tree built**, the committed set is served from the Iceberg
+/// cold **scan** (`IcebergScanSegment`), and the local copy (carrying the `ZZ`
+/// sentinel) is excluded. Pre-5d this fell back to all-local and would show
+/// `ZZ`; post-5d the result is the Iceberg rows only — proving
+/// `owned_hybrid_split` routes to the cold scan end-to-end through the planner +
+/// DataFusion, without any star-tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
+            Run with --ignored."]
+async fn cold_scan_serves_committed_without_startree() {
+    let env = IcebergTestEnv::start("coldscan").await;
+
+    let sink = Arc::new(
+        IcebergSink::connect(&IcebergSinkConfig {
+            catalog_name: OWNED_CATALOG_NAME.to_owned(),
+            uri: env.rest_uri.clone(),
+            warehouse: format!("s3://{BUCKET}/wh"),
+            namespace: NAMESPACE.to_owned(),
+            object_store: env.object_store_config.clone(),
+        })
+        .await
+        .expect("connect owned sink"),
+    );
+
+    // Committed cold copy (canonical rows, no sentinel).
+    sink.commit_segment(
+        "events",
+        &events_schema(),
+        &[batch_of(&iceberg_rows())],
+        SEGMENT_ID,
+        &OffsetWatermark::new("events", vec![(0, 100)]),
+        0,
+    )
+    .await
+    .expect("commit_segment")
+    .expect("snapshot");
+
+    let engine = Engine::build(&env, &sink);
+    // Same segment id locally, carrying the ZZ sentinel — the double-count
+    // hazard. With NO owned star-tree, pre-5d this served locally (ZZ visible).
+    engine.add_local_segment().await;
+
+    // No `create_owned_startree` call: the cold tier must engage via the SCAN.
+    let sql = "SELECT country, SUM(v) FROM events GROUP BY country";
+    let got = engine.query_sums(sql).await;
+    assert_eq!(
+        got,
+        sums_of(&iceberg_rows()),
+        "5d: committed data served from the Iceberg cold SCAN (no star-tree) \
+         exactly once — no ZZ sentinel (local excluded), no doubling"
     );
 }
 
