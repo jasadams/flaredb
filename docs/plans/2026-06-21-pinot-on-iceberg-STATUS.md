@@ -182,7 +182,20 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    committed data, and (b) replaces an *indexed* local read with a plain Iceberg scan for non-star-tree'd
    tables — a query-path perf regression for a storage win. Both are resolved by Phase 5 (local-as-cache)
    + the index overlay, so 4b rides on Phase 5. The duplication is a bounded, transient cold-storage cost.
-   Then Phase 5 (stateless multi-binary; absorbs 4b), Phase 6 (migrate overlay onto Iceberg index spec).
+6. **Phase 5 — stateless multi-binary** — DESIGNED (decomposition, `2026-06-22-phase5-stateless-compute-design.md`).
+   Grounded gap analysis: Phases 3/4 already share sealed data + the Kafka watermark + committed cold reads;
+   four blocks remain — B1 table configs have no shared home, B2 `catalog.json` is last-writer-wins (no OCC),
+   B3 owned-segment index sidecars + validity bitmaps are local-only, B4 no partition/consumer coordination
+   (single-node-owns-all). **Key reframe: stateless READ replicas before multi-WRITER ingestion.** Read
+   replicas (query-only, committed cold tier) need only **B1 (shared configs)** — cold data + the cold
+   star-tree are already shared — so they're the marquee "spin up a node, query terabytes in S3"
+   differentiator at the least new machinery + zero distributed-systems risk. Decomposition: **5a (shared
+   configs via Iceberg table properties → cold read replica, RECOMMENDED FIRST)**, 5b (catalog-driven
+   recovery via the watermark), then the multi-writer track 5c (shared index artifacts via the Phase-1
+   `IndexCatalog`) → 5d (Iceberg-as-authoritative-segment-list + OCC — `catalog.json` dies) → 5e (partition
+   ownership via Kafka consumer-group `subscribe`); **4b folds into the multi-writer track**. Decisions
+   flagged (config-store shape, OCC, partition assignment, replica scope, sequencing) — awaiting Jason.
+   Then Phase 6 (migrate the index overlay onto Iceberg's secondary-index spec).
 
 ## Running the Iceberg e2e tests (gotchas)
 
