@@ -259,7 +259,21 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    normal restart), shared store fallback for a fresh/failover node. Plumbing minimal via a new
    `IcebergStarTreeRegistry::shared_index_store()` accessor. 7 container-free contract tests (memory:// +
    temp dir); full suite green; clippy/fmt clean. The full Kafka-driven flush→shared→failover-recovery live
-   e2e rides on the 5e broker harness. 5e swaps the
+   e2e rides on the 5e broker harness.
+   **5d — D1 spike DONE (`894f5e1`); 5d DESIGNED** (`2026-06-23-phase5d-iceberg-authoritative-design.md`,
+   awaiting review). D1 result: iceberg-rust @ b4c73df handles OCC **internally** — `Transaction::commit`
+   refreshes + re-applies `fast_append` on the latest snapshot and retries retryable
+   `CatalogCommitConflicts` (REST 409 / in-process requirement check) with backoff up to
+   `commit_num_retries`=4; container-free `concurrent_appends_from_same_base_both_land` proves two writers'
+   concurrent appends both land with NO manual retry. **So 5d.1 (retry loop) is unnecessary** — rely on the
+   library. 5d collapses to **5d.2**: the one remaining gap is **serving** — `owned_hybrid_split`
+   (`query_exec.rs:1215`) serves the cold tier from Iceberg ONLY with a Ready owned star-tree, else falls
+   back to serving ALL sealed from local `catalog.json` (`:1245`) → in multi-writer a writer under-serves
+   another's committed segments. Fix = **`IcebergScanSegment`** (serve committed Iceberg data files directly,
+   no star-tree) so the committed set is ALWAYS Iceberg-served (star-tree ∪ plain scan) and only the
+   uncommitted tail is local — *that* is the catalog.json demotion. Folds in Phase 4b (drop a1 copy after
+   serving is proven). **Decision E5 for Jason:** accept committed-non-star-tree serving becoming a plain
+   Iceberg scan (indexed-local → Iceberg-scan; perf-for-correctness on the cold tier). 5e swaps the
    per-partition `assign()` model for Kafka consumer-group `subscribe()` + rebalance callbacks (a real
    ingestion-bootstrap rewrite; 5b's watermark-seeding becomes load-bearing for per-partition-on-assign
    resume). Flagged for Jason: D1 spike iceberg-rust commit-conflict semantics; **D2 defer multi-writer
