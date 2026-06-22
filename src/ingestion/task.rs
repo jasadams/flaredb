@@ -1202,14 +1202,17 @@ impl IngestionTask {
             Self::post_flush_updates(ctx, meta, latest_offset)?;
             // Phase 3: after the local catalog commit, commit the sealed segment
             // to the owned Iceberg sink (best-effort — never fails the seal).
+            let watermark = crate::iceberg_sink::OffsetWatermark::new(
+                ctx.config.topic.clone(),
+                vec![(ctx.partition, latest_offset)],
+            );
             Self::maybe_commit_to_iceberg(
                 ctx.iceberg_sink.as_deref(),
-                &ctx.config.topic,
                 &ctx.config.table_name,
-                ctx.partition,
                 &segment_id,
                 &frozen,
-                latest_offset,
+                &watermark,
+                star_tree_config.as_ref(),
             )
             .await;
         }
@@ -1239,12 +1242,11 @@ impl IngestionTask {
     /// path is directly testable without standing up a full ingestion loop.
     async fn maybe_commit_to_iceberg(
         sink: Option<&crate::iceberg_sink::IcebergSink>,
-        topic: &str,
         table_name: &str,
-        partition: i32,
         segment_id: &str,
         frozen: &[RecordBatch],
-        latest_offset: i64,
+        watermark: &crate::iceberg_sink::OffsetWatermark,
+        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
     ) {
         let Some(sink) = sink else {
             return;
@@ -1256,21 +1258,17 @@ impl IngestionTask {
         // has already cast dictionary columns to Utf8 and dropped invalid rows),
         // so the owned Iceberg table matches exactly what we write.
         let arrow_schema = first.schema();
-        let watermark = crate::iceberg_sink::OffsetWatermark::new(
-            topic.to_owned(),
-            vec![(partition, latest_offset)],
-        );
-        match sink
+        let result = sink
             .commit_segment(
                 table_name,
                 arrow_schema.as_ref(),
                 frozen,
                 segment_id,
-                &watermark,
+                watermark,
                 0,
             )
-            .await
-        {
+            .await;
+        match &result {
             Ok(Some(snapshot_id)) => tracing::info!(
                 table = %table_name,
                 segment = %segment_id,
@@ -1288,6 +1286,21 @@ impl IngestionTask {
                 error = %format!("{e:#}"),
                 "Iceberg sink commit failed; segment remains locally sealed, will reconcile",
             ),
+        }
+
+        // Phase 5a: publish the table's star-tree config to Iceberg table
+        // properties so a stateless read replica can learn it. Only on a
+        // successful commit (the owned table exists); idempotent (no-op when
+        // unchanged), so this is a rare extra commit, not one per seal.
+        if result.is_ok()
+            && let Some(config) = star_tree_config
+            && let Err(e) = sink.set_table_star_tree_config(table_name, config).await
+        {
+            tracing::warn!(
+                table = %table_name,
+                error = %format!("{e:#}"),
+                "failed to publish star-tree config to Iceberg (a read replica may not see it)",
+            );
         }
     }
 
@@ -2010,18 +2023,35 @@ mod tests {
         .expect("batch");
         let frozen = vec![batch];
         let segment_id = "events__p0__o7";
+        let cfg = crate::star_tree::config::StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
+                column: "v".to_owned(),
+                functions: vec![crate::star_tree::config::AggregationFunction::Sum],
+            }],
+            max_leaf_records: 1,
+        };
 
-        // Drive the EXACT helper `flush_segment` calls after the local commit.
+        // Drive the EXACT helper `flush_segment` calls after the local commit,
+        // passing the star-tree config so the Phase-5a auto-publish fires.
+        let watermark = crate::iceberg_sink::OffsetWatermark::new("events", vec![(0, 7)]);
         IngestionTask::maybe_commit_to_iceberg(
             Some(&sink),
             "events",
-            "events",
-            0,
             segment_id,
             &frozen,
-            7,
+            &watermark,
+            Some(&cfg),
         )
         .await;
+
+        // Phase 5a: the config was published to the table property (so a replica
+        // can learn it).
+        assert_eq!(
+            sink.get_table_star_tree_config("events").await,
+            Some(cfg),
+            "the star-tree config must be published to Iceberg table properties"
+        );
 
         // The segment was committed with the watermark + segment id in the summary.
         let ident = TableIdent::new(
@@ -2047,11 +2077,10 @@ mod tests {
         IngestionTask::maybe_commit_to_iceberg(
             Some(&sink),
             "events",
-            "events",
-            0,
             segment_id,
             &frozen,
-            7,
+            &watermark,
+            None,
         )
         .await;
         let reloaded = memcat.load_table(&ident).await.expect("reload");
