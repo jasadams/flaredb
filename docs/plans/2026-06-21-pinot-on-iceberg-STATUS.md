@@ -242,7 +242,24 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    unblocks append-only) and **5c.2 validity bitmap** (the hard part — immutable versioned blobs resolving
    Open Decision 6; hinges on **Decision C2: require PK-co-partitioning for multi-writer upsert** so bitmap
    mutation stays single-writer-per-segment). The one genuinely-new cross-cutting capability is loading an
-   `ArtifactLocation::Object` (download-and-cache, generalize the foreign-star-tree pattern). 5e swaps the
+   `ArtifactLocation::Object` (download-and-cache, generalize the foreign-star-tree pattern).
+   **5c IMPLEMENTATION — reframed + 5c.2 DONE (container-free).** Grounded finding during impl: the
+   immutable sidecars (5c.1) are **rebuildable from the shared Parquet via the existing S3-aware
+   `BackgroundIndexer`**, so sharing them is a failover-latency *optimization*, not a correctness blocker —
+   and append-only multi-writer needs no index-sharing prereq at all. The only **non-rebuildable** owned
+   state is the upsert **validity bitmap**, so 5c.2 is the real required piece (Jason chose "build 5c.2 now";
+   5c.1 deferred as an optimization → fold into 5e). **5c.2 LANDED** (commits `e5f3606`+`3b92084`): new
+   `src/shared_validity.rs` stores validity as **immutable versioned blobs** in the shared index store
+   (`owned/validity/{table}/{seg}/v{N}.bitmap` + a `current` pointer; blob-first/pointer-second for crash
+   safety) under the single-writer-per-segment invariant (**Decision C2a — PK-co-partitioning**, documented
+   in-module). `object_storage::object_exists` distinguishes absent-vs-unreachable (a false "absent" would
+   resurrect deleted rows). WRITE: `flush_dirty_bitmaps` returns the flushed `(seg,bitmap)` pairs and the
+   ingestion flush path publishes each new version (gated on a shared store; fail-loud). READ (recovery):
+   `load_validity_with_shared_fallback` — local `valid_docs.bitmap` first (never staler; no round-trip on
+   normal restart), shared store fallback for a fresh/failover node. Plumbing minimal via a new
+   `IcebergStarTreeRegistry::shared_index_store()` accessor. 7 container-free contract tests (memory:// +
+   temp dir); full suite green; clippy/fmt clean. The full Kafka-driven flush→shared→failover-recovery live
+   e2e rides on the 5e broker harness. 5e swaps the
    per-partition `assign()` model for Kafka consumer-group `subscribe()` + rebalance callbacks (a real
    ingestion-bootstrap rewrite; 5b's watermark-seeding becomes load-bearing for per-partition-on-assign
    resume). Flagged for Jason: D1 spike iceberg-rust commit-conflict semantics; **D2 defer multi-writer
