@@ -178,6 +178,32 @@ pub async fn publish_next(
     Ok(next)
 }
 
+/// Publish a new immutable validity version for each just-flushed segment.
+///
+/// Called from the ingestion flush path after the local `valid_docs.bitmap` is
+/// written, so the non-rebuildable validity is also durable in the shared store.
+/// Best-effort is NOT acceptable here (a silently-dropped invalidation resurrects
+/// deleted rows): any failure propagates, failing the flush so it is retried —
+/// the same fail-loud policy the segment Parquet upload already uses.
+///
+/// # Errors
+/// The first segment whose version fails to publish (the error names it).
+pub async fn publish_flushed(
+    config: &ObjectStorageConfig,
+    prefix: &str,
+    table: &str,
+    flushed: &[(String, RoaringBitmap)],
+) -> Result<()> {
+    for (segment_id, bitmap) in flushed {
+        publish_next(config, prefix, table, segment_id, bitmap)
+            .await
+            .with_context(|| {
+                format!("failed to publish shared validity for segment '{segment_id}'")
+            })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +338,39 @@ mod tests {
             Some(0),
             "the other segment's pointer is independent"
         );
+    }
+
+    /// `publish_flushed` publishes one version per flushed segment; a fresh
+    /// reader reconstructs each segment's current validity. Models the flush →
+    /// shared-store → failover-recovery round trip at the seam level.
+    #[tokio::test]
+    async fn publish_flushed_round_trips_each_segment() {
+        let cfg = memory_store("t-flushed");
+        let mut s1 = all_valid(50);
+        s1.remove(7); // an invalidation in segment 1
+        let flushed = vec![
+            ("events__p0__o0".to_owned(), all_valid(30)),
+            ("events__p0__o30".to_owned(), s1),
+        ];
+        publish_flushed(&cfg, PREFIX, TABLE, &flushed)
+            .await
+            .unwrap();
+
+        let seg0 = fetch_current(&cfg, PREFIX, TABLE, "events__p0__o0")
+            .await
+            .unwrap()
+            .expect("seg0 published");
+        assert_eq!(seg0.len(), 30);
+        let seg1 = fetch_current(&cfg, PREFIX, TABLE, "events__p0__o30")
+            .await
+            .unwrap()
+            .expect("seg1 published");
+        assert_eq!(
+            seg1.len(),
+            49,
+            "seg1's invalidation is durable in the shared store"
+        );
+        assert!(!seg1.contains(7));
     }
 
     #[test]

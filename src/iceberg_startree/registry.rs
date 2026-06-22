@@ -178,6 +178,19 @@ impl IcebergStarTreeRegistry {
             .clone())
     }
 
+    /// The shared index store's `(object-store config, prefix)`, if configured.
+    ///
+    /// Public accessor (unlike the crate-private [`Self::index_store`]) so the
+    /// ingestion flush path and recovery can publish/read shared validity bitmaps
+    /// (Phase 5c.2) into the same shared store the star-tree artifacts use.
+    #[must_use]
+    pub fn shared_index_store(&self) -> Option<(Arc<ObjectStorageConfig>, Arc<str>)> {
+        let guard = self.index_store.read().ok()?;
+        guard
+            .as_ref()
+            .map(|store| (Arc::clone(&store.config), Arc::clone(&store.prefix)))
+    }
+
     /// Register (or replace) an attached Iceberg catalog handle so the build job
     /// and segment source can resolve its tables. Called from the `ATTACH`
     /// path alongside the `DataFusion` catalog registration.

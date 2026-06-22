@@ -183,6 +183,14 @@ struct LoopContext {
     /// commit — best-effort, never blocking the seal. `None` preserves the
     /// pre-Phase-3 local-only behavior.
     iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
+    /// Optional shared index store `(object-store config, prefix)` (Phase 5c.2).
+    /// When set (S3 + a configured index store), each flushed segment's validity
+    /// bitmap is also published as an immutable shared version. `None` preserves
+    /// the local-only-bitmap behavior.
+    validity_store: Option<(
+        std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
+        std::sync::Arc<str>,
+    )>,
 }
 
 /// Fetch the number of partitions for the configured topic.
@@ -261,6 +269,10 @@ impl IngestionTask {
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
         object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
         iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
+        validity_store: Option<(
+            std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
+            std::sync::Arc<str>,
+        )>,
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
@@ -318,6 +330,7 @@ impl IngestionTask {
             bitmap_registry,
             object_store_config,
             iceberg_sink,
+            validity_store,
         };
 
         let inner_handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
@@ -1199,7 +1212,8 @@ impl IngestionTask {
 
         if let Some(meta) = segment_meta {
             let segment_id = meta.id.clone();
-            Self::post_flush_updates(ctx, meta, latest_offset)?;
+            let flushed_validity = Self::post_flush_updates(ctx, meta, latest_offset)?;
+            Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
             // Phase 3: after the local catalog commit, commit the sealed segment
             // to the owned Iceberg sink (best-effort — never fails the seal).
             let watermark = crate::iceberg_sink::OffsetWatermark::new(
@@ -1304,6 +1318,32 @@ impl IngestionTask {
         }
     }
 
+    /// Phase 5c.2: publish each just-flushed segment's validity bitmap as a new
+    /// immutable version in the shared index store, so the one piece of
+    /// owned-segment state that is NOT rebuildable from the Parquet is durable
+    /// beyond local disk. No-op when no shared index store is configured or
+    /// nothing was flushed (append-only tables). Fail-loud (propagates) so a lost
+    /// invalidation never silently resurrects deleted rows.
+    async fn maybe_publish_shared_validity(
+        ctx: &LoopContext,
+        flushed_validity: &[(String, roaring::RoaringBitmap)],
+    ) -> Result<()> {
+        let Some((store_cfg, prefix)) = ctx.validity_store.as_ref() else {
+            return Ok(());
+        };
+        if flushed_validity.is_empty() {
+            return Ok(());
+        }
+        crate::shared_validity::publish_flushed(
+            store_cfg,
+            prefix,
+            &ctx.config.table_name,
+            flushed_validity,
+        )
+        .await
+        .context("failed to publish shared validity versions")
+    }
+
     /// Update catalog, upsert index, offset checkpoint, and table provider
     /// after a successful flush.
     #[allow(clippy::too_many_lines)]
@@ -1311,7 +1351,7 @@ impl IngestionTask {
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         latest_offset: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, roaring::RoaringBitmap)>> {
         let new_segment_id = meta.id.clone();
         let flushed_row_count = meta.row_count;
         // Whether this segment's Parquet lives in object storage. When set, the
@@ -1420,14 +1460,16 @@ impl IngestionTask {
             .save(&checkpoint_path)
             .context("failed to save offset checkpoint")?;
 
-        if ctx.upsert_manager.is_some() {
+        let flushed_validity = if ctx.upsert_manager.is_some() {
             crate::bitmap_registry::flush_dirty_bitmaps(
                 &ctx.bitmap_registry,
                 &ctx.catalog,
                 &ctx.data_dir,
                 &ctx.config.table_name,
-            )?;
-        }
+            )?
+        } else {
+            Vec::new()
+        };
 
         // Rebuild the immutable SegmentTable from the updated catalog so
         // queries see the newly flushed segment.
@@ -1469,7 +1511,7 @@ impl IngestionTask {
         }
 
         ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(flushed_validity)
     }
 
     /// Attempt to flush frozen batches with exponential backoff.

@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use datafusion::prelude::SessionContext;
 
+use roaring::RoaringBitmap;
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::OffsetWatermark;
 use rust_olap::indexer::{IndexAction, IndexJob};
@@ -12,6 +13,7 @@ use rust_olap::ingestion::config::IngestionConfig;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
 use rust_olap::ingestion::task::IngestionTask;
+use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::star_tree::StarTreeConfig;
 use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 use rust_olap::table_provider::SegmentTable;
@@ -342,6 +344,40 @@ fn merge_resume_offsets(checkpoint: &mut OffsetCheckpoint, watermark: Option<&Of
     }
 }
 
+/// Load a segment's validity bitmap, preferring the **local** `valid_docs.bitmap`
+/// and falling back to the **shared index store** (Phase 5c.2) on a local miss.
+///
+/// Local-first is correct *and* cheap: the flush path writes the local bitmap
+/// before publishing the shared version, so the local copy is never staler than
+/// the shared one — and a normal restart (local present) never pays a round-trip
+/// to the store. The shared fallback is for a **fresh / failover node** that has
+/// the segment's data (S3) but no local bitmap: the validity bitmap is the one
+/// piece of owned-segment state that is not rebuildable from the Parquet, so the
+/// shared store is its only source there.
+///
+/// The shared fetch runs on the multi-threaded runtime's main worker (the same
+/// context as the PK-index rebuild below), where `block_in_place` + `block_on`
+/// is valid.
+fn load_validity_with_shared_fallback(
+    shared: Option<&(Arc<ObjectStorageConfig>, Arc<str>)>,
+    table_name: &str,
+    segment_id: &str,
+    segment_dir: &Path,
+) -> Result<Option<RoaringBitmap>> {
+    if let Some(local) = rust_olap::parquet_segment::ParquetSegment::load_bitmap(segment_dir)? {
+        return Ok(Some(local));
+    }
+    let Some((config, prefix)) = shared else {
+        return Ok(None);
+    };
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(rust_olap::shared_validity::fetch_current(
+            config, prefix, table_name, segment_id,
+        ))
+    })
+    .with_context(|| format!("failed to load shared validity for segment '{segment_id}'"))
+}
+
 #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
 pub fn start_ingestion_pipeline(
     ctx: &SessionContext,
@@ -496,10 +532,20 @@ pub fn start_ingestion_pipeline(
         Arc::clone(&mutable_provider),
     )?;
 
-    // Load existing validity bitmaps into the registry for upsert tables.
+    // The shared index store (Phase 5c.2), if configured — the durable home of
+    // validity bitmaps for a fresh / failover node with no local copy.
+    let validity_store = repl_state.iceberg_startree_registry.shared_index_store();
+
+    // Load existing validity bitmaps into the registry for upsert tables
+    // (local cache first, shared store fallback for a fresh/failover node).
     if upsert_config.is_some() {
         for (seg_id, seg_dir) in &segment_dirs {
-            match rust_olap::parquet_segment::ParquetSegment::load_bitmap(seg_dir) {
+            match load_validity_with_shared_fallback(
+                validity_store.as_ref(),
+                table_name,
+                seg_id,
+                seg_dir,
+            ) {
                 Ok(Some(bitmap)) => {
                     rust_olap::bitmap_registry::register_bitmap(
                         &repl_state.bitmap_registry,
@@ -558,8 +604,13 @@ pub fn start_ingestion_pipeline(
                     .with_context(|| {
                         format!("failed to stream S3 segment '{seg_id}' for PK index rebuild")
                     })?;
-                    let bitmap = rust_olap::parquet_segment::ParquetSegment::load_bitmap(seg_dir)
-                        .with_context(|| {
+                    let bitmap = load_validity_with_shared_fallback(
+                        validity_store.as_ref(),
+                        table_name,
+                        seg_id,
+                        seg_dir,
+                    )
+                    .with_context(|| {
                         format!("failed to load validity bitmap for segment '{seg_id}'")
                     })?;
                     mgr.index_segment_batches(seg_id, &batches, bitmap.as_ref())
@@ -610,6 +661,7 @@ pub fn start_ingestion_pipeline(
             Arc::clone(&repl_state.bitmap_registry),
             repl_state.object_store_config.clone(),
             repl_state.iceberg_sink.clone(),
+            validity_store.clone(),
         )
         .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
         tasks.push(task);
@@ -638,9 +690,73 @@ pub fn start_ingestion_pipeline(
 
 #[cfg(test)]
 mod tests {
-    use super::{OffsetCheckpoint, OffsetWatermark, merge_resume_offsets};
+    use std::sync::Arc;
+
+    use roaring::RoaringBitmap;
+    use rust_olap::object_storage::ObjectStorageConfig;
+
+    use super::{
+        OffsetCheckpoint, OffsetWatermark, load_validity_with_shared_fallback, merge_resume_offsets,
+    };
 
     const TOPIC: &str = "events";
+
+    /// Phase 5c.2 read precedence: local `valid_docs.bitmap` first, shared index
+    /// store as the fallback for a fresh/failover node, else `None`. Runs on a
+    /// multi-thread runtime so the helper's `block_in_place` is valid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validity_prefers_local_then_shared_then_none() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let seg_dir = tmp.path().join("seg");
+        std::fs::create_dir_all(&seg_dir).expect("seg dir");
+
+        let store = ObjectStorageConfig {
+            endpoint: "memory://".to_owned(),
+            bucket: "t-recovery-validity".to_owned(),
+            access_key_id: "x".to_owned(),
+            secret_access_key: "x".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        };
+        let shared = Some((Arc::new(store.clone()), Arc::<str>::from("idx")));
+
+        // (a) No local, no shared version → None.
+        assert!(
+            load_validity_with_shared_fallback(shared.as_ref(), "events", "seg", &seg_dir)
+                .unwrap()
+                .is_none(),
+            "no local + no shared must resolve to None"
+        );
+
+        // (b) No local, shared present → the shared bitmap (failover path).
+        let mut shared_bm = RoaringBitmap::new();
+        shared_bm.insert_range(0..10);
+        shared_bm.remove(3);
+        rust_olap::shared_validity::publish_next(&store, "idx", "events", "seg", &shared_bm)
+            .await
+            .unwrap();
+        let got = load_validity_with_shared_fallback(shared.as_ref(), "events", "seg", &seg_dir)
+            .unwrap()
+            .expect("shared bitmap present");
+        assert_eq!(
+            got.len(),
+            9,
+            "shared fallback must reconstruct the validity"
+        );
+        assert!(!got.contains(3), "shared invalidation must survive");
+
+        // (c) Local present → local wins over a differing shared version (local is
+        //     never staler — flush writes it before publishing shared).
+        let mut local_bm = RoaringBitmap::new();
+        local_bm.insert_range(0..5);
+        let mut buf = Vec::new();
+        local_bm.serialize_into(&mut buf).unwrap();
+        std::fs::write(seg_dir.join("valid_docs.bitmap"), buf).unwrap();
+        let got = load_validity_with_shared_fallback(shared.as_ref(), "events", "seg", &seg_dir)
+            .unwrap()
+            .expect("local bitmap present");
+        assert_eq!(got.len(), 5, "local cache must win over the shared store");
+    }
 
     /// The seed offset `start_ingestion_pipeline` would compute for a partition:
     /// `checkpoint.get(p) + 1`, or 0 (`Offset::Beginning`) when absent. The tests

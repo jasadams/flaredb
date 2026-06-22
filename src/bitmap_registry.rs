@@ -83,13 +83,21 @@ pub fn get_bitmap(
 /// replacement, so snapshotting under it guarantees we never write a
 /// pre-compaction (old `doc_id` space) bitmap into a post-compaction segment
 /// directory (FLA-89).
+///
+/// Returns the `(segment_id, bitmap)` pairs actually written (those still
+/// referenced by the catalog). The ingestion flush path uses this to also
+/// publish each as a shared, immutable validity version (Phase 5c.2) — the
+/// validity bitmap is the one piece of owned-segment state that is not
+/// rebuildable from the Parquet, so for stateless/multi-writer it must reach the
+/// shared store. Synchronous (local write only); the async publish happens at the
+/// call site from the returned pairs.
 #[allow(clippy::significant_drop_tightening)]
 pub(crate) fn flush_dirty_bitmaps(
     registry: &BitmapRegistry,
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     table_name: &str,
-) -> Result<()> {
+) -> Result<Vec<(String, RoaringBitmap)>> {
     let mut cat = catalog
         .write()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -100,7 +108,7 @@ pub(crate) fn flush_dirty_bitmaps(
             .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
 
         let Some(table_bitmaps) = reg.get(table_name) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
 
         table_bitmaps
@@ -113,9 +121,10 @@ pub(crate) fn flush_dirty_bitmaps(
     };
 
     if bitmaps_snapshot.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
+    let mut flushed: Vec<(String, RoaringBitmap)> = Vec::with_capacity(bitmaps_snapshot.len());
     for (segment_id, bitmap) in &bitmaps_snapshot {
         // Only flush bitmaps for segments the catalog still references, checked
         // under the catalog write lock we hold here. `delete_dead_segment`
@@ -160,13 +169,15 @@ pub(crate) fn flush_dirty_bitmaps(
         let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;
         let invalid_count = total_rows.saturating_sub(valid_rows);
         cat.update_segment_invalid_rows(table_name, segment_id, invalid_count)?;
+
+        flushed.push((segment_id.clone(), bitmap.clone()));
     }
 
     cat.save()
         .context("failed to save catalog after bitmap flush")?;
     drop(cat);
 
-    Ok(())
+    Ok(flushed)
 }
 
 /// Remove a single segment's bitmap from the registry.
