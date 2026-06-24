@@ -284,8 +284,16 @@ Agent isolation worktrees can fork from **different bases** (Phase 0 forked `772
    (`cold_scan_serves_committed_without_startree` proves the cold scan serves committed without a star-tree
    and excludes the local copy; `hybrid_no_double_count_across_seal` updated — its pre-star-tree phase now
    serves via the scan, post phase still via the star-tree). Full non-container suite green; clippy/fmt
-   clean. **Next 5d increment = Phase 4b** (drop the a1 2×-S3 copy now that committed serving from Iceberg
-   is proven). 5e swaps the
+   clean. **Phase 4b status (grounded 2026-06-25): serving half DONE via 5d; delete half DEFERRED.**
+   4b = (a) serve committed from Iceberg without a star-tree [DONE — `IcebergScanSegment`] + (b) delete our
+   redundant `tables/…` S3 copy. (b) is confirmed entangled, NOT a small increment: a SECOND consumer of a
+   committed segment's `parquet_location` — the `OlapSchema` native-scan `TableProvider`
+   (`schema_provider.rs:209`, used for `SELECT *`/non-aggregation) — still reads the local copy; 5d only
+   rerouted the `SegmentQuery` aggregation path. Deleting the copy would regress `SELECT *` on committed
+   data unless the OlapSchema native-scan path ALSO gets an Iceberg cold read (+ a delete/GC mechanism +
+   the local-as-cache model). So (b) rides with the local-as-cache work (alongside/after 5e); the 2×-cold-S3
+   duplication is a bounded, transient cost until then. See the UPDATE block in
+   `2026-06-22-phase4b-drop-duplication-design.md`. 5e swaps the
    per-partition `assign()` model for Kafka consumer-group `subscribe()` + rebalance callbacks (a real
    ingestion-bootstrap rewrite; 5b's watermark-seeding becomes load-bearing for per-partition-on-assign
    resume). Flagged for Jason: D1 spike iceberg-rust commit-conflict semantics; **D2 defer multi-writer

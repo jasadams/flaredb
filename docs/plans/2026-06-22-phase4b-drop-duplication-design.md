@@ -1,7 +1,27 @@
 # Phase 4b: Eliminate the a1 Data Duplication
 
-**Date:** 2026-06-22
-**Status:** Design (pre-implementation, awaiting Jason's review)
+> **UPDATE 2026-06-25 (post-5d, grounded).** 5d landed `IcebergScanSegment` +
+> the always-Iceberg cold split — so **4b's *serving* half is DONE**: committed
+> data is servable from Iceberg without a star-tree (the §6 sketch steps 1–2).
+> The remaining **delete-our-copy half is confirmed entangled and is NOT a small
+> increment.** Grounded re-check found a SECOND consumer of a committed segment's
+> `parquet_location`: the **`OlapSchema` native-scan `TableProvider`**
+> (`schema_provider.rs:209`) builds its `SegmentTable` from ALL local-catalog
+> segments via `parquet_location`, with **no Iceberg cold path**. 5d only
+> rerouted the `SegmentQuery` aggregation path; the native-scan path (`SELECT *`,
+> non-aggregation) still reads committed data from the `tables/…` copy. So
+> deleting the copy / removing committed segments from the local catalog would
+> **regress `SELECT *` on committed data** unless the OlapSchema native-scan path
+> ALSO gets an Iceberg cold read (a second integration parallel to 5d) — plus a
+> delete/GC mechanism and the local-as-cache model this doc already called for.
+> **Revised plan:** the delete-our-copy half rides with the local-as-cache work
+> (a cache/eviction phase, naturally alongside or after 5e), and must include
+> wiring the OlapSchema native-scan path to Iceberg cold reads. Append-only only
+> (upsert committed serving is still local until the validity-aware cold scan).
+> The duplication remains a bounded, transient 2×-cold-S3 cost until then.
+
+**Date:** 2026-06-22 (updated 2026-06-25)
+**Status:** Serving half DONE (via 5d); delete half DEFERRED to the local-as-cache work (rationale above + §3, §5)
 **Parent:** `2026-06-21-phase4-hybrid-query-design.md` (4b — the deferred a2/duplication removal); `2026-06-20-pinot-on-iceberg-target-architecture.md`
 **Branch:** `pinot-on-iceberg` worktree (main stays pristine)
 **Builds on:** Phase 3 (seal → Iceberg commit, a1: the sink writes its own data file), Phase 4a (hybrid read: committed sealed data served from the owned Iceberg star-tree, local copy excluded).
