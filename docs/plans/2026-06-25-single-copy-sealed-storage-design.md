@@ -150,8 +150,16 @@ coupling, and it **removes** the dual-write crash window + reconciliation. *Conf
    config does NOT (two-way assertion proves the props are threaded, not writer-default). Reads the footer
    via the table `FileIO` (scheme-agnostic). Full non-container suite 1355/0 (13 container `#[ignore]`);
    clippy zero-new in changed files; fmt clean.
-2. **OlapSchema native-scan → Iceberg** for sealed data (path #2), incl. validity-bitmap application.
-   Container e2e: `SELECT *` over committed data on a node with no local copy.
+2. **OlapSchema native-scan → Iceberg** for sealed data (path #2). **DONE + VERIFIED LIVE** —
+   scoped to **append-only + replica-only** (see `2026-06-25-single-copy-step2-native-scan-design.md`):
+   the replica registers one native-scan catalog segment per committed Iceberg data file
+   (`parquet_location` = the data-file URL, id = the authoritative committed segment id), so the existing
+   `SegmentTable` stack serves `SELECT *`/filtered/projected reads from Iceberg with no local copy.
+   New sink API `committed_data_files` + `set/get_table_upsert_config` (+ `PROP_UPSERT_CONFIG`, published on
+   seal so the replica's append-only gate works); `hydrate_replica_catalog` enriched. Container e2e
+   `read_replica_serves_select_star_from_iceberg` passes live; existing replica aggregation e2e still passes
+   (no double-count). **Upsert validity-bitmap application + writer-node native-scan repoint deferred to step
+   4** (positional bitmap aligns to one copy only after the single-write flip).
 3. **PK-rebuild + index-build sources → Iceberg / seal-time batches** (paths #3/#4).
 4. **Flip flush to single-write**: stop writing/uploading `tables/…`; seal blocks on the Iceberg commit
    (SC-1); delete reconciliation; collapse the classifier. This is the load-bearing flip — lands only after

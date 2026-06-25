@@ -1273,7 +1273,34 @@ impl IngestionTask {
             write_config,
         )
         .await;
+        Self::maybe_publish_upsert_config(ctx).await;
         Ok(())
+    }
+
+    /// Publish the table's upsert config to Iceberg table properties so a read
+    /// replica can tell upsert from append-only (single-copy step 2: the gate that
+    /// decides whether committed sealed data is served on the native scan path).
+    /// Best-effort + idempotent (skips when unchanged); mirrors the star-tree
+    /// config publish. No-op for append-only tables / when no sink is configured.
+    async fn maybe_publish_upsert_config(ctx: &LoopContext) {
+        let Some(sink) = ctx.iceberg_sink.as_deref() else {
+            return;
+        };
+        let upsert_cfg = ctx.catalog.read().ok().and_then(|cat| {
+            cat.get_table(&ctx.config.table_name)
+                .and_then(|t| t.upsert_config().cloned())
+        });
+        if let Some(cfg) = upsert_cfg
+            && let Err(e) = sink
+                .set_table_upsert_config(&ctx.config.table_name, &cfg)
+                .await
+        {
+            tracing::warn!(
+                table = %ctx.config.table_name,
+                error = %format!("{e:#}"),
+                "failed to publish upsert config to Iceberg (a read replica may not see it)",
+            );
+        }
     }
 
     /// Best-effort (Phase 3): commit the just-sealed segment to the owned

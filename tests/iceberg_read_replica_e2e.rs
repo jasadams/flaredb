@@ -237,6 +237,146 @@ async fn read_replica_serves_committed_from_iceberg() {
     );
 }
 
+/// Single-copy step 2: a stateless replica answers a **non-aggregation**
+/// `SELECT *` over committed data straight from Iceberg, with NO local copy and
+/// NO star-tree. The writer commits an append-only segment; the replica hydrates
+/// (registering one native-scan segment per Iceberg data file) and serves the
+/// full rows, a filtered subset (predicate pushdown over the step-1 bloom), and a
+/// projection — all read from the Iceberg data files in S3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
+            Run with --ignored."]
+async fn read_replica_serves_select_star_from_iceberg() {
+    let env = IcebergTestEnv::start("replica-scan").await;
+    let s3 = Arc::new(env.object_store_config.clone());
+
+    // ── Writer: commit an APPEND-ONLY segment (no star-tree, no upsert config). ──
+    let writer_sink = Arc::new(
+        IcebergSink::connect(&env.sink_config())
+            .await
+            .expect("writer sink"),
+    );
+    writer_sink
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &events_schema(),
+            batches: &[events_batch()],
+            segment_id: SEGMENT_ID,
+            watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
+            schema_id: 0,
+            // The step-1 bloom on `country` rides into the single Iceberg copy.
+            write_config: SegmentWriteConfig {
+                bloom_filter_columns: Some(&[rust_olap::catalog::BloomFilterColumnConfig {
+                    column: "country".to_owned(),
+                    fpp: 0.01,
+                    ndv: None,
+                }]),
+                sorted_column: None,
+                no_dictionary_columns: None,
+            },
+        })
+        .await
+        .expect("commit")
+        .expect("snapshot");
+
+    // ── Replica: fresh sink + empty temp dir (NO catalog.json, NO local copy). ──
+    let replica_sink = Arc::new(
+        IcebergSink::connect(&env.sink_config())
+            .await
+            .expect("replica sink"),
+    );
+    let replica_data_dir = tempfile::tempdir().expect("tmp").keep();
+    let replica_config = ReadReplicaConfig {
+        index_cache_bytes: 64 * 1024 * 1024,
+        inverted_cache_bytes: 64 * 1024 * 1024,
+        bloom_cache_bytes: 64 * 1024 * 1024,
+        range_cache_bytes: 64 * 1024 * 1024,
+        memory_limit_bytes: 0,
+        index_prefix: "flaredb-index".to_owned(),
+    };
+    let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
+        .await
+        .expect("build read-replica engine purely from Iceberg");
+    let ctx = replica.ctx;
+
+    // (a) Full SELECT * — every committed row, served from the Iceberg data file.
+    let full = ctx
+        .sql("SELECT country, v FROM events ORDER BY country, v")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    let mut expected = rows()
+        .into_iter()
+        .map(|(c, v)| (c.to_owned(), v))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(
+        collect_rows(&full),
+        expected,
+        "replica SELECT * must return all committed rows from Iceberg (no local copy)"
+    );
+
+    // (b) Filtered SELECT — predicate pushdown (over the step-1 bloom) on country.
+    let us = ctx
+        .sql("SELECT country, v FROM events WHERE country = 'US' ORDER BY v")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        collect_rows(&us),
+        vec![("US".to_owned(), 10), ("US".to_owned(), 30)],
+        "filtered SELECT must return only matching committed rows"
+    );
+
+    // (c) Projection pushdown — a single column.
+    let proj = ctx
+        .sql("SELECT v FROM events ORDER BY v")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        proj[0].num_columns(),
+        1,
+        "projection must select one column"
+    );
+    let total: i64 = proj
+        .iter()
+        .flat_map(|b| {
+            let v = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..b.num_rows()).map(|i| v.value(i))
+        })
+        .sum();
+    assert_eq!(total, 100, "projected column sums to the committed total");
+}
+
+/// Collect `(country, v)` rows from `SELECT country, v` batches, sorted.
+fn collect_rows(batches: &[RecordBatch]) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = Vec::new();
+    for b in batches {
+        let c = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("country");
+        let v = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("v");
+        for i in 0..b.num_rows() {
+            out.push((c.value(i).to_owned(), v.value(i)));
+        }
+    }
+    out.sort();
+    out
+}
+
 async fn await_ready(registry: &IcebergStarTreeRegistry, qualified: &str, timeout: Duration) {
     let start = Instant::now();
     loop {
