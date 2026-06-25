@@ -119,8 +119,13 @@ pub async fn build_engine(
         .set_index_store(Arc::clone(object_store_config), &config.index_prefix)
         .context("read-replica: configure shared star-tree index store")?;
 
+    // Per-segment upsert validity bitmaps (single-copy step 4.4b): hydration
+    // loads each committed upsert segment's validity from the shared store into
+    // this registry so the replica excludes dead rows on both the native-scan and
+    // aggregation paths.
+    let bitmap_registry = crate::bitmap_registry::new_bitmap_registry();
     let catalog = Arc::new(RwLock::new(
-        sink.hydrate_replica_catalog(&registry, data_dir)
+        sink.hydrate_replica_catalog(&registry, &bitmap_registry, data_dir)
             .await
             .context("read-replica: hydrate catalog from Iceberg")?,
     ));
@@ -140,7 +145,8 @@ pub async fn build_engine(
         Some(Arc::clone(&range_cache)),
         Arc::clone(&parquet_metadata_cache),
     )
-    .with_object_store_config(Some(Arc::clone(object_store_config)));
+    .with_object_store_config(Some(Arc::clone(object_store_config)))
+    .with_bitmap_registry(bitmap_registry.clone());
 
     let iceberg_source = Arc::new(IcebergSegmentSource::new(
         Arc::clone(&registry),
@@ -160,7 +166,8 @@ pub async fn build_engine(
     )
     .with_object_store_config(Arc::clone(object_store_config))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source))
-    .with_iceberg_sink(Arc::clone(sink));
+    .with_iceberg_sink(Arc::clone(sink))
+    .with_bitmap_registry(bitmap_registry);
 
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],

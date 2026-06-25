@@ -684,21 +684,25 @@ impl IcebergSink {
     /// shared Iceberg catalog — **no local `catalog.json`** (Phase 5a).
     ///
     /// Each owned table is registered with its Iceberg schema + star-tree config
-    /// property and an **empty** segment list: committed cold data is served from
-    /// the owned Iceberg star-tree (Phase 4a), not from local segments, so the
-    /// replica needs no local segment metadata. Append-only / star-tree tables
-    /// only (the 5a scope — no hot tier, no uncommitted local-tail).
+    /// property and one native-scan catalog segment per committed Iceberg data
+    /// file (`parquet_location` = the data-file URL) so `SELECT *` reads committed
+    /// data straight from Iceberg. For UPSERT tables, each segment's validity
+    /// bitmap is loaded from the shared index store (5c.2) into `bitmap_registry`
+    /// so both the native-scan and aggregation paths exclude dead rows (the bitmap
+    /// is positionally aligned to the single Iceberg copy, step 4.1c).
     ///
     /// # Errors
-    /// Catalog init, table listing, or table creation failures.
+    /// Catalog init, table listing/creation, or shared-validity load failures.
     pub async fn hydrate_replica_catalog(
         &self,
         registry: &crate::iceberg_startree::IcebergStarTreeRegistry,
+        bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
         data_dir: &std::path::Path,
     ) -> Result<crate::catalog::Catalog> {
         let mut catalog =
             crate::catalog::Catalog::load(data_dir).context("init replica catalog")?;
         let namespace = self.namespace.to_url_string();
+        let shared = registry.shared_index_store();
         for table in self.list_owned_tables().await? {
             let Some(schema) = self.table_arrow_schema(&table).await else {
                 continue; // unreadable schema — skip.
@@ -718,44 +722,58 @@ impl IcebergSink {
                     .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
             }
 
-            // Single-copy step 2: serve committed sealed data on the native
-            // (`SELECT *`) scan path straight from Iceberg. APPEND-ONLY tables
-            // register one catalog segment per Iceberg data file
-            // (`parquet_location` = the data-file URL), so the existing
-            // `SegmentTable` path reads committed data from Iceberg with no further
-            // wiring. UPSERT tables need the positional validity bitmap aligned to
-            // a single copy (step 4) — so record the upsert config (for step 4)
-            // but leave segments empty (native `SELECT *` returns nothing for now,
-            // matching today's replica behavior; aggregation still serves via the
-            // star-tree).
-            if let Some(upsert_cfg) = self.get_table_upsert_config(&table).await {
+            let is_upsert = if let Some(upsert_cfg) = self.get_table_upsert_config(&table).await {
                 catalog
                     .set_upsert_config(&table, upsert_cfg)
                     .with_context(|| format!("replica: set upsert config for '{table}'"))?;
+                true
             } else {
-                for df in self.committed_data_files(&table).await? {
-                    catalog
-                        .add_segment(
-                            &table,
-                            crate::catalog::SegmentMetadata {
-                                id: df.segment_id,
-                                row_count: usize::try_from(df.record_count).unwrap_or(usize::MAX),
-                                size_bytes: df.size_bytes,
-                                created_at: chrono::Utc::now(),
-                                index_config_hash: None,
-                                index_size_bytes: None,
-                                indexed_at: None,
-                                invalid_row_count: None,
-                                inverted_index_hash: None,
-                                bloom_filter_hash: None,
-                                range_index_hash: None,
-                                parquet_location: Some(df.url),
-                            },
-                        )
-                        .with_context(|| {
-                            format!("replica: register Iceberg segment for '{table}'")
-                        })?;
+                false
+            };
+
+            // Single-copy step 2/4.4b: register one native-scan segment per
+            // committed Iceberg data file (append-only AND upsert). For upsert,
+            // load the segment's validity bitmap from the shared store into the
+            // registry first (so the native scan + aggregation exclude dead rows).
+            for df in self.committed_data_files(&table).await? {
+                if is_upsert
+                    && let Some((cfg, prefix)) = shared.as_ref()
+                    && let Some(bm) =
+                        crate::shared_validity::fetch_current(cfg, prefix, &table, &df.segment_id)
+                            .await
+                            .with_context(|| {
+                                format!("replica: load shared validity for '{}'", df.segment_id)
+                            })?
+                {
+                    crate::bitmap_registry::register_bitmap(
+                        bitmap_registry,
+                        &table,
+                        &df.segment_id,
+                        bm,
+                    )
+                    .with_context(|| {
+                        format!("replica: register validity for '{}'", df.segment_id)
+                    })?;
                 }
+                catalog
+                    .add_segment(
+                        &table,
+                        crate::catalog::SegmentMetadata {
+                            id: df.segment_id,
+                            row_count: usize::try_from(df.record_count).unwrap_or(usize::MAX),
+                            size_bytes: df.size_bytes,
+                            created_at: chrono::Utc::now(),
+                            index_config_hash: None,
+                            index_size_bytes: None,
+                            indexed_at: None,
+                            invalid_row_count: None,
+                            inverted_index_hash: None,
+                            bloom_filter_hash: None,
+                            range_index_hash: None,
+                            parquet_location: Some(df.url),
+                        },
+                    )
+                    .with_context(|| format!("replica: register Iceberg segment for '{table}'"))?;
             }
         }
         Ok(catalog)
@@ -1256,7 +1274,7 @@ mod tests {
     /// from Iceberg), but for UPSERT tables records the config and leaves segments
     /// empty (positional validity is deferred to the step-4 single-write flip).
     #[tokio::test]
-    async fn replica_hydration_registers_iceberg_segments_append_only_only() {
+    async fn replica_hydration_registers_iceberg_segments_append_only_and_upsert() {
         use std::collections::HashMap;
 
         use datafusion::arrow::array::{ArrayRef, Int64Array};
@@ -1320,8 +1338,9 @@ mod tests {
 
         let data_dir = tempfile::tempdir().expect("data dir");
         let registry = IcebergStarTreeRegistry::new();
+        let bitmap_registry = crate::bitmap_registry::new_bitmap_registry();
         let catalog = sink
-            .hydrate_replica_catalog(&registry, data_dir.path())
+            .hydrate_replica_catalog(&registry, &bitmap_registry, data_dir.path())
             .await
             .expect("hydrate");
 
@@ -1337,11 +1356,15 @@ mod tests {
         );
         assert!(ao.upsert_config().is_none());
 
+        // Step 4.4b: upsert tables ALSO register native-scan segments (over the
+        // Iceberg data-file URL) — no longer left empty.
         let up = catalog.get_table("upserted").expect("upserted table");
-        assert!(
-            up.segments().is_empty(),
-            "upsert sealed native-scan is deferred to the step-4 single-write flip"
+        assert_eq!(
+            up.segments().len(),
+            1,
+            "upsert now registers one segment per Iceberg data file (4.4b)"
         );
+        assert!(up.segments()[0].parquet_location.is_some());
         assert!(
             up.upsert_config().is_some(),
             "the replica learns the upsert config from Iceberg properties"

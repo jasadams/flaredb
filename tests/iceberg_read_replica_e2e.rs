@@ -46,6 +46,7 @@ use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl}
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::read_replica::{ReadReplicaConfig, build_engine};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::upsert::{UpsertConfig, UpsertMode};
 
 const MINIO_IMAGE: &str = "minio/minio";
 const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
@@ -353,6 +354,113 @@ async fn read_replica_serves_select_star_from_iceberg() {
         })
         .sum();
     assert_eq!(total, 100, "projected column sums to the committed total");
+}
+
+/// Single-copy step 4.4b, LIVE: a stateless replica serves UPSERT committed data
+/// from Iceberg with the validity bitmap applied — the invalidated row is
+/// excluded from both `SELECT *` and `GROUP BY`, loaded purely from Iceberg + the
+/// shared validity store (no local copy). This retires step 2's upsert gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
+            Run with --ignored."]
+async fn read_replica_serves_upsert_committed_with_validity_from_iceberg() {
+    let env = IcebergTestEnv::start("replica-upsert").await;
+    let s3 = Arc::new(env.object_store_config.clone());
+
+    // ── Writer: commit the segment, publish the upsert config, and publish a
+    //    validity bitmap to the shared store that invalidates row 1 (DE, 20). ──
+    let writer_sink = Arc::new(
+        IcebergSink::connect(&env.sink_config())
+            .await
+            .expect("writer sink"),
+    );
+    writer_sink
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &events_schema(),
+            batches: &[events_batch()],
+            segment_id: SEGMENT_ID,
+            watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
+        .await
+        .expect("commit")
+        .expect("snapshot");
+    writer_sink
+        .set_table_upsert_config(
+            "events",
+            &UpsertConfig {
+                mode: UpsertMode::Full,
+                primary_key_columns: vec!["country".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            },
+        )
+        .await
+        .expect("publish upsert config");
+    // rows() = [US(0), DE(1), US(2), JP(3)] — invalidate row 1 (DE) → valid {0,2,3}.
+    let mut valid = roaring::RoaringBitmap::new();
+    valid.insert(0);
+    valid.insert(2);
+    valid.insert(3);
+    rust_olap::shared_validity::publish_next(&s3, "flaredb-index", "events", SEGMENT_ID, &valid)
+        .await
+        .expect("publish validity to shared store");
+
+    // ── Replica: fresh sink + empty temp dir (NO local copy). ──
+    let replica_sink = Arc::new(
+        IcebergSink::connect(&env.sink_config())
+            .await
+            .expect("replica sink"),
+    );
+    let replica_data_dir = tempfile::tempdir().expect("tmp").keep();
+    let replica_config = ReadReplicaConfig {
+        index_cache_bytes: 64 * 1024 * 1024,
+        inverted_cache_bytes: 64 * 1024 * 1024,
+        bloom_cache_bytes: 64 * 1024 * 1024,
+        range_cache_bytes: 64 * 1024 * 1024,
+        memory_limit_bytes: 0,
+        // MUST match the prefix the writer published validity under.
+        index_prefix: "flaredb-index".to_owned(),
+    };
+    let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
+        .await
+        .expect("build read-replica engine purely from Iceberg");
+    let ctx = replica.ctx;
+
+    // SELECT *: the invalidated row (DE) is excluded — 3 rows, from Iceberg +
+    // the shared validity bitmap, with no local copy.
+    let full = ctx
+        .sql("SELECT country, v FROM events ORDER BY country, v")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        collect_rows(&full),
+        vec![
+            ("JP".to_owned(), 40),
+            ("US".to_owned(), 10),
+            ("US".to_owned(), 30),
+        ],
+        "replica upsert SELECT * must exclude the invalidated row (DE)"
+    );
+
+    // Aggregation: GROUP BY also excludes DE.
+    let agg = ctx
+        .sql("SELECT country, SUM(v) FROM events GROUP BY country")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        collect_sums(&agg),
+        vec![("JP".to_owned(), 40), ("US".to_owned(), 40)],
+        "replica upsert GROUP BY must exclude the invalidated row (DE)"
+    );
 }
 
 /// Collect `(country, v)` rows from `SELECT country, v` batches, sorted.
