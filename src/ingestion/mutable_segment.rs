@@ -717,7 +717,13 @@ impl SegmentBuffer {
                 }
             }
         }
-        RecordBatch::try_new(Arc::clone(out_schema), cols)
+        // Carry an explicit row count: a COUNT(*) plan needs no columns, so `cols`
+        // is empty and a zero-column RecordBatch cannot infer its length (arrow
+        // errors without an explicit count). `len` is the chunk length and matches
+        // every built column's length, so this is also correct (and validated) for
+        // the non-empty case.
+        let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(len));
+        RecordBatch::try_new_with_options(Arc::clone(out_schema), cols, &options)
             .context("failed to build aggregation batch")
     }
 
@@ -2367,6 +2373,58 @@ mod tests {
             rows,
             vec![("DE".to_owned(), 5_200_000), ("US".to_owned(), 14_700_000),],
             "per-country population sums should be correct"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_count_star_returns_total_rows() {
+        // COUNT(*) with no GROUP BY and no predicates produces an EMPTY emit plan
+        // (no columns are needed). The aggregation batch then has zero columns,
+        // which a RecordBatch can only carry with an explicit row count — without
+        // it arrow errors ("must either specify a row count or at least one
+        // column") and the row count is lost. Regression test for that bug.
+        let schema = segment_test_schema();
+        let seg = MutableSegment::new(Arc::clone(&schema), 0, 0);
+
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["NYC", "LA", "Chicago"],
+                &["US", "US", "US"],
+                &[8_000_000, 4_000_000, 2_700_000],
+            ),
+            10,
+        )
+        .expect("append should succeed");
+        seg.append(
+            make_city_batch(
+                &schema,
+                &["Berlin", "Munich"],
+                &["DE", "DE"],
+                &[3_700_000, 1_500_000],
+            ),
+            20,
+        )
+        .expect("append should succeed");
+
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                column: "*".to_owned(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+
+        let result = seg.query(&request).expect("COUNT(*) query should succeed");
+        assert_eq!(result.num_rows(), 1, "COUNT(*) returns a single row");
+        let counts = extract_i64_values(result.column(0).as_ref());
+        assert_eq!(
+            counts,
+            vec![5],
+            "COUNT(*) over 5 appended rows must be 5 (row count must survive the empty projection)"
         );
     }
 
