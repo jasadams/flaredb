@@ -356,6 +356,109 @@ async fn read_replica_serves_select_star_from_iceberg() {
     assert_eq!(total, 100, "projected column sums to the committed total");
 }
 
+/// Iceberg timestamp precision (boundary cast): the writer seals a table with a
+/// `Timestamp(Millisecond)` column — which iceberg-rust cannot store (only µs/ns).
+/// Without the fix the commit fails outright (`Unsupported Arrow data type:
+/// Timestamp(ms)`). With it, the Iceberg copy stores µs, the `flaredb.ts_units`
+/// property records the original precision, and the replica — purely from Iceberg,
+/// no local config — serves `SELECT *` with the column back in **ms** (the native
+/// scan auto-casts µs→ms via the table schema) and the original instants intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
+            Run with --ignored."]
+async fn read_replica_serves_ms_timestamp_from_iceberg() {
+    use datafusion::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let env = IcebergTestEnv::start("replica-ms-ts").await;
+    let s3 = Arc::new(env.object_store_config.clone());
+
+    let schema: SchemaRef = Arc::new(ArrowSchema::new(vec![
+        Field::new("country", DataType::Utf8, true),
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        ),
+    ]));
+    let ms_values = [1_700_000_000_001_i64, 1_700_000_000_002, 1_700_000_000_003];
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec!["US", "DE", "JP"])) as ArrayRef,
+            Arc::new(TimestampMillisecondArray::from(ms_values.to_vec())) as ArrayRef,
+        ],
+    )
+    .expect("batch");
+
+    // ── Writer: seal an append-only segment with a ms timestamp column. ──
+    let writer_sink = Arc::new(
+        IcebergSink::connect(&env.sink_config())
+            .await
+            .expect("writer sink"),
+    );
+    writer_sink
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: std::slice::from_ref(&batch),
+            segment_id: SEGMENT_ID,
+            watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
+        .await
+        .expect("commit must succeed for a ms-timestamp table")
+        .expect("snapshot");
+
+    // ── Replica: hydrate purely from Iceberg (no catalog.json, no local copy). ──
+    let replica_sink = Arc::new(
+        IcebergSink::connect(&env.sink_config())
+            .await
+            .expect("replica sink"),
+    );
+    let replica_data_dir = tempfile::tempdir().expect("tmp").keep();
+    let replica_config = ReadReplicaConfig {
+        index_cache_bytes: 64 * 1024 * 1024,
+        inverted_cache_bytes: 64 * 1024 * 1024,
+        bloom_cache_bytes: 64 * 1024 * 1024,
+        range_cache_bytes: 64 * 1024 * 1024,
+        memory_limit_bytes: 0,
+        index_prefix: "flaredb-index".to_owned(),
+    };
+    let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
+        .await
+        .expect("build read-replica engine purely from Iceberg");
+    let ctx = replica.ctx;
+
+    let out = ctx
+        .sql("SELECT event_time FROM events ORDER BY event_time")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+
+    // The replica serves the column in the declared ms precision, not Iceberg's µs.
+    assert_eq!(
+        out[0].schema().field(0).data_type(),
+        &DataType::Timestamp(TimeUnit::Millisecond, None),
+        "replica must serve the timestamp in declared ms precision (boundary cast)",
+    );
+    let col = out[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .expect("event_time served as ms");
+    let got: Vec<i64> = (0..col.len()).map(|i| col.value(i)).collect();
+    assert_eq!(
+        got,
+        ms_values.to_vec(),
+        "ms instants must survive the µs Iceberg round-trip",
+    );
+}
+
 /// Single-copy step 4.4b, LIVE: a stateless replica serves UPSERT committed data
 /// from Iceberg with the validity bitmap applied — the invalidated row is
 /// excluded from both `SELECT *` and `GROUP BY`, loaded purely from Iceberg + the
