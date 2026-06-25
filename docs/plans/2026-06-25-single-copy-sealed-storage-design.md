@@ -160,7 +160,16 @@ coupling, and it **removes** the dual-write crash window + reconciliation. *Conf
    `read_replica_serves_select_star_from_iceberg` passes live; existing replica aggregation e2e still passes
    (no double-count). **Upsert validity-bitmap application + writer-node native-scan repoint deferred to step
    4** (positional bitmap aligns to one copy only after the single-write flip).
-3. **PK-rebuild + index-build sources → Iceberg / seal-time batches** (paths #3/#4).
+3. **PK-rebuild + index-build sources → Iceberg / seal-time batches** (paths #3/#4). **DONE + VERIFIED** —
+   grounded finding (see `2026-06-25-single-copy-step3-rebuild-sources-design.md`): the PK-rebuild
+   (`recovery.rs`) and indexer-rebuild (`indexer.rs`) reads already go through a segment's `parquet_location`
+   via `read_record_batches` (the same primitive step 2 proved against Iceberg), so paths #3/#4b need NO new
+   code — they repoint at step 4 when `parquet_location` is set to the Iceberg data-file URL (single-write
+   guarantees the upsert `doc_id` alignment). The only real change: the seal path's range index now builds
+   from the in-memory sorted `merged` batch (`build_range_indexes_from_batches`, already existed) instead of
+   re-reading the local `data.parquet` — completing path #4a (every sidecar built from seal-time batches).
+   Contract test `flush_builds_range_index_from_in_memory_batch`. **Flag for step 4: route the sorted
+   `merged` batch to the sink** so the single copy's row order matches the bitmap/PK `doc_id`s.
 4. **Flip flush to single-write**: stop writing/uploading `tables/…`; seal blocks on the Iceberg commit
    (SC-1); delete reconciliation; collapse the classifier. This is the load-bearing flip — lands only after
    1–3 prove every read path serves from Iceberg.

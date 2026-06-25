@@ -269,6 +269,16 @@ pub async fn flush_batches_with_cube(
 
     let cube_build_input = cube_index_config.map(|config| (config.clone(), merged.clone()));
 
+    // Single-copy step 3: build the range index from the in-memory (sorted)
+    // `merged` batch — the SAME batch the other sidecars + the validity bitmap are
+    // built from — rather than re-reading the local `data.parquet`. Clone now,
+    // before the star-tree closure below takes ownership of `merged`. This removes
+    // the seal path's last dependency on a local Parquet re-read (the single copy
+    // lives in Iceberg from step 4 on).
+    let range_build_input = range_index_columns
+        .filter(|c| !c.is_empty())
+        .map(|cols| (cols.to_vec(), merged.clone()));
+
     // Build star-tree index inline if the table has a star-tree config.
     // The build is CPU-intensive, so run it on a blocking thread to avoid
     // starving the tokio async runtime.
@@ -373,15 +383,12 @@ pub async fn flush_batches_with_cube(
         None
     };
 
-    // Build range index if columns are configured.
-    if let Some(ri_cols) = range_index_columns.filter(|c| !c.is_empty()) {
+    // Build range index if columns are configured (from the in-memory batch —
+    // see `range_build_input` above).
+    if let Some((ri_cols, batch)) = range_build_input {
         let seg_dir = segment_dir.clone();
-        let ri_cols = ri_cols.to_vec();
-        // Read the merged batch values from the Parquet file we just wrote.
-        // This avoids keeping the full batch in memory for range index build.
-        let parquet_path = segment_dir.join("data.parquet");
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            build_range_indexes(&parquet_path, &seg_dir, &ri_cols)
+            build_range_indexes_from_batches(&[batch], &seg_dir, &ri_cols)
         })
         .await
         .context("range index build task panicked")?
@@ -1422,6 +1429,59 @@ mod tests {
             Some(expected.as_str()),
             "flush built inverted.idx but did not record its hash — recovery will \
              rebuild on every restart (FLA-122)"
+        );
+    }
+
+    /// Single-copy step 3: the seal path builds the range index from the
+    /// in-memory (sorted) batch, not by re-reading the local `data.parquet`. With
+    /// no `sorted_column`, the batch keeps input order `id = [5, 1, 3]`, so the
+    /// range index answers predicates by those exact row positions — proving it
+    /// was built from the batch in the correct order (a wrong source/order fails).
+    #[tokio::test]
+    async fn flush_builds_range_index_from_in_memory_batch() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[5, 1, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0]);
+
+        let range_cols = vec!["id".to_owned()];
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            Some(&range_cols),
+            None,
+            None,
+            0,
+            10,
+            None,
+        )
+        .await
+        .expect("flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        let seg_dir = tmp.path().join("tables").join("events").join(&meta.id);
+        let idx_path = seg_dir.join("range_id.idx");
+        assert!(
+            idx_path.exists(),
+            "flush must build the range index inline from the in-memory batch"
+        );
+
+        // Built from the batch (order [5, 1, 3]): id > 3 → row 0; id <= 1 → row 1.
+        let mut f = std::fs::File::open(&idx_path).expect("open range index");
+        let rb = crate::range_bitmap::RangeBitmap::deserialize(&mut f).expect("deserialize");
+        assert_eq!(
+            rb.gt(3).iter().collect::<Vec<u32>>(),
+            vec![0],
+            "id > 3 must select row 0 (id=5) — batch-order positions"
+        );
+        assert_eq!(
+            rb.lte(1).iter().collect::<Vec<u32>>(),
+            vec![1],
+            "id <= 1 must select row 1 (id=1) — batch-order positions"
         );
     }
 

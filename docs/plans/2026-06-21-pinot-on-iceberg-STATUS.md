@@ -7,8 +7,11 @@
 > consumption; Path #2 = thin IcebergScanSegment provider; Path #4 = sidecars from seal-time batches;
 > star-tree cadence deferred to step 5). Step 1 (WriterProperties into the sink write) DONE+VERIFIED
 > (commit d56f891). Step 2 (replica native `SELECT *` of sealed data from Iceberg, append-only + replica-only)
-> DONE+VERIFIED LIVE — design `2026-06-25-single-copy-step2-native-scan-design.md`. Next = step 3
-> (PK-rebuild + index-build sources → Iceberg) then step 4 (the single-write flip).**
+> DONE+VERIFIED LIVE — design `2026-06-25-single-copy-step2-native-scan-design.md`. Step 3 (rebuild sources;
+> design `2026-06-25-single-copy-step3-rebuild-sources-design.md`) DONE+VERIFIED — collapsed to: range index
+> builds from the in-memory batch (PK-rebuild/indexer already follow parquet_location → repoint folds into
+> step 4). Next = step 4, the single-write flip (the big one): sink writes the only copy from the sorted
+> merged batch, parquet_location → Iceberg, delete local copy + reconciliation + local-tail classifier.**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
 > iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps
