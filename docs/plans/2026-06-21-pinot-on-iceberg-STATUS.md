@@ -24,10 +24,14 @@
 > is_single_write = iceberg_sink.is_some(); flush-time PK-rebuild re-reads PK cols from the Iceberg copy for
 > M3 (read_record_batches, design path #3, = recovery primitive) via new rebuild_segment_index_from_batches;
 > M1/M2 keep local-file rebuild. **ALL M3 now single-write** (append-only + upsert). Unit test + suite
-> 1360/0/15; M1/M2 upsert unchanged. (Full upsert-M3 loop e2e rides w/ Kafka harness per 5e.) **NEXT = 4.2
-> delete reconciliation** (now dead — seal IS the commit, no locally-sealed-uncommitted segment) **then 4.3
-> collapse classifier** (owned_hybrid_split→cold=all-Iceberg; CARE: verify no double-serve since sealed
-> catalog segments now carry Iceberg parquet_location). NO-DEAD-CODE grep audit per commit. Then 4.4
+> 1360/0/15; M1/M2 upsert unchanged. (Full upsert-M3 loop e2e rides w/ Kafka harness per 5e.) **4.2 DONE+VERIFIED
+> (commit 3b2970e): reconciliation deleted** (reconcile_candidates/reconcile_one/collect_reconcile_candidates/
+> ReconcileCandidate/committed_snapshot_for + only-by-reconcile helpers + 3 tests + main.rs startup block;
+> tree-wide grep 0 refs; suite 1357/0/15). **NEXT = 4.3 collapse classifier** (owned_hybrid_split→cold=
+> all-Iceberg; delete local_tail_segments/owned_iceberg_scan_split/current_snapshot_id(sink)/
+> committed_segment_ids-if-unref + tests; CARE: query-path — sealed catalog segments now carry Iceberg
+> parquet_location, so verify NO double-serve [cold IcebergScanSegment/star-tree ∪ build_cached_segments
+> local-tail over the same Iceberg URL]; re-run hybrid e2e LIVE). NO-DEAD-CODE grep audit. Then 4.4
 > (separate follow-up) replica upsert native scan + F2.**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:

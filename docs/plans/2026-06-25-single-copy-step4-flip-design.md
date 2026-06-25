@@ -164,9 +164,12 @@ tests (`tests/s3_inmemory_e2e.rs` assertions on local-copy retention, the reconc
   rebuild (branch on local-file existence). M3 finalize publishes the upsert config. **ALL M3 is now
   single-write.** Unit test + suite 1360/0/15; M1/M2 upsert unchanged. (Full upsert-M3 loop e2e rides with
   the Kafka harness, per 5e.)
-- **4.2 — delete reconciliation (NEXT):** now unblocked — with single-write the seal *is* the Iceberg commit,
-  so no locally-sealed-uncommitted segment exists → reconciliation is dead. Inventory + grep audit.
-- **4.3 — collapse the classifier** (`owned_hybrid_split` → cold = all Iceberg; delete `local_tail_segments`
+- **4.2 — DONE+VERIFIED (commit 3b2970e): reconciliation deleted.** Removed `reconcile_candidates`,
+  `reconcile_one`, `collect_reconcile_candidates`, `ReconcileCandidate`, `committed_snapshot_for`, the
+  only-by-reconcile helpers (`object_store_for_url`/`read_offsets_topic`/`parse_segment_offset`), 3 tests, and
+  the main.rs startup block. Tree-wide grep: 0 remaining refs. Suite 1357/0/15 (1360→1357 = 3 deleted tests).
+- **4.3 — collapse the classifier (NEXT)** (`owned_hybrid_split` → cold = all Iceberg; delete
+  `local_tail_segments`
   et al.). **Care:** post-4.1c the catalog's sealed segments carry Iceberg `parquet_location`, so verify the
   aggregation path serves committed-from-Iceberg without double-serving (cold scan/star-tree ∪ local-tail).
   Inventory + grep audit. Re-run the hybrid e2e (rewritten for single-copy).
