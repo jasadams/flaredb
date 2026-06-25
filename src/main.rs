@@ -206,27 +206,9 @@ async fn main() -> Result<()> {
             )
             .context("failed to register owned Iceberg catalog for reads")?;
 
-        // Reconcile any locally-sealed segments missing from Iceberg (the
-        // dual-write crash window). Collect candidates under a brief catalog read
-        // lock, then commit them without holding the lock across the awaits.
-        let candidates = {
-            let cat = catalog_arc
-                .read()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            rust_olap::iceberg_sink::collect_reconcile_candidates(&cat, &data_dir)
-        };
-        if !candidates.is_empty() {
-            let store = object_store_config
-                .as_ref()
-                .expect("sink path validated object store above");
-            let reconciled = sink.reconcile_candidates(candidates, store).await;
-            if reconciled > 0 {
-                tracing::info!(
-                    reconciled,
-                    "reconciled locally-sealed segments into the Iceberg sink at startup"
-                );
-            }
-        }
+        // Single-copy (M3): no reconciliation pass — a sealed segment's seal IS
+        // its Iceberg commit (the ONE write), so a locally-sealed-but-uncommitted
+        // segment can no longer exist (the dual-write crash window is gone).
 
         repl_state.iceberg_sink = Some(sink);
     }
