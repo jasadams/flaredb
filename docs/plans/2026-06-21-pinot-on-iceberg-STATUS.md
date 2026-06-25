@@ -35,8 +35,13 @@
 > committed_segment_ids/current_snapshot_id all route serving; local_tail_segments is benign+defensive
 > (relevant again for 5e). NO dead code to delete, no double-serve to fix. **Step 4 NO-DEAD-CODE satisfied by
 > 4.2; the true classifier collapse folds into 4.4** (validity-aware upsert cold scan). STEP 4 SUBSTANTIVELY
-> COMPLETE: single-write flip (4.1a/b/c) + reconciliation deleted (4.2). NEXT = 4.4 (replica upsert native
-> scan + F2 + validity-aware upsert cold scan) OR 5e multi-writer — Jason's call.**
+> COMPLETE: single-write flip (4.1a/b/c) + reconciliation deleted (4.2). **4.4 IN PROGRESS** (design
+> `2026-06-25-single-copy-step4.4-upsert-read-design.md`): **4.4a DONE+VERIFIED (commit c14fa9d) = F2 fix** —
+> bare SELECT * applies the upsert validity bitmap on the native scan (OlapSchema carries the BitmapRegistry;
+> SegmentTable attaches validity ∩ match unconditionally; new valid_doc_ids_snapshot/catalog_row_count;
+> caught row_count()=valid-count so compare to physical catalog_row_count). Contract test; suite 1358/0/15.
+> **NEXT = 4.4b replica upsert** (build_engine BitmapRegistry + drop step-2 gate + load validity from shared
+> store via fetch_current; LIVE replica e2e with an invalidated upsert row). THEN 5e — Jason's call.**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
 > iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps
