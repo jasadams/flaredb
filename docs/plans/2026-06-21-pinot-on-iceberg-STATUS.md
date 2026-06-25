@@ -11,7 +11,16 @@
 > design `2026-06-25-single-copy-step3-rebuild-sources-design.md`) DONE+VERIFIED — collapsed to: range index
 > builds from the in-memory batch (PK-rebuild/indexer already follow parquet_location → repoint folds into
 > step 4). Next = step 4, the single-write flip (the big one): sink writes the only copy from the sorted
-> merged batch, parquet_location → Iceberg, delete local copy + reconciliation + local-tail classifier.**
+> merged batch, parquet_location → Iceberg, delete local copy + reconciliation + local-tail classifier.
+> Step 4 DESIGNED + APPROVED (`2026-06-25-single-copy-step4-flip-design.md`): SC-2 keep M2/local (flip M3 =
+> Iceberg-sink-configured only); SC-1 via existing Kafka-pause backpressure (fail-the-seal); rolling
+> multi-file = fail-seal guard; replica-upsert-native-scan + F2 = separate follow-up; sidecars stay local
+> (→ step 5). Decomposed 4.1a/4.1b/4.2/4.3. **4.1a DONE+VERIFIED (commit c3251ef)**: commit_segment returns
+> CommittedSegmentInfo{snapshot_id,data_files}; additive, no behavior change. **NEXT = 4.1b the behavioral
+> flip** (route sorted merged to sink; skip local data.parquet+tables/… in M3; parquet_location=Iceberg URL;
+> Iceberg-write-first; SC-1 fail-seal) + headline live container e2e (no tables/… ever written;
+> agg+SELECT *+PK-rebuild from Iceberg; crash-before-commit re-consumes from watermark). Then 4.2 delete
+> reconciliation, 4.3 collapse classifier (NO-DEAD-CODE grep audit per commit).**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
 > iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps
