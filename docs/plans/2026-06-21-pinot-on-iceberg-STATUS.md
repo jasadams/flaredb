@@ -15,12 +15,16 @@
 > Step 4 DESIGNED + APPROVED (`2026-06-25-single-copy-step4-flip-design.md`): SC-2 keep M2/local (flip M3 =
 > Iceberg-sink-configured only); SC-1 via existing Kafka-pause backpressure (fail-the-seal); rolling
 > multi-file = fail-seal guard; replica-upsert-native-scan + F2 = separate follow-up; sidecars stay local
-> (→ step 5). Decomposed 4.1a/4.1b/4.2/4.3. **4.1a DONE+VERIFIED (commit c3251ef)**: commit_segment returns
-> CommittedSegmentInfo{snapshot_id,data_files}; additive, no behavior change. **NEXT = 4.1b the behavioral
-> flip** (route sorted merged to sink; skip local data.parquet+tables/… in M3; parquet_location=Iceberg URL;
-> Iceberg-write-first; SC-1 fail-seal) + headline live container e2e (no tables/… ever written;
-> agg+SELECT *+PK-rebuild from Iceberg; crash-before-commit re-consumes from watermark). Then 4.2 delete
-> reconciliation, 4.3 collapse classifier (NO-DEAD-CODE grep audit per commit).**
+> (→ step 5). Decomposed 4.1a/4.1b/4.1c/4.2/4.3. **4.1a (c3251ef)** commit_segment returns CommittedSegmentInfo +
+> **4.1b DONE+VERIFIED (commit 23f67f5): the flip for APPEND-ONLY M3** — IcebergSegmentWrite threaded into
+> flush_batches_with_cube; M3 commits the sorted merged to the sink (the ONE write) + parquet_location =
+> Iceberg URL; no local data.parquet/tables/…; sidecars still from merged; SC-1 fail-seal via Kafka-pause.
+> M1/M2 unchanged. LIVE e2e m3_flush_writes_no_tables_object_only_iceberg (no tables/… object) + sink/hybrid/
+> replica e2e green; suite 1359/0/14. **NEXT = 4.1c upsert-M3 flip** (flush-time PK-rebuild + initial validity
+> bitmap from the in-memory merged batch, since M3 writes no local data.parquet) — ALL M3 single-write after
+> this. Then 4.2 delete reconciliation + 4.3 collapse classifier (both GATED on 4.1c — still load-bearing for
+> upsert-M3 dual-write until then; NO-DEAD-CODE grep audit per commit). Then 4.4 (separate follow-up) replica
+> upsert native scan + F2.**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
 > iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps

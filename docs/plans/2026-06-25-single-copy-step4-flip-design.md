@@ -147,14 +147,24 @@ tests (`tests/s3_inmemory_e2e.rs` assertions on local-copy retention, the reconc
 ---
 
 ## 7. Decomposition (each its own verifiable commit)
-- **4.1 — the flip (core):** Iceberg-write-first ordering; route the sorted merged batch to the sink;
-  `commit_segment` returns the data-file URL/size/rows; catalog records `parquet_location = Iceberg URL`; M3
-  stops writing local `data.parquet`/`tables/…`; SC-1 (commit failure fails the seal). Container e2e:
-  **no `tables/…` object ever written**; aggregation + `SELECT *` + PK-rebuild-on-restart all serve from
-  Iceberg; crash-before-commit re-consumes from the watermark.
-- **4.2 — delete reconciliation** (dead after 4.1). Inventory + grep audit.
+- **4.1a — DONE+VERIFIED (commit c3251ef):** `commit_segment` returns the data-file URL/size/rows
+  (`CommittedSegmentInfo`); additive foundation.
+- **4.1b — DONE+VERIFIED (commit 23f67f5): the flip for APPEND-ONLY M3.** `IcebergSegmentWrite` threaded into
+  `flush_batches_with_cube`; M3 commits the sorted `merged` to the sink (the ONE write) and records the
+  Iceberg URL as `parquet_location` — no local `data.parquet`/`tables/…`; sidecars still build from `merged`
+  (steps 1+3); `single_committed_file` rolling guard; `finalize_committed_segment` (no 2nd commit); SC-1
+  (commit failure → flush fails → existing Kafka-pause backpressure). M1/M2 byte-for-byte unchanged. LIVE e2e
+  `m3_flush_writes_no_tables_object_only_iceberg` (no `tables/…` object, no local copy); sink/hybrid/replica
+  e2e green; suite 1359/0/14. **Grounded scoping finding:** the flip is APPEND-ONLY because upsert's
+  flush-time PK-rebuild + validity bitmap are positionally coupled to the local sorted copy.
+- **4.1c — upsert-M3 flip (NEXT):** make the upsert seal single-write too — flush-time PK-rebuild + the
+  initial validity bitmap built from the in-memory `merged` batch (not the local `data.parquet`, which M3 no
+  longer writes), so `post_flush_updates`' upsert block works with no local file. Only after this is ALL M3
+  single-write.
+- **4.2 — delete reconciliation** — gated on 4.1c (reconciliation is still load-bearing for the upsert-M3
+  dual-write window until then). Inventory + grep audit.
 - **4.3 — collapse the classifier** (`owned_hybrid_split` → cold = all Iceberg; delete `local_tail_segments`
-  et al.). Inventory + grep audit. Re-run the hybrid e2e (rewritten for single-copy).
+  et al.) — gated on 4.1c. Inventory + grep audit. Re-run the hybrid e2e (rewritten for single-copy).
 - (**4.4 — replica upsert native scan + F2: separate follow-up, not step 4.**)
 
 ## 8. Testability (contract-test-first; I run container e2e live)
