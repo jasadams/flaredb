@@ -161,6 +161,45 @@ Each step is independently testable; step 4 is the point of no return (the local
   absent in S3, (b) all read paths (aggregation, `SELECT *`, PK rebuild on restart) serve from Iceberg, (c)
   crash-before-commit re-consumes from the watermark (no loss, no partial seal).
 
+## 10. Acceptance criteria — NO DEAD CODE (explicit; Jason's requirement)
+
+This phase removes more code than it adds, so "done" **requires** that every path the single-copy model
+obsoletes is **deleted, not orphaned**. This is part of the definition of done, not a nice-to-have.
+
+- **Delete, don't disable.** No `#[allow(dead_code)]` / `#[allow(unused)]`, no `#[cfg(...)]`-gating to hide a
+  removed path, no commented-out blocks "for later." If a path is obsolete, the code is gone.
+- **Specific code expected to end up fully deleted** (verify each is unreferenced first):
+  - the a1 local-Parquet write + `tables/…` upload in `flush.rs` (incl. the "local copy retained until
+    indexes built" dance and the local-file removal step);
+  - reconciliation: `collect_reconcile_candidates`, `IcebergSink::reconcile_candidates` / `reconcile_one`,
+    `ReconcileCandidate`, and the startup reconcile call in `main.rs`;
+  - the committed-vs-local-tail classifier if it collapses: `local_tail_segments`,
+    `SegmentQueryPlanner::owned_hybrid_split` / `owned_iceberg_scan_split` complexity → reduced to
+    hot(mutable) ∪ cold(all Iceberg). (`committed_segment_ids` / `current_snapshot_id` may still have
+    callers — e.g. 5a `hydrate_replica_catalog`; **verify before deleting**, don't assume.)
+  - `parquet_location`-for-sealed-segment plumbing in the catalog + `OlapSchema`/scan paths once sealed reads
+    go through Iceberg;
+  - the sink's "best-effort, never blocking the seal" branches/wording, replaced by the seal-blocking commit
+    (SC-1).
+- **Compiler/clippy dead-code clean.** `cargo build` + `cargo clippy` (with `-j 2`,
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true`) emit **zero** `dead_code` / `unused_variables` / `unused_imports` /
+  `unused_must_use` / unused-field warnings **in changed files** — and each is fixed by **deletion**, never
+  suppressed.
+- **Manual audit for `pub` lib items (CRITICAL).** The compiler does **NOT** flag unused `pub` items in the
+  `rust_olap` lib crate (they're assumed externally usable), so the `dead_code` lint will miss orphaned
+  `pub fn`/`pub struct`/`pub` fields this phase strands. For every symbol the change orphans, `grep` the
+  whole tree (`src/`, `tests/`, `examples/`) for remaining references; if there are none, **delete it**. Do
+  not leave a now-unreferenced `pub` item behind.
+- **Delete the tests of deleted paths too** — reconciliation tests, dual-write/duplication tests, local-tail
+  classifier tests, etc. No test may remain asserting behavior that no longer exists or referencing a removed
+  symbol.
+- **No dead state/config/CLI.** Struct fields, `ReplState`/`LoopContext` members, CLI flags, or catalog
+  bookkeeping that lose all readers are removed (e.g. any reconcile-related state; `parquet_location`-on-
+  sealed bookkeeping). (`LoopContext.validity_store` and the 5c.2 paths stay — they're still used.)
+- **Auditable removal inventory.** Each deletion increment's commit message (or the PR body) lists the
+  **removed symbols/files** plus a `grep` result showing **zero remaining references** — so the deletion is
+  verifiable, not assumed. A reviewer should be able to confirm "nothing dead was left" from that inventory.
+
 **The win:** one copy of sealed data, in Iceberg, read by everyone — the architecture the project was
 always aiming at, taken directly instead of staged. Net *less* code (no dual-write, no reconciliation, no
-local-tail classifier).
+local-tail classifier) — **and the codebase must actually shrink, with no orphaned remnants left behind.**

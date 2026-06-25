@@ -8,6 +8,12 @@
 > §7 sequencing. The "first move = 5e" guidance in §8 below is **superseded** — the single-copy storage
 > unification comes first; 5e (multi-writer) follows it. Everything else in this handoff (phase status,
 > build mechanics, hard-won facts, dep blockers, how to work with Jason) still holds.
+>
+> **Explicit acceptance criterion for the single-copy phase (Jason): NO DEAD CODE.** It removes more code
+> than it adds — every obsoleted path must be *deleted, not orphaned* (no `#[allow(dead_code)]`, no
+> commented-out blocks; delete the tests of removed paths). The compiler's `dead_code` lint does NOT catch
+> orphaned `pub` items in the `rust_olap` lib crate, so each deletion increment must include a manual
+> tree-wide `grep` audit + a removal inventory in its commit message. See the design's §10.
 
 You are picking up a multi-session initiative to make FlareDB a **"Pinot-on-Iceberg"** engine: point at an
 Iceberg catalog, query it, accelerate with star-tree indexes, seal real-time data *into* Iceberg, query a
