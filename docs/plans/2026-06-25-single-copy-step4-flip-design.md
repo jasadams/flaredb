@@ -157,14 +157,19 @@ tests (`tests/s3_inmemory_e2e.rs` assertions on local-copy retention, the reconc
   `m3_flush_writes_no_tables_object_only_iceberg` (no `tables/…` object, no local copy); sink/hybrid/replica
   e2e green; suite 1359/0/14. **Grounded scoping finding:** the flip is APPEND-ONLY because upsert's
   flush-time PK-rebuild + validity bitmap are positionally coupled to the local sorted copy.
-- **4.1c — upsert-M3 flip (NEXT):** make the upsert seal single-write too — flush-time PK-rebuild + the
-  initial validity bitmap built from the in-memory `merged` batch (not the local `data.parquet`, which M3 no
-  longer writes), so `post_flush_updates`' upsert block works with no local file. Only after this is ALL M3
-  single-write.
-- **4.2 — delete reconciliation** — gated on 4.1c (reconciliation is still load-bearing for the upsert-M3
-  dual-write window until then). Inventory + grep audit.
+- **4.1c — DONE+VERIFIED (commit 3882d47): upsert-M3 flip.** `is_single_write = iceberg_sink.is_some()` (no
+  longer append-only-gated). The flush-time PK-index rebuild (`post_flush_updates`) re-reads PK columns from
+  the Iceberg copy for M3 (`read_record_batches(parquet_location, pk_cols)` — design path #3, same primitive
+  as recovery, exact committed order) via new `rebuild_segment_index_from_batches`; M1/M2 keep the local-file
+  rebuild (branch on local-file existence). M3 finalize publishes the upsert config. **ALL M3 is now
+  single-write.** Unit test + suite 1360/0/15; M1/M2 upsert unchanged. (Full upsert-M3 loop e2e rides with
+  the Kafka harness, per 5e.)
+- **4.2 — delete reconciliation (NEXT):** now unblocked — with single-write the seal *is* the Iceberg commit,
+  so no locally-sealed-uncommitted segment exists → reconciliation is dead. Inventory + grep audit.
 - **4.3 — collapse the classifier** (`owned_hybrid_split` → cold = all Iceberg; delete `local_tail_segments`
-  et al.) — gated on 4.1c. Inventory + grep audit. Re-run the hybrid e2e (rewritten for single-copy).
+  et al.). **Care:** post-4.1c the catalog's sealed segments carry Iceberg `parquet_location`, so verify the
+  aggregation path serves committed-from-Iceberg without double-serving (cold scan/star-tree ∪ local-tail).
+  Inventory + grep audit. Re-run the hybrid e2e (rewritten for single-copy).
 - (**4.4 — replica upsert native scan + F2: separate follow-up, not step 4.**)
 
 ## 8. Testability (contract-test-first; I run container e2e live)
