@@ -1211,24 +1211,22 @@ impl IngestionTask {
         };
 
         if let Some(meta) = segment_meta {
-            let segment_id = meta.id.clone();
-            let flushed_validity = Self::post_flush_updates(ctx, meta, latest_offset)?;
-            Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
-            // Phase 3: after the local catalog commit, commit the sealed segment
-            // to the owned Iceberg sink (best-effort — never fails the seal).
-            let watermark = crate::iceberg_sink::OffsetWatermark::new(
-                ctx.config.topic.clone(),
-                vec![(ctx.partition, latest_offset)],
-            );
-            Self::maybe_commit_to_iceberg(
-                ctx.iceberg_sink.as_deref(),
-                &ctx.config.table_name,
-                &segment_id,
+            // Single-copy: the Iceberg copy carries the same bloom filters +
+            // sorted/no-dict encodings the local flush write applied.
+            let write_config = crate::iceberg_sink::SegmentWriteConfig {
+                bloom_filter_columns: bloom_filter_columns.as_deref(),
+                sorted_column: sorted_column.as_deref(),
+                no_dictionary_columns: no_dictionary_columns.as_deref(),
+            };
+            Self::finalize_sealed_segment(
+                ctx,
                 &frozen,
-                &watermark,
+                meta,
+                latest_offset,
                 star_tree_config.as_ref(),
+                write_config,
             )
-            .await;
+            .await?;
         }
 
         // Update segment count gauge after successful flush.
@@ -1242,6 +1240,39 @@ impl IngestionTask {
                 .set(segment_count);
         }
 
+        Ok(())
+    }
+
+    /// Post-seal finalization: apply local catalog updates + shared validity, then
+    /// commit the sealed segment to the owned Iceberg sink. Extracted from
+    /// `flush_segment` so each stays a cohesive unit.
+    async fn finalize_sealed_segment(
+        ctx: &LoopContext,
+        frozen: &[RecordBatch],
+        meta: crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
+    ) -> Result<()> {
+        let segment_id = meta.id.clone();
+        let flushed_validity = Self::post_flush_updates(ctx, meta, latest_offset)?;
+        Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
+        // Phase 3: after the local catalog commit, commit the sealed segment to
+        // the owned Iceberg sink (best-effort — never fails the seal).
+        let watermark = crate::iceberg_sink::OffsetWatermark::new(
+            ctx.config.topic.clone(),
+            vec![(ctx.partition, latest_offset)],
+        );
+        Self::maybe_commit_to_iceberg(
+            ctx.iceberg_sink.as_deref(),
+            &ctx.config.table_name,
+            &segment_id,
+            frozen,
+            &watermark,
+            star_tree_config,
+            write_config,
+        )
+        .await;
         Ok(())
     }
 
@@ -1261,6 +1292,7 @@ impl IngestionTask {
         frozen: &[RecordBatch],
         watermark: &crate::iceberg_sink::OffsetWatermark,
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
     ) {
         let Some(sink) = sink else {
             return;
@@ -1273,14 +1305,15 @@ impl IngestionTask {
         // so the owned Iceberg table matches exactly what we write.
         let arrow_schema = first.schema();
         let result = sink
-            .commit_segment(
-                table_name,
-                arrow_schema.as_ref(),
-                frozen,
+            .commit_segment(crate::iceberg_sink::SegmentCommit {
+                table: table_name,
+                arrow_schema: arrow_schema.as_ref(),
+                batches: frozen,
                 segment_id,
                 watermark,
-                0,
-            )
+                schema_id: 0,
+                write_config,
+            })
             .await;
         match &result {
             Ok(Some(snapshot_id)) => tracing::info!(
@@ -2084,6 +2117,7 @@ mod tests {
             &frozen,
             &watermark,
             Some(&cfg),
+            crate::iceberg_sink::SegmentWriteConfig::default(),
         )
         .await;
 
@@ -2123,6 +2157,7 @@ mod tests {
             &frozen,
             &watermark,
             None,
+            crate::iceberg_sink::SegmentWriteConfig::default(),
         )
         .await;
         let reloaded = memcat.load_table(&ident).await.expect("reload");

@@ -38,7 +38,8 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
 
 use rust_olap::iceberg_sink::{
-    IcebergSink, IcebergSinkConfig, OWNED_CATALOG_NAME, OffsetWatermark,
+    IcebergSink, IcebergSinkConfig, OWNED_CATALOG_NAME, OffsetWatermark, SegmentCommit,
+    SegmentWriteConfig,
 };
 use rust_olap::iceberg_startree::IcebergStarTreeRegistry;
 use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
@@ -141,14 +142,15 @@ async fn read_replica_serves_committed_from_iceberg() {
             .expect("writer sink"),
     );
     writer_sink
-        .commit_segment(
-            "events",
-            &events_schema(),
-            &[events_batch()],
-            SEGMENT_ID,
-            &OffsetWatermark::new("events", vec![(0, 100)]),
-            0,
-        )
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &events_schema(),
+            batches: &[events_batch()],
+            segment_id: SEGMENT_ID,
+            watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
         .await
         .expect("commit")
         .expect("snapshot");

@@ -76,6 +76,47 @@ pub const PROP_SCHEMA_ID: &str = "flaredb.schema_id";
 /// stateless read replica (Phase 5a) can learn it without a local `catalog.json`.
 pub const PROP_STAR_TREE_CONFIG: &str = "flaredb.config.star_tree";
 
+/// A table's Parquet write-tuning config (single-copy sealed storage, step 1).
+///
+/// Threaded into the sink so the single Iceberg-committed copy of a sealed
+/// segment carries the SAME optimizations the local flush write applied
+/// (per-column bloom filters + sorted/no-dict delta encodings). Borrowed +
+/// `Copy` so callers pass it cheaply from the config they already hold;
+/// `default()` (all `None`) yields only the standard row-group sizing — the
+/// genuine "no special tuning" case, not a degraded fallback.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SegmentWriteConfig<'a> {
+    /// Per-column bloom filter configs (column, FPP, optional NDV).
+    pub bloom_filter_columns: Option<&'a [crate::catalog::BloomFilterColumnConfig]>,
+    /// The table's sorted column (delta-encoded, dictionary disabled).
+    pub sorted_column: Option<&'a str>,
+    /// High-cardinality columns written without a dictionary (delta-encoded).
+    pub no_dictionary_columns: Option<&'a [String]>,
+}
+
+/// A request to commit one sealed segment as an Iceberg snapshot.
+///
+/// Bundles the data, its identity, the offset watermark, and the write tuning so
+/// the commit entry point stays one cohesive argument instead of a long
+/// positional list.
+#[derive(Debug)]
+pub struct SegmentCommit<'a> {
+    /// The owned table name (namespaced under the sink's namespace).
+    pub table: &'a str,
+    /// The committed schema (the post-capture batch schema).
+    pub arrow_schema: &'a ArrowSchema,
+    /// The segment's rows.
+    pub batches: &'a [RecordBatch],
+    /// The deterministic segment id (idempotency key).
+    pub segment_id: &'a str,
+    /// The Kafka offset watermark stamped into the snapshot summary.
+    pub watermark: &'a OffsetWatermark,
+    /// The schema id stamped into the snapshot summary.
+    pub schema_id: i32,
+    /// Parquet write tuning for the committed copy.
+    pub write_config: SegmentWriteConfig<'a>,
+}
+
 /// The highest Kafka offset, per partition, included in a sealed segment.
 ///
 /// Stamped into the snapshot summary so recovery and the Phase-4 hot/cold
@@ -281,15 +322,16 @@ impl IcebergSink {
     /// # Errors
     /// Table creation, data-file write, or commit failures (incl. OCC conflicts —
     /// the caller may retry).
-    pub async fn commit_segment(
-        &self,
-        table: &str,
-        arrow_schema: &ArrowSchema,
-        batches: &[RecordBatch],
-        segment_id: &str,
-        watermark: &OffsetWatermark,
-        schema_id: i32,
-    ) -> Result<Option<i64>> {
+    pub async fn commit_segment(&self, commit: SegmentCommit<'_>) -> Result<Option<i64>> {
+        let SegmentCommit {
+            table,
+            arrow_schema,
+            batches,
+            segment_id,
+            watermark,
+            schema_id,
+            write_config,
+        } = commit;
         let tbl = self.ensure_table(table, arrow_schema).await?;
 
         if snapshot_id_for_segment(&tbl, segment_id).is_some() {
@@ -297,7 +339,8 @@ impl IcebergSink {
             return Ok(None);
         }
 
-        let data_files = write_batches_as_data_files(&tbl, batches, segment_id)
+        let props = build_segment_writer_properties(arrow_schema, write_config);
+        let data_files = write_batches_as_data_files(&tbl, batches, segment_id, props)
             .await
             .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
@@ -589,14 +632,19 @@ impl IcebergSink {
         }
         let watermark = OffsetWatermark::new(c.topic.clone(), vec![(c.partition, c.offset)]);
         let snapshot = self
-            .commit_segment(
-                &c.table,
-                schema.as_ref(),
-                &batches,
-                &c.segment_id,
-                &watermark,
-                0,
-            )
+            .commit_segment(SegmentCommit {
+                table: &c.table,
+                arrow_schema: schema.as_ref(),
+                batches: &batches,
+                segment_id: &c.segment_id,
+                watermark: &watermark,
+                schema_id: 0,
+                // Reconciliation re-reads an already-written Parquet into memory
+                // (the on-disk encodings don't survive the round-trip) and has no
+                // table config to hand; the default re-applies standard row-group
+                // sizing. (This whole path is removed in the single-copy flip.)
+                write_config: SegmentWriteConfig::default(),
+            })
             .await?;
         Ok(snapshot.is_some())
     }
@@ -726,13 +774,36 @@ fn snapshot_id_for_segment(table: &Table, segment_id: &str) -> Option<i64> {
     })
 }
 
+/// Build the `WriterProperties` for a sealed segment from the table's write
+/// config, reusing the SAME `build_writer_properties` the local flush write uses
+/// (segment.rs) so the single Iceberg copy is byte-for-byte tuned identically.
+fn build_segment_writer_properties(
+    arrow_schema: &ArrowSchema,
+    write_config: SegmentWriteConfig<'_>,
+) -> WriterProperties {
+    let schema: SchemaRef = Arc::new(arrow_schema.clone());
+    let sorting = crate::segment::resolve_sorting_columns(&schema, write_config.sorted_column);
+    crate::segment::build_writer_properties(
+        write_config.bloom_filter_columns,
+        sorting,
+        &schema,
+        write_config.sorted_column,
+        write_config.no_dictionary_columns,
+    )
+}
+
 /// Write `batches` as one (or more) Iceberg data file(s) under the table's
 /// warehouse location via iceberg-rust's `DataFileWriter` (which derives the
 /// `DataFile` descriptor + column stats for us).
+///
+/// `props` shapes the written Parquet (per-column bloom filters, sorted/no-dict
+/// encodings, row-group sizing). Single-copy sealed storage: the one Iceberg
+/// copy carries the SAME optimizations the local flush write used to apply.
 async fn write_batches_as_data_files(
     table: &Table,
     batches: &[RecordBatch],
     file_prefix: &str,
+    props: WriterProperties,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let location_generator =
         DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
@@ -742,10 +813,8 @@ async fn write_batches_as_data_files(
     // counter — so a fixed prefix would re-emit the same path.)
     let file_name_generator =
         DefaultFileNameGenerator::new(file_prefix.to_owned(), None, DataFileFormat::Parquet);
-    let parquet_writer_builder = ParquetWriterBuilder::new(
-        WriterProperties::builder().build(),
-        table.metadata().current_schema().clone(),
-    );
+    let parquet_writer_builder =
+        ParquetWriterBuilder::new(props, table.metadata().current_schema().clone());
     let rolling = RollingFileWriterBuilder::new_with_default_file_size(
         parquet_writer_builder,
         table.file_io().clone(),
@@ -1064,10 +1133,18 @@ mod tests {
         // Commit two segments at increasing offsets.
         for (id, off) in [("events__p0__o10", 10), ("events__p0__o20", 20)] {
             let w = OffsetWatermark::new("events", vec![(0, off)]);
-            sink.commit_segment("events", &schema, std::slice::from_ref(&batch), id, &w, 0)
-                .await
-                .expect("commit")
-                .expect("snapshot");
+            sink.commit_segment(SegmentCommit {
+                table: "events",
+                arrow_schema: &schema,
+                batches: std::slice::from_ref(&batch),
+                segment_id: id,
+                watermark: &w,
+                schema_id: 0,
+                write_config: SegmentWriteConfig::default(),
+            })
+            .await
+            .expect("commit")
+            .expect("snapshot");
         }
 
         let committed = sink.committed_segment_ids("events").await;
@@ -1082,6 +1159,147 @@ mod tests {
         // An unknown table yields an empty set / no watermark.
         assert!(sink.committed_segment_ids("nope").await.is_empty());
         assert!(sink.current_watermark("nope").await.is_none());
+    }
+
+    /// Commit one `events` segment to a fresh memory catalog at `warehouse` and
+    /// return the sink (its catalog + `FileIO` stay alive to read the data file
+    /// back). Helper for `sealed_iceberg_copy_carries_bloom_filter_from_write_config`.
+    async fn commit_one_for_bloom_test(
+        warehouse: &str,
+        write_config: SegmentWriteConfig<'_>,
+    ) -> IcebergSink {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder};
+
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse.to_owned())]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink = IcebergSink::with_catalog(memcat, "flaredb");
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["US", "DE", "JP"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        let w = OffsetWatermark::new("events", vec![(0, 10)]);
+        sink.commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: std::slice::from_ref(&batch),
+            segment_id: "events__p0__o10",
+            watermark: &w,
+            schema_id: 0,
+            write_config,
+        })
+        .await
+        .expect("commit")
+        .expect("snapshot");
+        sink
+    }
+
+    /// Whether the sole committed `events` data file's `column` chunk carries a
+    /// bloom filter. Reads through the table's `FileIO` (scheme-agnostic) using the
+    /// data-file path from the scan plan, then inspects the Parquet footer.
+    async fn committed_column_has_bloom(sink: &IcebergSink, column: &str) -> bool {
+        use futures::StreamExt;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let ident = TableIdent::new(
+            NamespaceIdent::new("flaredb".to_owned()),
+            "events".to_owned(),
+        );
+        let tbl = sink.catalog().load_table(&ident).await.expect("load table");
+        let mut tasks = tbl
+            .scan()
+            .build()
+            .expect("scan")
+            .plan_files()
+            .await
+            .expect("plan files");
+        let mut paths = Vec::new();
+        while let Some(task) = tasks.next().await {
+            paths.push(task.expect("scan task").data_file_path().to_owned());
+        }
+        assert_eq!(paths.len(), 1, "expected exactly one committed data file");
+        let bytes = tbl
+            .file_io()
+            .new_input(&paths[0])
+            .expect("input file")
+            .read()
+            .await
+            .expect("read data file");
+        let reader = SerializedFileReader::new(bytes).expect("parquet reader");
+        let rg = reader.metadata().row_group(0);
+        let col = rg
+            .columns()
+            .iter()
+            .find(|c| c.column_path().string() == column)
+            .expect("column present in row group");
+        col.bloom_filter_offset().is_some()
+    }
+
+    /// Single-copy sealed storage, step 1: the Iceberg-written copy of a sealed
+    /// segment carries the Parquet optimizations from the table's write config —
+    /// here a per-column bloom filter. With a bloom config on `country`, the
+    /// committed data file's `country` column chunk has a bloom-filter offset;
+    /// with the default (no) config it does NOT. The two-way assertion proves the
+    /// `WriterProperties` are actually threaded through `commit_segment`, not that
+    /// the writer emits blooms on its own (the test would pass with the old
+    /// default-props writer if it only asserted presence after a no-op change).
+    #[tokio::test]
+    async fn sealed_iceberg_copy_carries_bloom_filter_from_write_config() {
+        use crate::catalog::BloomFilterColumnConfig;
+
+        // With a bloom config on `country`, the committed copy carries the bloom.
+        let tmp_bloom = tempfile::tempdir().expect("tmp");
+        let bloom_cols = [BloomFilterColumnConfig {
+            column: "country".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let bloom_sink = commit_one_for_bloom_test(
+            tmp_bloom.path().to_str().expect("utf8"),
+            SegmentWriteConfig {
+                bloom_filter_columns: Some(&bloom_cols),
+                sorted_column: None,
+                no_dictionary_columns: None,
+            },
+        )
+        .await;
+        assert!(
+            committed_column_has_bloom(&bloom_sink, "country").await,
+            "the Iceberg copy must carry the bloom filter from the write config",
+        );
+
+        // Control: with the default (no) config, no bloom is written — proving the
+        // bloom above came from the threaded WriterProperties, not the writer.
+        let tmp_default = tempfile::tempdir().expect("tmp");
+        let default_sink = commit_one_for_bloom_test(
+            tmp_default.path().to_str().expect("utf8"),
+            SegmentWriteConfig::default(),
+        )
+        .await;
+        assert!(
+            !committed_column_has_bloom(&default_sink, "country").await,
+            "the default write config must not emit a bloom filter",
+        );
     }
 
     /// Phase 5d spike (Decision D1): two writers sharing one catalog append
@@ -1133,14 +1351,15 @@ mod tests {
         // Establish a common base snapshot (table created + one segment) so the
         // two concurrent commits below genuinely race from the same starting point.
         sink_a
-            .commit_segment(
-                "events",
-                &schema,
-                std::slice::from_ref(&batch),
-                "events__p0__o0",
-                &OffsetWatermark::new("events", vec![(0, 0)]),
-                0,
-            )
+            .commit_segment(SegmentCommit {
+                table: "events",
+                arrow_schema: &schema,
+                batches: std::slice::from_ref(&batch),
+                segment_id: "events__p0__o0",
+                watermark: &OffsetWatermark::new("events", vec![(0, 0)]),
+                schema_id: 0,
+                write_config: SegmentWriteConfig::default(),
+            })
             .await
             .expect("base commit")
             .expect("base snapshot");
@@ -1149,22 +1368,24 @@ mod tests {
         // retry — iceberg-rust must reconcile the second onto the first internally.
         let wm_a = OffsetWatermark::new("events", vec![(1, 0)]);
         let wm_b = OffsetWatermark::new("events", vec![(2, 0)]);
-        let fa = sink_a.commit_segment(
-            "events",
-            &schema,
-            std::slice::from_ref(&batch),
-            "events__p1__o0",
-            &wm_a,
-            0,
-        );
-        let fb = sink_b.commit_segment(
-            "events",
-            &schema,
-            std::slice::from_ref(&batch),
-            "events__p2__o0",
-            &wm_b,
-            0,
-        );
+        let fa = sink_a.commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: std::slice::from_ref(&batch),
+            segment_id: "events__p1__o0",
+            watermark: &wm_a,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        });
+        let fb = sink_b.commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: std::slice::from_ref(&batch),
+            segment_id: "events__p2__o0",
+            watermark: &wm_b,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        });
         let (ra, rb) = tokio::join!(fa, fb);
         ra.expect("writer A commit (no manual retry)")
             .expect("snapshot A");

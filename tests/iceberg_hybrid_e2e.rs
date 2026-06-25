@@ -42,7 +42,8 @@ use testcontainers::{GenericImage, ImageExt};
 
 use rust_olap::catalog::Catalog;
 use rust_olap::iceberg_sink::{
-    IcebergSink, IcebergSinkConfig, OWNED_CATALOG_NAME, OffsetWatermark,
+    IcebergSink, IcebergSinkConfig, OWNED_CATALOG_NAME, OffsetWatermark, SegmentCommit,
+    SegmentWriteConfig,
 };
 use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
 use rust_olap::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
@@ -170,14 +171,15 @@ async fn hybrid_no_double_count_across_seal() {
 
     // Commit the segment to the owned Iceberg catalog (the cold-tier copy — the
     // canonical rows, WITHOUT the local sentinel).
-    sink.commit_segment(
-        "events",
-        &events_schema(),
-        &[batch_of(&iceberg_rows())],
-        SEGMENT_ID,
-        &OffsetWatermark::new("events", vec![(0, 100)]),
-        0,
-    )
+    sink.commit_segment(SegmentCommit {
+        table: "events",
+        arrow_schema: &events_schema(),
+        batches: &[batch_of(&iceberg_rows())],
+        segment_id: SEGMENT_ID,
+        watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
+        schema_id: 0,
+        write_config: SegmentWriteConfig::default(),
+    })
     .await
     .expect("commit_segment")
     .expect("snapshot");
@@ -258,14 +260,15 @@ async fn cold_scan_serves_committed_without_startree() {
     );
 
     // Committed cold copy (canonical rows, no sentinel).
-    sink.commit_segment(
-        "events",
-        &events_schema(),
-        &[batch_of(&iceberg_rows())],
-        SEGMENT_ID,
-        &OffsetWatermark::new("events", vec![(0, 100)]),
-        0,
-    )
+    sink.commit_segment(SegmentCommit {
+        table: "events",
+        arrow_schema: &events_schema(),
+        batches: &[batch_of(&iceberg_rows())],
+        segment_id: SEGMENT_ID,
+        watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
+        schema_id: 0,
+        write_config: SegmentWriteConfig::default(),
+    })
     .await
     .expect("commit_segment")
     .expect("snapshot");

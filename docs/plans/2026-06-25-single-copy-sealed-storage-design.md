@@ -1,7 +1,20 @@
 # Single-Copy Sealed Storage — Iceberg as the *only* store for sealed data
 
 **Date:** 2026-06-25
-**Status:** Design — pre-implementation, **awaiting Jason's review**. (Spike DONE — §2.)
+**Status:** **APPROVED by Jason 2026-06-25** — implementing per §7. (Spike DONE — §2.)
+
+> **Decisions settled at review (Jason, 2026-06-25):**
+> - **SC-1 — ACCEPTED.** Seal blocks on the Iceberg commit. **Refinement:** freezing a mutable segment and
+>   committing it are decoupled from ongoing consumption — ingestion rolls to a new mutable segment and keeps
+>   consuming while frozen segments drain to Iceberg; the block is on **memory pressure** (frozen-uncommitted
+>   pile-up), not a per-seal stall. A prolonged Iceberg outage backs up the mutable tier; accepted pre-prod.
+> - **Path #2 — thin `IcebergScanSegment`-backed `TableProvider`** for `SELECT *` on sealed data (NOT
+>   iceberg-rust's `IcebergTableProvider`), because this path must apply the 5c.2 shared validity bitmap for
+>   upsert tables — reusing the foreign-read provider would silently resurrect deleted upsert rows.
+> - **Path #4 — build index sidecars at seal time from the in-memory batches** (already pinned by SC-1) ;
+>   `BackgroundIndexer` reads from Iceberg only for async rebuild/repair.
+> - **Star-tree binding cadence** (per-seal additive vs full rebuild) — **deferred to step 5** (the index
+>   work), not a blocker for steps 1–4.
 **Supersedes / subsumes:** Phase 4b (`2026-06-22-phase4b-drop-duplication-design.md`, the a1 copy-delete),
 the upsert-cold-scan follow-up, and the "OlapSchema native-scan has no Iceberg route" gap. Reframes the
 remaining roadmap (was "dual-write now, collapse later"; now "single copy from here").
@@ -125,8 +138,18 @@ coupling, and it **removes** the dual-write crash window + reconciliation. *Conf
 ---
 
 ## 7. Sequencing (keep the tree green; pre-prod so no data migration)
-1. **Carry our `WriterProperties` into the sink write** (`write_batches_as_data_files` takes + uses
-   `build_writer_properties`). Additive; the Iceberg copy gains bloom/encodings. Verifiable in isolation.
+1. **Carry our `WriterProperties` into the sink write** — **DONE + VERIFIED (container-free).**
+   `write_batches_as_data_files` now takes a `WriterProperties`; `commit_segment` builds it from a new
+   `SegmentWriteConfig` (bloom + sorted/no-dict) via `build_segment_writer_properties` (reuses
+   `segment::build_writer_properties` — the SAME tuning the local flush write applies). The seal path
+   (`flush_segment` → `finalize_sealed_segment` → `maybe_commit_to_iceberg` → `commit_segment`) threads the
+   table's write config; reconcile + tests pass `SegmentWriteConfig::default()`. `commit_segment`'s arg list
+   was bundled into a `SegmentCommit` request struct (avoids `too_many_arguments` without `#[allow]`).
+   Contract test `iceberg_sink::tests::sealed_iceberg_copy_carries_bloom_filter_from_write_config`: a bloom
+   config makes the committed Iceberg data file's column chunk carry a `bloom_filter_offset`; the default
+   config does NOT (two-way assertion proves the props are threaded, not writer-default). Reads the footer
+   via the table `FileIO` (scheme-agnostic). Full non-container suite 1355/0 (13 container `#[ignore]`);
+   clippy zero-new in changed files; fmt clean.
 2. **OlapSchema native-scan → Iceberg** for sealed data (path #2), incl. validity-bitmap application.
    Container e2e: `SELECT *` over committed data on a node with no local copy.
 3. **PK-rebuild + index-build sources → Iceberg / seal-time batches** (paths #3/#4).

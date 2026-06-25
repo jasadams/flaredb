@@ -40,6 +40,7 @@ use testcontainers::{GenericImage, ImageExt};
 
 use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID,
+    SegmentCommit, SegmentWriteConfig,
 };
 use rust_olap::object_storage::ObjectStorageConfig;
 
@@ -88,14 +89,15 @@ async fn seal_commits_iceberg_snapshot_with_offset_watermark() {
 
     // ── Commit the sealed segment. ───────────────────────────────────────────
     let snapshot_id = sink
-        .commit_segment(
-            "events",
-            &events_schema(),
-            &[batch],
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &events_schema(),
+            batches: &[batch],
             segment_id,
-            &watermark,
-            0,
-        )
+            watermark: &watermark,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
         .await
         .expect("commit_segment")
         .expect("a fresh segment must produce a snapshot");
@@ -152,28 +154,30 @@ async fn seal_iceberg_commit_is_idempotent() {
     let segment_id = "events__p0__o100";
 
     let first = sink
-        .commit_segment(
-            "events",
-            &events_schema(),
-            &[events_batch()],
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &events_schema(),
+            batches: &[events_batch()],
             segment_id,
-            &watermark,
-            0,
-        )
+            watermark: &watermark,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
         .await
         .expect("first commit")
         .expect("first commit produces a snapshot");
 
     // Re-committing the same deterministic segment id must be a no-op.
     let second = sink
-        .commit_segment(
-            "events",
-            &events_schema(),
-            &[events_batch()],
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &events_schema(),
+            batches: &[events_batch()],
             segment_id,
-            &watermark,
-            0,
-        )
+            watermark: &watermark,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
         .await
         .expect("second commit");
     assert_eq!(second, None, "re-committing the same segment id must skip");

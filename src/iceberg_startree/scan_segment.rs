@@ -199,14 +199,15 @@ mod tests {
             ],
         )
         .expect("batch");
-        sink.commit_segment(
-            "events",
-            &schema,
-            std::slice::from_ref(&batch),
-            "events__p0__o0",
-            &OffsetWatermark::new("events", vec![(0, 0)]),
-            0,
-        )
+        sink.commit_segment(crate::iceberg_sink::SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: std::slice::from_ref(&batch),
+            segment_id: "events__p0__o0",
+            watermark: &OffsetWatermark::new("events", vec![(0, 0)]),
+            schema_id: 0,
+            write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+        })
         .await
         .expect("commit")
         .expect("snapshot");
