@@ -27,12 +27,16 @@
 > 1360/0/15; M1/M2 upsert unchanged. (Full upsert-M3 loop e2e rides w/ Kafka harness per 5e.) **4.2 DONE+VERIFIED
 > (commit 3b2970e): reconciliation deleted** (reconcile_candidates/reconcile_one/collect_reconcile_candidates/
 > ReconcileCandidate/committed_snapshot_for + only-by-reconcile helpers + 3 tests + main.rs startup block;
-> tree-wide grep 0 refs; suite 1357/0/15). **NEXT = 4.3 collapse classifier** (owned_hybrid_split→cold=
-> all-Iceberg; delete local_tail_segments/owned_iceberg_scan_split/current_snapshot_id(sink)/
-> committed_segment_ids-if-unref + tests; CARE: query-path — sealed catalog segments now carry Iceberg
-> parquet_location, so verify NO double-serve [cold IcebergScanSegment/star-tree ∪ build_cached_segments
-> local-tail over the same Iceberg URL]; re-run hybrid e2e LIVE). NO-DEAD-CODE grep audit. Then 4.4
-> (separate follow-up) replica upsert native scan + F2.**
+> tree-wide grep 0 refs; suite 1357/0/15). **4.3 GROUNDED FINDING (not a deletion):** the classifier is
+> REPURPOSED, not dead — local_tail_segments is always-empty post-4.1c AND there's no double-serve (cold
+> non-empty ⟹ tail empty; upsert-no-star-tree returns segment_metas directly → build_cached_segments serves
+> them as ParquetSegment over the Iceberg parquet_location WITH validity = the load-bearing upsert committed
+> serving until a validity-aware cold scan exists =4.4). owned_hybrid_split/owned_iceberg_scan_split/
+> committed_segment_ids/current_snapshot_id all route serving; local_tail_segments is benign+defensive
+> (relevant again for 5e). NO dead code to delete, no double-serve to fix. **Step 4 NO-DEAD-CODE satisfied by
+> 4.2; the true classifier collapse folds into 4.4** (validity-aware upsert cold scan). STEP 4 SUBSTANTIVELY
+> COMPLETE: single-write flip (4.1a/b/c) + reconciliation deleted (4.2). NEXT = 4.4 (replica upsert native
+> scan + F2 + validity-aware upsert cold scan) OR 5e multi-writer — Jason's call.**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
 > iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps

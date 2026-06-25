@@ -168,12 +168,23 @@ tests (`tests/s3_inmemory_e2e.rs` assertions on local-copy retention, the reconc
   `reconcile_one`, `collect_reconcile_candidates`, `ReconcileCandidate`, `committed_snapshot_for`, the
   only-by-reconcile helpers (`object_store_for_url`/`read_offsets_topic`/`parse_segment_offset`), 3 tests, and
   the main.rs startup block. Tree-wide grep: 0 remaining refs. Suite 1357/0/15 (1360→1357 = 3 deleted tests).
-- **4.3 — collapse the classifier (NEXT)** (`owned_hybrid_split` → cold = all Iceberg; delete
-  `local_tail_segments`
-  et al.). **Care:** post-4.1c the catalog's sealed segments carry Iceberg `parquet_location`, so verify the
-  aggregation path serves committed-from-Iceberg without double-serving (cold scan/star-tree ∪ local-tail).
-  Inventory + grep audit. Re-run the hybrid e2e (rewritten for single-copy).
-- (**4.4 — replica upsert native scan + F2: separate follow-up, not step 4.**)
+- **4.3 — collapse the classifier — GROUNDED FINDING: NOT a deletion; folds into 4.4.** Tracing the code
+  post-4.1c: `local_tail_segments(metas, committed)` is *always empty* (every sealed segment is committed),
+  and there is **no double-serve** — when `cold` is non-empty (append-only star-tree / `IcebergScanSegment`)
+  the tail is empty; when `cold` is empty (upsert, no star-tree) `owned_iceberg_scan_split`'s upsert gate
+  returns `segment_metas` directly, and `build_cached_segments` serves them as `ParquetSegment`s **over the
+  Iceberg `parquet_location` with the validity bitmap applied**. That upsert path is **load-bearing** — it is
+  the only validity-filtered serving for committed upsert data until a validity-aware cold scan exists
+  (=4.4). So the classifier is **repurposed, not dead**: `owned_hybrid_split`/`owned_iceberg_scan_split`/
+  `committed_segment_ids`/`current_snapshot_id` all still route serving; `local_tail_segments` is benign
+  (returns empty today, defensively correct if committed lists ever lag — e.g. 5e multi-writer) and is
+  *called*, so clippy can't flag it — there is **no dead code to delete** and no double-serve to fix.
+  **Recommendation: step 4's NO-DEAD-CODE goal is satisfied by 4.2 (reconciliation, which was genuinely
+  dead); the true "cold = all Iceberg, no tail" collapse folds into 4.4**, where a validity-aware upsert cold
+  scan replaces the upsert-serving-via-`build_cached_segments`-over-Iceberg-URL path. Do **not** do a
+  query-path deletion now for a logically-redundant-but-defensive helper.
+- (**4.4 — replica upsert native scan + F2 + validity-aware upsert cold scan: the follow-up where the
+  classifier truly collapses.**)
 
 ## 8. Testability (contract-test-first; I run container e2e live)
 - 4.1 container e2e (the headline): a writer with an Iceberg sink ingests, seals, and **never writes a
