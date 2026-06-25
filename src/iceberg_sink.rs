@@ -86,6 +86,19 @@ pub const PROP_STAR_TREE_CONFIG: &str = "flaredb.config.star_tree";
 /// lands with step 4).
 pub const PROP_UPSERT_CONFIG: &str = "flaredb.config.upsert";
 
+/// Iceberg **table** property recording original timestamp precision.
+///
+/// Records the `FlareDB`-declared `TimeUnit` of any timestamp column whose
+/// precision Iceberg cannot store natively (millisecond or second — Iceberg has
+/// only µs/ns). Format: comma-separated `col=unit` (e.g.
+/// `event_time=ms,start_time=ms`). The Iceberg copy stores such columns as µs;
+/// every read path reconstructs the declared precision from this property and
+/// casts µs→declared so queries/`SELECT *` stay ms-visible (Pinot parity) on the
+/// writer AND a stateless replica (which has no local config). µs/ns columns are
+/// omitted (they pass through unchanged). See
+/// `docs/plans/2026-06-25-iceberg-timestamp-precision-design.md`.
+pub const PROP_TS_UNITS: &str = "flaredb.ts_units";
+
 /// One committed Iceberg data file backing a sealed segment — the inputs a read
 /// replica needs to register it as a native-scan segment (single-copy step 2).
 #[derive(Debug, Clone)]
@@ -337,11 +350,24 @@ impl IcebergSink {
                 .with_context(|| format!("failed to load owned Iceberg table '{table}'"));
         }
 
-        let schema = arrow_schema_to_schema_auto_assign_ids(arrow_schema)
+        // Iceberg has no millisecond/second timestamp; normalize those columns to
+        // µs for the Iceberg copy and record their original units in a table
+        // property so every read reconstructs the declared (ms) precision.
+        let (normalized, ts_overrides) =
+            crate::iceberg_schema::normalize_arrow_schema_for_iceberg(arrow_schema);
+        let schema = arrow_schema_to_schema_auto_assign_ids(&normalized)
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
+        let mut table_props = HashMap::new();
+        if !ts_overrides.is_empty() {
+            table_props.insert(
+                PROP_TS_UNITS.to_owned(),
+                crate::iceberg_schema::encode_ts_units(&ts_overrides),
+            );
+        }
         let creation = TableCreation::builder()
             .name(table.to_owned())
             .schema(schema)
+            .properties(table_props)
             .build();
         match self.catalog.create_table(&self.namespace, creation).await {
             Ok(t) => Ok(t),
@@ -664,7 +690,14 @@ impl IcebergSink {
             .await
             .ok()?;
         let arrow: ArrowSchema = tbl.metadata().current_schema().as_ref().try_into().ok()?;
-        Some(Arc::new(arrow))
+        // Restore FlareDB's declared timestamp precision (Iceberg stores µs; the
+        // original ms/second units are recorded in the ts_units property) so the
+        // replica registers tables — and serves queries — in the declared schema.
+        let declared = tbl.metadata().properties().get(PROP_TS_UNITS).map_or_else(
+            || arrow.clone(),
+            |units| crate::iceberg_schema::denormalize_arrow_schema(&arrow, units),
+        );
+        Some(Arc::new(declared))
     }
 
     /// List the owned tables in the sink's namespace (replica table discovery).
@@ -859,8 +892,10 @@ async fn write_batches_as_data_files(
         .context("build data writer")?;
 
     // Re-wrap each batch with the table's arrow schema so field-id metadata and
-    // nullability match what the writer expects (the columns/types are identical;
-    // only the schema object differs).
+    // nullability match what the writer expects, casting any column whose type
+    // differs — specifically millisecond/second timestamps the table stores as µs
+    // (ms→µs is a lossless ×1000 widening). Non-timestamp columns are reused
+    // zero-copy.
     let table_arrow: Arc<ArrowSchema> = Arc::new(
         table
             .metadata()
@@ -870,7 +905,7 @@ async fn write_batches_as_data_files(
             .context("derive arrow schema from table")?,
     );
     for batch in batches {
-        let aligned = RecordBatch::try_new(table_arrow.clone(), batch.columns().to_vec())
+        let aligned = crate::iceberg_schema::cast_batch_to_schema(batch, &table_arrow)
             .context("align batch to table schema")?;
         writer.write(aligned).await.context("write batch")?;
     }
@@ -1046,6 +1081,146 @@ mod tests {
         // An unknown table yields an empty set / no watermark.
         assert!(sink.committed_segment_ids("nope").await.is_empty());
         assert!(sink.current_watermark("nope").await.is_none());
+    }
+
+    /// Iceberg timestamp precision: a table with a `Timestamp(Millisecond)` column
+    /// must commit (iceberg-rust accepts only µs/ns), the Iceberg copy must store
+    /// µs, the original ms precision must be recorded in the `flaredb.ts_units`
+    /// table property, `table_arrow_schema` must reconstruct the declared **ms**
+    /// schema, and the stored instant must be the ms value scaled losslessly to µs.
+    /// Pre-fix this FAILS at the commit (the exact real-world bug).
+    #[tokio::test]
+    async fn ms_timestamp_column_commits_as_us_and_restores_to_ms() {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let warehouse = tmp.path().to_str().expect("utf8").to_owned();
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_owned(), warehouse)]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink = IcebergSink::with_catalog(Arc::clone(&memcat), "flaredb");
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("country", DataType::Utf8, true),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]));
+        let ms_value = 1_700_000_000_123_i64;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["US"])) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from(vec![ms_value])) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        let w = OffsetWatermark::new("events", vec![(0, 10)]);
+        sink.commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: std::slice::from_ref(&batch),
+            segment_id: "events__p0__o10",
+            watermark: &w,
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
+        .await
+        .expect("commit must succeed for a ms-timestamp table")
+        .expect("snapshot");
+
+        // The Iceberg table schema stores µs (Iceberg has no ms timestamp).
+        let ident = TableIdent::new(
+            NamespaceIdent::new("flaredb".to_owned()),
+            "events".to_owned(),
+        );
+        let tbl = memcat.load_table(&ident).await.expect("load table");
+        let iceberg_arrow: ArrowSchema = tbl
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .try_into()
+            .expect("arrow schema");
+        assert_eq!(
+            iceberg_arrow
+                .field_with_name("event_time")
+                .unwrap()
+                .data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+            "the Iceberg copy must store µs",
+        );
+
+        // The original ms precision is recorded as a table property.
+        let units = tbl
+            .metadata()
+            .properties()
+            .get(PROP_TS_UNITS)
+            .expect("ts_units property present");
+        assert!(
+            units.contains("event_time=ms"),
+            "ts_units must record event_time=ms, got: {units}",
+        );
+
+        // `table_arrow_schema` reconstructs the declared ms schema.
+        let declared = sink.table_arrow_schema("events").await.expect("schema");
+        assert_eq!(
+            declared.field_with_name("event_time").unwrap().data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, None),
+            "table_arrow_schema must restore ms",
+        );
+
+        // The stored instant is the ms value scaled to µs (lossless ×1000).
+        use datafusion::arrow::array::TimestampMicrosecondArray;
+        use futures::StreamExt as _;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let mut tasks = tbl
+            .scan()
+            .build()
+            .expect("scan")
+            .plan_files()
+            .await
+            .expect("plan files");
+        let mut path = None;
+        while let Some(t) = tasks.next().await {
+            path = Some(t.expect("task").data_file_path().to_owned());
+        }
+        let bytes = tbl
+            .file_io()
+            .new_input(&path.expect("one data file"))
+            .expect("input")
+            .read()
+            .await
+            .expect("read");
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .expect("reader builder")
+            .build()
+            .expect("reader");
+        let read_batch = reader.next().expect("a batch").expect("batch ok");
+        let col = read_batch
+            .column(read_batch.schema().index_of("event_time").unwrap())
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("event_time stored as µs in Iceberg");
+        assert_eq!(
+            col.value(0),
+            ms_value * 1000,
+            "the ms instant must be stored as µs (×1000, lossless)",
+        );
     }
 
     /// Commit one `events` segment to a fresh memory catalog at `warehouse` and

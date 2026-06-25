@@ -394,6 +394,13 @@ async fn load_segment_batches(
             .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
             .and_then(|s| s.parquet_location.clone())
     };
+    // Declared schema (ms precision) for the µs→ms cast of an S3 read below.
+    let declared_schema: Option<datafusion::arrow::datatypes::SchemaRef> = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.get_table(table_name).map(|t| t.schema().clone())
+    };
 
     if let Some(ref url) = parquet_location {
         let config = object_store_config.with_context(|| {
@@ -407,6 +414,20 @@ async fn load_segment_batches(
             .with_context(|| {
                 format!("failed to stream S3 Parquet for segment '{segment_id}' to build index")
             })?;
+        // An owned M3 segment's parquet_location is the Iceberg copy (timestamps
+        // stored as µs); cast back to the table's declared precision (ms) so a
+        // rebuilt index over a ms timestamp column matches query predicates.
+        // No-op for non-timestamp columns and for M2 copies already written in ms.
+        let batches = match declared_schema {
+            Some(schema) => batches
+                .iter()
+                .map(|b| crate::iceberg_schema::cast_batch_to_schema(b, &schema))
+                .collect::<anyhow::Result<Vec<_>>>()
+                .with_context(|| {
+                    format!("cast rebuilt-index batches to declared schema for '{segment_id}'")
+                })?,
+            None => batches,
+        };
         Ok((batches, parquet_location))
     } else {
         let (_, batches) = read_segment_batches_with_schema(segment_dir)?;

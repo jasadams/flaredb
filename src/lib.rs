@@ -11,6 +11,7 @@ pub mod cube_index;
 pub mod health;
 pub mod hll;
 pub mod iceberg_attach;
+pub mod iceberg_schema;
 pub mod iceberg_sink;
 pub mod iceberg_startree;
 pub mod index_cache;

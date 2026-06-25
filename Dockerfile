@@ -10,7 +10,9 @@ ARG IMAGE_TAG=unknown
 ENV FLAREDB_IMAGE_TAG=${IMAGE_TAG}
 
 COPY . .
-RUN FLAREDB_IMAGE_TAG=${IMAGE_TAG} cargo build --release --bin rust-olap
+# iceberg-rust is git-pinned (Cargo.toml rev b4c73df); force the git-CLI fetcher
+# so the dependency resolves reliably inside the build (matches the host build).
+RUN CARGO_NET_GIT_FETCH_WITH_CLI=true FLAREDB_IMAGE_TAG=${IMAGE_TAG} cargo build --release --bin rust-olap
 
 # Runtime stage — must match builder's glibc (rust:latest → Debian trixie)
 FROM debian:trixie-slim

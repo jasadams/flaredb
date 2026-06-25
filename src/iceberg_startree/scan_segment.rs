@@ -89,6 +89,11 @@ impl IcebergScanSegment {
             .load_table(&ident)
             .await
             .with_context(|| format!("failed to load owned table '{}'", self.qualified))?;
+        // Iceberg stores µs; reconstruct FlareDB's declared timestamp precision
+        // (ms) from the ts_units property so the aggregation sees the same schema
+        // as the local scan path. (The native `SELECT *` path auto-casts via the
+        // ParquetSource schema adapter; this `to_arrow`→MemTable path has none, so
+        // cast explicitly.)
         let arrow_schema: SchemaRef = {
             let s: ArrowSchema = loaded
                 .metadata()
@@ -98,7 +103,15 @@ impl IcebergScanSegment {
                 .with_context(|| {
                     format!("failed to derive Arrow schema for '{}'", self.qualified)
                 })?;
-            Arc::new(s)
+            let declared = match loaded
+                .metadata()
+                .properties()
+                .get(crate::iceberg_sink::PROP_TS_UNITS)
+            {
+                Some(units) => crate::iceberg_schema::denormalize_arrow_schema(&s, units),
+                None => s,
+            };
+            Arc::new(declared)
         };
         let scan = loaded
             .scan()
@@ -111,9 +124,12 @@ impl IcebergScanSegment {
             .with_context(|| format!("failed to open Arrow stream for '{}'", self.qualified))?;
         let mut batches = Vec::new();
         while let Some(batch) = stream.next().await {
-            batches.push(
-                batch.with_context(|| format!("error reading batch for '{}'", self.qualified))?,
-            );
+            let batch =
+                batch.with_context(|| format!("error reading batch for '{}'", self.qualified))?;
+            // µs→ms cast to the declared schema (no-op for non-timestamp columns).
+            let batch = crate::iceberg_schema::cast_batch_to_schema(&batch, &arrow_schema)
+                .with_context(|| format!("cast cold batch for '{}'", self.qualified))?;
+            batches.push(batch);
         }
         Ok((arrow_schema, batches))
     }
