@@ -571,6 +571,7 @@ async fn main() {
                 0,
                 cube_total_ingested as i64,
                 None,
+                None,
             )
             .await
             .expect("cube flush failed");

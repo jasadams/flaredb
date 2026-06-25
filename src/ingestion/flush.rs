@@ -31,6 +31,71 @@ use crate::star_tree::StarTreeConfig;
 use crate::star_tree::builder::StarTreeBuilder;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 
+/// Inputs for the single-copy (M3) seal write: commit the sealed segment's rows
+/// to Iceberg as the ONE data copy (no local `data.parquet`, no `tables/…`).
+///
+/// When `Some`, [`flush_batches_with_cube`] writes the data through the sink
+/// instead of locally and records the Iceberg data-file URL as the segment's
+/// `parquet_location`. `None` keeps the local-write path (M1/M2).
+#[derive(Clone, Copy)]
+pub struct IcebergSegmentWrite<'a> {
+    /// The owned Iceberg sink that performs the single write.
+    pub sink: &'a crate::iceberg_sink::IcebergSink,
+    /// The offset watermark stamped into the commit's snapshot.
+    pub watermark: &'a crate::iceberg_sink::OffsetWatermark,
+    /// Parquet write tuning (bloom + sorted/no-dict encodings) for the copy.
+    pub write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
+}
+
+impl std::fmt::Debug for IcebergSegmentWrite<'_> {
+    // `IcebergSink` isn't `Debug` (holds an `Arc<dyn Catalog>`); skip it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergSegmentWrite")
+            .field("watermark", &self.watermark)
+            .field("write_config", &self.write_config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pick the single data file a sealed segment's commit produced.
+///
+/// A bounded sealed segment is exactly one Iceberg data file. The single-copy
+/// native-scan model registers one catalog segment (one `parquet_location`) per
+/// segment, so a rolling split into multiple files is unsupported — fail the seal
+/// loudly rather than silently store one URL and lose the other files' rows.
+fn single_committed_file(
+    files: Vec<crate::iceberg_sink::CommittedDataFile>,
+    segment_id: &str,
+) -> Result<crate::iceberg_sink::CommittedDataFile> {
+    match <[_]>::len(&files) {
+        1 => Ok(files.into_iter().next().expect("len checked == 1")),
+        0 => anyhow::bail!("single-copy: Iceberg commit for '{segment_id}' produced no data file"),
+        n => anyhow::bail!(
+            "single-copy: Iceberg commit for '{segment_id}' produced {n} data files; \
+             one segment must be one data file (rolling split is not yet supported)"
+        ),
+    }
+}
+
+/// Fetch the committed data file for an already-committed segment (idempotent
+/// re-seal after a crash between the Iceberg commit and the catalog write).
+async fn fetch_committed_file(
+    sink: &crate::iceberg_sink::IcebergSink,
+    table: &str,
+    segment_id: &str,
+) -> Result<crate::iceberg_sink::CommittedDataFile> {
+    sink.committed_data_files(table)
+        .await?
+        .into_iter()
+        .find(|f| f.segment_id == segment_id)
+        .with_context(|| {
+            format!(
+                "single-copy: segment '{segment_id}' reported already-committed but no \
+                 matching Iceberg data file was found"
+            )
+        })
+}
+
 /// Concatenate frozen `RecordBatch`es into a single Parquet segment on disk.
 ///
 /// Returns `None` when the input contains zero rows (nothing to flush).
@@ -71,6 +136,7 @@ pub async fn flush_batches(
         partition,
         latest_offset,
         object_store_config,
+        None,
     )
     .await
 }
@@ -98,6 +164,7 @@ pub async fn flush_batches_with_cube(
     partition: i32,
     latest_offset: i64,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    iceberg_write: Option<IcebergSegmentWrite<'_>>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -197,61 +264,95 @@ pub async fn flush_batches_with_cube(
         merged
     };
 
-    // Write data.parquet into the segment directory using ArrowWriter so we
-    // can pass bloom filter properties (DataFusion's write_parquet does not
-    // expose per-column WriterProperties).
-    let tmp_parquet_path = segment_dir.join("data.parquet.tmp");
-    {
-        let file = std::fs::File::create(&tmp_parquet_path).with_context(|| {
-            format!(
-                "failed to create temp Parquet file: {}",
-                tmp_parquet_path.display()
+    // Write the segment's data, then record its size + (single-copy) location.
+    //
+    // M3 (single-copy: an Iceberg sink is configured for this seal) writes the
+    // data ONCE through the sink — no local `data.parquet`, no `tables/…` upload —
+    // and records the Iceberg data-file URL as the segment's `parquet_location`.
+    // M1 (local) / M2 (S3-without-sink) write the local `data.parquet` via
+    // ArrowWriter (carrying bloom props) as before.
+    let (size_bytes, single_write_location) = if let Some(iw) = &iceberg_write {
+        let info = iw
+            .sink
+            .commit_segment(crate::iceberg_sink::SegmentCommit {
+                table: table_name,
+                arrow_schema: schema.as_ref(),
+                batches: std::slice::from_ref(&merged),
+                segment_id: &segment_id,
+                watermark: iw.watermark,
+                schema_id: 0,
+                write_config: iw.write_config,
+            })
+            .await
+            .with_context(|| {
+                format!("single-copy: Iceberg commit failed for segment '{segment_id}'")
+            })?;
+        // `None` = the deterministic segment id was already committed (a re-seal
+        // after a crash between the commit and the catalog write) — fetch the
+        // existing data file's URL/size so the catalog still records it.
+        let data_file = match info {
+            Some(info) => single_committed_file(info.data_files, &segment_id)?,
+            None => fetch_committed_file(iw.sink, table_name, &segment_id).await?,
+        };
+        (data_file.size_bytes, Some(data_file.url))
+    } else {
+        // Write data.parquet into the segment directory using ArrowWriter so we
+        // can pass bloom filter properties (DataFusion's write_parquet does not
+        // expose per-column WriterProperties).
+        let tmp_parquet_path = segment_dir.join("data.parquet.tmp");
+        {
+            let file = std::fs::File::create(&tmp_parquet_path).with_context(|| {
+                format!(
+                    "failed to create temp Parquet file: {}",
+                    tmp_parquet_path.display()
+                )
+            })?;
+            let file_for_sync = file
+                .try_clone()
+                .context("failed to clone file handle for fsync")?;
+            let sorting = crate::segment::resolve_sorting_columns(&schema, sorted_column);
+            let props = build_writer_properties(
+                bloom_filter_columns,
+                sorting,
+                &schema,
+                sorted_column,
+                no_dictionary_columns,
+            );
+            let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+                file,
+                Arc::clone(&schema),
+                Some(props),
             )
-        })?;
-        let file_for_sync = file
-            .try_clone()
-            .context("failed to clone file handle for fsync")?;
-        let sorting = crate::segment::resolve_sorting_columns(&schema, sorted_column);
-        let props = build_writer_properties(
-            bloom_filter_columns,
-            sorting,
-            &schema,
-            sorted_column,
-            no_dictionary_columns,
-        );
-        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-            file,
-            Arc::clone(&schema),
-            Some(props),
-        )
-        .context("failed to create ArrowWriter for flush")?;
-        writer
-            .write(&merged)
-            .context("failed to write merged batch to Parquet")?;
-        writer
-            .close()
-            .context("failed to close ArrowWriter for flush")?;
-        file_for_sync
-            .sync_all()
-            .context("failed to fsync temp Parquet file")?;
-        std::fs::rename(&tmp_parquet_path, &parquet_path).with_context(|| {
-            format!(
-                "failed to rename Parquet file: {} -> {}",
-                tmp_parquet_path.display(),
-                parquet_path.display()
-            )
-        })?;
-    }
+            .context("failed to create ArrowWriter for flush")?;
+            writer
+                .write(&merged)
+                .context("failed to write merged batch to Parquet")?;
+            writer
+                .close()
+                .context("failed to close ArrowWriter for flush")?;
+            file_for_sync
+                .sync_all()
+                .context("failed to fsync temp Parquet file")?;
+            std::fs::rename(&tmp_parquet_path, &parquet_path).with_context(|| {
+                format!(
+                    "failed to rename Parquet file: {} -> {}",
+                    tmp_parquet_path.display(),
+                    parquet_path.display()
+                )
+            })?;
+        }
 
-    // Read back the file size from the written Parquet file.
-    let size_bytes = std::fs::metadata(&parquet_path)
-        .with_context(|| {
-            format!(
-                "failed to read metadata for Parquet file: {}",
-                parquet_path.display()
-            )
-        })?
-        .len();
+        // Read back the file size from the written Parquet file.
+        let size_bytes = std::fs::metadata(&parquet_path)
+            .with_context(|| {
+                format!(
+                    "failed to read metadata for Parquet file: {}",
+                    parquet_path.display()
+                )
+            })?
+            .len();
+        (size_bytes, None)
+    };
 
     // Record the bloom filter config hash whenever bloom filters were written
     // into the Parquet above (via build_writer_properties). Without this,
@@ -407,19 +508,25 @@ pub async fn flush_batches_with_cube(
         inverted_index_hash,
         bloom_filter_hash,
         range_index_hash: None,
-        parquet_location: None,
+        // M3 single-copy already recorded the Iceberg data-file URL; M1/M2 set it
+        // (or leave it local) in the upload block below.
+        parquet_location: single_write_location,
     };
 
-    // When S3 is configured, upload the Parquet file and record its remote
-    // location. The local copy is intentionally NOT removed here: downstream
-    // steps that need the just-written Parquet — in particular the PK-index
-    // rebuild in `post_flush_updates` — read it locally. Removing it here and
-    // then rebuilding the PK index from the now-deleted file was the FLA-108
-    // flush showstopper ("data.parquet not found" → flush fails → ingestion
-    // stops). The caller removes the local copy as the LAST step, after every
-    // index that needs it is built (see `post_flush_updates`). No fallback: if
-    // the upload fails we return an error and the segment is not registered.
-    if let Some(config) = object_store_config {
+    // M2 (S3 without an Iceberg sink): upload the local Parquet to `tables/…` and
+    // record its remote location. Skipped for M3 (`parquet_location` already
+    // points at the Iceberg copy) and M1 (no object store). The local copy is
+    // intentionally NOT removed here: downstream steps that need the just-written
+    // Parquet — in particular the PK-index rebuild in `post_flush_updates` — read
+    // it locally. Removing it here and then rebuilding the PK index from the
+    // now-deleted file was the FLA-108 flush showstopper ("data.parquet not
+    // found" → flush fails → ingestion stops). The caller removes the local copy
+    // as the LAST step, after every index that needs it is built (see
+    // `post_flush_updates`). No fallback: if the upload fails we return an error
+    // and the segment is not registered.
+    if meta.parquet_location.is_none()
+        && let Some(config) = object_store_config
+    {
         let store = crate::object_storage::build_object_store(config)?;
         let key = config.segment_key(table_name, &meta.id);
         let s3_url = config.segment_url(table_name, &meta.id);
@@ -1483,6 +1590,97 @@ mod tests {
             vec![1],
             "id <= 1 must select row 1 (id=1) — batch-order positions"
         );
+    }
+
+    /// Single-copy step 4.1b: with an `IcebergSegmentWrite` (M3), the seal writes
+    /// the data ONCE to Iceberg — no local `data.parquet`, no `tables/…` upload —
+    /// and records the Iceberg data-file URL as `parquet_location`. Container-free
+    /// over a `MemoryCatalog` + tempdir warehouse.
+    #[tokio::test]
+    async fn m3_single_write_commits_to_iceberg_without_local_parquet() {
+        use std::collections::HashMap;
+
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{Catalog, CatalogBuilder};
+
+        let warehouse = TempDir::new().expect("warehouse");
+        let memcat: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "owned",
+                    HashMap::from([(
+                        MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                        warehouse.path().to_str().expect("utf8").to_owned(),
+                    )]),
+                )
+                .await
+                .expect("memory catalog"),
+        );
+        let sink = crate::iceberg_sink::IcebergSink::with_catalog(memcat, "flaredb");
+
+        let data_dir = TempDir::new().expect("data dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[1, 2, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0]);
+        let watermark = crate::iceberg_sink::OffsetWatermark::new("events", vec![(0, 30)]);
+        let iceberg_write = IcebergSegmentWrite {
+            sink: &sink,
+            watermark: &watermark,
+            write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+        };
+
+        let meta = flush_batches_with_cube(
+            vec![batch],
+            "events",
+            data_dir.path(),
+            Arc::clone(&schema),
+            None, // star_tree_config
+            None, // cube_index_config
+            None, // inverted_index_columns
+            None, // bloom_filter_columns
+            None, // range_index_columns
+            None, // sorted_column
+            None, // no_dictionary_columns
+            0,
+            30,
+            None, // object_store_config
+            Some(iceberg_write),
+        )
+        .await
+        .expect("flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        // The single copy lives in Iceberg — `parquet_location` points there.
+        let loc = meta
+            .parquet_location
+            .clone()
+            .expect("M3 must record the Iceberg data-file URL");
+        assert!(
+            loc.ends_with(".parquet"),
+            "parquet_location must be the Iceberg data file: {loc}"
+        );
+
+        // NO local data.parquet was written.
+        let local = data_dir
+            .path()
+            .join("tables")
+            .join("events")
+            .join(&meta.id)
+            .join("data.parquet");
+        assert!(
+            !local.exists(),
+            "M3 single-write must not write a local data.parquet"
+        );
+
+        // The rows are committed to Iceberg as exactly one data file for this seg.
+        let files = sink.committed_data_files("events").await.expect("files");
+        assert_eq!(
+            files.len(),
+            1,
+            "one Iceberg data file for the sealed segment"
+        );
+        assert_eq!(files[0].segment_id, meta.id);
+        assert_eq!(files[0].url, loc);
+        assert_eq!(meta.row_count, 3);
     }
 
     /// FLA-122 root-cause reproduction for bloom: the live flush writes bloom

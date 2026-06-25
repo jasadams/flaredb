@@ -42,7 +42,8 @@ use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID,
     SegmentCommit, SegmentWriteConfig,
 };
-use rust_olap::object_storage::ObjectStorageConfig;
+use rust_olap::ingestion::flush::{IcebergSegmentWrite, flush_batches_with_cube};
+use rust_olap::object_storage::{ObjectStorageConfig, object_exists};
 
 const MINIO_IMAGE: &str = "minio/minio";
 const MINIO_TAG: &str = "RELEASE.2025-05-24T17-08-30Z";
@@ -209,6 +210,81 @@ async fn seal_iceberg_commit_is_idempotent() {
         Some(first),
         "no second snapshot was appended"
     );
+}
+
+/// Single-copy step 4.1b (the flip), LIVE: with an Iceberg sink configured (M3),
+/// the seal writes the data ONCE — to Iceberg — even though S3 is configured. It
+/// must NOT write the `tables/…` object (the dual-write copy). Drives the real
+/// `flush_batches_with_cube` M3 path against live MinIO + iceberg-rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
+async fn m3_flush_writes_no_tables_object_only_iceberg() {
+    let env = IcebergTestEnv::start("m3-single-write").await;
+    let sink = IcebergSink::connect(&env.sink_config())
+        .await
+        .expect("connect sink");
+    let s3 = env.object_store_config.clone();
+    let data_dir = tempfile::tempdir().expect("tmp");
+    let segment_id = "events__p0__o100";
+    let watermark = OffsetWatermark::new("events", vec![(0, 100)]);
+
+    let meta = flush_batches_with_cube(
+        vec![events_batch()],
+        "events",
+        data_dir.path(),
+        events_schema(),
+        None, // star_tree_config
+        None, // cube_index_config
+        None, // inverted_index_columns
+        None, // bloom_filter_columns
+        None, // range_index_columns
+        None, // sorted_column
+        None, // no_dictionary_columns
+        0,
+        100,
+        Some(&s3), // S3 IS configured — yet M3 must not upload tables/…
+        Some(IcebergSegmentWrite {
+            sink: &sink,
+            watermark: &watermark,
+            write_config: SegmentWriteConfig::default(),
+        }),
+    )
+    .await
+    .expect("M3 flush")
+    .expect("non-empty batch returns Some");
+
+    // The single copy lives in the Iceberg warehouse, NOT in `tables/…`.
+    let loc = meta
+        .parquet_location
+        .expect("M3 records the Iceberg data-file URL");
+    assert!(
+        loc.contains("/wh/") && !loc.contains("/tables/"),
+        "single copy must live in the Iceberg warehouse, not tables/…: {loc}"
+    );
+
+    // The `tables/…` dual-write object must NOT exist in S3.
+    let tables_key = s3.segment_key("events", segment_id);
+    assert!(
+        !object_exists(&s3, &tables_key)
+            .await
+            .expect("check tables/… object"),
+        "M3 single-write must not write the tables/… object ({tables_key})"
+    );
+
+    // No local data.parquet was written either.
+    let local = data_dir
+        .path()
+        .join("tables")
+        .join("events")
+        .join(segment_id)
+        .join("data.parquet");
+    assert!(!local.exists(), "M3 must not write a local data.parquet");
+
+    // The rows are committed to Iceberg and readable.
+    let committed = sink.committed_data_files("events").await.expect("files");
+    assert_eq!(committed.len(), 1, "one Iceberg data file for the segment");
+    assert_eq!(committed[0].url, loc);
+    assert_eq!(committed[0].segment_id, segment_id);
 }
 
 // ───────────────────────── container harness ────────────────────────────────

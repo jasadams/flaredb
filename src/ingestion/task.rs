@@ -40,7 +40,6 @@ use tokio::task::JoinHandle;
 use super::checkpoint::OffsetCheckpoint;
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
-use super::flush::flush_batches;
 use super::mutable_segment::MutableSegment;
 use super::transform::{TransformConfig, apply_transforms};
 use crate::catalog::Catalog;
@@ -139,6 +138,17 @@ impl IngestionStats {
 
 /// Shared state for the ingestion loop, bundled to keep function signatures
 /// clean (avoids `clippy::too_many_arguments`).
+/// The table's index/write config read from the catalog at flush time (star-tree,
+/// inverted, bloom, sorted, no-dictionary). Bundled so `flush_segment` reads it in
+/// one helper call.
+struct FlushIndexConfig {
+    star_tree_config: Option<crate::star_tree::StarTreeConfig>,
+    inverted_index_columns: Option<Vec<String>>,
+    bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
+    sorted_column: Option<String>,
+    no_dictionary_columns: Option<Vec<String>>,
+}
+
 struct LoopContext {
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
@@ -1121,6 +1131,26 @@ impl IngestionTask {
         Ok(())
     }
 
+    /// Read the table's index/write config (star-tree, inverted, bloom, sorted,
+    /// no-dictionary) from the catalog under a brief read lock.
+    fn read_flush_index_config(ctx: &LoopContext) -> Result<FlushIndexConfig> {
+        let cat = ctx
+            .catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let table = cat.get_table(&ctx.config.table_name);
+        let cfg = FlushIndexConfig {
+            star_tree_config: table.and_then(|t| t.star_tree_config().cloned()),
+            inverted_index_columns: table
+                .and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec)),
+            bloom_filter_columns: table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec)),
+            sorted_column: table.and_then(|t| t.sorted_column().map(String::from)),
+            no_dictionary_columns: table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec)),
+        };
+        drop(cat);
+        Ok(cfg)
+    }
+
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
     /// write the offset checkpoint.
     async fn flush_segment(ctx: &LoopContext) -> Result<()> {
@@ -1151,28 +1181,42 @@ impl IngestionTask {
             "flushing segment",
         );
 
-        // Look up the table's star-tree config, inverted index columns, and
-        // bloom filter columns from the catalog so we can build indexes inline
-        // during the flush.
-        let (
+        // Look up the table's index/write config from the catalog so we can build
+        // indexes inline + tune the Parquet during the flush.
+        let FlushIndexConfig {
             star_tree_config,
             inverted_index_columns,
             bloom_filter_columns,
             sorted_column,
             no_dictionary_columns,
-        ) = {
-            let cat = ctx
-                .catalog
-                .read()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            let table = cat.get_table(&ctx.config.table_name);
-            let stc = table.and_then(|t| t.star_tree_config().cloned());
-            let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
-            let bloom = table.and_then(|t| t.bloom_filter_columns().map(<[_]>::to_vec));
-            let sc = table.and_then(|t| t.sorted_column().map(String::from));
-            let ndc = table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec));
-            drop(cat);
-            (stc, inv, bloom, sc, ndc)
+        } = Self::read_flush_index_config(ctx)?;
+
+        // Single-copy (M3): when an Iceberg sink is configured for an APPEND-ONLY
+        // table, write the sealed data ONCE through the sink inside the flush (no
+        // local `data.parquet`, no `tables/…` copy), recording the Iceberg
+        // data-file URL as `parquet_location`. Upsert tables keep the dual-write
+        // (the upsert PK-rebuild + validity flip is a later sub-step). M1/M2 (no
+        // sink) keep the local-write path.
+        let is_single_write = ctx.iceberg_sink.is_some() && ctx.upsert_manager.is_none();
+        let write_config = crate::iceberg_sink::SegmentWriteConfig {
+            bloom_filter_columns: bloom_filter_columns.as_deref(),
+            sorted_column: sorted_column.as_deref(),
+            no_dictionary_columns: no_dictionary_columns.as_deref(),
+        };
+        let watermark = crate::iceberg_sink::OffsetWatermark::new(
+            ctx.config.topic.clone(),
+            vec![(ctx.partition, latest_offset)],
+        );
+        let iceberg_write = if is_single_write {
+            ctx.iceberg_sink
+                .as_deref()
+                .map(|sink| super::flush::IcebergSegmentWrite {
+                    sink,
+                    watermark: &watermark,
+                    write_config,
+                })
+        } else {
+            None
         };
 
         let flush_start = std::time::Instant::now();
@@ -1189,6 +1233,7 @@ impl IngestionTask {
             ctx.partition,
             latest_offset,
             ctx.object_store_config.as_deref(),
+            iceberg_write,
         )
         .await;
         let flush_elapsed = flush_start.elapsed().as_secs_f64();
@@ -1211,15 +1256,9 @@ impl IngestionTask {
         };
 
         if let Some(meta) = segment_meta {
-            // Single-copy: the Iceberg copy carries the same bloom filters +
-            // sorted/no-dict encodings the local flush write applied.
-            let write_config = crate::iceberg_sink::SegmentWriteConfig {
-                bloom_filter_columns: bloom_filter_columns.as_deref(),
-                sorted_column: sorted_column.as_deref(),
-                no_dictionary_columns: no_dictionary_columns.as_deref(),
-            };
-            Self::finalize_sealed_segment(
+            Self::finalize_after_flush(
                 ctx,
+                is_single_write,
                 &frozen,
                 meta,
                 latest_offset,
@@ -1229,7 +1268,40 @@ impl IngestionTask {
             .await?;
         }
 
-        // Update segment count gauge after successful flush.
+        Self::record_segment_count_gauge(ctx);
+        Ok(())
+    }
+
+    /// Dispatch post-flush finalization: single-copy (M3 append-only) committed
+    /// the data inside the flush, so just do local bookkeeping; otherwise the
+    /// dual-write path does bookkeeping + the best-effort Iceberg commit.
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_after_flush(
+        ctx: &LoopContext,
+        is_single_write: bool,
+        frozen: &[RecordBatch],
+        meta: crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
+    ) -> Result<()> {
+        if is_single_write {
+            Self::finalize_committed_segment(ctx, meta, latest_offset, star_tree_config).await
+        } else {
+            Self::finalize_sealed_segment(
+                ctx,
+                frozen,
+                meta,
+                latest_offset,
+                star_tree_config,
+                write_config,
+            )
+            .await
+        }
+    }
+
+    /// Update the segment-count gauge after a successful flush.
+    fn record_segment_count_gauge(ctx: &LoopContext) {
         // Precision loss is acceptable: segment counts won't exceed 2^52.
         if let Ok(cat) = ctx.catalog.read()
             && let Some(table) = cat.get_table(&ctx.config.table_name)
@@ -1239,7 +1311,36 @@ impl IngestionTask {
             metrics::gauge!("flaredb_segments_total", "table" => ctx.config.table_name.clone())
                 .set(segment_count);
         }
+    }
 
+    /// Single-copy (M3 append-only) post-seal finalization. The ONE write to
+    /// Iceberg already happened inside the flush (so `meta.parquet_location` is the
+    /// Iceberg data-file URL); here we only apply the local catalog/bookkeeping and
+    /// publish the star-tree config to Iceberg (5a) so a replica can learn it.
+    /// There is NO second Iceberg commit (vs `finalize_sealed_segment`).
+    async fn finalize_committed_segment(
+        ctx: &LoopContext,
+        meta: crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+    ) -> Result<()> {
+        let flushed_validity = Self::post_flush_updates(ctx, meta, latest_offset)?;
+        Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
+        // Publish the star-tree config so a stateless replica learns it (5a). The
+        // data is already in Iceberg (the single write happened in the flush), so
+        // unlike `maybe_commit_to_iceberg` there is no segment commit here.
+        if let Some(sink) = ctx.iceberg_sink.as_deref()
+            && let Some(config) = star_tree_config
+            && let Err(e) = sink
+                .set_table_star_tree_config(&ctx.config.table_name, config)
+                .await
+        {
+            tracing::warn!(
+                table = %ctx.config.table_name,
+                error = %format!("{e:#}"),
+                "failed to publish star-tree config to Iceberg (a read replica may not see it)",
+            );
+        }
         Ok(())
     }
 
@@ -1560,7 +1661,12 @@ impl IngestionTask {
                 .join(&ctx.config.table_name)
                 .join(&new_segment_id)
                 .join("data.parquet");
-            if let Err(e) = std::fs::remove_file(&parquet_path) {
+            // Single-copy (M3): no local copy was ever written, so there is
+            // nothing to remove — only attempt removal when a local cache exists
+            // (M2's `tables/…` path).
+            if parquet_path.exists()
+                && let Err(e) = std::fs::remove_file(&parquet_path)
+            {
                 tracing::warn!(
                     table = ctx.config.table_name,
                     segment_id = %new_segment_id,
@@ -1594,16 +1700,21 @@ impl IngestionTask {
         partition: i32,
         latest_offset: i64,
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+        iceberg_write: Option<super::flush::IcebergSegmentWrite<'_>>,
     ) -> Result<Option<crate::catalog::SegmentMetadata>> {
         let mut last_error = None;
 
         for attempt in 0..MAX_FLUSH_RETRIES {
-            match flush_batches(
+            // Call `flush_batches_with_cube` directly (not the `flush_batches`
+            // wrapper) so we can thread the single-copy `iceberg_write` through;
+            // `cube`/`range` stay `None` exactly as the wrapper passed them.
+            match super::flush::flush_batches_with_cube(
                 frozen.to_vec(),
                 table_name,
                 data_dir,
                 Arc::clone(&schema),
                 star_tree_config,
+                None,
                 inverted_index_columns,
                 bloom_filter_columns,
                 None,
@@ -1612,6 +1723,7 @@ impl IngestionTask {
                 partition,
                 latest_offset,
                 object_store_config,
+                iceberg_write,
             )
             .await
             {
