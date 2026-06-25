@@ -163,19 +163,49 @@ impl TableProvider for SegmentTable {
                     "parquet_size_bytes() returned None/0 for a segment that returned \
                      Some from parquet_path() — check catalog size_bytes field"
                 );
-                if !filter_request.predicates.is_empty()
-                    && let Some(filter) = seg.build_filter(&filter_request)
-                {
-                    let bitmap = filter.bitmap();
-                    // If the filter produces an empty bitmap, prune this segment.
-                    if let Some(ref bm) = bitmap
-                        && bm.is_empty()
-                    {
-                        return None;
+                // Inverted-index match bitmap (predicate present only).
+                let match_bitmap = if filter_request.predicates.is_empty() {
+                    None
+                } else {
+                    match seg.build_filter(&filter_request) {
+                        Some(filter) => {
+                            let bm = filter.bitmap();
+                            // Empty match → no rows can match → prune the segment.
+                            if let Some(ref b) = bm
+                                && b.is_empty()
+                            {
+                                return None;
+                            }
+                            bm
+                        }
+                        None => None,
                     }
-                    return Some((url, size, bitmap));
-                }
-                Some((url, size, None))
+                };
+                // Upsert validity bitmap (single-copy step 4.4 / F2): the set of
+                // still-valid rows. Skipped when it covers ALL physical rows (no
+                // invalidations) so an all-valid upsert segment scans like
+                // append-only (no needless footer load). NB: compare to the
+                // PHYSICAL `catalog_row_count`, not `row_count()` (which is itself
+                // the valid count for upsert). The effective row selection is
+                // `match ∩ validity` — restricting a bare `SELECT *` (no
+                // predicate) to valid rows is the F2 fix.
+                let physical_rows = seg.catalog_row_count() as u64;
+                let validity = seg
+                    .valid_doc_ids_snapshot()
+                    .filter(|bm| bm.len() < physical_rows);
+                let effective = match (match_bitmap, validity) {
+                    (Some(m), Some(v)) => {
+                        let e = m & v;
+                        if e.is_empty() {
+                            return None; // matched rows are all dead → prune.
+                        }
+                        Some(e)
+                    }
+                    (Some(m), None) => Some(m),
+                    (None, Some(v)) => Some(v),
+                    (None, None) => None,
+                };
+                Some((url, size, effective))
             })
             .collect();
         let prune_us = t_prune.elapsed().as_micros();
@@ -193,6 +223,9 @@ impl TableProvider for SegmentTable {
         // Compute row-count statistics from segment metadata so DataFusion
         // can optimise COUNT(*) without scanning.  When no filters are
         // applied, all segments survive pruning so we can sum directly.
+        // `Segment::row_count` already returns the VALID count for upsert
+        // segments (bitmap cardinality), so this sum stays consistent with the
+        // validity-filtered scan below (single-copy step 4.4).
         let total_rows: Option<usize> = self.segments.iter().try_fold(0usize, |acc, seg| {
             seg.row_count().and_then(|n| acc.checked_add(n))
         });
@@ -876,6 +909,95 @@ mod tests {
             5,
             "COUNT(*) should return 5 (2 + 3 rows from two segments)"
         );
+    }
+
+    /// Single-copy step 4.4 (F2): a bare `SELECT *` (no predicate) on a segment
+    /// with an upsert validity bitmap must EXCLUDE the invalidated (dead) rows.
+    /// Before 4.4a the native scan applied validity only with an equality
+    /// predicate, so a bare `SELECT *` returned dead rows.
+    #[tokio::test]
+    async fn scan_excludes_upsert_invalidated_rows_for_bare_select() {
+        let tmp = TempDir::new().expect("tmp");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csvs");
+        std::fs::create_dir_all(&csv_dir).unwrap();
+        let csv = write_csv(
+            &csv_dir,
+            "b.csv",
+            "city,country,population\nTokyo,Japan,1\nDelhi,India,2\nParis,France,3\n",
+        );
+        let (schema, meta) =
+            write_segment(&csv, "t", &data_dir, None, None, None, None, None, None)
+                .await
+                .expect("write_segment");
+        let seg_dir = data_dir.join("tables").join("t").join(&meta.id);
+
+        // Row 1 (Delhi) is invalidated → only rows 0 (Tokyo) and 2 (Paris) valid.
+        let mut valid = roaring::RoaringBitmap::new();
+        valid.insert(0);
+        valid.insert(2);
+        let seg = Arc::new(ParquetSegment::with_index_cache_and_location(
+            seg_dir,
+            Arc::clone(&schema),
+            None,
+            None,
+            Some(Arc::new(std::sync::RwLock::new(valid))),
+            meta.row_count,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+            None,
+            meta.size_bytes,
+        ));
+        let segment_table = SegmentTable::new(Arc::clone(&schema), vec![seg], no_cache());
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        ctx.register_table("t", Arc::new(segment_table))
+            .expect("register_table");
+
+        // Bare SELECT * must exclude the invalidated row.
+        let rows = ctx
+            .sql("SELECT city FROM t ORDER BY city")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        let cities: Vec<String> = rows
+            .iter()
+            .flat_map(|b| {
+                let c = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StringArray>()
+                    .expect("city column");
+                (0..b.num_rows())
+                    .map(|i| c.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            cities,
+            vec!["Paris".to_owned(), "Tokyo".to_owned()],
+            "bare SELECT * must exclude the upsert-invalidated row (Delhi)"
+        );
+
+        // COUNT(*) must reflect validity (2, not the catalog's 3) — the
+        // total_rows exact-count shortcut is disabled when invalidations exist.
+        let cnt = ctx
+            .sql("SELECT COUNT(*) AS c FROM t")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        let n = cnt[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(n, 2, "COUNT(*) must exclude the invalidated row");
     }
 
     #[tokio::test]

@@ -165,6 +165,11 @@ async fn main() -> Result<()> {
         },
     );
 
+    // Single-copy step 4.4 (F2): share the validity-bitmap registry (populated by
+    // recovery) with the native-scan provider so a bare `SELECT *` on an upsert
+    // table excludes invalidated (dead) rows, not just predicated queries.
+    let olap_schema = olap_schema.with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
+
     // Phase 3: build the owned-table Iceberg sink if configured. When set, each
     // sealed segment is also committed as an Iceberg snapshot (best-effort, never
     // blocking the seal). Requires the S3 object store + a warehouse; fail loudly

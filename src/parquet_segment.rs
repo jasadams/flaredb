@@ -1370,6 +1370,27 @@ impl Segment for ParquetSegment {
 }
 
 impl ParquetSegment {
+    /// Snapshot the validity bitmap (the set of still-valid row positions),
+    /// cloned under the read lock. `None` when the segment has no bitmap
+    /// (append-only) — i.e. all rows are valid. Used by the native scan path to
+    /// exclude upsert-invalidated rows (single-copy step 4.4).
+    #[must_use]
+    pub fn valid_doc_ids_snapshot(&self) -> Option<RoaringBitmap> {
+        let lock = self.valid_doc_ids.as_ref()?;
+        lock.read().ok().map(|bm| bm.clone())
+    }
+
+    /// The PHYSICAL row count of the segment's Parquet (the catalog count),
+    /// independent of upsert validity. (`Segment::row_count` returns the *valid*
+    /// count for upsert segments — the bitmap cardinality — so the native scan
+    /// uses this to tell whether a validity bitmap excludes any physical rows.)
+    #[must_use]
+    pub const fn catalog_row_count(&self) -> usize {
+        self.catalog_row_count
+    }
+}
+
+impl ParquetSegment {
     // ─── Private index helpers (called by `build_filter()`) ─────────────
 
     /// Returns `true` if column statistics prove no rows can match the

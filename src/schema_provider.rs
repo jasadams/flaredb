@@ -50,6 +50,12 @@ pub struct OlapSchema {
     /// instead of a silently-wrong (un-deduplicated) result (FLA-121). `None`
     /// when no recovery is in flight — every table serves immediately.
     recovery_registry: Option<RecoveryRegistry>,
+    /// Per-segment upsert validity bitmaps, so the native (`SELECT *`) scan path
+    /// excludes upsert-invalidated (dead) rows — including a bare `SELECT *` with
+    /// no predicate (single-copy step 4.4 / the F2 gap). `None` for append-only
+    /// deployments (no upsert table ever registers a bitmap). Looked up
+    /// registry-first, with a local `valid_docs.bitmap` disk fallback.
+    bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -79,6 +85,42 @@ impl OlapSchema {
             parquet_metadata_cache,
             object_store_config: None,
             recovery_registry: None,
+            bitmap_registry: None,
+        }
+    }
+
+    /// Attach the per-segment upsert validity-bitmap registry so the native scan
+    /// path excludes dead rows (single-copy step 4.4). When unset, the disk
+    /// fallback (`valid_docs.bitmap`) is used; append-only tables have neither.
+    #[must_use]
+    pub fn with_bitmap_registry(
+        mut self,
+        registry: crate::bitmap_registry::BitmapRegistry,
+    ) -> Self {
+        self.bitmap_registry = Some(registry);
+        self
+    }
+
+    /// Resolve a segment's validity bitmap: in-memory registry first (live upsert
+    /// invalidations), else the local `valid_docs.bitmap`. `None` ⇒ all rows valid.
+    fn validity_bitmap(
+        &self,
+        table_name: &str,
+        segment_id: &str,
+        segment_dir: &std::path::Path,
+    ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
+        if let Some(ref registry) = self.bitmap_registry
+            && let Some(lock) = crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
+        {
+            return Some(lock);
+        }
+        match ParquetSegment::load_bitmap(segment_dir) {
+            Ok(Some(bm)) => Some(Arc::new(RwLock::new(bm))),
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("WARN: failed to load validity bitmap for '{segment_id}': {e}");
+                None
+            }
         }
     }
 
@@ -190,12 +232,15 @@ impl SchemaProvider for OlapSchema {
             .iter()
             .map(|seg| {
                 let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
+                // Upsert validity bitmap (single-copy step 4.4): so the native
+                // scan excludes dead rows even for a bare `SELECT *`.
+                let valid_doc_ids = self.validity_bitmap(name, &seg.id, &seg_dir);
                 let ps = ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&schema),
                     None,
                     None,
-                    None,
+                    valid_doc_ids,
                     seg.row_count,
                     Arc::new(StarTreeIndexCache::new(0)),
                     Some(Arc::clone(&self.inverted_cache)),
