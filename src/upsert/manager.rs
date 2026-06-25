@@ -143,6 +143,25 @@ impl PartitionUpsertManager {
         self.rebuild_from_segments(&[(segment_id.to_owned(), segment_dir.to_path_buf())])
     }
 
+    /// Like [`rebuild_segment_index`], but rebuilds from in-memory batches rather
+    /// than re-reading a local `data.parquet`.
+    ///
+    /// Single-copy (M3): a sealed segment has no local Parquet — its rows are read
+    /// back from the Iceberg copy (the sealed source of truth), in committed order,
+    /// and re-indexed with correct `doc_id`s.
+    pub fn rebuild_segment_index_from_batches(
+        &mut self,
+        segment_id: &str,
+        batches: &[RecordBatch],
+        bitmap: Option<&RoaringBitmap>,
+    ) -> Result<()> {
+        // Remove all stale entries for this segment, then re-index from the batches.
+        self.pk_index.retain(|_, loc| {
+            !matches!(&loc.segment_ref, SegmentRef::Immutable { segment_id: sid } if sid == segment_id)
+        });
+        self.index_segment_batches(segment_id, batches, bitmap)
+    }
+
     pub fn len(&self) -> usize {
         self.pk_index.len()
     }
@@ -590,6 +609,52 @@ mod tests {
             matches!(old.segment_ref, SegmentRef::Immutable { segment_id } if segment_id == "seg1")
         );
         assert_eq!(mgr.len(), 1);
+    }
+
+    /// Single-copy step 4.1c: `rebuild_segment_index_from_batches` re-indexes a
+    /// segment from in-memory batches (the M3 PK rebuild reads these back from the
+    /// Iceberg copy) — assigning batch-order `doc_id`s, replacing the segment's
+    /// stale entries, and leaving other segments' entries intact.
+    #[test]
+    fn rebuild_segment_index_from_batches_replaces_stale_and_assigns_doc_ids() {
+        let schema = pk_schema();
+        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        let batch = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[10, 20]);
+        let h0 = mgr.hash_primary_key(&batch, 0).expect("hash row 0");
+        let h1 = mgr.hash_primary_key(&batch, 1).expect("hash row 1");
+
+        // Seed a STALE seg1 entry (wrong doc_id) + a DIFFERENT-segment entry.
+        mgr.add_record(
+            h0,
+            SegmentRef::Immutable {
+                segment_id: "seg1".into(),
+            },
+            99,
+        );
+        mgr.add_record(
+            424_242,
+            SegmentRef::Immutable {
+                segment_id: "seg2".into(),
+            },
+            7,
+        );
+
+        mgr.rebuild_segment_index_from_batches("seg1", std::slice::from_ref(&batch), None)
+            .expect("rebuild from batches");
+
+        // seg1's rows now carry batch-order doc_ids (0, 1), replacing the stale 99.
+        let l0 = mgr.lookup(h0).expect("t1/u1 present");
+        assert_eq!(l0.doc_id, 0, "row 0 must be re-indexed at doc_id 0");
+        assert!(
+            matches!(&l0.segment_ref, SegmentRef::Immutable { segment_id } if segment_id == "seg1")
+        );
+        assert_eq!(
+            mgr.lookup(h1).expect("t2/u2 present").doc_id,
+            1,
+            "row 1 must be re-indexed at doc_id 1"
+        );
+        // The other segment's entry must survive the rebuild.
+        assert!(mgr.lookup(424_242).is_some(), "seg2 entry must survive");
     }
 
     #[test]

@@ -1191,13 +1191,13 @@ impl IngestionTask {
             no_dictionary_columns,
         } = Self::read_flush_index_config(ctx)?;
 
-        // Single-copy (M3): when an Iceberg sink is configured for an APPEND-ONLY
-        // table, write the sealed data ONCE through the sink inside the flush (no
-        // local `data.parquet`, no `tables/…` copy), recording the Iceberg
-        // data-file URL as `parquet_location`. Upsert tables keep the dual-write
-        // (the upsert PK-rebuild + validity flip is a later sub-step). M1/M2 (no
-        // sink) keep the local-write path.
-        let is_single_write = ctx.iceberg_sink.is_some() && ctx.upsert_manager.is_none();
+        // Single-copy (M3): when an Iceberg sink is configured, write the sealed
+        // data ONCE through the sink inside the flush (no local `data.parquet`, no
+        // `tables/…` copy), recording the Iceberg data-file URL as
+        // `parquet_location`. Applies to append-only AND upsert tables — the
+        // upsert PK-index rebuild re-reads the PK columns from the Iceberg copy
+        // (`post_flush_updates`). M1/M2 (no sink) keep the local-write path.
+        let is_single_write = ctx.iceberg_sink.is_some();
         let write_config = crate::iceberg_sink::SegmentWriteConfig {
             bloom_filter_columns: bloom_filter_columns.as_deref(),
             sorted_column: sorted_column.as_deref(),
@@ -1341,6 +1341,8 @@ impl IngestionTask {
                 "failed to publish star-tree config to Iceberg (a read replica may not see it)",
             );
         }
+        // Publish the upsert config too (so a replica's append-only gate works).
+        Self::maybe_publish_upsert_config(ctx).await;
         Ok(())
     }
 
@@ -1520,6 +1522,10 @@ impl IngestionTask {
         // step below — only after every index that reads it (incl. the PK
         // index) has been built. See `flush_batches_with_cube`.
         let is_s3_backed = meta.parquet_location.is_some();
+        // The object-store URL (M2 `tables/…` or M3 Iceberg). Captured before
+        // `meta` is moved into the catalog — single-copy (M3) rebuilds the PK index
+        // by re-reading PK columns from here (no local Parquet exists).
+        let parquet_location = meta.parquet_location.clone();
 
         // Update catalog under a write lock.
         {
@@ -1567,16 +1573,23 @@ impl IngestionTask {
                 bitmap,
             )?;
 
-            // Read the PK index cap before taking the manager lock to avoid
-            // holding catalog + manager locks simultaneously.
-            let pk_max_entries = {
+            // Read the PK index cap + PK columns before taking the manager lock to
+            // avoid holding catalog + manager locks simultaneously.
+            let (pk_max_entries, pk_cols) = {
                 let cat = ctx
                     .catalog
                     .read()
                     .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                cat.get_table(&ctx.config.table_name)
-                    .and_then(|t| t.upsert_config())
-                    .and_then(|uc| uc.max_entries)
+                let uc = cat
+                    .get_table(&ctx.config.table_name)
+                    .and_then(|t| t.upsert_config());
+                let resolved = (
+                    uc.and_then(|uc| uc.max_entries),
+                    uc.map(|uc| uc.primary_key_columns.clone())
+                        .unwrap_or_default(),
+                );
+                drop(cat);
+                resolved
             };
 
             let mut mgr = upsert_mutex
@@ -1586,11 +1599,43 @@ impl IngestionTask {
 
             // Rebuild the PK index for the newly flushed segment to correct
             // doc_id values that became stale when freeze() compacted out
-            // invalidated rows.
-            mgr.rebuild_segment_index(&new_segment_id, &segment_dir)
-                .with_context(|| {
-                    format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
+            // invalidated rows. M1/M2 read the local data.parquet; single-copy
+            // (M3) has no local file, so re-read the PK columns from the Iceberg
+            // copy (the sealed source of truth, in committed order — design path
+            // #3). The sealed rows are post-compaction all-valid, so no bitmap
+            // filtering is needed at index time.
+            let local_parquet = segment_dir.join("data.parquet");
+            if local_parquet.exists() {
+                mgr.rebuild_segment_index(&new_segment_id, &segment_dir)
+                    .with_context(|| {
+                        format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
+                    })?;
+            } else {
+                let url = parquet_location.as_ref().with_context(|| {
+                    format!(
+                        "upsert segment '{new_segment_id}' has no local Parquet and no \
+                         parquet_location for PK index rebuild"
+                    )
                 })?;
+                let s3 = ctx.object_store_config.as_ref().with_context(|| {
+                    format!(
+                        "upsert segment '{new_segment_id}' is object-store-backed ({url}) but no \
+                         object storage config is available for PK index rebuild"
+                    )
+                })?;
+                let (_, batches) = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        crate::object_storage::read_record_batches(s3, url, Some(&pk_cols)),
+                    )
+                })
+                .with_context(|| {
+                    format!("failed to stream Iceberg segment '{new_segment_id}' for PK rebuild")
+                })?;
+                mgr.rebuild_segment_index_from_batches(&new_segment_id, &batches, None)
+                    .with_context(|| {
+                        format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
+                    })?;
+            }
 
             // Evict PK index entries for the oldest segments if the index
             // exceeds the configured cap.
