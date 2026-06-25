@@ -1,5 +1,14 @@
 # Pinot-on-Iceberg — Handoff (2026-06-25)
 
+> **⚠️ DIRECTION CHANGE later the same day — read `docs/plans/2026-06-25-single-copy-sealed-storage-design.md`
+> FIRST.** Jason decided (pre-prod, no data to migrate) to stop the dual-write: sealed data should exist
+> **once**, written **through Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…`
+> copy. The spike is DONE (iceberg-rust's `ParquetWriterBuilder` takes our `WriterProperties`, so the single
+> copy keeps bloom/encodings). This **supersedes Phase 4b** and reframes the remaining work to that design's
+> §7 sequencing. The "first move = 5e" guidance in §8 below is **superseded** — the single-copy storage
+> unification comes first; 5e (multi-writer) follows it. Everything else in this handoff (phase status,
+> build mechanics, hard-won facts, dep blockers, how to work with Jason) still holds.
+
 You are picking up a multi-session initiative to make FlareDB a **"Pinot-on-Iceberg"** engine: point at an
 Iceberg catalog, query it, accelerate with star-tree indexes, seal real-time data *into* Iceberg, query a
 hybrid of hot+cold tiers, and scale out statelessly — with **Iceberg as the durable source of truth**

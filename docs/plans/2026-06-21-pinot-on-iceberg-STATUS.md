@@ -1,6 +1,16 @@
 # Pinot-on-Iceberg — Build Status & Worktree Map
 
-**Date:** 2026-06-21
+**Date:** 2026-06-21 (DIRECTION CHANGE noted 2026-06-25)
+
+> **⚠️ DIRECTION CHANGE (2026-06-25) — read `2026-06-25-single-copy-sealed-storage-design.md` first.**
+> Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
+> Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
+> iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps
+> all bloom/encoding optimizations. This **supersedes Phase 4b** (no second copy to delete — we never write
+> one) and subsumes the upsert-cold-scan gap + the OlapSchema-native-scan gap (all sealed reads unify on
+> Iceberg). It also **simplifies**: sealed ⟺ in Iceberg, so reconciliation + the committed-vs-local-tail
+> classifier collapse. The "5e next" framing below is **deprioritized** behind this storage unification.
+> Phases 0–5d below remain accurate; the *remaining-work* framing is now the single-copy design's §7.
 **Branch:** `pinot-on-iceberg` (this branch) — based on `cb118ad` (latest `main`, FLA-123 #99)
 **`main` is PRISTINE** — this initiative is deliberately kept on a worktree, NOT merged to main (Jason's call).
 
