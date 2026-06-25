@@ -100,7 +100,8 @@ async fn seal_commits_iceberg_snapshot_with_offset_watermark() {
         })
         .await
         .expect("commit_segment")
-        .expect("a fresh segment must produce a snapshot");
+        .expect("a fresh segment must produce a snapshot")
+        .snapshot_id;
 
     // ── Assert the snapshot exists with the watermark + segment id stamped. ───
     let catalog = env.read_catalog().await;
@@ -165,7 +166,8 @@ async fn seal_iceberg_commit_is_idempotent() {
         })
         .await
         .expect("first commit")
-        .expect("first commit produces a snapshot");
+        .expect("first commit produces a snapshot")
+        .snapshot_id;
 
     // Re-committing the same deterministic segment id must be a no-op.
     let second = sink
@@ -180,7 +182,10 @@ async fn seal_iceberg_commit_is_idempotent() {
         })
         .await
         .expect("second commit");
-    assert_eq!(second, None, "re-committing the same segment id must skip");
+    assert!(
+        second.is_none(),
+        "re-committing the same segment id must skip"
+    );
 
     // Exactly one snapshot carries this segment id.
     let catalog = env.read_catalog().await;

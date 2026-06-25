@@ -122,6 +122,20 @@ pub struct SegmentWriteConfig<'a> {
     pub no_dictionary_columns: Option<&'a [String]>,
 }
 
+/// The result of committing one sealed segment to Iceberg.
+///
+/// Carries the snapshot id plus the data file(s) written. Single-copy step 4
+/// stores a data file's `url` as the segment's `parquet_location`, so the commit
+/// is the segment's ONE write and every read path follows that URL back to
+/// Iceberg.
+#[derive(Debug, Clone)]
+pub struct CommittedSegmentInfo {
+    /// The snapshot id the commit produced.
+    pub snapshot_id: i64,
+    /// The data file(s) the commit wrote (one for a bounded sealed segment).
+    pub data_files: Vec<CommittedDataFile>,
+}
+
 /// A request to commit one sealed segment as an Iceberg snapshot.
 ///
 /// Bundles the data, its identity, the offset watermark, and the write tuning so
@@ -350,7 +364,10 @@ impl IcebergSink {
     /// # Errors
     /// Table creation, data-file write, or commit failures (incl. OCC conflicts —
     /// the caller may retry).
-    pub async fn commit_segment(&self, commit: SegmentCommit<'_>) -> Result<Option<i64>> {
+    pub async fn commit_segment(
+        &self,
+        commit: SegmentCommit<'_>,
+    ) -> Result<Option<CommittedSegmentInfo>> {
         let SegmentCommit {
             table,
             arrow_schema,
@@ -371,6 +388,19 @@ impl IcebergSink {
         let data_files = write_batches_as_data_files(&tbl, batches, segment_id, props)
             .await
             .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
+
+        // Capture each data file's URL/size/rows BEFORE `add_data_files` consumes
+        // the `Vec<DataFile>` — single-copy step 4 stores the URL as the segment's
+        // `parquet_location`.
+        let committed_files: Vec<CommittedDataFile> = data_files
+            .iter()
+            .map(|df| CommittedDataFile {
+                segment_id: segment_id.to_owned(),
+                url: df.file_path().to_owned(),
+                record_count: df.record_count(),
+                size_bytes: df.file_size_in_bytes(),
+            })
+            .collect();
 
         let mut props = HashMap::new();
         props.insert(PROP_KAFKA_OFFSETS.to_owned(), watermark.encode());
@@ -395,7 +425,13 @@ impl IcebergSink {
             .load_table(&self.table_ident(table))
             .await
             .context("failed to reload owned table after commit")?;
-        Ok(reloaded.metadata().current_snapshot_id())
+        Ok(reloaded
+            .metadata()
+            .current_snapshot_id()
+            .map(|snapshot_id| CommittedSegmentInfo {
+                snapshot_id,
+                data_files: committed_files,
+            }))
     }
 
     /// The owned table's current snapshot id, if the table exists and is

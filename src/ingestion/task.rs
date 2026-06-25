@@ -1343,10 +1343,10 @@ impl IngestionTask {
             })
             .await;
         match &result {
-            Ok(Some(snapshot_id)) => tracing::info!(
+            Ok(Some(info)) => tracing::info!(
                 table = %table_name,
                 segment = %segment_id,
-                snapshot_id,
+                snapshot_id = info.snapshot_id,
                 "committed sealed segment to Iceberg sink",
             ),
             Ok(None) => tracing::debug!(
