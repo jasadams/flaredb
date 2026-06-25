@@ -40,8 +40,14 @@
 > bare SELECT * applies the upsert validity bitmap on the native scan (OlapSchema carries the BitmapRegistry;
 > SegmentTable attaches validity ∩ match unconditionally; new valid_doc_ids_snapshot/catalog_row_count;
 > caught row_count()=valid-count so compare to physical catalog_row_count). Contract test; suite 1358/0/15.
-> **NEXT = 4.4b replica upsert** (build_engine BitmapRegistry + drop step-2 gate + load validity from shared
-> store via fetch_current; LIVE replica e2e with an invalidated upsert row). THEN 5e — Jason's call.**
+> **4.4b DONE+VERIFIED (commit 00e29b4) = replica upsert serving** (build_engine
+> BitmapRegistry threaded into planner + OlapSchema; hydrate_replica_catalog registers upsert segments +
+> loads validity from the shared store via fetch_current; LIVE replica e2e: invalidated row excluded from
+> SELECT * + GROUP BY, from Iceberg + shared validity, no local copy). **SINGLE-COPY INITIATIVE (steps 1–4)
+> COMPLETE: sealed data lives ONCE in Iceberg, read from Iceberg by every path (aggregation, native scan,
+> PK-rebuild, replica) for append-only AND upsert, on writer AND replica; dual-write + reconciliation gone.**
+> NEXT = 5e multi-writer ingestion (the big distributed track; needs a Kafka/Redpanda container harness) —
+> Jason's call.**
 > Jason's call: pre-prod, stop the dual-write. Sealed data should exist **once**, written **through
 > Iceberg**, read from Iceberg by every path — no separate FlareDB `tables/…` copy. Spike DONE:
 > iceberg-rust's `ParquetWriterBuilder::new` takes our `WriterProperties` directly, so the single copy keeps

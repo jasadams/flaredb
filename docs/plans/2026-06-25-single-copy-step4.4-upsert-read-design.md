@@ -1,9 +1,12 @@
 # Single-Copy Step 4.4 — full upsert read serving from Iceberg (writer + replica)
 
 **Date:** 2026-06-25
-**Status:** **APPROVED by Jason 2026-06-25.** A1 = `OlapSchema` carries the `BitmapRegistry`; B1 = replica
-loads validity at hydration; scope = Gap A (F2) + Gap B (replica), classifier collapse already satisfied;
-decompose 4.4a (F2 native validity) / 4.4b (replica upsert). Implementing 4.4a first.
+**Status:** **DONE + VERIFIED 2026-06-25.** 4.4a (F2 native validity, commit c14fa9d) + 4.4b (replica upsert,
+commit 00e29b4) both landed. A1/B1 as approved. Upsert committed data is now served-from-Iceberg with the
+validity bitmap on BOTH paths (aggregation + native `SELECT *`) and BOTH nodes (writer + replica); the
+"validity-aware cold scan" is the per-segment `ParquetSegment`-over-Iceberg-URL path; the classifier stays
+(repurposed, per the 4.3 finding). LIVE replica-upsert e2e passes (dead row excluded from `SELECT *` +
+`GROUP BY`, from Iceberg + shared validity store, no local copy).
 **Parent:** `2026-06-25-single-copy-step4-flip-design.md` (4.4 = the read-side completion where the classifier
 truly "collapses"). Builds on 4.1a–c (all M3 single-write), 4.2 (reconciliation gone), 5c.2 (shared validity),
 step 2 (replica native scan, append-only).
