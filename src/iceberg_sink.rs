@@ -735,7 +735,6 @@ impl IcebergSink {
         let mut catalog =
             crate::catalog::Catalog::load(data_dir).context("init replica catalog")?;
         let namespace = self.namespace.to_url_string();
-        let shared = registry.shared_index_store();
         for table in self.list_owned_tables().await? {
             let Some(schema) = self.table_arrow_schema(&table).await else {
                 continue; // unreadable schema — skip.
@@ -755,39 +754,74 @@ impl IcebergSink {
                     .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
             }
 
-            let is_upsert = if let Some(upsert_cfg) = self.get_table_upsert_config(&table).await {
-                catalog
-                    .set_upsert_config(&table, upsert_cfg)
-                    .with_context(|| format!("replica: set upsert config for '{table}'"))?;
-                true
-            } else {
-                false
-            };
+            let upsert_pk_cols: Option<Vec<String>> =
+                if let Some(upsert_cfg) = self.get_table_upsert_config(&table).await {
+                    let pk = upsert_cfg.primary_key_columns.clone();
+                    catalog
+                        .set_upsert_config(&table, upsert_cfg)
+                        .with_context(|| format!("replica: set upsert config for '{table}'"))?;
+                    Some(pk)
+                } else {
+                    None
+                };
 
-            // Single-copy step 2/4.4b: register one native-scan segment per
-            // committed Iceberg data file (append-only AND upsert). For upsert,
-            // load the segment's validity bitmap from the shared store into the
-            // registry first (so the native scan + aggregation exclude dead rows).
-            for df in self.committed_data_files(&table).await? {
-                if is_upsert
-                    && let Some((cfg, prefix)) = shared.as_ref()
-                    && let Some(bm) =
-                        crate::shared_validity::fetch_current(cfg, prefix, &table, &df.segment_id)
-                            .await
-                            .with_context(|| {
-                                format!("replica: load shared validity for '{}'", df.segment_id)
-                            })?
-                {
+            let committed = self.committed_data_files(&table).await?;
+
+            // UPSERT replica validity (Phase 5a, fix B): reconstruct each segment's
+            // validity from GROUND TRUTH rather than the shared/published bitmaps
+            // (which are only published at flush and can lag the writer's live
+            // state — a stale shared bitmap would resurrect superseded rows). We
+            // rebuild the PK index from the committed data (PK columns streamed
+            // from Iceberg, oldest-first so newer versions win — the same primitive
+            // the writer runs on restart), then derive each segment's
+            // still-current doc-ids. Robust regardless of shared-store freshness.
+            if let Some(ref pk_cols) = upsert_pk_cols {
+                let tbl = self
+                    .catalog
+                    .load_table(&self.table_ident(&table))
+                    .await
+                    .with_context(|| format!("replica: load table '{table}' for PK rebuild"))?;
+                let mut ordered: Vec<&CommittedDataFile> = committed.iter().collect();
+                ordered.sort_by_key(|df| segment_offset(&df.segment_id));
+                let mut mgr = crate::upsert::manager::PartitionUpsertManager::new(pk_cols.clone());
+                for df in ordered {
+                    let batches = read_pk_columns_via_file_io(&tbl, &df.url, pk_cols)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "replica: read PK columns for '{}' from Iceberg",
+                                df.segment_id
+                            )
+                        })?;
+                    mgr.index_segment_batches(&df.segment_id, &batches, None)
+                        .with_context(|| {
+                            format!("replica: index PK batches for '{}'", df.segment_id)
+                        })?;
+                }
+                // Register EVERY committed segment's valid set — including the
+                // EMPTY set for fully-superseded segments. `valid_doc_ids_by_segment`
+                // only returns segments with ≥1 current row, so a segment whose rows
+                // are ALL superseded by later segments is absent from it; without an
+                // explicit empty bitmap the scan finds no validity and serves all of
+                // its (dead) rows. The empty bitmap makes the scan emit zero.
+                let by_segment = mgr.valid_doc_ids_by_segment();
+                for df in &committed {
+                    let bitmap = by_segment.get(&df.segment_id).cloned().unwrap_or_default();
                     crate::bitmap_registry::register_bitmap(
                         bitmap_registry,
                         &table,
                         &df.segment_id,
-                        bm,
+                        bitmap,
                     )
                     .with_context(|| {
                         format!("replica: register validity for '{}'", df.segment_id)
                     })?;
                 }
+            }
+
+            // Single-copy step 2/4.4b: register one native-scan segment per
+            // committed Iceberg data file (append-only AND upsert).
+            for df in committed {
                 catalog
                     .add_segment(
                         &table,
@@ -811,6 +845,61 @@ impl IcebergSink {
         }
         Ok(catalog)
     }
+}
+
+/// Read a committed Iceberg data file's primary-key columns (in physical row
+/// order) via the table's `FileIO`. Backend-agnostic: works for the live S3
+/// object store AND a local-FS / in-memory test catalog (unlike the S3-only
+/// `read_record_batches`). Row positions are preserved through the projection, so
+/// the doc-ids derived from the rebuilt PK index align with the validity bitmap
+/// applied on the full scan.
+async fn read_pk_columns_via_file_io(
+    table: &Table,
+    url: &str,
+    pk_cols: &[String],
+) -> Result<Vec<RecordBatch>> {
+    use parquet::arrow::ProjectionMask;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let bytes = table
+        .file_io()
+        .new_input(url)
+        .with_context(|| format!("open Iceberg data file '{url}'"))?
+        .read()
+        .await
+        .with_context(|| format!("read Iceberg data file '{url}'"))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .with_context(|| format!("open parquet reader for '{url}'"))?;
+    let arrow_schema = builder.schema();
+    let indices = pk_cols
+        .iter()
+        .map(|c| {
+            arrow_schema
+                .index_of(c)
+                .with_context(|| format!("PK column '{c}' not in data file '{url}'"))
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .with_context(|| format!("build parquet reader for '{url}'"))?;
+    let mut batches = Vec::new();
+    for b in reader {
+        batches.push(b.with_context(|| format!("read batch from '{url}'"))?);
+    }
+    Ok(batches)
+}
+
+/// Parse the Kafka offset encoded in a deterministic segment id
+/// (`{table}__p{part}__o{offset}`), for ordering segments oldest-first. Returns
+/// `u64::MAX` for an unparseable id so it sorts last (a malformed id never
+/// silently wins last-writer-wins over a well-formed older segment).
+fn segment_offset(segment_id: &str) -> u64 {
+    segment_id
+        .rsplit_once("__o")
+        .and_then(|(_, off)| off.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
 }
 
 /// Phase-4 hybrid classifier: return a table's **local-tail** sealed segments.
