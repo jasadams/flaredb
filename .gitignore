@@ -34,3 +34,7 @@ Thumbs.db
 # Keep sample data
 !/data/sample.csv
 .gstack/
+
+# Local-only review tooling + scratch (kept on disk, not tracked)
+scripts/sign-review.sh
+examples/count_star_poc.rs
