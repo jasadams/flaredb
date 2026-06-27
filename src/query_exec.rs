@@ -1274,6 +1274,18 @@ impl SegmentQueryPlanner {
         if self.table_is_upsert(table_name) {
             return (Vec::new(), segment_metas);
         }
+        // Append-only with locally-built per-segment star-trees (the writer builds
+        // one per sealed segment at flush): serve the committed segments through
+        // the normal `ParquetSegment` path so aggregations use the per-segment
+        // star-tree (`startree.idx` on local disk) and only NON-covered queries
+        // stream the data from the single Iceberg copy (`parquet_location` = S3).
+        // A monolithic cold scan would orphan the star-tree entirely — making
+        // COUNT/GROUP BY full-scan object storage and failing aggregations like
+        // DISTINCTCOUNTHLL. The cold scan below is kept only for the stateless
+        // replica, which has no local star-tree dirs.
+        if self.has_local_star_tree(table_name, &segment_metas) {
+            return (Vec::new(), segment_metas);
+        }
         let committed = sink.committed_segment_ids(table_name).await;
         if committed.is_empty() {
             return (Vec::new(), segment_metas);
@@ -1306,6 +1318,27 @@ impl SegmentQueryPlanner {
         self.catalog.read().is_ok_and(|cat| {
             cat.get_table(table_name)
                 .is_some_and(|t| t.upsert_config().is_some())
+        })
+    }
+
+    /// Whether any of `segment_metas` has a locally-built star-tree index on
+    /// disk. The writer builds one per sealed segment at flush, so its committed
+    /// (single-copy Iceberg) segments retain a local `startree.idx` even though
+    /// their data lives only in Iceberg; a stateless replica has no local
+    /// segment dirs and so returns `false` (keeping the cold-scan fallback).
+    /// Used to route committed append-only serving through the per-segment
+    /// star-tree path instead of a star-tree-less cold scan.
+    fn has_local_star_tree(
+        &self,
+        table_name: &str,
+        segment_metas: &[crate::catalog::SegmentMetadata],
+    ) -> bool {
+        let table_dir = self.data_dir.join("tables").join(table_name);
+        segment_metas.iter().any(|m| {
+            table_dir
+                .join(&m.id)
+                .join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME)
+                .exists()
         })
     }
 
@@ -2195,6 +2228,111 @@ mod tests {
             first_data, second_data,
             "second call should return the same Arc (cache hit), \
              but got different pointers: first={first_ptr:?}, second={second_ptr:?}"
+        );
+    }
+
+    // ─── has_local_star_tree tests ───────────────────────────────────
+
+    /// Build a minimal planner rooted at `data_dir` for `has_local_star_tree`
+    /// probing. The helper only reads `self.data_dir`, so the caches/catalog are
+    /// inert here — an empty catalog and zero-byte caches suffice.
+    fn planner_at(data_dir: std::path::PathBuf) -> SegmentQueryPlanner {
+        let catalog = Arc::new(std::sync::RwLock::new(
+            crate::catalog::Catalog::load(&data_dir).expect("load empty catalog"),
+        ));
+        let index_cache = Arc::new(crate::index_cache::StarTreeIndexCache::new(1024));
+        SegmentQueryPlanner::new(catalog, data_dir, index_cache, None, None, None)
+    }
+
+    fn seg_meta(id: &str) -> crate::catalog::SegmentMetadata {
+        crate::catalog::SegmentMetadata {
+            id: id.to_owned(),
+            row_count: 1,
+            size_bytes: 1,
+            created_at: chrono::Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+            range_index_hash: None,
+            // Single-copy committed segment: data lives in Iceberg (S3 URL).
+            parquet_location: Some("s3://warehouse/wh/events/data-0.parquet".to_owned()),
+        }
+    }
+
+    /// The single-copy writer builds a per-segment `startree.idx` on local disk
+    /// even though the data copy lives only in Iceberg. `has_local_star_tree`
+    /// must detect that file so committed serving routes through the per-segment
+    /// star-tree path (`ParquetSegment`) instead of the star-tree-less cold scan.
+    #[test]
+    fn has_local_star_tree_true_when_index_file_present() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data_dir = tmp.path().to_path_buf();
+
+        // Materialize tables/events/<seg>/startree.idx (no local data.parquet —
+        // this is the single-copy layout).
+        let seg_dir = data_dir
+            .join("tables")
+            .join("events")
+            .join("events__p0__o100");
+        std::fs::create_dir_all(&seg_dir).expect("seg dir");
+        std::fs::write(
+            seg_dir.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            b"startree-bytes",
+        )
+        .expect("write startree.idx");
+
+        let planner = planner_at(data_dir);
+        assert!(
+            planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
+            "a present per-segment startree.idx must be detected (route to star-tree path)"
+        );
+    }
+
+    /// The stateless replica has no local segment dirs — only the catalog entry
+    /// pointing at the Iceberg copy. `has_local_star_tree` must return false so
+    /// the cold-scan fallback engages.
+    #[test]
+    fn has_local_star_tree_false_when_index_file_absent() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data_dir = tmp.path().to_path_buf();
+        let planner = planner_at(data_dir);
+
+        // No tables/events/<seg>/startree.idx on disk (replica layout).
+        assert!(
+            !planner.has_local_star_tree("events", &[seg_meta("events__p0__o100")]),
+            "absent startree.idx must return false (keep the cold-scan fallback)"
+        );
+    }
+
+    /// `any`-semantics: if even one committed segment carries a local star-tree,
+    /// the table routes through the per-segment path. A sibling without an index
+    /// dir must not flip the result back to false.
+    #[test]
+    fn has_local_star_tree_true_when_any_segment_has_index() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data_dir = tmp.path().to_path_buf();
+
+        let with_idx = data_dir
+            .join("tables")
+            .join("events")
+            .join("events__p0__o100");
+        std::fs::create_dir_all(&with_idx).expect("seg dir");
+        std::fs::write(
+            with_idx.join(crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            b"startree-bytes",
+        )
+        .expect("write startree.idx");
+
+        let planner = planner_at(data_dir);
+        assert!(
+            planner.has_local_star_tree(
+                "events",
+                &[seg_meta("events__p0__o100"), seg_meta("events__p0__o200")],
+            ),
+            "any segment with a local star-tree must route the table to the star-tree path"
         );
     }
 
