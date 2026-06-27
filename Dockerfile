@@ -23,6 +23,16 @@ RUN apt-get update && apt-get install -y ca-certificates libssl3t64 && rm -rf /v
 
 COPY --from=builder /usr/src/flaredb/target/release/rust-olap /usr/local/bin/flaredb
 
+# Cap glibc malloc arenas. The default (8 × CPU cores) lets the seal path's
+# Iceberg-write allocation churn (Parquet encode + opendal S3 multipart upload,
+# spread across many tokio/rayon threads) scatter freed buffers across dozens of
+# per-thread arenas that glibc never returns to the OS — process RSS then grows
+# ~linearly with rows ingested (~1.4 GB/M on wide tables) until OOM. Capping to a
+# small arena count forces reuse and holds RSS flat (~2 GB regardless of row
+# count). Pure-Rust constraint rules out jemalloc/mimalloc (C FFI), which would
+# otherwise be the standard database fix.
+ENV MALLOC_ARENA_MAX=2
+
 EXPOSE 8099 8815
 
 USER flaredb
