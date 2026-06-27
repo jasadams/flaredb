@@ -459,37 +459,89 @@ async fn read_replica_serves_ms_timestamp_from_iceberg() {
     );
 }
 
-/// Single-copy step 4.4b, LIVE: a stateless replica serves UPSERT committed data
-/// from Iceberg with the validity bitmap applied — the invalidated row is
-/// excluded from both `SELECT *` and `GROUP BY`, loaded purely from Iceberg + the
-/// shared validity store (no local copy). This retires step 2's upsert gate.
+/// Replica upsert validity reconstructed from GROUND TRUTH (fix B), LIVE: a
+/// stateless replica rebuilds the PK index from committed Iceberg data across
+/// MULTIPLE segments (last-writer-wins) and derives each segment's still-current
+/// rows — so a primary key superseded in a LATER segment is excluded from the
+/// earlier one, with NO reliance on the shared/published validity bitmap. This
+/// reproduces (and fixes) the real-world leak where the published bitmaps lagged
+/// the writer and the replica resurrected ~11% superseded rows. The replica
+/// publishes NO shared validity here — correctness comes purely from the data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a container runtime (podman/docker); pulls MinIO + iceberg-rest images. \
             Run with --ignored."]
-async fn read_replica_serves_upsert_committed_with_validity_from_iceberg() {
-    let env = IcebergTestEnv::start("replica-upsert").await;
+async fn read_replica_reconstructs_upsert_validity_from_iceberg_ground_truth() {
+    let env = IcebergTestEnv::start("replica-upsert-gt").await;
     let s3 = Arc::new(env.object_store_config.clone());
+    let schema = events_schema(); // country (PK), v
 
-    // ── Writer: commit the segment, publish the upsert config, and publish a
-    //    validity bitmap to the shared store that invalidates row 1 (DE, 20). ──
+    let mk = |pairs: &[(&str, i64)]| -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(
+                    pairs.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(Int64Array::from(
+                    pairs.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ],
+        )
+        .expect("batch")
+    };
+
+    // ── Writer: PK=country; commit TWO segments where seg2 supersedes seg1's US
+    //    and adds a new GB. No shared validity bitmap is published. ──
     let writer_sink = Arc::new(
         IcebergSink::connect(&env.sink_config())
             .await
             .expect("writer sink"),
     );
+    // seg0 (oldest): US=1 @0 — its only row, later superseded → seg0 is FULLY DEAD.
+    // (First commit creates the table.) Guards the "fully-superseded segment must
+    // serve zero rows" case (an empty validity bitmap must be registered for it).
     writer_sink
         .commit_segment(SegmentCommit {
             table: "events",
-            arrow_schema: &events_schema(),
-            batches: &[events_batch()],
-            segment_id: SEGMENT_ID,
+            arrow_schema: &schema,
+            batches: &[mk(&[("US", 1)])],
+            segment_id: "events__p0__o050",
+            watermark: &OffsetWatermark::new("events", vec![(0, 50)]),
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
+        .await
+        .expect("commit seg0")
+        .expect("snapshot");
+    // seg1 (older): US=10 @0, DE=20 @1, JP=40 @2.
+    writer_sink
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: &[mk(&[("US", 10), ("DE", 20), ("JP", 40)])],
+            segment_id: "events__p0__o100",
             watermark: &OffsetWatermark::new("events", vec![(0, 100)]),
             schema_id: 0,
             write_config: SegmentWriteConfig::default(),
         })
         .await
-        .expect("commit")
+        .expect("commit seg1")
         .expect("snapshot");
+    // seg2 (newer): US=99 @0 (supersedes seg1's US), GB=50 @1 (new PK).
+    writer_sink
+        .commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: &schema,
+            batches: &[mk(&[("US", 99), ("GB", 50)])],
+            segment_id: "events__p0__o200",
+            watermark: &OffsetWatermark::new("events", vec![(0, 200)]),
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
+        .await
+        .expect("commit seg2")
+        .expect("snapshot");
+    // PK=country. Set after the table exists; no shared validity bitmap published.
     writer_sink
         .set_table_upsert_config(
             "events",
@@ -502,16 +554,8 @@ async fn read_replica_serves_upsert_committed_with_validity_from_iceberg() {
         )
         .await
         .expect("publish upsert config");
-    // rows() = [US(0), DE(1), US(2), JP(3)] — invalidate row 1 (DE) → valid {0,2,3}.
-    let mut valid = roaring::RoaringBitmap::new();
-    valid.insert(0);
-    valid.insert(2);
-    valid.insert(3);
-    rust_olap::shared_validity::publish_next(&s3, "flaredb-index", "events", SEGMENT_ID, &valid)
-        .await
-        .expect("publish validity to shared store");
 
-    // ── Replica: fresh sink + empty temp dir (NO local copy). ──
+    // ── Replica: fresh sink + empty temp dir (NO local copy, NO shared bitmap). ──
     let replica_sink = Arc::new(
         IcebergSink::connect(&env.sink_config())
             .await
@@ -524,7 +568,6 @@ async fn read_replica_serves_upsert_committed_with_validity_from_iceberg() {
         bloom_cache_bytes: 64 * 1024 * 1024,
         range_cache_bytes: 64 * 1024 * 1024,
         memory_limit_bytes: 0,
-        // MUST match the prefix the writer published validity under.
         index_prefix: "flaredb-index".to_owned(),
     };
     let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
@@ -532,8 +575,7 @@ async fn read_replica_serves_upsert_committed_with_validity_from_iceberg() {
         .expect("build read-replica engine purely from Iceberg");
     let ctx = replica.ctx;
 
-    // SELECT *: the invalidated row (DE) is excluded — 3 rows, from Iceberg +
-    // the shared validity bitmap, with no local copy.
+    // SELECT *: one row per PK, latest version. US is 99 (not 10), no duplicate US.
     let full = ctx
         .sql("SELECT country, v FROM events ORDER BY country, v")
         .await
@@ -544,25 +586,45 @@ async fn read_replica_serves_upsert_committed_with_validity_from_iceberg() {
     assert_eq!(
         collect_rows(&full),
         vec![
+            ("DE".to_owned(), 20),
+            ("GB".to_owned(), 50),
             ("JP".to_owned(), 40),
-            ("US".to_owned(), 10),
-            ("US".to_owned(), 30),
+            ("US".to_owned(), 99),
         ],
-        "replica upsert SELECT * must exclude the invalidated row (DE)"
+        "replica must dedup across segments from ground truth (US superseded to 99)"
     );
 
-    // Aggregation: GROUP BY also excludes DE.
-    let agg = ctx
-        .sql("SELECT country, SUM(v) FROM events GROUP BY country")
+    // COUNT(*) == distinct PK == 4 (the superseded US@0 must NOT leak).
+    let cnt = ctx
+        .sql("SELECT COUNT(*) FROM events")
         .await
         .expect("sql")
         .collect()
         .await
         .expect("collect");
+    let n = cnt[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count")
+        .value(0);
     assert_eq!(
-        collect_sums(&agg),
-        vec![("JP".to_owned(), 40), ("US".to_owned(), 40)],
-        "replica upsert GROUP BY must exclude the invalidated row (DE)"
+        n, 4,
+        "COUNT(*) must equal 4 distinct PKs, not 5 physical rows"
+    );
+
+    // No primary key may appear more than once.
+    let dups = ctx
+        .sql("SELECT country FROM events GROUP BY country HAVING COUNT(*) > 1")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    let dup_rows: usize = dups.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(
+        dup_rows, 0,
+        "no primary key may appear twice on the replica"
     );
 }
 

@@ -261,6 +261,27 @@ impl PartitionUpsertManager {
         &self.primary_key_columns
     }
 
+    /// Derive each immutable segment's valid (still-current) doc-id set from the
+    /// rebuilt PK index: a `doc_id` is valid iff the index still points at it for
+    /// its primary key. This is the **ground-truth validity** a stateless read
+    /// replica reconstructs from committed data, independent of any published /
+    /// shared validity bitmap (which can lag the writer's live state). Build the
+    /// index over ALL physical rows (no input bitmap) oldest-first first, then
+    /// call this — last-writer-wins leaves only current doc-ids in the index.
+    #[must_use]
+    pub fn valid_doc_ids_by_segment(&self) -> HashMap<String, RoaringBitmap> {
+        let mut by_segment: HashMap<String, RoaringBitmap> = HashMap::new();
+        for loc in self.pk_index.values() {
+            if let SegmentRef::Immutable { segment_id } = &loc.segment_ref {
+                by_segment
+                    .entry(segment_id.clone())
+                    .or_default()
+                    .insert(loc.doc_id);
+            }
+        }
+        by_segment
+    }
+
     /// Rebuild the PK index from existing immutable segments on disk.
     ///
     /// Called during startup when an upsert table already has flushed segments.
@@ -655,6 +676,49 @@ mod tests {
         );
         // The other segment's entry must survive the rebuild.
         assert!(mgr.lookup(424_242).is_some(), "seg2 entry must survive");
+    }
+
+    /// Ground-truth replica validity (fix B): after indexing all committed
+    /// segments oldest-first, `valid_doc_ids_by_segment` returns each segment's
+    /// still-current doc-ids — a row superseded by a later segment is excluded
+    /// from the older segment's valid set. This is what a read replica
+    /// reconstructs from committed data, independent of any published bitmap.
+    #[test]
+    fn valid_doc_ids_by_segment_reflects_cross_segment_supersession() {
+        let schema = pk_schema();
+        let mut mgr = PartitionUpsertManager::new(vec!["tenant_id".into(), "user_id".into()]);
+        // seg1 (older): t1/u1 @ doc 0, t2/u2 @ doc 1.
+        let seg1 = make_batch(&schema, &["t1", "t2"], &["u1", "u2"], &[10, 20]);
+        // seg2 (newer): t1/u1 @ doc 0 — supersedes seg1's t1/u1.
+        let seg2 = make_batch(&schema, &["t1"], &["u1"], &[99]);
+        mgr.index_segment_batches("seg1", std::slice::from_ref(&seg1), None)
+            .expect("index seg1");
+        mgr.index_segment_batches("seg2", std::slice::from_ref(&seg2), None)
+            .expect("index seg2");
+
+        let by_seg = mgr.valid_doc_ids_by_segment();
+        let seg1_valid: Vec<u32> = by_seg
+            .get("seg1")
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .collect();
+        let seg2_valid: Vec<u32> = by_seg
+            .get("seg2")
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .collect();
+        assert_eq!(
+            seg1_valid,
+            vec![1u32],
+            "seg1 keeps only doc 1 (t2/u2); doc 0 (t1/u1) was superseded by seg2"
+        );
+        assert_eq!(
+            seg2_valid,
+            vec![0u32],
+            "seg2's t1/u1 is the current version"
+        );
     }
 
     #[test]
