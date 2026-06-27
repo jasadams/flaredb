@@ -34,6 +34,9 @@ The key architectural idea: **store the star-tree index locally, store raw segme
 
 Design principle: support local-only storage first, add object storage backend later. The `TableProvider` abstraction means this is additive, not a rewrite.
 
+## Target architecture — Pinot-on-Iceberg (directional)
+**Read `docs/plans/2026-06-20-pinot-on-iceberg-target-architecture.md` before touching catalog, segment-sealing, index-binding, or multi-node code.** The direction: adopt **Iceberg as the durable catalog for all immutable data** (both our sealed segments and foreign Iceberg tables the user points us at) instead of hand-rolling our own catalog/commit protocol. Real-time streaming stays native (mutable segments out of Iceberg, recoverable from Kafka); **sealing a segment = an Iceberg commit**. Star-tree/inverted/range become a **migration-ready overlay**: bound to Iceberg snapshot-ids behind an `IndexCatalog` trait, stored as versioned Puffin-style blobs in a separate index store — so we can later swap onto Iceberg's own (not-yet-shipped) secondary-index spec without a rewrite. Guiding rule: **migration-readiness is about the binding, not the bytes** (indexes are rebuildable from ground truth). This is a *target* — today's catalog is still the local single-writer `catalog.json`; design toward the target, and flag (don't silently resolve) the "Open decisions" in the doc.
+
 ## Pure Rust policy
 This project is **pure Rust** — no C/C++ FFI, no JNI, no bindings to non-Rust libraries. All dependencies must be native Rust crates. If a task requires adding a dependency that uses FFI or non-Rust code (e.g., C libraries via `-sys` crates), **stop and ask the user before proceeding**.
 
