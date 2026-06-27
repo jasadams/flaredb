@@ -334,8 +334,26 @@ async fn main() -> Result<()> {
         .register_schema("public", Arc::new(olap_schema))
         .context("failed to register OLAP schema")?;
     repl_state.indexer.start();
-    repl_state.retention_task.start();
-    repl_state.compaction_task.start();
+    // Single-copy (M3): when the Iceberg sink is configured, every sealed segment
+    // is a committed Iceberg data file. Retention and upsert compaction REMOVE or
+    // REWRITE segments by deleting their S3 object, but iceberg-rust b4c73df has no
+    // delete-commit API — so the Iceberg snapshot keeps referencing the deleted
+    // data file, dangling into a 404 for every reader (the replica AND this
+    // writer's committed-scan path). Disable both until the dep supports
+    // delete-commits; correctness is unaffected (the validity bitmap keeps dead
+    // upsert rows masked) — only space reclamation waits. See project memory
+    // "retention/compaction segment-removal is dep-blocked".
+    if repl_state.iceberg_sink.is_some() {
+        tracing::warn!(
+            "Iceberg sink configured (single-copy M3): retention + compaction are \
+             DISABLED — segment removal/rewrite is dep-blocked on iceberg-rust \
+             delete-commit support. Dead upsert rows stay masked by the validity \
+             bitmap; space reclamation resumes when the dependency supports deletes."
+        );
+    } else {
+        repl_state.retention_task.start();
+        repl_state.compaction_task.start();
+    }
 
     if let Some(h) = repl_state.indexer.take_handle() {
         spawn_task_monitor("indexer", h, &task_health);
