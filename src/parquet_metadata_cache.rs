@@ -294,9 +294,10 @@ impl ParquetMetadataCache {
         // past EOF (HTTP 416) or reads the wrong trailing bytes. One HEAD per
         // cold load is bounded — the result is cached — and matches the
         // `read_record_batches` precedent in `object_storage.rs`.
-        let head = store.head(key).await.map_err(|e| {
-            ParquetError::General(format!("head object for {location_key}: {e}"))
-        })?;
+        let head = store
+            .head(key)
+            .await
+            .map_err(|e| ParquetError::General(format!("head object for {location_key}: {e}")))?;
         let real_size = head.size;
 
         let mut reader =

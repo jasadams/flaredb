@@ -1,5 +1,7 @@
 target/
+**/target/
 data/
 .git/
+.claude/
 *.md
 deploy/
