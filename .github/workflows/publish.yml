@@ -1,0 +1,60 @@
+name: Publish FlareDB Image
+
+# Builds the FlareDB engine container and pushes it to GHCR. The image lives in
+# the arcstream package namespace (ghcr.io/jasadams/arcstream/flaredb) so the
+# arcstream-cloud manifests can reference it alongside the other pipeline images.
+#
+# Triggers:
+#   - workflow_dispatch : build an explicit tag (default = the current M3 build)
+#   - push tags 'v*'    : build a release tag (image tag = version without the v)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Image tag to publish'
+        required: true
+        default: 'm3-iceberg-2026-06-28'
+  push:
+    tags: ['v*']
+
+env:
+  IMAGE: ghcr.io/jasadams/arcstream/flaredb
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          build-args: |
+            IMAGE_TAG=${{ steps.tag.outputs.value }}
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.value }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
