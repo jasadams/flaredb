@@ -1,8 +1,9 @@
 name: Publish FlareDB Image
 
 # Builds the FlareDB engine container and pushes it to GHCR. The image lives in
-# the arcstream package namespace (ghcr.io/jasadams/arcstream/flaredb) so the
-# arcstream-cloud manifests can reference it alongside the other pipeline images.
+# this repo's own package namespace (ghcr.io/jasadams/flaredb). Because the
+# package is owned by this repo, the workflow's GITHUB_TOKEN gets write access
+# automatically — no cross-repo package permission grant needed.
 #
 # Triggers:
 #   - workflow_dispatch : build an explicit tag (default = the current M3 build)
@@ -19,7 +20,7 @@ on:
     tags: ['v*']
 
 env:
-  IMAGE: ghcr.io/jasadams/arcstream/flaredb
+  IMAGE: ghcr.io/jasadams/flaredb
 
 jobs:
   build:
