@@ -151,7 +151,17 @@ pub(crate) fn resolve_sorting_columns(
     Some(vec![SortingColumn {
         column_idx: i32::try_from(col_idx).ok()?,
         descending: false,
-        nulls_first: true,
+        // ASC NULLS LAST (FLA-126): match SQL's `ORDER BY col ASC` default
+        // (NULLS LAST) and the read-side `output_ordering` the cold scan
+        // declares, so the optimizer can satisfy the ORDER BY directly from the
+        // scan without a blocking SortExec. NB: `nulls_first` only changes the
+        // physical row order when the sort column is NULLABLE — for a
+        // non-nullable sort column (e.g. `event_time`) it is a no-op and old
+        // NULLS-FIRST segments remain byte-compatible. If the sort column CAN be
+        // null, pre-FLA-126 (NULLS FIRST) and post-FLA-126 (NULLS LAST) segments
+        // disagree on null placement and would need a compaction/rewrite
+        // follow-up before the read-side ordering is sound across the mix.
+        nulls_first: false,
     }])
 }
 
@@ -1409,8 +1419,8 @@ mod tests {
             "sort order should be ascending (descending=false)"
         );
         assert!(
-            sort_col.nulls_first,
-            "nulls should come first (nulls_first=true)"
+            !sort_col.nulls_first,
+            "nulls should come last (nulls_first=false, ASC NULLS LAST — FLA-126)"
         );
     }
 

@@ -3550,3 +3550,432 @@ async fn fla106_misaligned_bound_inside_mutable_window_exact() {
     // And at the exact mutable row timestamp, inclusive keeps it.
     fla106_assert_exact(&h, "event_time >= '2026-06-03 22:30:00.500'", 1, 10_240).await;
 }
+
+// ===========================================================================
+// FLA-126: sort-aware cold scan output_ordering
+//
+// The cold scan declares its physical ASC NULLS LAST `output_ordering` from the
+// table's `sorted_column`, so DataFusion can eliminate the blocking SortExec for
+// `ORDER BY <col> ASC LIMIT N` ("latest N" detail queries) and early-terminate.
+// For `ORDER BY <col> DESC LIMIT N` a TopK SortExec correctly REMAINS (the
+// row-group-level sort metadata is Inexact within a row group), so we assert the
+// ordering reaches the DESC plan + early-termination, NOT the absence of a Sort.
+// ===========================================================================
+
+mod fla126 {
+    use std::fmt::Write as _;
+    use std::sync::{Arc, RwLock};
+
+    use datafusion::arrow::array::{Array, Int64Array};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::SessionContext;
+    use tempfile::TempDir;
+
+    use rust_olap::catalog::Catalog;
+
+    use super::{create_session, write_csv};
+
+    /// One `(table_name, scan output_ordering column names)` row plus the set of
+    /// physical node names in a plan, for inspection by the FLA-126 ACs.
+    struct PlanProbe {
+        /// Column names declared in the FIRST `DataSourceExec`'s
+        /// `output_ordering()`. Empty when no scan declares an ordering.
+        scan_ordering_cols: Vec<String>,
+        /// Every node's `name()` in the plan tree (pre-order).
+        node_names: Vec<String>,
+    }
+
+    impl PlanProbe {
+        /// A "blocking sort" is any node whose name starts with `SortExec`.
+        /// `SortPreservingMergeExec` is explicitly NOT a blocking sort (it is a
+        /// streaming k-way merge), so it is excluded by the `starts_with` check.
+        fn has_blocking_sort(&self) -> bool {
+            self.node_names
+                .iter()
+                .any(|n| n.starts_with("SortExec"))
+        }
+
+        fn has_node(&self, name: &str) -> bool {
+            self.node_names.iter().any(|n| n == name)
+        }
+    }
+
+    /// Walk a physical plan: collect every node name (pre-order) and the column
+    /// names of the first `DataSourceExec`'s declared `output_ordering`.
+    fn probe_plan(plan: &Arc<dyn ExecutionPlan>) -> PlanProbe {
+        let mut node_names = Vec::new();
+        let mut scan_ordering_cols = Vec::new();
+        let mut found_scan = false;
+        walk(plan, &mut node_names, &mut scan_ordering_cols, &mut found_scan);
+        PlanProbe {
+            scan_ordering_cols,
+            node_names,
+        }
+    }
+
+    fn walk(
+        plan: &Arc<dyn ExecutionPlan>,
+        node_names: &mut Vec<String>,
+        scan_ordering_cols: &mut Vec<String>,
+        found_scan: &mut bool,
+    ) {
+        node_names.push(plan.name().to_owned());
+
+        if !*found_scan
+            && plan.as_any().downcast_ref::<DataSourceExec>().is_some()
+        {
+            *found_scan = true;
+            if let Some(ordering) = plan.properties().output_ordering() {
+                for sort_expr in ordering {
+                    if let Some(col) =
+                        sort_expr.expr.as_any().downcast_ref::<Column>()
+                    {
+                        scan_ordering_cols.push(col.name().to_owned());
+                    }
+                }
+            }
+        }
+
+        for child in plan.children() {
+            walk(child, node_names, scan_ordering_cols, found_scan);
+        }
+    }
+
+    /// Build an OlapSchema-backed session over `num_segments` Parquet segments,
+    /// each physically sorted ASC NULLS LAST on `ts`, with the catalog's
+    /// `sorted_column` set to `ts`. `rows_per_segment` rows per segment; segment
+    /// `i` holds `ts = base_i + k` for the simple fixtures, but the exact ts
+    /// values are supplied by `ts_for_segment` so AC4 can build an interleaved
+    /// fixture where segments fully overlap.
+    async fn build_session(
+        num_segments: usize,
+        rows_per_segment: usize,
+        ts_for_segment: impl Fn(i64, i64) -> i64,
+        set_sorted_column: bool,
+    ) -> (SessionContext, TempDir) {
+        let tmp = TempDir::new().expect("tmp");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csv");
+        std::fs::create_dir_all(&csv_dir).expect("mkdir csv");
+
+        let catalog = Arc::new(RwLock::new(
+            Catalog::load(&data_dir).expect("load catalog"),
+        ));
+
+        for seg in 0..num_segments {
+            // Each segment is individually sorted ASC by ts. payload mirrors ts
+            // so AC4 can assert exact row identity.
+            let seg_i = i64::try_from(seg).expect("segment index fits i64");
+            let mut csv = String::from("ts,payload\n");
+            for k in 0..rows_per_segment {
+                let k_i = i64::try_from(k).expect("row index fits i64");
+                let ts = ts_for_segment(seg_i, k_i);
+                let _ = writeln!(csv, "{ts},p{ts}");
+            }
+            let csv_path = write_csv(&csv_dir, &format!("seg{seg}.csv"), &csv);
+
+            // Write the segment physically sorted on `ts` (ASC NULLS LAST).
+            let (schema, metadata) = rust_olap::segment::write_segment(
+                &csv_path,
+                "t",
+                &data_dir,
+                None,
+                None,
+                None,
+                Some("ts"),
+                None,
+                None,
+            )
+            .await
+            .expect("write_segment");
+
+            let mut cat = catalog.write().expect("catalog write");
+            if cat.get_table("t").is_none() {
+                cat.create_table("t", Arc::clone(&schema))
+                    .expect("create table");
+                if set_sorted_column {
+                    cat.set_sorted_column("t", "ts".to_owned())
+                        .expect("set sorted_column");
+                }
+            }
+            cat.add_segment("t", metadata).expect("add segment");
+            cat.save().expect("save catalog");
+        }
+
+        let (ctx, _inv) = create_session(&catalog, &data_dir, None);
+        (ctx, tmp)
+    }
+
+    async fn physical_plan(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+        ctx.sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("sql parse failed for {sql}: {e}"))
+            .create_physical_plan()
+            .await
+            .unwrap_or_else(|e| panic!("physical plan failed for {sql}: {e}"))
+    }
+
+    /// Collect the `ts` column (column 0) across all batches, in row order.
+    async fn collect_ts(ctx: &SessionContext, sql: &str) -> Vec<i64> {
+        let batches = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        batches
+            .iter()
+            .flat_map(|b| {
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("ts column should be Int64");
+                (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn explain_text(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> String {
+        batches
+            .iter()
+            .flat_map(|b| {
+                let col = b
+                    .column(b.num_columns() - 1)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StringArray>()
+                    .expect("explain text column should be Utf8");
+                (0..col.len()).map(|i| col.value(i).to_owned()).collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // -----------------------------------------------------------------------
+    // AC1: output_ordering is declared on the scan (and dropped when the sort
+    //      column is projected out).
+    // -----------------------------------------------------------------------
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ac1_output_ordering_declared_and_projection_aware() {
+        // 3 segments so the scan is genuinely multi-partition.
+        let (ctx, _tmp) =
+            build_session(3, 4, |seg, k| seg + k * 3, true).await;
+
+        // ts is selected → ordering on "ts" must be declared on the scan.
+        let plan = physical_plan(
+            &ctx,
+            "SELECT ts, payload FROM t ORDER BY ts ASC LIMIT 100",
+        )
+        .await;
+        let probe = probe_plan(&plan);
+        assert!(
+            !probe.scan_ordering_cols.is_empty(),
+            "scan output_ordering must be declared, plan nodes: {:?}",
+            probe.node_names
+        );
+        assert_eq!(
+            probe.scan_ordering_cols,
+            vec!["ts".to_owned()],
+            "scan output_ordering must be on the ts column"
+        );
+
+        // payload-only projection (ts projected out), no ORDER BY on ts →
+        // ordering must NOT be declared (we never fabricate one).
+        let plan = physical_plan(&ctx, "SELECT payload FROM t LIMIT 100").await;
+        let probe = probe_plan(&plan);
+        assert!(
+            probe.scan_ordering_cols.is_empty(),
+            "scan output_ordering must be empty when the sort column is projected out, \
+             got: {:?}",
+            probe.scan_ordering_cols
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // AC2: ASC LIMIT removes the blocking SortExec (SortPreservingMergeExec
+    //      remains for the k-way merge).
+    // -----------------------------------------------------------------------
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ac2_asc_limit_removes_blocking_sort() {
+        let (ctx, _tmp) =
+            build_session(3, 4, |seg, k| seg + k * 3, true).await;
+
+        let plan = physical_plan(
+            &ctx,
+            "SELECT ts, payload FROM t ORDER BY ts ASC LIMIT 100",
+        )
+        .await;
+        let probe = probe_plan(&plan);
+
+        assert!(
+            !probe.has_blocking_sort(),
+            "ASC LIMIT should not contain a blocking SortExec; plan nodes: {:?}",
+            probe.node_names
+        );
+        assert!(
+            probe.has_node("SortPreservingMergeExec"),
+            "ASC LIMIT should keep a SortPreservingMergeExec; plan nodes: {:?}",
+            probe.node_names
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // AC3: DESC LIMIT early-terminates. A SortExec(TopK) correctly REMAINS for
+    //      DESC — we do NOT assert its absence (ParquetSource::try_pushdown_sort
+    //      is Inexact within a row group, so removing the Sort would be unsound).
+    //
+    //      DataFusion legitimately does NOT advertise the scan's ASC
+    //      `output_ordering` on a DESC request (an ASC source cannot satisfy a
+    //      DESC ordering without a reversing op), so the scan's
+    //      `output_ordering()` property is empty here — asserting it would be
+    //      wrong. The DESC win is early termination, surfaced deterministically
+    //      in the EXPLAIN of the DataSourceExec: `reverse_row_groups=true` (the
+    //      sort-aware reverse read enabled by our declared ordering) plus the
+    //      TopK's `DynamicFilter` predicate pushdown. Both are version-stable
+    //      strings in the physical-plan display.
+    // -----------------------------------------------------------------------
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ac3_desc_limit_early_terminates() {
+        let (ctx, _tmp) =
+            build_session(3, 4, |seg, k| seg + k * 3, true).await;
+
+        // The TopK SortExec is EXPECTED to remain for DESC (do not assert absence).
+        let plan = physical_plan(
+            &ctx,
+            "SELECT ts, payload FROM t ORDER BY ts DESC LIMIT 100",
+        )
+        .await;
+        let probe = probe_plan(&plan);
+        assert!(
+            probe.has_blocking_sort(),
+            "DESC LIMIT keeps a TopK SortExec (do not remove it); plan nodes: {:?}",
+            probe.node_names
+        );
+
+        // Early-termination signals on the scan: reverse row-group read (enabled
+        // by the declared sort ordering) + the TopK's DynamicFilter pushdown.
+        let explain = explain_text(
+            &ctx.sql("EXPLAIN SELECT ts, payload FROM t ORDER BY ts DESC LIMIT 100")
+                .await
+                .expect("explain sql")
+                .collect()
+                .await
+                .expect("explain collect"),
+        );
+        assert!(
+            explain.contains("reverse_row_groups=true"),
+            "DESC scan should reverse-read row groups (sort-aware early termination); \
+             EXPLAIN was:\n{explain}"
+        );
+        assert!(
+            explain.contains("DynamicFilter"),
+            "DESC TopK should push a DynamicFilter into the scan (early termination); \
+             EXPLAIN was:\n{explain}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // AC4: result-equivalence in BOTH directions over a fully-interleaved
+    //      fixture (segments overlap; each individually ASC). A
+    //      concatenate-instead-of-merge would fail these.
+    // -----------------------------------------------------------------------
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ac4_interleaved_result_equivalence_both_directions() {
+        // 3 segments × 10 rows. Segment i holds ts = i, i+3, i+6, ... so the
+        // segments fully overlap and the global order is 0,1,2,3,...,29 only
+        // after a true k-way merge across segments.
+        const SEGS: usize = 3;
+        const ROWS: usize = 10;
+        const SEGS_I: i64 = 3;
+        let (ctx, _tmp) =
+            build_session(SEGS, ROWS, |seg, k| seg + k * SEGS_I, true).await;
+
+        let asc = collect_ts(&ctx, "SELECT ts FROM t ORDER BY ts ASC LIMIT 10").await;
+        assert_eq!(
+            asc,
+            (0..10).collect::<Vec<i64>>(),
+            "ASC LIMIT 10 must be the 10 smallest ts in order"
+        );
+
+        let desc =
+            collect_ts(&ctx, "SELECT ts FROM t ORDER BY ts DESC LIMIT 10").await;
+        let total = i64::try_from(SEGS * ROWS).expect("row total fits i64"); // 30
+        let expected_desc: Vec<i64> = ((total - 10)..total).rev().collect();
+        assert_eq!(
+            desc, expected_desc,
+            "DESC LIMIT 10 must be the 10 largest ts in descending order"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // AC5: NULLS LAST — covered by the write-side direction assertion in
+    //      src/segment.rs (`write_batches_with_sorted_column_sets_sorting_metadata`,
+    //      which now asserts nulls_first == false). This integration check
+    //      confirms the read path declares an ASC ordering whose options are
+    //      NULLS LAST, matching the physical write.
+    // -----------------------------------------------------------------------
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ac5_declared_ordering_is_asc_nulls_last() {
+        let (ctx, _tmp) =
+            build_session(3, 4, |seg, k| seg + k * 3, true).await;
+        let plan = physical_plan(
+            &ctx,
+            "SELECT ts, payload FROM t ORDER BY ts ASC LIMIT 100",
+        )
+        .await;
+
+        // Find the first DataSourceExec and inspect its first sort option.
+        let mut stack: Vec<Arc<dyn ExecutionPlan>> = vec![Arc::clone(&plan)];
+        let mut opts = None;
+        while let Some(node) = stack.pop() {
+            if node.as_any().downcast_ref::<DataSourceExec>().is_some()
+                && let Some(ordering) = node.properties().output_ordering()
+                && let Some(first) = ordering.iter().next()
+            {
+                opts = Some(first.options);
+                break;
+            }
+            for child in node.children() {
+                stack.push(Arc::clone(child));
+            }
+        }
+        let opts = opts.expect("scan must declare an output_ordering");
+        assert!(!opts.descending, "ordering must be ASC (descending=false)");
+        assert!(
+            !opts.nulls_first,
+            "ordering must be NULLS LAST (nulls_first=false)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FAIL-before guard: with the catalog's sorted_column UNSET, the scan must
+    // declare NO ordering and the ASC plan must keep a blocking SortExec. This
+    // is the same code path the pre-fix tree exercised (no with_sorted_column),
+    // so it documents exactly what AC1/AC2 would look like without the fix.
+    // -----------------------------------------------------------------------
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_sorted_column_no_ordering_and_sort_remains() {
+        let (ctx, _tmp) =
+            build_session(3, 4, |seg, k| seg + k * 3, false).await;
+
+        let plan = physical_plan(
+            &ctx,
+            "SELECT ts, payload FROM t ORDER BY ts ASC LIMIT 100",
+        )
+        .await;
+        let probe = probe_plan(&plan);
+        assert!(
+            probe.scan_ordering_cols.is_empty(),
+            "no sorted_column ⇒ no scan ordering, got: {:?}",
+            probe.scan_ordering_cols
+        );
+        assert!(
+            probe.has_blocking_sort(),
+            "no sorted_column ⇒ a blocking SortExec must remain; plan nodes: {:?}",
+            probe.node_names
+        );
+    }
+}
