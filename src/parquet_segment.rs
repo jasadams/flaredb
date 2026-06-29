@@ -101,6 +101,19 @@ pub struct ParquetSegment {
     /// read for local ones) and reused for the life of the cached segment
     /// instance. Populated lazily on the first bitmap-filtered scan.
     parquet_metadata: std::sync::OnceLock<Arc<ParquetMetaData>>,
+    /// Footer-derived per-column min/max statistics for S3-backed segments.
+    ///
+    /// Local segments compute their stats at construction and store them in
+    /// `indexes.column_stats()` (read from the local `data.parquet`). S3
+    /// segments have no local Parquet, so `indexes.column_stats()` is `None` for
+    /// them. This `OnceLock` is populated once, lazily, from the cached Parquet
+    /// footer metadata via [`Self::ensure_column_stats`] so stats pruning works
+    /// for split-storage segments too (FLA-124). The inner `Option` records the
+    /// extraction result (including a legitimate `None` when the footer carries
+    /// no usable statistics) so the work happens at most once per segment.
+    lazy_column_stats: std::sync::OnceLock<
+        Option<std::collections::HashMap<String, crate::segment_indexes::ColumnStats>>,
+    >,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -125,6 +138,10 @@ impl std::fmt::Debug for ParquetSegment {
             .field(
                 "footer_metadata_cached",
                 &self.parquet_metadata.get().is_some(),
+            )
+            .field(
+                "lazy_column_stats_populated",
+                &self.lazy_column_stats.get().is_some(),
             )
             .finish()
     }
@@ -224,6 +241,7 @@ impl ParquetSegment {
             parquet_size_bytes_cached,
             object_store_config: None,
             parquet_metadata: std::sync::OnceLock::new(),
+            lazy_column_stats: std::sync::OnceLock::new(),
         }
     }
 
@@ -332,6 +350,7 @@ impl ParquetSegment {
             parquet_size_bytes_cached,
             object_store_config: None,
             parquet_metadata: std::sync::OnceLock::new(),
+            lazy_column_stats: std::sync::OnceLock::new(),
         }
     }
 
@@ -1402,9 +1421,54 @@ impl ParquetSegment {
     /// [`crate::ingestion::mutable_segment::MutableSegment`] so both segment
     /// types prune with identical semantics.
     fn stats_prove_no_match(&self, request: &AggregationRequest) -> bool {
-        self.indexes
+        // Prefer the construction-time stats (local segments read them from the
+        // local `data.parquet`). For S3-backed segments those are absent, so
+        // fall back to the footer-derived stats populated by
+        // `ensure_column_stats` (FLA-124). Both stages are pure in-memory min/max
+        // comparisons — no I/O happens here.
+        let stats = self
+            .indexes
             .column_stats()
-            .is_some_and(|stats| crate::segment_indexes::stats_prove_no_match(stats, request))
+            .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref));
+        stats.is_some_and(|stats| crate::segment_indexes::stats_prove_no_match(stats, request))
+    }
+
+    /// Populate footer-derived column statistics for an S3-backed segment so the
+    /// in-memory `stats_prove_no_match` pre-filter can prune it at plan time
+    /// (FLA-124).
+    ///
+    /// No-op when the stats are already available — either the construction-time
+    /// stats from a local `data.parquet` (`indexes.column_stats().is_some()`) or
+    /// a prior population of `lazy_column_stats`. Only S3-backed segments (a
+    /// `parquet_location` with an `object_store_config`) ever do work here.
+    ///
+    /// The footer is fetched via [`Self::segment_footer_metadata`], which caches
+    /// it in the `parquet_metadata` `OnceLock` and reuses it on subsequent calls
+    /// (FLA-112/120), so this costs one ranged read per segment and then nothing.
+    /// The extraction result (including a legitimate `None`) is stored so the
+    /// work runs at most once.
+    pub(crate) async fn ensure_column_stats(&self) -> Result<()> {
+        if self.indexes.column_stats().is_some() || self.lazy_column_stats.get().is_some() {
+            return Ok(());
+        }
+
+        let s3 = match (
+            self.parquet_location.as_deref(),
+            self.object_store_config.as_deref(),
+        ) {
+            (Some(url), Some(cfg)) => (url, cfg),
+            // Local segment without construction-time stats, or an S3 segment
+            // missing its object-store config. Neither can derive stats from a
+            // footer here; leave the pre-filter disabled rather than guessing.
+            _ => return Ok(()),
+        };
+
+        let metadata = self.segment_footer_metadata(Some(s3)).await?;
+        let stats = crate::segment_indexes::SegmentIndexes::column_stats_from_metadata(&metadata);
+        // Race-tolerant: an immutable segment yields identical stats, so if a
+        // concurrent pre-pass set it first we keep theirs and drop ours.
+        let _ = self.lazy_column_stats.set(stats);
+        Ok(())
     }
 
     /// Returns `true` if bloom filters prove that at least one equality

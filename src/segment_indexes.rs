@@ -550,7 +550,29 @@ impl SegmentIndexes {
         let parquet_path = segment_dir.join("data.parquet");
         let file = std::fs::File::open(&parquet_path).ok()?;
         let reader = SerializedFileReader::new(file).ok()?;
-        let metadata = reader.metadata();
+        Self::column_stats_from_metadata(reader.metadata())
+    }
+
+    /// Compute per-column min/max statistics from already-loaded Parquet footer
+    /// metadata.
+    ///
+    /// This is the shared core of statistics extraction: [`load_column_stats`]
+    /// opens the local `data.parquet` and delegates here, while S3-backed
+    /// segments call this directly on footer metadata fetched via a ranged read
+    /// (so split-storage segments get the same stats pruning as local ones —
+    /// FLA-124). Iterates all row groups and column chunks, merging min/max
+    /// across row groups to produce global statistics.
+    ///
+    /// The timestamp/arrow-type normalization (FLA-93) lives here and must be
+    /// preserved exactly: it is correctness-critical for predicate bounds.
+    ///
+    /// Returns `None` if the metadata contains no row groups or no usable
+    /// statistics.
+    ///
+    /// [`load_column_stats`]: Self::load_column_stats
+    pub(crate) fn column_stats_from_metadata(
+        metadata: &datafusion::parquet::file::metadata::ParquetMetaData,
+    ) -> Option<HashMap<String, ColumnStats>> {
         let num_row_groups = metadata.num_row_groups();
 
         if num_row_groups == 0 {
