@@ -145,16 +145,20 @@ async fn flush_segment_to_s3(
     .expect("flush_batches should succeed")
     .expect("non-empty batch yields a segment");
 
-    assert!(
-        meta.parquet_location.is_some(),
-        "S3-backed flush must record a parquet_location"
-    );
+    let parquet_location = meta
+        .parquet_location
+        .clone()
+        .expect("S3-backed flush must record a parquet_location");
     let segment_id = meta.id.clone();
     let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
-    let local_parquet = segment_dir.join("data.parquet");
+    // FLA-125: the M2 seal writes the Parquet directly to S3 — no local file.
     assert!(
-        local_parquet.exists(),
-        "flush must retain the local data.parquet until indexes are built"
+        !segment_dir.join("data.parquet").exists(),
+        "M2 seal must NOT write a local data.parquet (FLA-125)"
+    );
+    assert!(
+        !segment_dir.join("data.parquet.tmp").exists(),
+        "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
     );
 
     {
@@ -168,14 +172,23 @@ async fn flush_segment_to_s3(
     bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap).expect("register bitmap");
 
     {
+        // No local file: stream the PK columns from S3, exactly as
+        // `post_flush_updates` does for object-store-backed segments. Read the PK
+        // columns under a short lock, then release it before the await so the
+        // guard is never held across an await point.
+        let pk_cols = {
+            let guard = upsert_mgr.lock().expect("upsert manager lock");
+            guard.primary_key_columns().to_vec()
+        };
+        let (_, batches) =
+            object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
+                .await
+                .expect("stream S3 segment for PK rebuild");
         let mut guard = upsert_mgr.lock().expect("upsert manager lock");
         guard
-            .rebuild_segment_index(&segment_id, &segment_dir)
+            .rebuild_segment_index_from_batches(&segment_id, &batches, None)
             .expect("PK index rebuild must succeed");
     }
-
-    // LAST step: drop the local cache copy (read path re-fetches from S3).
-    std::fs::remove_file(&local_parquet).expect("remove local cache copy");
 
     segment_id
 }

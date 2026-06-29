@@ -266,11 +266,19 @@ pub async fn flush_batches_with_cube(
 
     // Write the segment's data, then record its size + (single-copy) location.
     //
-    // M3 (single-copy: an Iceberg sink is configured for this seal) writes the
-    // data ONCE through the sink — no local `data.parquet`, no `tables/…` upload —
-    // and records the Iceberg data-file URL as the segment's `parquet_location`.
-    // M1 (local) / M2 (S3-without-sink) write the local `data.parquet` via
-    // ArrowWriter (carrying bloom props) as before.
+    // Three seal modes, distinguished by `iceberg_write` and `object_store_config`:
+    //   M3 (Iceberg sink): write the data ONCE through the sink — no local file,
+    //     no `tables/…` upload — and record the Iceberg data-file URL.
+    //   M2 (object store, no sink): serialize `merged` to a `Vec<u8>` in memory
+    //     and PUT it straight to S3 in the upload block below — NO local
+    //     `data.parquet` (or `.tmp`) is ever created. The in-memory `merged` batch
+    //     is the source for every index, so a local file serves no purpose.
+    //   M1 (local-only): write the local `data.parquet` via ArrowWriter (carrying
+    //     bloom props) as before.
+    //
+    // `m2_parquet_bytes` carries the M2 buffer to the upload block; it is `None`
+    // for M1 (which wrote a local file) and M3 (which committed via the sink).
+    let mut m2_parquet_bytes: Option<Vec<u8>> = None;
     let (size_bytes, single_write_location) = if let Some(iw) = &iceberg_write {
         let info = iw
             .sink
@@ -295,10 +303,55 @@ pub async fn flush_batches_with_cube(
             None => fetch_committed_file(iw.sink, table_name, &segment_id).await?,
         };
         (data_file.size_bytes, Some(data_file.url))
+    } else if object_store_config.is_some() {
+        // M2 (object store configured, no Iceberg sink): serialize `merged`
+        // directly to an in-memory Parquet buffer — NO local file. The buffer is
+        // PUT straight to S3 in the upload block below. Built exactly like
+        // `crate::indexer::build_bloom_parquet_bytes` so the uploaded Parquet
+        // carries the same bloom/encoding properties the local writer used. The
+        // serialization is CPU-bound, so run it on a blocking thread to avoid
+        // starving the tokio runtime (mirrors the index builds below).
+        let schema_for_write = Arc::clone(&schema);
+        let merged_for_write = merged.clone();
+        let bloom = bloom_filter_columns.map(<[_]>::to_vec);
+        let no_dict = no_dictionary_columns.map(<[_]>::to_vec);
+        let sorted = sorted_column.map(str::to_owned);
+        let buf = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            let sorting =
+                crate::segment::resolve_sorting_columns(&schema_for_write, sorted.as_deref());
+            let props = build_writer_properties(
+                bloom.as_deref(),
+                sorting,
+                &schema_for_write,
+                sorted.as_deref(),
+                no_dict.as_deref(),
+            );
+            let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+                &mut buf,
+                Arc::clone(&schema_for_write),
+                Some(props),
+            )
+            .context("failed to create ArrowWriter for M2 in-memory flush")?;
+            writer
+                .write(&merged_for_write)
+                .context("failed to write merged batch to in-memory Parquet")?;
+            writer
+                .close()
+                .context("failed to close ArrowWriter for M2 in-memory flush")?;
+            Ok(buf)
+        })
+        .await
+        .context("M2 in-memory Parquet serialization task panicked")?
+        .context("M2 in-memory Parquet serialization failed during flush")?;
+
+        let size_bytes = u64::try_from(buf.len()).context("M2 Parquet size exceeds u64")?;
+        m2_parquet_bytes = Some(buf);
+        (size_bytes, None)
     } else {
-        // Write data.parquet into the segment directory using ArrowWriter so we
-        // can pass bloom filter properties (DataFusion's write_parquet does not
-        // expose per-column WriterProperties).
+        // M1 (local-only, no object store): write data.parquet into the segment
+        // directory using ArrowWriter so we can pass bloom filter properties
+        // (DataFusion's write_parquet does not expose per-column WriterProperties).
         let tmp_parquet_path = segment_dir.join("data.parquet.tmp");
         {
             let file = std::fs::File::create(&tmp_parquet_path).with_context(|| {
@@ -508,30 +561,24 @@ pub async fn flush_batches_with_cube(
         inverted_index_hash,
         bloom_filter_hash,
         range_index_hash: None,
-        // M3 single-copy already recorded the Iceberg data-file URL; M1/M2 set it
-        // (or leave it local) in the upload block below.
+        // M3 single-copy already recorded the Iceberg data-file URL; M2 sets the
+        // s3:// URL in the upload block below; M1 leaves it `None` (local file).
         parquet_location: single_write_location,
     };
 
-    // M2 (S3 without an Iceberg sink): upload the local Parquet to `tables/…` and
-    // record its remote location. Skipped for M3 (`parquet_location` already
-    // points at the Iceberg copy) and M1 (no object store). The local copy is
-    // intentionally NOT removed here: downstream steps that need the just-written
-    // Parquet — in particular the PK-index rebuild in `post_flush_updates` — read
-    // it locally. Removing it here and then rebuilding the PK index from the
-    // now-deleted file was the FLA-108 flush showstopper ("data.parquet not
-    // found" → flush fails → ingestion stops). The caller removes the local copy
-    // as the LAST step, after every index that needs it is built (see
-    // `post_flush_updates`). No fallback: if the upload fails we return an error
-    // and the segment is not registered.
-    if meta.parquet_location.is_none()
-        && let Some(config) = object_store_config
-    {
-        let store = crate::object_storage::build_object_store(config)?;
+    // M2 (S3 without an Iceberg sink): PUT the in-memory Parquet buffer to
+    // `tables/…` and record its remote location. NO local `data.parquet` was ever
+    // written on this path, so there is nothing to read from disk and nothing to
+    // remove later. Skipped for M3 (`parquet_location` already points at the
+    // Iceberg copy) and M1 (no object store — the local file is the durable copy).
+    // No fallback: if the PUT fails we return an error and the segment is not
+    // registered.
+    if let Some(buf) = m2_parquet_bytes {
+        let config = object_store_config
+            .context("M2 produced an in-memory Parquet buffer but no object_store_config")?;
         let key = config.segment_key(table_name, &meta.id);
         let s3_url = config.segment_url(table_name, &meta.id);
-        let parquet_path = segment_dir.join("data.parquet");
-        crate::object_storage::upload_to_object_store(&store, &parquet_path, &key)
+        crate::object_storage::put_object_bytes(config, &key, buf)
             .await
             .with_context(|| {
                 format!(
@@ -544,7 +591,7 @@ pub async fn flush_batches_with_cube(
             segment_id = %meta.id,
             key = %key,
             size_bytes = meta.size_bytes,
-            "flushed segment Parquet uploaded to S3 (local copy retained until indexes built)"
+            "flushed segment Parquet written directly to S3 (no local copy)"
         );
     }
 
@@ -1807,6 +1854,317 @@ mod tests {
             second.bloom_filter_hash.as_deref(),
             Some(expected_bloom.as_str()),
             "idempotent early-return must record bloom_filter_hash (FLA-122)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FLA-125: M2 seal writes the Parquet directly to object storage with no
+    // local data.parquet (or .tmp) ever created.
+    // -----------------------------------------------------------------------
+
+    /// Build an in-memory (`memory://`) object storage config with a unique
+    /// bucket so the process-global store cache hands each test its own backend.
+    /// Reusing the SAME config in the assertions returns the same store.
+    fn in_memory_config(tag: &str) -> crate::object_storage::ObjectStorageConfig {
+        crate::object_storage::ObjectStorageConfig {
+            endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+            bucket: format!("fla125-{tag}-{}", std::process::id()),
+            access_key_id: "test".to_owned(),
+            secret_access_key: "test".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+        }
+    }
+
+    /// M2 seal (object store configured, NO Iceberg sink): the merged Parquet is
+    /// serialized in memory and PUT straight to object storage. NO local
+    /// `data.parquet` (or `.tmp`) is ever written, `parquet_location` is the
+    /// s3:// URL, and `size_bytes` equals the uploaded object's byte length.
+    #[tokio::test]
+    async fn m2_seal_writes_parquet_to_object_store_without_local_file() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[1, 2, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0]);
+
+        let config = in_memory_config("noLocal");
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            10,
+            Some(&config),
+        )
+        .await
+        .expect("M2 flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        let seg_dir = tmp.path().join("tables").join("events").join(&meta.id);
+        let local = seg_dir.join("data.parquet");
+        let local_tmp = seg_dir.join("data.parquet.tmp");
+        assert!(
+            !local.exists(),
+            "M2 seal must NOT write a local data.parquet ({})",
+            local.display()
+        );
+        assert!(
+            !local_tmp.exists(),
+            "M2 seal must NOT write a local data.parquet.tmp ({})",
+            local_tmp.display()
+        );
+
+        // The object IS present in the store and parquet_location points at it.
+        let expected_url = config.segment_url("events", &meta.id);
+        assert_eq!(
+            meta.parquet_location.as_deref(),
+            Some(expected_url.as_str()),
+            "M2 seal must record the s3:// segment URL as parquet_location"
+        );
+        let key = config.segment_key("events", &meta.id);
+        assert!(
+            crate::object_storage::object_exists(&config, &key)
+                .await
+                .expect("object_exists should not error"),
+            "M2 seal must PUT the segment Parquet to object storage at key '{key}'"
+        );
+
+        // size_bytes equals the uploaded object's byte length.
+        let bytes = crate::object_storage::get_object_bytes(&config, &key)
+            .await
+            .expect("download uploaded Parquet");
+        assert_eq!(
+            meta.size_bytes,
+            bytes.len() as u64,
+            "size_bytes must equal the uploaded object's byte length"
+        );
+    }
+
+    /// M1 seal (NO object store config) is unchanged: it still writes a local
+    /// `data.parquet`, and that Parquet carries the configured bloom filters.
+    #[tokio::test]
+    async fn m1_seal_still_writes_local_parquet_with_bloom() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[1, 2, 3], &["a", "b", "a"], &[1.0, 2.0, 3.0]);
+
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            Some(&bloom_configs),
+            None,
+            None,
+            None,
+            0,
+            10,
+            None, // M1: no object store
+        )
+        .await
+        .expect("M1 flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        let seg_dir = tmp.path().join("tables").join("events").join(&meta.id);
+        let local = seg_dir.join("data.parquet");
+        assert!(
+            local.exists(),
+            "M1 seal must write a local data.parquet ({})",
+            local.display()
+        );
+        assert!(
+            meta.parquet_location.is_none(),
+            "M1 seal must not record a remote parquet_location"
+        );
+        assert_bloom_present(&local, "name");
+    }
+
+    /// M2 seal still builds all index sidecars (star-tree, inverted, range) and
+    /// the uploaded Parquet carries inline bloom filters — proving the index
+    /// builds run against the in-memory `merged` batch, not a local file.
+    #[tokio::test]
+    async fn m2_seal_builds_indexes_and_uploads_bloom_parquet() {
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(
+            &schema,
+            &[1, 2, 3, 4],
+            &["a", "b", "a", "c"],
+            &[1.0, 2.0, 3.0, 4.0],
+        );
+
+        let star_tree_config = StarTreeConfig {
+            dimensions_split_order: vec!["name".to_owned()],
+            metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
+                column: "score".to_owned(),
+                functions: vec![crate::star_tree::config::AggregationFunction::Sum],
+            }],
+            max_leaf_records: 10_000,
+        };
+        let inverted_columns = vec!["name".to_owned()];
+        let range_columns = vec!["id".to_owned()];
+        let bloom_configs = vec![BloomFilterColumnConfig {
+            column: "name".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+
+        let config = in_memory_config("indexes");
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            Some(&star_tree_config),
+            Some(&inverted_columns),
+            Some(&bloom_configs),
+            Some(&range_columns),
+            None,
+            None,
+            0,
+            10,
+            Some(&config),
+        )
+        .await
+        .expect("M2 flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        // No local Parquet, but all sidecar indexes are present locally.
+        let seg_dir = tmp.path().join("tables").join("events").join(&meta.id);
+        assert!(
+            !seg_dir.join("data.parquet").exists(),
+            "M2 seal must not write a local data.parquet"
+        );
+        assert!(
+            seg_dir.join(STAR_TREE_INDEX_FILENAME).exists(),
+            "star-tree index sidecar must be built on M2"
+        );
+        assert!(
+            seg_dir
+                .join(inverted_index::INVERTED_INDEX_FILENAME)
+                .exists(),
+            "inverted index sidecar must be built on M2"
+        );
+        assert!(
+            seg_dir.join("range_id.idx").exists(),
+            "range index sidecar must be built on M2"
+        );
+
+        // The uploaded Parquet carries inline bloom filters; read it back from
+        // the store and confirm.
+        let key = config.segment_key("events", &meta.id);
+        let bytes = crate::object_storage::get_object_bytes(&config, &key)
+            .await
+            .expect("download uploaded Parquet");
+        let staged = seg_dir.join("downloaded.parquet");
+        std::fs::write(&staged, &bytes).expect("stage downloaded parquet");
+        assert_bloom_present(&staged, "name");
+    }
+
+    /// Assert the Parquet at `path` carries a bloom filter for `column`.
+    fn assert_bloom_present(path: &std::path::Path, column: &str) {
+        use datafusion::parquet::file::properties::ReaderProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::parquet::file::serialized_reader::ReadOptionsBuilder;
+
+        let file = std::fs::File::open(path).expect("open parquet for bloom check");
+        // The sync reader only materializes bloom filters when explicitly asked.
+        let read_options = ReadOptionsBuilder::new()
+            .with_reader_properties(
+                ReaderProperties::builder()
+                    .set_read_bloom_filter(true)
+                    .build(),
+            )
+            .build();
+        let reader =
+            SerializedFileReader::new_with_options(file, read_options).expect("read parquet");
+        let row_group = reader.get_row_group(0).expect("row group 0");
+        let col_idx = row_group
+            .metadata()
+            .columns()
+            .iter()
+            .position(|c| c.column_path().string() == column)
+            .expect("column present in row group");
+        let bloom = row_group
+            .get_column_bloom_filter(col_idx)
+            .expect("bloom filter should be present for the configured column");
+        // A real bloom filter answers membership for written values. Strings are
+        // stored as their UTF-8 bytes (`[u8]: AsBytes`).
+        assert!(
+            bloom.check(b"a".as_slice()),
+            "bloom filter should report a written value as present"
+        );
+    }
+
+    /// Upsert M2 seal: the segment flushes end-to-end with an object store
+    /// configured and no Iceberg sink. The PK-index rebuild that runs after the
+    /// seal must succeed via the S3-streaming branch (no local Parquet exists),
+    /// so the uploaded segment is readable back and contains the PK columns.
+    #[tokio::test]
+    async fn m2_seal_upsert_segment_streams_for_pk_rebuild() {
+        use crate::upsert::manager::PartitionUpsertManager;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let schema = test_schema();
+        let batch = make_batch(&schema, &[10, 20, 30], &["a", "b", "c"], &[1.0, 2.0, 3.0]);
+
+        let config = in_memory_config("upsert");
+        let meta = flush_batches(
+            vec![batch],
+            "events",
+            tmp.path(),
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            30,
+            Some(&config),
+        )
+        .await
+        .expect("M2 upsert flush should succeed")
+        .expect("non-empty batch returns Some");
+
+        // No local Parquet, so a PK rebuild must stream from object storage —
+        // mirror the production post_flush S3-streaming branch.
+        let seg_dir = tmp.path().join("tables").join("events").join(&meta.id);
+        assert!(
+            !seg_dir.join("data.parquet").exists(),
+            "M2 upsert seal must not write a local data.parquet"
+        );
+
+        let url = meta
+            .parquet_location
+            .as_deref()
+            .expect("M2 seal records parquet_location");
+        let pk_cols = vec!["id".to_owned()];
+        let (_, batches) = crate::object_storage::read_record_batches(&config, url, Some(&pk_cols))
+            .await
+            .expect("stream uploaded segment for PK rebuild");
+
+        let mut mgr = PartitionUpsertManager::new(pk_cols.clone());
+        mgr.rebuild_segment_index_from_batches(&meta.id, &batches, None)
+            .expect("PK index rebuild from streamed batches should succeed");
+        assert_eq!(
+            mgr.len(),
+            3,
+            "PK index must contain one entry per row after the S3-streaming rebuild"
         );
     }
 

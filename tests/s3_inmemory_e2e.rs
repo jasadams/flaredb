@@ -115,13 +115,14 @@ fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
 
 // ─── Ingestion helper (mirrors the production flush → post-flush sequence) ────
 
-/// Flush a batch to an S3-backed segment, reproducing the production ordering
-/// from `IngestionTask::post_flush_updates`:
-///   1. `flush_batches` uploads to S3 and KEEPS the local data.parquet,
+/// Flush a batch to an S3-backed (M2) segment, reproducing the production
+/// ordering from `IngestionTask::post_flush_updates`:
+///   1. `flush_batches` writes the Parquet DIRECTLY to S3 — NO local data.parquet
+///      (FLA-125),
 ///   2. register the segment in the catalog,
 ///   3. register an all-valid bitmap (upsert only),
-///   4. rebuild the PK index by scanning the LOCAL data.parquet,
-///   5. remove the local data.parquet as the LAST step.
+///   4. rebuild the PK index by STREAMING the PK columns from S3 (no local file
+///      to scan).
 ///
 /// Returns the new segment id.
 #[allow(clippy::too_many_arguments)]
@@ -157,16 +158,21 @@ async fn flush_segment_to_s3(
     .expect("flush_batches should succeed")
     .expect("non-empty batch yields a segment");
 
-    assert!(
-        meta.parquet_location.is_some(),
-        "S3-backed flush must record a parquet_location"
-    );
+    let parquet_location = meta
+        .parquet_location
+        .clone()
+        .expect("S3-backed flush must record a parquet_location");
     let segment_id = meta.id.clone();
     let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
-    let local_parquet = segment_dir.join("data.parquet");
+    // FLA-125: the M2 seal writes the Parquet directly to S3 — there is NO local
+    // data.parquet (nor .tmp) at any point.
     assert!(
-        local_parquet.exists(),
-        "flush must retain the local data.parquet until indexes are built"
+        !segment_dir.join("data.parquet").exists(),
+        "M2 seal must NOT write a local data.parquet (FLA-125)"
+    );
+    assert!(
+        !segment_dir.join("data.parquet.tmp").exists(),
+        "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
     );
 
     {
@@ -181,14 +187,23 @@ async fn flush_segment_to_s3(
         bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
             .expect("register bitmap");
 
+        // No local file: stream the PK columns from S3, exactly as
+        // `post_flush_updates` does for object-store-backed segments. Read the PK
+        // columns under a short lock, then release it before the await so the
+        // guard is never held across an await point.
+        let pk_cols = {
+            let guard = mgr.lock().expect("upsert manager lock");
+            guard.primary_key_columns().to_vec()
+        };
+        let (_, batches) =
+            object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
+                .await
+                .expect("stream S3 segment for PK rebuild");
         let mut guard = mgr.lock().expect("upsert manager lock");
         guard
-            .rebuild_segment_index(&segment_id, &segment_dir)
+            .rebuild_segment_index_from_batches(&segment_id, &batches, None)
             .expect("PK index rebuild must succeed");
     }
-
-    // LAST step: drop the local cache copy (read path re-fetches from S3).
-    std::fs::remove_file(&local_parquet).expect("remove local cache copy");
 
     segment_id
 }
