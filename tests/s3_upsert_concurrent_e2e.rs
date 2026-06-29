@@ -115,14 +115,15 @@ fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
 
 // ─── Ingestion helpers (mirror the production flush → post-flush sequence) ────
 
-/// Flush a batch to an S3-backed segment, reproducing the EXACT production
+/// Flush a batch to an S3-backed (M2) segment, reproducing the EXACT production
 /// ordering from `IngestionTask::post_flush_updates`:
-///   1. flush_batches uploads to S3 and KEEPS the local data.parquet,
+///   1. `flush_batches` writes the Parquet DIRECTLY to S3 — NO local
+///      `data.parquet` (FLA-125),
 ///   2. register the segment in the catalog,
 ///   3. register an all-valid bitmap (upsert only),
-///   4. rebuild the PK index by scanning the LOCAL data.parquet (bug #1: this
-///      must NOT fail with "data.parquet not found"),
-///   5. remove the local data.parquet as the LAST step.
+///   4. rebuild the PK index by STREAMING the PK columns from S3 — the FLA-108
+///      "data.parquet not found" showstopper cannot recur because the flush
+///      never depends on a local file.
 ///
 /// Returns the new segment id.
 #[allow(clippy::too_many_arguments)]
@@ -158,19 +159,23 @@ async fn flush_segment_to_s3(
     .expect("flush_batches should succeed")
     .expect("non-empty batch yields a segment");
 
-    assert!(
-        meta.parquet_location.is_some(),
-        "S3-backed flush must record a parquet_location"
-    );
+    let parquet_location = meta
+        .parquet_location
+        .clone()
+        .expect("S3-backed flush must record a parquet_location");
     let segment_id = meta.id.clone();
     let segment_dir = data_dir.join("tables").join(table).join(&segment_id);
-    let local_parquet = segment_dir.join("data.parquet");
 
-    // After upload the local cache copy must still be present so the PK-index
-    // rebuild below can read it (this is the heart of bug #1).
+    // FLA-125: the M2 seal writes the Parquet directly to S3 — there is NO local
+    // data.parquet (nor .tmp). The PK rebuild below therefore cannot depend on a
+    // local file (the FLA-108 showstopper), it streams from S3.
     assert!(
-        local_parquet.exists(),
-        "flush must retain the local data.parquet until indexes are built"
+        !segment_dir.join("data.parquet").exists(),
+        "M2 seal must NOT write a local data.parquet (FLA-125)"
+    );
+    assert!(
+        !segment_dir.join("data.parquet.tmp").exists(),
+        "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
     );
 
     {
@@ -186,16 +191,24 @@ async fn flush_segment_to_s3(
         bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
             .expect("register bitmap");
 
-        // Rebuild the PK index by scanning the local Parquet — the step that
-        // failed in FLA-108 when flush deleted data.parquet too early.
+        // Rebuild the PK index by STREAMING the PK columns from S3 — the FLA-108
+        // showstopper ("data.parquet not found") cannot recur because the rebuild
+        // never reads a local file. Read the PK columns under a short lock, then
+        // release it before the await so the helper stays `Send` (it runs inside
+        // `tokio::spawn` in the concurrent tests).
+        let pk_cols = {
+            let guard = mgr.lock().expect("upsert manager lock");
+            guard.primary_key_columns().to_vec()
+        };
+        let (_, batches) =
+            object_storage::read_record_batches(config, &parquet_location, Some(&pk_cols))
+                .await
+                .expect("stream S3 segment for PK rebuild");
         let mut guard = mgr.lock().expect("upsert manager lock");
         guard
-            .rebuild_segment_index(&segment_id, &segment_dir)
-            .expect("PK index rebuild must succeed (bug #1: data.parquet present)");
+            .rebuild_segment_index_from_batches(&segment_id, &batches, None)
+            .expect("PK index rebuild must succeed (FLA-125: streamed from S3)");
     }
-
-    // LAST step: drop the local cache copy (read path re-fetches from S3).
-    std::fs::remove_file(&local_parquet).expect("remove local cache copy");
 
     segment_id
 }

@@ -1517,14 +1517,14 @@ impl IngestionTask {
     ) -> Result<Vec<(String, roaring::RoaringBitmap)>> {
         let new_segment_id = meta.id.clone();
         let flushed_row_count = meta.row_count;
-        // Whether this segment's Parquet lives in object storage. When set, the
-        // local data.parquet written by flush is a cache we remove as the LAST
-        // step below — only after every index that reads it (incl. the PK
-        // index) has been built. See `flush_batches_with_cube`.
+        // Whether this segment's Parquet lives in object storage (M2 `tables/…`
+        // or M3 Iceberg). Object-store seals write NO local data.parquet, so the
+        // PK rebuild below streams the PK columns from object storage. See
+        // `flush_batches_with_cube`.
         let is_s3_backed = meta.parquet_location.is_some();
         // The object-store URL (M2 `tables/…` or M3 Iceberg). Captured before
-        // `meta` is moved into the catalog — single-copy (M3) rebuilds the PK index
-        // by re-reading PK columns from here (no local Parquet exists).
+        // `meta` is moved into the catalog — the PK index is rebuilt by re-reading
+        // PK columns from here (no local Parquet exists on either path).
         let parquet_location = meta.parquet_location.clone();
 
         // Update catalog under a write lock.
@@ -1599,11 +1599,12 @@ impl IngestionTask {
 
             // Rebuild the PK index for the newly flushed segment to correct
             // doc_id values that became stale when freeze() compacted out
-            // invalidated rows. M1/M2 read the local data.parquet; single-copy
-            // (M3) has no local file, so re-read the PK columns from the Iceberg
-            // copy (the sealed source of truth, in committed order — design path
-            // #3). The sealed rows are post-compaction all-valid, so no bitmap
-            // filtering is needed at index time.
+            // invalidated rows. M1 reads the local data.parquet; the object-store
+            // seals (M2 `tables/…` and M3 Iceberg) have no local file, so re-read
+            // the PK columns from the object-store copy (the sealed source of
+            // truth, in committed order — design path #3). The sealed rows are
+            // post-compaction all-valid, so no bitmap filtering is needed at index
+            // time.
             let local_parquet = segment_dir.join("data.parquet");
             if local_parquet.exists() {
                 mgr.rebuild_segment_index(&new_segment_id, &segment_dir)
@@ -1694,11 +1695,13 @@ impl IngestionTask {
             .drop_flushed()
             .context("failed to drop flushed rows from mutable segment")?;
 
-        // LAST step for S3-backed segments: drop the local data.parquet cache.
-        // Everything that needs it (star-tree/inverted/range built in flush, PK
-        // index rebuilt above) is done; the read path re-fetches it on demand
-        // (read-through cache). Best-effort: a leftover local file only wastes
-        // disk — failing here must never halt ingestion.
+        // Object-store seals (M2 `tables/…` and M3 Iceberg) write NO local
+        // data.parquet — the data is PUT/committed straight to object storage and
+        // every index builds from the in-memory batch. There is therefore nothing
+        // to remove here. This guarded cleanup remains as a defensive sweep for a
+        // pre-FLA-125 leftover (e.g. a segment dir staged by an older binary);
+        // best-effort — a leftover local file only wastes disk and must never halt
+        // ingestion.
         if is_s3_backed {
             let parquet_path = ctx
                 .data_dir
@@ -1706,16 +1709,13 @@ impl IngestionTask {
                 .join(&ctx.config.table_name)
                 .join(&new_segment_id)
                 .join("data.parquet");
-            // Single-copy (M3): no local copy was ever written, so there is
-            // nothing to remove — only attempt removal when a local cache exists
-            // (M2's `tables/…` path).
             if parquet_path.exists()
                 && let Err(e) = std::fs::remove_file(&parquet_path)
             {
                 tracing::warn!(
                     table = ctx.config.table_name,
                     segment_id = %new_segment_id,
-                    "uploaded segment to S3 but failed to remove local cache copy {}: {e}",
+                    "uploaded segment to S3 but failed to remove stale local copy {}: {e}",
                     parquet_path.display(),
                 );
             }
