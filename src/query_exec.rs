@@ -38,7 +38,7 @@ const DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS: usize = 16;
 /// environment override (parsed once) so it can be tuned to the deployment's
 /// object-store throughput without a rebuild. Falls back to
 /// [`DEFAULT_MAX_CONCURRENT_SEGMENT_SCANS`] when unset or invalid.
-fn max_concurrent_segment_scans() -> usize {
+pub(crate) fn max_concurrent_segment_scans() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("FLAREDB_MAX_CONCURRENT_SCANS")

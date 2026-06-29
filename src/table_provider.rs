@@ -141,6 +141,52 @@ impl TableProvider for SegmentTable {
             exclusion_predicates: vec![],
         };
 
+        // FLA-124: before the synchronous prune loop, concurrently populate
+        // footer-derived column stats for any S3-backed segment that lacks
+        // construction-time stats. Local segments already have stats (read from
+        // their local `data.parquet` at construction), so `ensure_column_stats`
+        // is a no-op for them and this pre-pass changes nothing on the local /
+        // aggregation / star-tree paths. We only run it when there is at least
+        // one equality predicate — with no predicate there is nothing to prune
+        // by, so the no-filter path stays byte-for-byte unchanged.
+        //
+        // This both (a) enables `stats_prove_no_match` to prune non-matching S3
+        // segments locally — so a point lookup no longer deserializes every
+        // segment's multi-MB inverted index — and (b) parallelizes the only I/O
+        // in pruning (one cached ranged footer read per segment) instead of
+        // serializing it.
+        //
+        // The fan-out is bounded by `max_concurrent_segment_scans()` (the same
+        // cap the scan path uses, env-overridable via FLAREDB_MAX_CONCURRENT_SCANS,
+        // default 16) so a wide table (122+ segments on the live stack) cannot
+        // issue an unbounded burst of concurrent object-store footer reads.
+        if !filter_request.predicates.is_empty() {
+            use futures::stream::{StreamExt as _, TryStreamExt as _};
+
+            // Materialize the per-segment futures first: building the stream
+            // directly from `iter().map(closure)` trips a higher-ranked-lifetime
+            // inference limitation on the borrowing async closure. The futures
+            // are lazy, so this is just a Vec of not-yet-polled futures.
+            let footer_loads: Vec<_> = self
+                .segments
+                .iter()
+                .map(|seg| seg.ensure_column_stats())
+                .collect();
+
+            // A failed footer fetch must not silently disable pruning for a
+            // segment — surface it. The segment whose footer cannot be read
+            // could not be scanned either, so failing here is correct.
+            futures::stream::iter(footer_loads)
+                .buffer_unordered(crate::query_exec::max_concurrent_segment_scans())
+                .try_collect::<()>()
+                .await
+                .map_err(|e| {
+                    datafusion::error::DataFusionError::External(
+                        format!("failed to load footer stats for segment pruning: {e}").into(),
+                    )
+                })?;
+        }
+
         // Prune via build_filter(): stats, bloom, and inverted index checks
         // are all handled inside each segment's build_filter() implementation.
         // Each surviving segment carries an optional bitmap of matching row
