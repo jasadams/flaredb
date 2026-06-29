@@ -114,6 +114,19 @@ pub struct ParquetSegment {
     lazy_column_stats: std::sync::OnceLock<
         Option<std::collections::HashMap<String, crate::segment_indexes::ColumnStats>>,
     >,
+    /// Bloom filters loaded from object storage for S3-backed segments (FLA-128).
+    ///
+    /// Local segments resolve their bloom filters from the on-disk `data.parquet`
+    /// via `indexes.bloom()`. S3 segments have no local Parquet, so that returns
+    /// `None` for them — and a high-cardinality equality whose value falls within
+    /// every segment's min/max range can only be pruned by the bloom filter. This
+    /// `OnceLock` is populated once, lazily, by range-reading just the bloom
+    /// regions from object storage (reusing the cached footer) via
+    /// [`Self::ensure_bloom`], so bloom pruning works for split-storage segments
+    /// too. The inner `Option` records the load result (including a legitimate
+    /// `None` when the footer carries no bloom filters) so the work runs at most
+    /// once per segment.
+    lazy_bloom: std::sync::OnceLock<Option<Arc<crate::bloom_filter::BloomFilterSet>>>,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -143,6 +156,7 @@ impl std::fmt::Debug for ParquetSegment {
                 "lazy_column_stats_populated",
                 &self.lazy_column_stats.get().is_some(),
             )
+            .field("lazy_bloom_populated", &self.lazy_bloom.get().is_some())
             .finish()
     }
 }
@@ -242,6 +256,7 @@ impl ParquetSegment {
             object_store_config: None,
             parquet_metadata: std::sync::OnceLock::new(),
             lazy_column_stats: std::sync::OnceLock::new(),
+            lazy_bloom: std::sync::OnceLock::new(),
         }
     }
 
@@ -351,6 +366,7 @@ impl ParquetSegment {
             object_store_config: None,
             parquet_metadata: std::sync::OnceLock::new(),
             lazy_column_stats: std::sync::OnceLock::new(),
+            lazy_bloom: std::sync::OnceLock::new(),
         }
     }
 
@@ -1471,14 +1487,62 @@ impl ParquetSegment {
         Ok(())
     }
 
+    /// Populate object-storage-loaded bloom filters for an S3-backed segment so
+    /// the in-memory `bloom_proves_absent` pre-filter can prune it at plan time
+    /// (FLA-128).
+    ///
+    /// No-op for local segments (their bloom filters resolve from the on-disk
+    /// `data.parquet` via `indexes.bloom()`) and when the bloom filters were
+    /// already populated. Only S3-backed segments (a `parquet_location` with an
+    /// `object_store_config`) ever do work here.
+    ///
+    /// Reuses the cached footer fetched by [`Self::ensure_column_stats`] (or
+    /// fetches it once if this runs first) and range-reads ONLY the bloom
+    /// regions from object storage — the rest of the Parquet is never
+    /// transferred. The load result (including a legitimate `None` when the
+    /// footer carries no bloom filters) is stored so the work runs at most once.
+    pub(crate) async fn ensure_bloom(&self) -> Result<()> {
+        if self.lazy_bloom.get().is_some() {
+            return Ok(());
+        }
+
+        let s3 = match (
+            self.parquet_location.as_deref(),
+            self.object_store_config.as_deref(),
+        ) {
+            (Some(url), Some(cfg)) => (url, cfg),
+            // Local segment (bloom resolves from the local Parquet), or an S3
+            // segment missing its object-store config. Neither loads a remote
+            // bloom here; leave the pre-filter to `indexes.bloom()`.
+            _ => return Ok(()),
+        };
+
+        let metadata = self.segment_footer_metadata(Some(s3)).await?;
+        let (url, cfg) = s3;
+        let bloom =
+            crate::bloom_filter::BloomFilterSet::load_from_object_store(cfg, url, metadata).await?;
+        // Race-tolerant: an immutable segment yields identical bloom data, so if
+        // a concurrent pre-pass set it first we keep theirs and drop ours.
+        let _ = self.lazy_bloom.set(Some(Arc::new(bloom)));
+        Ok(())
+    }
+
     /// Returns `true` if bloom filters prove that at least one equality
     /// predicate value is definitely absent from this segment. Called inside
     /// `build_filter()` as the second pruning stage.
+    ///
+    /// Prefers the local bloom filters (resolved from the on-disk `data.parquet`
+    /// via `indexes.bloom()`); for S3-backed segments those are absent, so it
+    /// falls back to the object-storage-loaded bloom filters populated by
+    /// [`Self::ensure_bloom`] (FLA-128) — the same local-then-lazy-remote shape
+    /// as `stats_prove_no_match`.
     fn bloom_proves_absent(&self, predicates: &[(String, String)]) -> bool {
-        self.indexes
-            .bloom()
-            .ok()
-            .flatten()
+        if let Some(local) = self.indexes.bloom().ok().flatten() {
+            return local.should_prune(predicates);
+        }
+        self.lazy_bloom
+            .get()
+            .and_then(Option::as_ref)
             .is_some_and(|bf| bf.should_prune(predicates))
     }
 
