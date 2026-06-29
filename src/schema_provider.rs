@@ -103,25 +103,23 @@ impl OlapSchema {
 
     /// Resolve a segment's validity bitmap: in-memory registry first (live upsert
     /// invalidations), else the local `valid_docs.bitmap`. `None` ⇒ all rows valid.
+    ///
+    /// Delegates to [`crate::bitmap_registry::resolve_validity`] so this path and
+    /// the streaming `MutableTableProvider` override resolve validity identically
+    /// (FLA-127 — the override previously ignored the registry and served physical
+    /// counts).
     fn validity_bitmap(
         &self,
         table_name: &str,
         segment_id: &str,
         segment_dir: &std::path::Path,
     ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
-        if let Some(ref registry) = self.bitmap_registry
-            && let Some(lock) = crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
-        {
-            return Some(lock);
-        }
-        match ParquetSegment::load_bitmap(segment_dir) {
-            Ok(Some(bm)) => Some(Arc::new(RwLock::new(bm))),
-            Ok(None) => None,
-            Err(e) => {
-                eprintln!("WARN: failed to load validity bitmap for '{segment_id}': {e}");
-                None
-            }
-        }
+        crate::bitmap_registry::resolve_validity(
+            self.bitmap_registry.as_ref(),
+            table_name,
+            segment_id,
+            segment_dir,
+        )
     }
 
     /// Attach a per-table recovery registry so the query path gates queries

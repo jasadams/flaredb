@@ -113,6 +113,15 @@ pub struct MutableTableProvider {
     bloom_cache: Option<Arc<BloomFilterCache>>,
     /// Shared LRU cache for range indexes (see `inverted_cache`).
     range_cache: Option<Arc<RangeIndexCache>>,
+    /// Per-segment upsert validity bitmaps (the SAME shared registry the writer
+    /// hydrates at startup and that `OlapSchema` uses). When set,
+    /// [`refresh_immutable_from_catalog`] resolves each rebuilt immutable
+    /// segment's `valid_doc_ids` registry-first (with a `valid_docs.bitmap` disk
+    /// fallback) so the streaming override excludes upsert-invalidated rows
+    /// instead of serving physical, un-deduplicated counts (FLA-127). `None` for
+    /// append-only deployments — a registry miss ⇒ all rows valid, exactly as
+    /// before.
+    bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -145,6 +154,7 @@ impl MutableTableProvider {
             inverted_cache: None,
             bloom_cache: None,
             range_cache: None,
+            bitmap_registry: None,
         }
     }
 
@@ -181,12 +191,59 @@ impl MutableTableProvider {
         self
     }
 
+    /// Attach the shared per-segment upsert validity-bitmap registry so the
+    /// immutable segments rebuilt by [`refresh_immutable_from_catalog`] carry
+    /// their `valid_doc_ids`, excluding upsert-invalidated rows from the
+    /// streaming override path (FLA-127).
+    ///
+    /// Pass the SAME registry the writer hydrates at startup and that
+    /// `OlapSchema` uses; otherwise committed upsert segments would serve their
+    /// physical (un-deduplicated) row count. Defaults to `None`, which preserves
+    /// the prior all-rows-valid behavior for append-only tables.
+    #[must_use]
+    pub fn with_bitmap_registry(
+        mut self,
+        registry: crate::bitmap_registry::BitmapRegistry,
+    ) -> Self {
+        self.bitmap_registry = Some(registry);
+        self
+    }
+
     /// Replace the immutable backing table (e.g. after a flush writes a new
     /// Parquet segment that the old `SegmentTable` doesn't know about).
     pub fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) {
         if let Ok(mut guard) = self.immutable_table.write() {
             *guard = new_table;
         }
+    }
+
+    /// Snapshot whether each immutable segment currently carries a validity
+    /// bitmap (`true` = `valid_doc_ids` is `Some`), in segment order.
+    ///
+    /// Exposed for assertions on the FLA-127 path: a committed upsert segment
+    /// whose validity was resolved from the registry must report `true` so the
+    /// streaming override excludes invalidated rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the immutable-table lock is poisoned or the backing table is not
+    /// a [`crate::table_provider::SegmentTable`]. Both are invariant violations —
+    /// [`refresh_immutable_from_catalog`] always installs a `SegmentTable`, and a
+    /// poisoned lock signals a prior panic — not recoverable states to paper over.
+    #[must_use]
+    pub fn immutable_validity_flags(&self) -> Vec<bool> {
+        let guard = self
+            .immutable_table
+            .read()
+            .expect("immutable_table lock poisoned");
+        guard
+            .as_any()
+            .downcast_ref::<crate::table_provider::SegmentTable>()
+            .expect("immutable backing table is always a SegmentTable")
+            .segments()
+            .iter()
+            .map(|seg| seg.valid_doc_ids_snapshot().is_some())
+            .collect()
     }
 
     /// Rebuild the immutable `SegmentTable` snapshot from the catalog's
@@ -237,12 +294,22 @@ impl MutableTableProvider {
             .iter()
             .map(|(id, row_count, parquet_location, size_bytes)| {
                 let seg_dir = data_dir.join("tables").join(table_name).join(id);
+                // Upsert validity bitmap (FLA-127): resolve identically to
+                // OlapSchema::table (registry-first, then local valid_docs.bitmap)
+                // so the streaming override excludes upsert-invalidated rows. A
+                // registry miss ⇒ None ⇒ all rows valid (append-only).
+                let valid_doc_ids = crate::bitmap_registry::resolve_validity(
+                    self.bitmap_registry.as_ref(),
+                    table_name,
+                    id,
+                    &seg_dir,
+                );
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),
                     None,
                     None,
-                    None,
+                    valid_doc_ids,
                     *row_count,
                     Arc::clone(&self.star_tree_cache),
                     self.inverted_cache.as_ref().map(Arc::clone),

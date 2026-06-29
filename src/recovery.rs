@@ -504,33 +504,14 @@ pub fn start_ingestion_pipeline(
             Some(Arc::clone(&repl_state.inverted_cache)),
             Some(Arc::clone(&repl_state.bloom_cache)),
             repl_state.range_cache.as_ref().map(Arc::clone),
-        ),
+        )
+        // Share the SAME validity-bitmap registry the writer hydrates below and
+        // that OlapSchema uses, so the immutable snapshot rebuilt by
+        // refresh_immutable_from_catalog carries each committed upsert segment's
+        // valid_doc_ids and excludes invalidated rows (FLA-127). The refresh that
+        // consumes this registry is deliberately ordered AFTER the hydration loop.
+        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry)),
     );
-    // Rebuild the immutable snapshot from the catalog so S3-backed segments
-    // carry their parquet_location + store config (the initial build above uses
-    // local-only ParquetSegment::new). Without this the DataFusion-native scan
-    // path resolves S3 segments to a removed local data.parquet (FLA-108).
-    mutable_provider
-        .refresh_immutable_from_catalog(catalog, table_name)
-        .context("failed to build S3-aware immutable snapshot for live provider")?;
-    let table_ref = format!("public.{table_name}");
-    if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
-    }
-    ctx.register_table(
-        table_ref,
-        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
-    )
-    .context("failed to register MutableTableProvider with DataFusion")?;
-
-    // Register the live provider so background tasks (compaction) can refresh
-    // its immutable snapshot when the segment set changes outside the flush
-    // path.
-    rust_olap::ingestion::mutable_table_provider::register_table_provider(
-        &repl_state.table_provider_registry,
-        table_name,
-        Arc::clone(&mutable_provider),
-    )?;
 
     // The shared index store (Phase 5c.2), if configured — the durable home of
     // validity bitmaps for a fresh / failover node with no local copy.
@@ -566,6 +547,52 @@ pub fn start_ingestion_pipeline(
             }
         }
     }
+
+    // Rebuild the immutable snapshot from the catalog NOW — after the validity
+    // bitmaps are hydrated above — for two reasons:
+    //   1. S3-backed segments carry their parquet_location + store config (the
+    //      initial build above uses local-only ParquetSegment::new), so the
+    //      DataFusion-native scan path streams them instead of resolving a
+    //      removed local data.parquet (FLA-108).
+    //   2. Committed upsert segments pick up their hydrated validity bitmaps from
+    //      the shared registry, so a fresh/failover node serving cold segments
+    //      BEFORE its first flush excludes invalidated rows rather than returning
+    //      physical, un-deduplicated counts (FLA-127). Ordering matters: the
+    //      hydration loop above must run first, hence the refresh sits here.
+    mutable_provider
+        .refresh_immutable_from_catalog(catalog, table_name)
+        .context("failed to build immutable snapshot for live provider")?;
+
+    // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
+    // its immutable snapshot has been refreshed above. The HTTP server serves
+    // during background recovery, and `seed_recovery_registry` gates ONLY
+    // ingestion+upsert tables as `Recovering` — an append-only S3-backed table is
+    // `Ready` immediately, so any window between registration and refresh would
+    // let a query hit the initial local-only ParquetSegment::new snapshot and
+    // resolve an S3 segment to a removed local data.parquet (FLA-108), and (for
+    // an upsert table) serve without validity (FLA-127). Registering after the
+    // refresh closes that window. Nothing between the old registration site and
+    // the refresh depended on the ctx-registered table: the hydration loop uses
+    // `bitmap_registry` directly, and the PK rebuild below uses
+    // `pk_index_registry` — neither touches the SessionContext-registered table.
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+    }
+    ctx.register_table(
+        table_ref,
+        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .context("failed to register MutableTableProvider with DataFusion")?;
+
+    // Register the live provider so background tasks (compaction) can refresh
+    // its immutable snapshot when the segment set changes outside the flush
+    // path.
+    rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+        Arc::clone(&mutable_provider),
+    )?;
 
     let topic = config.topic.clone();
 
