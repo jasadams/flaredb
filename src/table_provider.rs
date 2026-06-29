@@ -66,6 +66,14 @@ impl SegmentTable {
             parquet_metadata_cache,
         }
     }
+
+    /// The immutable segments backing this table. Exposed so callers (and tests)
+    /// can inspect per-segment state such as upsert validity bitmaps without
+    /// going through the scan path.
+    #[must_use]
+    pub fn segments(&self) -> &[Arc<ParquetSegment>] {
+        &self.segments
+    }
 }
 
 #[allow(clippy::too_many_lines)]

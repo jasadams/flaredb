@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use roaring::RoaringBitmap;
 
 use crate::catalog::Catalog;
+use crate::parquet_segment::ParquetSegment;
 
 /// Shared registry mapping `table_name → segment_id → live bitmap`.
 ///
@@ -65,6 +66,49 @@ pub fn get_bitmap(
     reg.get(table_name)
         .and_then(|table_bitmaps| table_bitmaps.get(segment_id))
         .map(Arc::clone)
+}
+
+/// Resolve a segment's upsert validity bitmap.
+///
+/// In-memory registry first (so the caller sees live upsert invalidations), else
+/// the local `valid_docs.bitmap` sidecar. `None` ⇒ no bitmap ⇒ every physical
+/// row is valid (append-only).
+///
+/// This is the single source of truth for validity resolution shared by every
+/// read path that builds a [`ParquetSegment`] over committed data:
+/// `OlapSchema::table` (the catalog-backed `SegmentTable`) and
+/// `MutableTableProvider::refresh_immutable_from_catalog` (the streaming
+/// override). Keeping them on one function prevents the two paths from drifting
+/// — a divergence is exactly how FLA-127 (the streaming override served
+/// physical, un-deduplicated counts) arose.
+///
+/// A local-load failure is surfaced (logged) and treated as "no bitmap" rather
+/// than aborting the query: a missing/corrupt sidecar must not wedge a read, but
+/// it must not be silent either.
+#[must_use]
+pub fn resolve_validity(
+    registry: Option<&BitmapRegistry>,
+    table_name: &str,
+    segment_id: &str,
+    segment_dir: &Path,
+) -> Option<Arc<RwLock<RoaringBitmap>>> {
+    if let Some(registry) = registry
+        && let Some(lock) = get_bitmap(registry, table_name, segment_id)
+    {
+        return Some(lock);
+    }
+    match ParquetSegment::load_bitmap(segment_dir) {
+        Ok(Some(bm)) => Some(Arc::new(RwLock::new(bm))),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(
+                segment_id = %segment_id,
+                error = %e,
+                "failed to load validity bitmap; treating segment as all-valid"
+            );
+            None
+        }
+    }
 }
 
 /// Flush all bitmaps for a table to disk and update the catalog's
