@@ -1084,6 +1084,269 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: remote_bloom_prunes_segments_with_overlapping_stat_ranges (FLA-128)
+// ---------------------------------------------------------------------------
+
+/// FLA-128 CONTRACT TEST (written before the fix; MUST fail on the current
+/// tree, MUST pass only when remote bloom loading is implemented).
+///
+/// **The remaining gap (post-FLA-124):** FLA-124 made footer-derived min/max
+/// STATS prune S3-backed segments at plan time. But for a high-cardinality
+/// equality where the looked-up value falls WITHIN every segment's min/max
+/// range, stats cannot prune — the bloom filter is the only structure that can
+/// distinguish a value present in one segment from one present in none. On the
+/// current tree `SegmentIndexes::bloom()` resolves a LOCAL `data.parquet` via
+/// `resolve_local(IndexKind::Bloom)`, which is absent for split-storage
+/// segments, so `bloom_proves_absent` never fires remotely and every segment
+/// survives to be scanned.
+///
+/// **Isolating the bloom path from FLA-124's stats fix:** every segment shares
+/// IDENTICAL `event_id` min/max sentinels (`"event_aaaaaaaa"` /
+/// `"event_zzzzzzzz"` present in every segment), so footer-derived stats are
+/// useless — the target value sorts strictly between the sentinels for all
+/// segments. Only a per-segment unique `event_id` distinguishes which segment
+/// holds a given value, and only the embedded bloom filter can answer that at
+/// plan time. There is intentionally NO inverted index, so bloom is the sole
+/// pruning structure under test.
+///
+/// **What this asserts (the PATH, per CLAUDE.md):**
+///   (a) `WHERE event_id = '<value in exactly ONE segment>'` prunes to ≪ N
+///       surviving scan partitions (ideally 1) — measured via
+///       `count_scan_partitions`.
+///   (b) `WHERE event_id = '<value present in NO segment>'` prunes ALL segments
+///       → `EmptyExec` (no scan at all).
+///   (c) results are byte-identical to a full table scan (matching and
+///       non-matching), so the pruning never drops a real row.
+///
+/// On the current tree: remote bloom is dead, stats can't prune the overlapping
+/// ranges → all N segments survive → (a) sees N partitions and (b) sees no
+/// `EmptyExec` → the test FAILS. After the fix → ≪ N / `EmptyExec`.
+#[tokio::test]
+async fn remote_bloom_prunes_segments_with_overlapping_stat_ranges() {
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 8;
+    const ROWS_PER_SEGMENT: usize = 200;
+    // The looked-up value lives only in segment 5.
+    const TARGET_SEGMENT: usize = 5;
+    const TARGET_ROW: usize = 73;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla128-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_bloom_segment_overlapping_stats(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .unwrap();
+
+    // The value present in exactly one segment. It sorts strictly between the
+    // shared sentinels, so min/max stats cannot prune any segment — only the
+    // bloom filter can. (`event_b...` < `event_zzzz...`, `event_b...` >
+    // `event_aaaa...`.)
+    let target_value = format!("event_b{TARGET_SEGMENT}{TARGET_ROW:06}");
+
+    // (a) existing value prunes to ≪ N segments + returns exactly the one row.
+    assert_remote_bloom_point_lookup_prunes(&ctx, &target_value, NUM_SEGMENTS).await;
+    // (b) value in NO segment prunes ALL segments to an EmptyExec + 0 rows.
+    assert_remote_bloom_nonexistent_prunes_all(&ctx, "event_b_does_not_exist", NUM_SEGMENTS).await;
+}
+
+/// FLA-128 phase (a): a point lookup for a value present in exactly one segment
+/// must leave ≪ N scan partitions (the bloom filter pruned the rest) AND return
+/// exactly that one row (byte-identical to a full scan).
+async fn assert_remote_bloom_point_lookup_prunes(
+    ctx: &SessionContext,
+    target_value: &str,
+    num_segments: usize,
+) {
+    let sql = format!("SELECT event_id, payload FROM events WHERE event_id = '{target_value}'");
+    let plan = ctx
+        .sql(&sql)
+        .await
+        .expect("SQL should parse")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let surviving = count_scan_partitions(plan.as_ref())
+        .expect("should find DataSourceExec scan node in plan");
+    assert!(
+        surviving < num_segments,
+        "FLA-128: point lookup for a value present in only 1 of {num_segments} segments left \
+         {surviving} scan partitions. Expected ≪ {num_segments} (ideally 1). \
+         {surviving} == {num_segments} means remote bloom pruning never fired: every segment \
+         shares identical event_id min/max so stats cannot prune, and the embedded bloom is \
+         read from a local data.parquet that does not exist for an S3 segment. See \
+         bloom_filter.rs::BloomFilterSet and parquet_segment.rs::ensure_bloom/bloom_proves_absent."
+    );
+
+    let results = ctx
+        .sql(&sql)
+        .await
+        .expect("SQL should parse")
+        .collect()
+        .await
+        .expect("query should succeed");
+    assert_eq!(
+        total_rows(&results),
+        1,
+        "point lookup for {target_value} must return exactly 1 row"
+    );
+    let ids = collect_string_column(&results, "event_id");
+    assert_eq!(ids, vec![target_value.to_owned()], "returned id should match");
+}
+
+/// FLA-128 phase (b): a point lookup for a value present in NO segment must
+/// prune ALL N segments to an `EmptyExec` (bloom-only, since the value sorts
+/// within every segment's min/max) and return 0 rows.
+async fn assert_remote_bloom_nonexistent_prunes_all(
+    ctx: &SessionContext,
+    nonexistent: &str,
+    num_segments: usize,
+) {
+    let sql = format!("SELECT event_id, payload FROM events WHERE event_id = '{nonexistent}'");
+    let plan = ctx
+        .sql(&sql)
+        .await
+        .expect("SQL should parse")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    assert!(
+        contains_empty_exec(plan.as_ref()),
+        "FLA-128: a value present in NO segment must prune ALL {num_segments} segments to an \
+         EmptyExec via the bloom filter, but the plan still scans segments. \
+         '{nonexistent}' sorts within every segment's min/max so only the bloom can prune it."
+    );
+    let task_ctx = Arc::new(TaskContext::default());
+    let results = collect(plan, task_ctx)
+        .await
+        .expect("collect should succeed");
+    assert_eq!(total_rows(&results), 0, "nonexistent lookup must return 0 rows");
+}
+
+/// Build one purely-S3-backed segment for the FLA-128 contract test: a segment
+/// whose `event_id` column shares IDENTICAL min/max sentinels with every other
+/// segment (so footer-derived stats cannot prune it) but carries a per-segment
+/// unique `event_id` value that only the embedded bloom filter can locate.
+///
+/// There is NO inverted index — bloom is the sole pruning structure under test.
+/// The Parquet (with embedded bloom on `event_id`) is uploaded to the
+/// config-identified in-memory object store and the local `data.parquet` is
+/// DELETED so the segment matches production split storage.
+async fn build_s3_bloom_segment_overlapping_stats(
+    seg: usize,
+    rows: usize,
+    csv_dir: &Path,
+    data_dir: &Path,
+    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
+    use std::fmt::Write as _;
+
+    use rust_olap::catalog::BloomFilterColumnConfig;
+    use rust_olap::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    use rust_olap::object_storage;
+
+    let bloom_configs = vec![BloomFilterColumnConfig {
+        column: "event_id".to_owned(),
+        fpp: 0.01,
+        ndv: None,
+    }];
+
+    // Identical min/max sentinels in EVERY segment so footer-derived stats are
+    // useless: `event_aaaaaaaa` is the global min and `event_zzzzzzzz` is the
+    // global max for `event_id` in every segment. The per-segment unique values
+    // (`event_b{seg}{row:06}`) sort strictly between the sentinels, so a lookup
+    // for any of them cannot be pruned by min/max — only by the bloom filter.
+    let mut csv = String::from("event_id,payload\n");
+    writeln!(csv, "event_aaaaaaaa,sentinel_min_{seg}").expect("infallible");
+    for row in 0..rows {
+        writeln!(csv, "event_b{seg}{row:06},payload_{seg}_{row}").expect("infallible");
+    }
+    writeln!(csv, "event_zzzzzzzz,sentinel_max_{seg}").expect("infallible");
+    let csv_path = write_csv(csv_dir, &format!("bloomseg{seg}.csv"), &csv);
+
+    // NO inverted index (None) — isolate the bloom path. Bloom on event_id.
+    let (schema, seg_dir, row_count) =
+        write_test_segment(&csv_path, "events", data_dir, None, Some(&bloom_configs)).await;
+
+    let store = object_storage::build_object_store(config).expect("build in-memory store");
+    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat data.parquet")
+        .len();
+    let object_key = format!("tables/events/bloomseg{seg}/data.parquet");
+    object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+
+    assert!(
+        !parquet_path.exists(),
+        "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
+    );
+    assert!(
+        !seg_dir.join("inverted.idx").exists(),
+        "fixture invariant: NO inverted index — bloom must be the sole pruning structure (seg {seg})"
+    );
+
+    let s3_url = format!("s3://{}/{object_key}", config.bucket);
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(config));
+
+    (schema, Arc::new(segment))
+}
+
 /// Build one purely-S3-backed segment for the FLA-124 contract test: write a
 /// segment with a LOCAL inverted index and bloom-in-Parquet over a disjoint,
 /// lexicographically-sorted `user_id` range, upload the Parquet to the

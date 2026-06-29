@@ -2,10 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use datafusion::parquet::arrow::async_reader::{
+    ParquetObjectReader, ParquetRecordBatchStreamBuilder,
+};
 use datafusion::parquet::bloom_filter::Sbbf;
+use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+use std::sync::Arc;
 
 use crate::index_cache::CacheableIndex;
+use crate::object_storage::{self, ObjectStorageConfig};
 
 // ---------------------------------------------------------------------------
 // BloomFilterSet — cached bloom filter data for a single segment
@@ -69,6 +76,95 @@ impl BloomFilterSet {
         predicates
             .iter()
             .any(|(col, val)| self.is_absent(col, val.as_bytes()))
+    }
+
+    /// Load bloom filters for an S3-backed segment by range-reading ONLY the
+    /// bloom regions from object storage — never the whole Parquet file
+    /// (FLA-128).
+    ///
+    /// Local segments load their bloom filters from the on-disk `data.parquet`
+    /// via [`CacheableIndex::load_from_path`]. Split-storage segments have no
+    /// local Parquet, so this fetches each `(row-group, column)` chunk's bloom
+    /// bytes directly from object storage using the column chunk's
+    /// `bloom_filter_offset`/`length` recorded in the footer.
+    ///
+    /// The already-cached footer `metadata` is reused (via
+    /// [`ArrowReaderMetadata::try_new`]) so this never re-reads the footer. The
+    /// underlying async reader issues bounded ranged `get`s for exactly the
+    /// bloom header + bitset of each requested column chunk — the rest of the
+    /// Parquet is never transferred.
+    ///
+    /// Mirrors the poisoned-column semantics of [`CacheableIndex::load_from_path`]:
+    /// a column whose bloom filter is unreadable in ANY row group is dropped
+    /// entirely, so `is_absent` can never claim "absent from all row groups"
+    /// when some row group's filter was missing.
+    pub async fn load_from_object_store(
+        config: &ObjectStorageConfig,
+        url: &str,
+        metadata: Arc<ParquetMetaData>,
+    ) -> Result<Self> {
+        let store = object_storage::build_object_store(config)?;
+        let key = object_storage::key_from_s3_url(url, &config.bucket)
+            .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
+        let obj_path = object_store::path::Path::from(key);
+
+        // Reuse the cached footer so the builder issues NO footer read. The
+        // reader only ever services the ranged bloom-region gets below.
+        let reader = ParquetObjectReader::new(store, obj_path);
+        let arrow_meta = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())
+            .with_context(|| format!("failed to wrap Parquet metadata for {url}"))?;
+        let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
+
+        let num_row_groups = builder.metadata().num_row_groups();
+
+        let mut columns: HashMap<String, Vec<Sbbf>> = HashMap::new();
+        let mut byte_size: usize = 0;
+        let mut poisoned_columns: HashSet<String> = HashSet::new();
+
+        for rg_idx in 0..num_row_groups {
+            // Column count is stable across row groups for an immutable file,
+            // but re-read it per row group to stay correct against any future
+            // schema-evolved file rather than assuming row group 0's count.
+            let num_columns = builder.metadata().row_group(rg_idx).num_columns();
+            for col_idx in 0..num_columns {
+                let col_name = builder
+                    .metadata()
+                    .row_group(rg_idx)
+                    .column(col_idx)
+                    .column_descr()
+                    .name()
+                    .to_owned();
+
+                match builder
+                    .get_row_group_column_bloom_filter(rg_idx, col_idx)
+                    .await
+                {
+                    Ok(Some(sbbf)) => {
+                        byte_size += sbbf.num_blocks() * 32;
+                        columns.entry(col_name).or_default().push(sbbf);
+                    }
+                    Ok(None) => {
+                        // No bloom filter for this column in this row group.
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "bloom filter: error reading remote filter for column '{col_name}' in {url} row group {rg_idx}: {e}"
+                        );
+                        poisoned_columns.insert(col_name);
+                    }
+                }
+            }
+        }
+
+        for col in &poisoned_columns {
+            if let Some(removed) = columns.remove(col) {
+                for sbbf in &removed {
+                    byte_size -= sbbf.num_blocks() * 32;
+                }
+            }
+        }
+
+        Ok(Self { columns, byte_size })
     }
 }
 
