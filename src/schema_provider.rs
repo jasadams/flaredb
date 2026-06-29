@@ -221,6 +221,10 @@ impl SchemaProvider for OlapSchema {
         let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
             crate::index_catalog::ManifestIndexCatalog::from_table(name, table_meta),
         );
+        // Capture the table's physical sort column so the SegmentTable can declare
+        // an ASC NULLS LAST output_ordering on the cold scan (FLA-126). Copied
+        // before dropping the catalog lock.
+        let sorted_column = table_meta.sorted_column().map(str::to_owned);
         drop(catalog);
 
         // Build ParquetSegments with shared inverted and bloom caches.
@@ -265,11 +269,10 @@ impl SchemaProvider for OlapSchema {
             })
             .collect();
 
-        Ok(Some(Arc::new(SegmentTable::new(
-            schema,
-            segments,
-            Arc::clone(&self.parquet_metadata_cache),
-        ))))
+        Ok(Some(Arc::new(
+            SegmentTable::new(schema, segments, Arc::clone(&self.parquet_metadata_cache))
+                .with_sorted_column(sorted_column),
+        )))
     }
 
     fn register_table(

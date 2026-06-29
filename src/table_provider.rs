@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Statistics;
@@ -15,6 +16,7 @@ use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
+use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
@@ -41,6 +43,13 @@ pub struct SegmentTable {
     schema: SchemaRef,
     segments: Vec<Arc<ParquetSegment>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// The table's physical sort column (from the catalog's `sorted_column`
+    /// config), if any. When set AND the column survives projection, the cold
+    /// scan declares an ASC NULLS LAST `output_ordering` on it so `DataFusion`
+    /// can eliminate the blocking `SortExec` for `ORDER BY <col> ASC LIMIT <n>`
+    /// ("latest n" detail queries) and early-terminate (FLA-126). `None` ⇒ no
+    /// ordering is declared (the pre-FLA-126 behaviour).
+    sorted_column: Option<String>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -64,7 +73,21 @@ impl SegmentTable {
             schema,
             segments,
             parquet_metadata_cache,
+            sorted_column: None,
         }
+    }
+
+    /// Attach the table's physical sort column (the catalog's `sorted_column`
+    /// config) so the cold scan can declare an ASC NULLS LAST `output_ordering`
+    /// on it (FLA-126). When `Some(col)` and `col` survives the query's
+    /// projection, the scan advertises that ordering — letting `DataFusion` drop
+    /// the blocking `SortExec` for `ORDER BY <col> ASC LIMIT <n>` and
+    /// early-terminate. `None` (the default) declares no ordering, preserving the
+    /// pre-FLA-126 plan byte-for-byte.
+    #[must_use]
+    pub fn with_sorted_column(mut self, sorted_column: Option<String>) -> Self {
+        self.sorted_column = sorted_column;
+        self
     }
 
     /// The immutable segments backing this table. Exposed so callers (and tests)
@@ -560,6 +583,38 @@ impl SegmentTable {
             });
         }
 
+        // FLA-126: declare the segment's physical sort ordering so DataFusion can
+        // eliminate the blocking `SortExec` for `ORDER BY <sorted_column> ASC
+        // LIMIT N` (the "latest N" detail-query pattern). Segments are written
+        // ASC NULLS LAST on `sorted_column` (see `resolve_sorting_columns`), and
+        // SQL's `ORDER BY col ASC` default is also NULLS LAST, so the declared
+        // ordering matches the data exactly and the optimizer can satisfy the
+        // ORDER BY directly from the scan.
+        //
+        // `with_output_ordering` expects the sort expression in terms of the FULL
+        // table schema (DataFusion remaps it through the projection when building
+        // `eq_properties`). We resolve the column against `self.schema` for that
+        // reason, but only AFTER confirming the column survives this query's
+        // projection — when the user projected `sorted_column` out (e.g.
+        // `SELECT payload ... LIMIT N` with no ORDER BY on it), we declare NO
+        // ordering rather than advertising an order over a column the output does
+        // not contain. We never fabricate an ordering: resolution failure (column
+        // absent from the schema) declares nothing.
+        if let Some(ref col_name) = self.sorted_column
+            && column_survives_projection(&self.schema, projection, col_name)
+            && let Ok(col_expr) =
+                datafusion::physical_expr::expressions::col(col_name, &self.schema)
+            && let Some(ordering) = LexOrdering::new(vec![PhysicalSortExpr::new(
+                col_expr,
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            )])
+        {
+            builder = builder.with_output_ordering(vec![ordering]);
+        }
+
         Ok(builder.build())
     }
 }
@@ -854,6 +909,24 @@ fn url_to_object_store_path(url: &str) -> String {
     }
     // Local path: strip leading "/" (object_store local fs expects no leading slash).
     url.trim_start_matches('/').to_owned()
+}
+
+/// Whether `col_name` is present in this query's projected output (FLA-126).
+///
+/// When `projection` is `None` every column is emitted, so any column in the
+/// table schema survives. When `projection` is `Some(indices)`, the column
+/// survives only if its index in the table schema appears in `indices`. A
+/// column absent from the table schema entirely never survives (the caller then
+/// declares no ordering rather than fabricating one).
+fn column_survives_projection(
+    schema: &SchemaRef,
+    projection: Option<&Vec<usize>>,
+    col_name: &str,
+) -> bool {
+    let Ok(col_idx) = schema.index_of(col_name) else {
+        return false;
+    };
+    projection.is_none_or(|indices| indices.contains(&col_idx))
 }
 
 // ---------------------------------------------------------------------------
