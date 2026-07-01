@@ -415,6 +415,19 @@ impl SegmentIndexes {
         Self::should_probe(self.bloom_columns.as_deref(), predicate_columns)
     }
 
+    /// Whether the bloom column set is explicitly known (not `None`).
+    ///
+    /// When `bloom_columns` is `None`, the construction site did not supply the
+    /// list and `should_probe_bloom` conservatively returns `true` for any
+    /// predicate. The FLA-129 selectivity gate needs to distinguish "bloom is
+    /// known to be available" from "we don't know, so we conservatively probe":
+    /// skipping the inverted probe when bloom might not exist would lose pruning.
+    /// This method returns `true` only when the column set is explicitly known.
+    #[must_use]
+    pub const fn bloom_columns_are_known(&self) -> bool {
+        self.bloom_columns.is_some()
+    }
+
     fn should_probe<'a, I>(covered: Option<&[String]>, predicate_columns: I) -> bool
     where
         I: IntoIterator<Item = &'a str>,
