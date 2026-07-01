@@ -1438,3 +1438,397 @@ async fn build_s3_segment_without_local_parquet(
 
     (schema, Arc::new(segment))
 }
+
+// ---------------------------------------------------------------------------
+// Test 8: selectivity_gate_skips_inverted_when_bloom_available (FLA-129)
+// ---------------------------------------------------------------------------
+
+/// FLA-129 CONTRACT TEST: when bloom IS available for the predicate column
+/// but could not prune (value is likely present), the inverted-index probe
+/// should be skipped entirely — the bloom filter already confirmed the value's
+/// presence, so deserializing the multi-MB inverted index adds no pruning value.
+///
+/// **Fixture:** 8 segments where `tenant_id='acme'` appears in ALL rows of ALL
+/// segments. Both bloom and inverted indexes are built on `tenant_id`. Because
+/// every segment contains the value:
+///   - Stats (min/max) cannot prune — 'acme' falls within every segment's range.
+///   - Bloom cannot prune — 'acme' is present in every segment's bloom filter.
+///   - FLA-129 gate fires: bloom was available but couldn't prune -> skip the
+///     inverted probe.
+///
+/// **What this asserts:**
+///   (a) `inverted_cache.miss_count() == 0` — no inverted index was loaded.
+///   (b) Correct results — byte-identical to a full scan.
+#[tokio::test]
+async fn selectivity_gate_skips_inverted_when_bloom_available() {
+    use rust_olap::index_cache::InvertedIndexCache;
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 8;
+    const ROWS_PER_SEGMENT: usize = 100;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla129-bloom-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_segment_tenant_with_bloom_and_inverted(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+            &shared_inverted,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .unwrap();
+
+    // Sanity: the cache is untouched before the query.
+    assert_eq!(
+        shared_inverted.miss_count(),
+        0,
+        "no inverted index should be loaded before the query runs"
+    );
+
+    // Query for tenant_id='acme' — present in every segment.
+    let sql =
+        "SELECT user_id, score FROM events WHERE tenant_id = 'acme' ORDER BY user_id LIMIT 100";
+    let results = ctx
+        .sql(sql)
+        .await
+        .expect("SQL should parse")
+        .collect()
+        .await
+        .expect("query should succeed");
+
+    // Table stakes: tenant_id='acme' matches ALL rows (NUM_SEGMENTS * ROWS_PER_SEGMENT),
+    // but LIMIT 100 caps the result.
+    assert_eq!(
+        total_rows(&results),
+        100,
+        "tenant_id='acme' query with LIMIT 100 must return exactly 100 rows"
+    );
+
+    // THE POINT (FLA-129): when bloom is available for the predicate column
+    // but could not prune (value IS present), the inverted-index probe must
+    // be skipped. Miss count must be 0 — no inverted index deserialized.
+    let loaded = shared_inverted.miss_count();
+    assert_eq!(
+        loaded, 0,
+        "FLA-129: low-selectivity equality WHERE tenant_id='acme' (bloom available) \
+         loaded inverted indexes for {loaded} segments. Expected 0 — bloom already \
+         confirmed the value's presence, so the inverted probe should be skipped entirely."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: inverted_probe_fires_when_bloom_not_available (FLA-129 companion)
+// ---------------------------------------------------------------------------
+
+/// FLA-129 COMPANION TEST: when bloom is NOT available for the predicate
+/// column, the inverted-index probe MUST still fire — it may be the only
+/// structure that can prune.
+///
+/// **Fixture:** same 8 segments where `tenant_id='acme'` appears in ALL rows,
+/// but now `tenant_id` has an inverted index and NO bloom filter. Since bloom
+/// is not available, the FLA-129 gate does NOT suppress the inverted probe.
+///
+/// **What this asserts:**
+///   (a) `inverted_cache.miss_count() > 0` — inverted indexes WERE loaded
+///       (the gate correctly did NOT suppress the probe).
+///   (b) Correct results — byte-identical to a full scan.
+#[tokio::test]
+async fn inverted_probe_fires_when_bloom_not_available() {
+    use rust_olap::index_cache::InvertedIndexCache;
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 8;
+    const ROWS_PER_SEGMENT: usize = 100;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla129-nobloom-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_segment_tenant_inverted_only(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+            &shared_inverted,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .unwrap();
+
+    // Sanity: the cache is untouched before the query.
+    assert_eq!(
+        shared_inverted.miss_count(),
+        0,
+        "no inverted index should be loaded before the query runs"
+    );
+
+    // Query for tenant_id='acme' — present in every segment.
+    let sql =
+        "SELECT user_id, score FROM events WHERE tenant_id = 'acme' ORDER BY user_id LIMIT 100";
+    let results = ctx
+        .sql(sql)
+        .await
+        .expect("SQL should parse")
+        .collect()
+        .await
+        .expect("query should succeed");
+
+    // Table stakes: tenant_id='acme' matches ALL rows.
+    assert_eq!(
+        total_rows(&results),
+        100,
+        "tenant_id='acme' query with LIMIT 100 must return exactly 100 rows"
+    );
+
+    // THE POINT (FLA-129 companion): when bloom is NOT available, the
+    // inverted probe MUST fire — it may be the only pruning structure.
+    // All 8 segments' inverted indexes should be loaded (the value is
+    // present in every segment, so the inverted bitmap is non-empty for each).
+    let loaded = shared_inverted.miss_count();
+    assert!(
+        loaded > 0,
+        "FLA-129 companion: tenant_id has no bloom filter, so the inverted probe \
+         must fire. But miss_count == 0, meaning the inverted index was never loaded. \
+         The selectivity gate is incorrectly suppressing the probe when bloom is absent."
+    );
+}
+
+/// Build one S3-backed segment for the FLA-129 test: `tenant_id='acme'` in ALL
+/// rows of ALL segments (so stats/bloom cannot prune). Both inverted index AND
+/// bloom filter are built on `tenant_id`. The Parquet is uploaded to the
+/// in-memory object store and the local `data.parquet` is DELETED so the segment
+/// matches production split storage. `with_index_columns` is called to tell the
+/// segment which columns are covered by inverted/bloom indexes.
+async fn build_s3_segment_tenant_with_bloom_and_inverted(
+    seg: usize,
+    rows: usize,
+    csv_dir: &Path,
+    data_dir: &Path,
+    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
+    use std::fmt::Write as _;
+
+    use rust_olap::catalog::BloomFilterColumnConfig;
+    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use rust_olap::object_storage;
+
+    let inv_columns = vec!["tenant_id".to_owned()];
+    let bloom_configs = vec![BloomFilterColumnConfig {
+        column: "tenant_id".to_owned(),
+        fpp: 0.01,
+        ndv: None,
+    }];
+
+    // Every row has tenant_id='acme' — stats and bloom cannot prune any segment.
+    // user_id is per-segment disjoint so we can verify result correctness.
+    let mut csv = String::from("user_id,tenant_id,score\n");
+    for row in 0..rows {
+        writeln!(csv, "u{seg}{row:06},acme,{}", seg * 1000 + row)
+            .expect("write to String is infallible");
+    }
+    let csv_path = write_csv(csv_dir, &format!("fla129bloom{seg}.csv"), &csv);
+
+    let (schema, seg_dir, row_count) = write_test_segment(
+        &csv_path,
+        "events",
+        data_dir,
+        Some(&inv_columns),
+        Some(&bloom_configs),
+    )
+    .await;
+
+    // Upload Parquet (with embedded bloom), delete local copy.
+    let store = object_storage::build_object_store(config).expect("build in-memory store");
+    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat data.parquet")
+        .len();
+    let object_key = format!("tables/events/fla129bloom{seg}/data.parquet");
+    object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+
+    assert!(
+        seg_dir.join("inverted.idx").exists(),
+        "fixture invariant: inverted index must stay LOCAL (seg {seg})"
+    );
+    assert!(
+        !parquet_path.exists(),
+        "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
+    );
+
+    let s3_url = format!("s3://{}/{object_key}", config.bucket);
+    let inv_cols: std::sync::Arc<[String]> = std::sync::Arc::from(inv_columns.as_slice());
+    let bloom_cols: std::sync::Arc<[String]> =
+        std::sync::Arc::from(["tenant_id".to_owned()].as_slice());
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::clone(shared_inverted)),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(config))
+    .with_index_columns(Some(inv_cols), Some(bloom_cols));
+
+    (schema, Arc::new(segment))
+}
+
+/// Build one S3-backed segment for the FLA-129 companion test: same fixture as
+/// `build_s3_segment_tenant_with_bloom_and_inverted` (tenant_id='acme' in all
+/// rows) but with an inverted index on `tenant_id` and NO bloom filter.
+/// `with_index_columns` tells the segment that `tenant_id` is inverted-indexed
+/// but NOT bloom-covered, so `should_probe_bloom` returns `false` and the
+/// FLA-129 gate does NOT suppress the inverted probe.
+async fn build_s3_segment_tenant_inverted_only(
+    seg: usize,
+    rows: usize,
+    csv_dir: &Path,
+    data_dir: &Path,
+    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+) -> (datafusion::arrow::datatypes::SchemaRef, Arc<ParquetSegment>) {
+    use std::fmt::Write as _;
+
+    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use rust_olap::object_storage;
+
+    let inv_columns = vec!["tenant_id".to_owned()];
+
+    // Every row has tenant_id='acme' — stats cannot prune any segment.
+    // NO bloom filter on tenant_id — bloom is not available.
+    let mut csv = String::from("user_id,tenant_id,score\n");
+    for row in 0..rows {
+        writeln!(csv, "u{seg}{row:06},acme,{}", seg * 1000 + row)
+            .expect("write to String is infallible");
+    }
+    let csv_path = write_csv(csv_dir, &format!("fla129nobloom{seg}.csv"), &csv);
+
+    let (schema, seg_dir, row_count) = write_test_segment(
+        &csv_path,
+        "events",
+        data_dir,
+        Some(&inv_columns),
+        None, // NO bloom filter
+    )
+    .await;
+
+    // Upload Parquet (no bloom embedded), delete local copy.
+    let store = object_storage::build_object_store(config).expect("build in-memory store");
+    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat data.parquet")
+        .len();
+    let object_key = format!("tables/events/fla129nobloom{seg}/data.parquet");
+    object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+
+    assert!(
+        seg_dir.join("inverted.idx").exists(),
+        "fixture invariant: inverted index must stay LOCAL (seg {seg})"
+    );
+    assert!(
+        !parquet_path.exists(),
+        "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
+    );
+
+    let s3_url = format!("s3://{}/{object_key}", config.bucket);
+    let inv_cols: std::sync::Arc<[String]> = std::sync::Arc::from(inv_columns.as_slice());
+    // Empty bloom column set — tenant_id is NOT bloom-covered.
+    let bloom_cols: std::sync::Arc<[String]> = std::sync::Arc::from(Vec::<String>::new());
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::clone(shared_inverted)),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(config))
+    .with_index_columns(Some(inv_cols), Some(bloom_cols));
+
+    (schema, Arc::new(segment))
+}

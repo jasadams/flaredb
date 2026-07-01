@@ -1261,14 +1261,29 @@ impl Segment for ParquetSegment {
         // 3. Collect available index filters into a composable set.
         let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
 
-        // 3a. Inverted index — for equality predicates regardless of
-        //     other predicate types (range, exclusion). The inverted index
-        //     contributes its bitmap; range/exclusion contribute theirs.
-        //     All are composed via AND. Gate the (multi-MB) inverted-index
-        //     load on column membership, same as can_prune (FLA-119): if no
-        //     predicate column is inverted-indexed, the load can contribute
-        //     nothing to the filter.
-        if !request.predicates.is_empty()
+        // FLA-129: check if bloom was available for the predicate columns.
+        // We already ran the bloom check in step 2 — if bloom was available
+        // but couldn't prune, the inverted probe is unlikely to help (the
+        // value is likely present). If bloom was NOT available, the inverted
+        // probe may still be valuable.
+        // `bloom_columns_are_known()` guards against the conservative default
+        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
+        // returns `true` for any predicate — in that case we must not skip the
+        // inverted probe because we cannot confirm bloom is actually present.
+        let bloom_was_available = !request.predicates.is_empty()
+            && self.indexes.bloom_columns_are_known()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
+
+        // 3a. Inverted index — for equality predicates. FLA-129 selectivity
+        //     gate: when stats (step 1) and bloom (step 2) both indicate the
+        //     value might be present (bloom IS available but couldn't prune),
+        //     the inverted index is unlikely to produce a meaningful bitmap —
+        //     skip the multi-MB load. If bloom is NOT available (column has no
+        //     bloom filter), the inverted probe may still be valuable.
+        if !bloom_was_available
+            && !request.predicates.is_empty()
             && self
                 .indexes
                 .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
@@ -1376,16 +1391,30 @@ impl Segment for ParquetSegment {
             }
         }
 
-        // 3. Inverted index — for equality predicates. If the bitmap is
-        //    empty, no rows match the equality part. Since all filters are
-        //    composed via AND, the final result is zero regardless of any
-        //    range or exclusion predicates.
+        // FLA-129 selectivity gate: when stats and bloom both indicate the
+        // value might be present (bloom IS available but couldn't prune),
+        // the inverted probe is unlikely to add meaningful pruning. If bloom
+        // is NOT available, the inverted probe may still be valuable.
+        // `bloom_columns_are_known()` guards against the conservative default
+        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
+        // returns `true` for any predicate — in that case we must not skip the
+        // inverted probe because we cannot confirm bloom is actually present.
+        let bloom_was_available = !star_tree_servable
+            && !request.predicates.is_empty()
+            && self.indexes.bloom_columns_are_known()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
+
+        // 3. Inverted index — FLA-129 selectivity gate: skip the probe when
+        //    bloom was available but couldn't prune (same logic as build_filter).
+        //    If the bitmap is empty, no rows match the equality part. Since all
+        //    filters are composed via AND, the final result is zero regardless
+        //    of any range or exclusion predicates.
         //    Does NOT intersect with the validity bitmap — intentionally
         //    less precise than build_filter() but avoids O(dead-rows) cost.
-        //    Gate the (potentially multi-MB) inverted-index file load on
-        //    column membership, same as bloom above (FLA-119), and on the
-        //    star-tree serviceability gate (FLA-119 Fix C, see above).
-        if !star_tree_servable
+        if !bloom_was_available
+            && !star_tree_servable
             && !request.predicates.is_empty()
             && self
                 .indexes
