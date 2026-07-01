@@ -25,6 +25,7 @@ Standards for writing performant, maintainable, idiomatic Rust in this codebase.
 - **Batch operations**: Work on Arrow `RecordBatch` and columnar arrays, not row-by-row. The entire point of this project is columnar performance.
 - **Async discipline**: Use `tokio` for I/O-bound work. Never block the async runtime with CPU-heavy work — use `tokio::task::spawn_blocking` for expensive computations. Never call `std::thread::sleep` (or any blocking sync primitive) from an `async fn` or a function reachable from one — it parks a tokio worker and silently reduces runtime parallelism. For a short-lived lock that may be contended, prefer a non-blocking `try_read()/try_write()` returning `None` over a blocking retry loop.
 - **Minimize string formatting in hot paths**: Pre-compute or cache formatted strings when used repeatedly.
+- **Bound per-segment I/O concurrency**: Never fan out unbounded `FuturesUnordered` over segments (one `head()`/footer read each explodes at 100+ segments). Drive per-segment async work through `futures::stream::iter(...).buffer_unordered(max_concurrent_segment_scans())` — the established, env-overridable cap. Materializing the `Vec<impl Future>` does not poll them, so `buffer_unordered` genuinely governs concurrency.
 
 ## Code organization
 
@@ -51,6 +52,9 @@ Standards for writing performant, maintainable, idiomatic Rust in this codebase.
 - Use `assert_eq!` with descriptive messages for clarity on failure.
 - Integration tests that exercise SQL end-to-end go in `tests/`.
 - Aim for tests that run in under 1 second each.
+- **Merge/ordering correctness needs overlapping fixtures**: A test that proves a multi-file sort-merge is correct must use segments with *overlapping/interleaved* value ranges (e.g. stride layout: segment `i` holds `ts = i, i+N, i+2N, …`). Disjoint per-segment ranges pass even under a naive concatenation that never merges — they cannot catch a mis-merge. Reserve disjoint fixtures for pruning tests, not ordering tests.
+- **Don't assert against `Debug`/`Display` string output**: Capturing `format!("{x:?}")` and substring-matching couples the test to a formatting impl. Downcast to the typed node (e.g. `Column::name()`) and assert on the value. Exception: EXPLAIN-plan substrings that are format-controlled, stable public strings (e.g. `reverse_row_groups`, `DynamicFilter [`) are acceptable plan-shape assertions.
+- **In-memory object store proves path, not cold latency**: An `InMemory` store has zero network latency and no cold-cache concept, so it validates pruning/short-circuit *logic* (IO counts, index-load counts) but cannot verify a cold end-to-end latency claim. Latency-sensitive ACs require a real or latency-injected store.
 
 ## Patterns to follow
 
