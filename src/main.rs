@@ -21,6 +21,7 @@ use rust_olap::catalog::Catalog;
 use rust_olap::health::{HealthRegistry, TaskHealthRegistry};
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
+use rust_olap::sort_hint_optimizer::SortHintOptimizer;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::topk_pushdown::TopKPushdown;
 
@@ -301,6 +302,7 @@ async fn main() -> Result<()> {
             .with_runtime_env(runtime_env)
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
+            .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build()
@@ -309,6 +311,7 @@ async fn main() -> Result<()> {
             .with_config(config)
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
+            .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build()

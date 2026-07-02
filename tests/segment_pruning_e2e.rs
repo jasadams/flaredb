@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, StringArray};
-use datafusion::execution::TaskContext;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::parquet::file::reader::FileReader;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
@@ -30,6 +32,7 @@ use tempfile::TempDir;
 use rust_olap::catalog::BloomFilterColumnConfig;
 use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment::write_segment;
+use rust_olap::sort_hint_optimizer::SortHintOptimizer;
 use rust_olap::table_provider::SegmentTable;
 
 // ---------------------------------------------------------------------------
@@ -1831,4 +1834,792 @@ async fn build_s3_segment_tenant_inverted_only(
     .with_index_columns(Some(inv_cols), Some(bloom_cols));
 
     (schema, Arc::new(segment))
+}
+
+// ---------------------------------------------------------------------------
+// FLA-131: sort-hint optimizer — file-group reordering
+// ---------------------------------------------------------------------------
+//
+// The prototype (`fla131_sort_hint_prototype.rs`, never merged into
+// production) proved the `SortHintOptimizer` mechanism only over LOCAL
+// segments, whose column stats load synchronously at construction. These
+// tests harden that proof for what the prototype could NOT show:
+//   - S3-backed segments, where stats only populate via the async
+//     `ensure_column_stats()` pre-pass (FLA-124), and production `scan()`
+//     must trigger that pre-pass even with NO equality predicate present.
+//   - Composition with FLA-129's selectivity gate (bloom-confirmed presence
+//     skips the inverted probe) on a fixture shaped like the real `/events`
+//     query.
+//   - Composition with upsert validity-bitmap pruning: a fully-invalidated
+//     segment must be excluded from the reordered surviving list entirely,
+//     not merely sorted to the back.
+
+/// Recursively search a physical plan tree for a `DataSourceExec` — the leaf
+/// scan node `SegmentTable::scan()` produces. FLA-131 tests need to inspect
+/// `FileScanConfig::file_groups` directly (not just row counts or
+/// `EmptyExec`) to prove the optimizer rule actually reordered file groups,
+/// not merely that results happened to come out correct (which
+/// `SortPreservingMergeExec` would do regardless of file order).
+fn find_data_source_exec(plan: &dyn ExecutionPlan) -> Option<&DataSourceExec> {
+    if let Some(ds) = plan.as_any().downcast_ref::<DataSourceExec>() {
+        return Some(ds);
+    }
+    for child in plan.children() {
+        if let Some(found) = find_data_source_exec(child.as_ref()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Every `PartitionedFile` object-store path across ALL file groups, in the
+/// exact order `SegmentTable::scan` built them — used to assert both (a)
+/// file-group ORDER (first-scanned segment) and (b) segment ABSENCE (pruned
+/// segments must never appear, not just sort to the back).
+fn scan_file_paths_in_order(plan: &dyn ExecutionPlan) -> Vec<String> {
+    let ds = find_data_source_exec(plan).expect("no DataSourceExec found in plan");
+    let (config, _): (&FileScanConfig, &ParquetSource) = ds
+        .downcast_to_file_source()
+        .expect("DataSourceExec did not downcast to ParquetSource");
+    config
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::files)
+        .map(|f| f.object_meta.location.as_ref().to_owned())
+        .collect()
+}
+
+/// Plan `sql` against `ctx` and return the object-store path of the FIRST
+/// file scanned — the file-group order `SegmentTable::scan` actually built,
+/// per `scan_file_paths_in_order`. Shared by every FLA-131 test that asserts
+/// which segment a `SortHintOptimizer`-rewritten scan visits first.
+async fn first_scan_path(ctx: &SessionContext, sql: &str) -> String {
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap_or_else(|e| panic!("sql parse failed for {sql}: {e}"))
+        .create_physical_plan()
+        .await
+        .unwrap_or_else(|e| panic!("physical plan failed for {sql}: {e}"));
+    scan_file_paths_in_order(plan.as_ref())
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no files in scan for {sql}"))
+}
+
+/// Build a session with `SortHintOptimizer` registered. Production wiring
+/// registers this rule in `main.rs`/`read_replica.rs`'s `SessionStateBuilder`
+/// (both the memory-pool and no-memory-pool branches); these tests build a
+/// minimal state directly since they register `SegmentTable` via
+/// `ctx.register_table` rather than going through `OlapSchema`/the star-tree
+/// query planner — irrelevant here, since file-group ordering is purely a
+/// `SegmentTable::scan` + logical-optimizer concern.
+fn session_with_sort_hint_optimizer() -> SessionContext {
+    let state = SessionStateBuilder::new()
+        .with_config(rust_olap::default_session_config())
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(SortHintOptimizer))
+        .build();
+    SessionContext::new_with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: sort_hint_reorders_s3_backed_segments (FLA-131)
+// ---------------------------------------------------------------------------
+
+/// Build one S3-backed segment for FLA-131 sort-hint tests: a disjoint `ts`
+/// range keyed by `ts_rank` (NOT insertion index — callers control the
+/// mapping to construct adversarial insertion orders), uploaded to the
+/// in-memory object store with the local `data.parquet` deleted afterward —
+/// matching production split storage, where `ensure_column_stats()` is the
+/// ONLY source of column stats. No inverted index or bloom filter: this
+/// fixture is purely about `sort_column_max_i64` / file-group ordering, not
+/// predicate pruning.
+async fn build_s3_segment_for_sort_hint(
+    seg: usize,
+    ts_rank: usize,
+    rows: usize,
+    csv_dir: &Path,
+    data_dir: &Path,
+    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+) -> (
+    datafusion::arrow::datatypes::SchemaRef,
+    Arc<ParquetSegment>,
+    i64,
+) {
+    use std::fmt::Write as _;
+
+    use rust_olap::index_cache::{
+        BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
+    };
+    use rust_olap::object_storage;
+
+    let ts_min = i64::try_from(ts_rank * 1000).expect("ts_rank * 1000 fits i64");
+    let mut csv = String::from("ts,payload\n");
+    for row in 0..rows {
+        let ts = ts_min + i64::try_from(row).expect("row index fits i64");
+        writeln!(csv, "{ts},p{ts}").expect("write to String is infallible");
+    }
+    let ts_max = ts_min + i64::try_from(rows - 1).expect("rows - 1 fits i64");
+    let csv_path = write_csv(csv_dir, &format!("sorthintseg{seg}.csv"), &csv);
+
+    let (schema, seg_dir, row_count) =
+        write_test_segment(&csv_path, "events", data_dir, None, None).await;
+
+    let store = object_storage::build_object_store(config).expect("build in-memory store");
+    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat data.parquet")
+        .len();
+    let object_key = format!("tables/events/sorthintseg{seg}/data.parquet");
+    object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+    assert!(
+        !parquet_path.exists(),
+        "fixture invariant: NO local data.parquet for an S3 segment (seg {seg})"
+    );
+
+    let s3_url = format!("s3://{}/{object_key}", config.bucket);
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(config));
+
+    (schema, Arc::new(segment), ts_max)
+}
+
+/// Build the `sort_hint_reorders_s3_backed_segments` fixture: `num_segments`
+/// S3-backed segments with disjoint `ts` ranges written in REVERSE `ts`
+/// order (segment 0, first inserted, holds the HIGHEST range), registered on
+/// a session with `SortHintOptimizer` active. Returns the session plus the
+/// (path marker, `ts_max`) of the highest- and lowest-ts segments, so the
+/// test body only has to assert.
+async fn build_sort_hint_s3_session(
+    num_segments: usize,
+    rows_per_segment: usize,
+) -> (SessionContext, String, String) {
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla131-sorthint-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(num_segments);
+    // (path marker, ts_max), in INSERTION order.
+    let mut ranges: Vec<(String, i64)> = Vec::with_capacity(num_segments);
+    for seg in 0..num_segments {
+        // Segment 0 gets the HIGHEST ts range, last segment the LOWEST —
+        // insertion order is the reverse of ts order (mirrors the FLA-131
+        // prototype fixture).
+        let ts_rank = num_segments - 1 - seg;
+        let (seg_schema, seg_arc, ts_max) = build_s3_segment_for_sort_hint(
+            seg,
+            ts_rank,
+            rows_per_segment,
+            &csv_dir,
+            &data_dir,
+            &config,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        ranges.push((format!("sorthintseg{seg}/"), ts_max));
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    )
+    .with_sorted_column(Some("ts".to_owned()));
+
+    let ctx = session_with_sort_hint_optimizer();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .unwrap();
+
+    let (highest_marker, _) = ranges
+        .iter()
+        .max_by_key(|(_, ts_max)| *ts_max)
+        .expect("at least one segment")
+        .clone();
+    let (lowest_marker, _) = ranges
+        .iter()
+        .min_by_key(|(_, ts_max)| *ts_max)
+        .expect("at least one segment")
+        .clone();
+    assert_ne!(highest_marker, lowest_marker);
+
+    (ctx, highest_marker, lowest_marker)
+}
+
+/// FLA-131 CONTRACT TEST: proves `SortHintOptimizer` reorders file groups for
+/// S3-backed segments — the case the (never-merged) prototype did NOT cover.
+/// On the live M3 stack `/events` is S3-backed (single-copy Iceberg), where
+/// `ColumnStats` only populate via the async `ensure_column_stats()`
+/// pre-pass. That pre-pass was previously gated on "at least one equality
+/// predicate" (FLA-124/128) — a bare `ORDER BY event_time DESC LIMIT N` has
+/// no predicate, so without widening the gate, every S3 segment's
+/// `sort_column_max_i64` would return `None` and file groups would silently
+/// stay in insertion order.
+///
+/// **Fixture**: 5 S3-backed segments (local `data.parquet` deleted after
+/// upload) with disjoint `ts` ranges written in REVERSE `ts` order — segment
+/// 0 (first inserted) holds the HIGHEST `ts` range, the last segment the
+/// LOWEST.
+///
+/// **What this asserts (the mechanism, not just correct results)**: inspects
+/// `DataSourceExec` → `FileScanConfig::file_groups` directly for BOTH `DESC`
+/// and `ASC`. A pre-fix (or partially-fixed) scan would leave segment 0 first
+/// regardless of direction — so `DESC` alone could pass by coincidence
+/// (insertion order already puts the highest-ts segment first). `ASC` must
+/// ALSO put the lowest-ts segment first; both assertions passing together is
+/// the non-coincidental proof that reordering, not insertion order, produced
+/// the result.
+#[tokio::test]
+async fn sort_hint_reorders_s3_backed_segments() {
+    const NUM_SEGMENTS: usize = 5;
+    const ROWS_PER_SEGMENT: usize = 10;
+
+    let (ctx, highest_marker, lowest_marker) =
+        build_sort_hint_s3_session(NUM_SEGMENTS, ROWS_PER_SEGMENT).await;
+
+    let desc_first = first_scan_path(&ctx, "SELECT ts FROM events ORDER BY ts DESC LIMIT 3").await;
+    assert!(
+        desc_first.contains(&highest_marker),
+        "FLA-131 (S3): ORDER BY ts DESC LIMIT N must scan the HIGHEST-ts segment \
+         ({highest_marker}) FIRST after ensure_column_stats() populates lazy stats over \
+         S3-backed segments; got first file group path {desc_first}"
+    );
+
+    let asc_first = first_scan_path(&ctx, "SELECT ts FROM events ORDER BY ts ASC LIMIT 3").await;
+    assert!(
+        asc_first.contains(&lowest_marker),
+        "FLA-131 (S3): ORDER BY ts ASC LIMIT N must scan the LOWEST-ts segment \
+         ({lowest_marker}) FIRST; got first file group path {asc_first}. If this fails while \
+         DESC passed above, the DESC result was coincidental (bare insertion order), not a \
+         real reorder."
+    );
+
+    // Correctness must survive the rewrite over S3-backed segments too.
+    let results = ctx
+        .sql("SELECT ts FROM events ORDER BY ts DESC LIMIT 3")
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    let mut ts_values: Vec<i64> = results
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("ts column should be Int64");
+            (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    ts_values.sort_unstable();
+    let expected_max =
+        i64::try_from((NUM_SEGMENTS - 1) * 1000 + ROWS_PER_SEGMENT - 1).expect("fits i64");
+    assert_eq!(
+        ts_values,
+        vec![expected_max - 2, expected_max - 1, expected_max],
+        "ORDER BY ts DESC LIMIT 3 must return the 3 highest ts values regardless of file \
+         group ordering — correctness must survive the rewrite"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: sort_hint_composes_with_fla129_selectivity_gate (FLA-131 x FLA-129)
+// ---------------------------------------------------------------------------
+
+/// Build one S3-backed segment for the FLA-131 x FLA-129 interaction test:
+/// same `tenant_id='acme'`-in-every-row fixture as
+/// `build_s3_segment_tenant_with_bloom_and_inverted` (bloom present but
+/// cannot prune — the FLA-129 selectivity-gate trigger), PLUS a disjoint `ts`
+/// range keyed by `ts_rank` so `SortHintOptimizer` has something to reorder
+/// by.
+async fn build_s3_segment_tenant_bloom_inverted_with_ts(
+    seg: usize,
+    ts_rank: usize,
+    rows: usize,
+    csv_dir: &Path,
+    data_dir: &Path,
+    config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
+    shared_inverted: &Arc<rust_olap::index_cache::InvertedIndexCache>,
+) -> (
+    datafusion::arrow::datatypes::SchemaRef,
+    Arc<ParquetSegment>,
+    i64,
+) {
+    use std::fmt::Write as _;
+
+    use rust_olap::catalog::BloomFilterColumnConfig;
+    use rust_olap::index_cache::{BloomFilterCache, RangeIndexCache, StarTreeIndexCache};
+    use rust_olap::object_storage;
+
+    let inv_columns = vec!["tenant_id".to_owned()];
+    let bloom_configs = vec![BloomFilterColumnConfig {
+        column: "tenant_id".to_owned(),
+        fpp: 0.01,
+        ndv: None,
+    }];
+
+    // Every row has tenant_id='acme' — stats/bloom cannot prune any segment
+    // (FLA-129's exact trigger). ts is per-segment disjoint, keyed by
+    // ts_rank so callers can construct a non-monotonic insertion order.
+    let ts_min = i64::try_from(ts_rank * 1000).expect("ts_rank * 1000 fits i64");
+    let mut csv = String::from("user_id,tenant_id,score,ts\n");
+    for row in 0..rows {
+        let ts = ts_min + i64::try_from(row).expect("row index fits i64");
+        writeln!(csv, "u{seg}{row:06},acme,{},{ts}", seg * 1000 + row)
+            .expect("write to String is infallible");
+    }
+    let ts_max = ts_min + i64::try_from(rows - 1).expect("rows - 1 fits i64");
+    let csv_path = write_csv(csv_dir, &format!("fla131fla129seg{seg}.csv"), &csv);
+
+    let (schema, seg_dir, row_count) = write_test_segment(
+        &csv_path,
+        "events",
+        data_dir,
+        Some(&inv_columns),
+        Some(&bloom_configs),
+    )
+    .await;
+
+    let store = object_storage::build_object_store(config).expect("build in-memory store");
+    let parquet_path = seg_dir.join("data.parquet");
+    let parquet_size = std::fs::metadata(&parquet_path)
+        .expect("stat data.parquet")
+        .len();
+    let object_key = format!("tables/events/fla131fla129seg{seg}/data.parquet");
+    object_storage::upload_to_object_store(&store, &parquet_path, &object_key)
+        .await
+        .expect("upload parquet to in-memory store");
+    std::fs::remove_file(&parquet_path).expect("delete local data.parquet");
+
+    let s3_url = format!("s3://{}/{object_key}", config.bucket);
+    let inv_cols: Arc<[String]> = Arc::from(inv_columns.as_slice());
+    let bloom_cols: Arc<[String]> = Arc::from(["tenant_id".to_owned()].as_slice());
+    let segment = ParquetSegment::with_index_cache_and_location(
+        seg_dir,
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+        row_count,
+        Arc::new(StarTreeIndexCache::new(usize::MAX)),
+        Some(Arc::clone(shared_inverted)),
+        Some(Arc::new(BloomFilterCache::new(usize::MAX))),
+        Some(Arc::new(RangeIndexCache::new(usize::MAX))),
+        Some(s3_url),
+        parquet_size,
+    )
+    .with_object_store_config(Arc::clone(config))
+    .with_index_columns(Some(inv_cols), Some(bloom_cols));
+
+    (schema, Arc::new(segment), ts_max)
+}
+
+/// FLA-131 x FLA-129 CONTRACT TEST: proves the two optimizations compose on
+/// a fixture shaped like the real `/events` query
+/// (`WHERE tenant_id='X' ORDER BY event_time DESC LIMIT N`).
+///
+/// **Fixture**: 6 S3-backed segments where `tenant_id='acme'` matches EVERY
+/// row of EVERY segment (bloom present, cannot prune — FLA-129's exact
+/// selectivity-gate trigger), each holding a disjoint `ts` range. Insertion
+/// order is a ROTATION of `ts` rank (not a simple reversal), so neither
+/// ascending nor descending insertion order coincides with `ts` order — the
+/// single `DESC` assertion below cannot pass by insertion-order coincidence.
+///
+/// **What this asserts (per CLAUDE.md: assert the path, not just results)**:
+///   (a) `shared_inverted.miss_count() == 0` — FLA-129's selectivity gate
+///       still skips the inverted-index probe entirely, unchanged by
+///       FLA-131 widening the stats pre-pass gate to include sort hints.
+///   (b) the FIRST file group in the physical plan is the HIGHEST-ts
+///       segment — FLA-131's reorder still fires when a predicate AND a
+///       sort hint are both present.
+#[tokio::test]
+async fn sort_hint_composes_with_fla129_selectivity_gate() {
+    use rust_olap::index_cache::InvertedIndexCache;
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 6;
+    const ROWS_PER_SEGMENT: usize = 50;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla131-fla129-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    let mut ranges: Vec<(String, i64)> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        // Rotation, not reversal: insertion order neither ascends nor
+        // descends with ts.
+        let ts_rank = (seg + NUM_SEGMENTS / 2) % NUM_SEGMENTS;
+        let (seg_schema, seg_arc, ts_max) = build_s3_segment_tenant_bloom_inverted_with_ts(
+            seg,
+            ts_rank,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+            &shared_inverted,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        ranges.push((format!("fla131fla129seg{seg}/"), ts_max));
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    )
+    .with_sorted_column(Some("ts".to_owned()));
+
+    let ctx = session_with_sort_hint_optimizer();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .unwrap();
+
+    assert_eq!(
+        shared_inverted.miss_count(),
+        0,
+        "no inverted index should be loaded before the query runs"
+    );
+
+    let (highest_marker, _) = ranges
+        .iter()
+        .max_by_key(|(_, ts_max)| *ts_max)
+        .expect("at least one segment")
+        .clone();
+    // Sanity: the first-inserted segment must NOT already be the highest-ts
+    // one, or the DESC file-group assertion below would be coincidental.
+    assert_ne!(
+        ranges[0].0, highest_marker,
+        "fixture invariant: rotation must put a non-first segment at the highest ts rank"
+    );
+
+    let sql = "SELECT user_id, ts FROM events WHERE tenant_id = 'acme' ORDER BY ts DESC LIMIT 3";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let first_path = scan_file_paths_in_order(plan.as_ref())
+        .into_iter()
+        .next()
+        .expect("no files in scan");
+    assert!(
+        first_path.contains(&highest_marker),
+        "FLA-131 x FLA-129: WHERE tenant_id='acme' ORDER BY ts DESC LIMIT N must scan the \
+         HIGHEST-ts segment ({highest_marker}) FIRST even with an equality predicate present; \
+         got first file group path {first_path}"
+    );
+
+    let results = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        total_rows(&results),
+        3,
+        "WHERE tenant_id='acme' ORDER BY ts DESC LIMIT 3 must return exactly 3 rows"
+    );
+
+    // THE FLA-129 POINT: the selectivity gate must still suppress the
+    // inverted-index probe — widening the FLA-124/128 stats pre-pass gate to
+    // ALSO fire on a sort-direction hint (FLA-131) must not accidentally
+    // force extra bloom/inverted loads beyond what FLA-129 already permits
+    // for a predicate-bearing query.
+    let loaded = shared_inverted.miss_count();
+    assert_eq!(
+        loaded, 0,
+        "FLA-131 x FLA-129: composing the sort-hint reorder with a bloom-confirmed equality \
+         must still skip the inverted-index probe entirely. Expected 0, got {loaded}."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: sort_hint_excludes_validity_pruned_segment (FLA-131 x upsert)
+// ---------------------------------------------------------------------------
+
+/// Build the `sort_hint_excludes_validity_pruned_segment_from_reordering`
+/// fixture: `num_segments` LOCAL segments (`tenant_id='acme'` in every row,
+/// inverted index on `tenant_id`, no bloom — so the inverted probe fires and
+/// returns a real per-segment match bitmap, exercising the
+/// `(Some(m), Some(v))` intersection branch, not the validity-only branch)
+/// in ROTATED (non-monotonic) insertion order. The segment holding the
+/// SECOND-HIGHEST `ts` rank has its entire validity bitmap emptied —
+/// invalidated near the front of a correct reorder, so a pruning bug that
+/// merely deprioritizes (rather than excludes) it would still surface near
+/// the front of the scanned file groups.
+///
+/// Returns the session plus `(invalidated_marker, invalidated_ts_min,
+/// invalidated_ts_max, highest_survivor_marker)` for the test body to
+/// assert against.
+async fn build_validity_pruned_sort_hint_session(
+    num_segments: usize,
+    rows_per_segment: usize,
+) -> (SessionContext, TempDir, String, i64, i64, String) {
+    use std::fmt::Write as _;
+    use std::sync::RwLock;
+
+    use roaring::RoaringBitmap;
+    use rust_olap::index_cache::{InvertedIndexCache, StarTreeIndexCache};
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    // Rotation, not reversal: insertion order neither ascends nor descends
+    // with ts.
+    let ts_ranks: Vec<usize> = (0..num_segments)
+        .map(|seg| (seg + num_segments / 2) % num_segments)
+        .collect();
+    let invalidate_rank = num_segments - 2;
+    let invalidated_seg = ts_ranks
+        .iter()
+        .position(|&r| r == invalidate_rank)
+        .expect("rotation covers every rank");
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(num_segments);
+    // (path marker, ts_min, ts_max), in INSERTION order.
+    let mut ranges: Vec<(String, i64, i64)> = Vec::with_capacity(num_segments);
+    for (seg, &ts_rank) in ts_ranks.iter().enumerate() {
+        let ts_min = i64::try_from(ts_rank * 1000).expect("ts_rank * 1000 fits i64");
+        let mut csv = String::from("user_id,tenant_id,ts\n");
+        for row in 0..rows_per_segment {
+            let ts = ts_min + i64::try_from(row).expect("row index fits i64");
+            writeln!(csv, "u{seg}{row:06},acme,{ts}").expect("write to String is infallible");
+        }
+        let ts_max = ts_min + i64::try_from(rows_per_segment - 1).expect("fits i64");
+        let csv_path = write_csv(&csv_dir, &format!("upsertsort{seg}.csv"), &csv);
+
+        let inv_columns = vec!["tenant_id".to_owned()];
+        let (seg_schema, seg_dir, row_count) =
+            write_test_segment(&csv_path, "t", &data_dir, Some(&inv_columns), None).await;
+        if schema.is_none() {
+            schema = Some(Arc::clone(&seg_schema));
+        }
+
+        let parquet_path = seg_dir.join("data.parquet");
+        let parquet_size = std::fs::metadata(&parquet_path)
+            .expect("stat data.parquet")
+            .len();
+        // The unique segment directory name (a ULID) uniquely identifies this
+        // segment's Parquet path regardless of local-path leading-slash
+        // normalization differences between `parquet_path()` and the object
+        // store's `PartitionedFile::location`.
+        let marker = seg_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("segment dir has a UTF-8 name")
+            .to_owned();
+
+        let validity = if seg == invalidated_seg {
+            // Every row invalidated — simulates an upsert segment whose rows
+            // were all superseded.
+            Some(Arc::new(RwLock::new(RoaringBitmap::new())))
+        } else {
+            None
+        };
+
+        let segment = ParquetSegment::with_index_cache_and_location(
+            seg_dir,
+            Arc::clone(&seg_schema),
+            None,
+            None,
+            validity,
+            row_count,
+            Arc::new(StarTreeIndexCache::new(usize::MAX)),
+            Some(Arc::new(InvertedIndexCache::new(usize::MAX))),
+            None,
+            None,
+            None,
+            parquet_size,
+        );
+        ranges.push((marker, ts_min, ts_max));
+        segments.push(Arc::new(segment));
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    )
+    .with_sorted_column(Some("ts".to_owned()));
+
+    let ctx = session_with_sort_hint_optimizer();
+    ctx.register_table("t", Arc::new(segment_table)).unwrap();
+
+    let (invalidated_marker, invalidated_ts_min, invalidated_ts_max) =
+        ranges[invalidated_seg].clone();
+    let (highest_survivor_marker, _, _) = ranges
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != invalidated_seg)
+        .map(|(_, r)| r.clone())
+        .max_by_key(|(_, _, ts_max)| *ts_max)
+        .expect("at least one surviving segment");
+
+    (
+        ctx,
+        tmp,
+        invalidated_marker,
+        invalidated_ts_min,
+        invalidated_ts_max,
+        highest_survivor_marker,
+    )
+}
+
+/// FLA-131 x upsert CONTRACT TEST: a segment pruned by an empty
+/// match∩validity intersection (single-copy step 4.4's upsert-validity
+/// logic) must NEVER appear in the FLA-131-reordered surviving list —
+/// pruning happens in the `filter_map` BEFORE the `sort_by` reorder runs, so
+/// an invalidated segment can't "win" a sort-key comparison and sneak back
+/// in.
+///
+/// **Fixture**: 6 LOCAL segments, `tenant_id='acme'` in every row (inverted
+/// index on `tenant_id`, NO bloom — so the inverted probe fires and returns
+/// a real per-segment match bitmap, exercising the `(Some(m), Some(v))`
+/// intersection branch, not the `(None, Some(v))` validity-only branch).
+/// Each segment holds a disjoint `ts` range in ROTATED (non-monotonic)
+/// insertion order. The segment holding the SECOND-HIGHEST `ts` (so it would
+/// otherwise land near the front of a correct DESC reorder) has its ENTIRE
+/// validity bitmap emptied — every row invalidated, simulating an upsert
+/// segment whose rows were all superseded.
+///
+/// **What this asserts**:
+///   (a) the invalidated segment's Parquet path is ABSENT from every file
+///       group in the physical plan — not just moved to the back.
+///   (b) the surviving segments' file-group order still reflects `ts DESC`
+///       (the highest-ts segment among what remains is scanned first).
+///   (c) query results never include a row from the invalidated segment's
+///       `ts` range — reordering must not change WHICH rows are returned.
+#[tokio::test]
+async fn sort_hint_excludes_validity_pruned_segment_from_reordering() {
+    const NUM_SEGMENTS: usize = 6;
+    const ROWS_PER_SEGMENT: usize = 20;
+
+    // `_tmp` must stay alive for the whole test: these are LOCAL segments
+    // that read `data.parquet` from disk on every query, unlike the S3
+    // fixture above where the local file is deleted right after upload.
+    let (
+        ctx,
+        _tmp,
+        invalidated_marker,
+        invalidated_ts_min,
+        invalidated_ts_max,
+        highest_survivor_marker,
+    ) = build_validity_pruned_sort_hint_session(NUM_SEGMENTS, ROWS_PER_SEGMENT).await;
+
+    let sql = "SELECT user_id, ts FROM t WHERE tenant_id = 'acme' ORDER BY ts DESC LIMIT 5";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let scanned_paths = scan_file_paths_in_order(plan.as_ref());
+
+    assert!(
+        !scanned_paths
+            .iter()
+            .any(|p| p.contains(&invalidated_marker)),
+        "FLA-131 x upsert: a segment pruned by an empty match∩validity intersection must be \
+         ABSENT from the scan's file groups entirely, not merely reordered to the back. \
+         Invalidated segment marker: {invalidated_marker}, scanned paths: {scanned_paths:?}"
+    );
+    assert!(
+        scanned_paths
+            .first()
+            .is_some_and(|p| p.contains(&highest_survivor_marker)),
+        "FLA-131 x upsert: after excluding the validity-pruned segment, the highest-ts \
+         SURVIVING segment ({highest_survivor_marker}) must still be scanned FIRST for \
+         ORDER BY ts DESC. Got scanned paths: {scanned_paths:?}"
+    );
+
+    let results = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    let ts_values: Vec<i64> = results
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("ts column should be Int64");
+            (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        ts_values
+            .iter()
+            .all(|&ts| ts < invalidated_ts_min || ts > invalidated_ts_max),
+        "FLA-131 x upsert: no returned row may fall in the invalidated segment's ts range \
+         [{invalidated_ts_min}, {invalidated_ts_max}] — reordering must not change WHICH rows \
+         are returned. Got: {ts_values:?}"
+    );
 }
