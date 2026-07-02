@@ -39,6 +39,11 @@ use crate::segment_query::Segment;
 /// Index-based pruning (bloom filters, inverted indexes) is delegated to
 /// each segment's own [`Segment`] trait methods, keeping the table provider
 /// free from standalone pruning logic.
+///
+/// `Clone` is cheap: every field is either `Arc`-wrapped or a small `Option`,
+/// so `SortHintOptimizer` can clone the table to attach a direction hint
+/// without copying segment data.
+#[derive(Clone)]
 pub struct SegmentTable {
     schema: SchemaRef,
     segments: Vec<Arc<ParquetSegment>>,
@@ -50,6 +55,18 @@ pub struct SegmentTable {
     /// ("latest n" detail queries) and early-terminate (FLA-126). `None` ⇒ no
     /// ordering is declared (the pre-FLA-126 behaviour).
     sorted_column: Option<String>,
+    /// FLA-131: when `Some(descending)`, file groups are ordered by each
+    /// segment's `sorted_column` max value (descending for `ORDER BY ... DESC`,
+    /// ascending otherwise) instead of insertion order — so a
+    /// `SortPreservingMergeExec` reading `ORDER BY <sorted_column> DESC/ASC
+    /// LIMIT N` hits the newest (or oldest) segment(s) first and can
+    /// early-terminate after 1-2 segments instead of reading all survivors.
+    /// Set by `SortHintOptimizer`, a logical-plan rule that inspects the
+    /// `Sort` node before physical planning (works around `ScanArgs` having no
+    /// ordering field in `DataFusion` 53.1/54.0). `None` (the default)
+    /// preserves insertion order — this field must never change behavior for
+    /// a query the optimizer rule doesn't match.
+    sort_direction_hint: Option<bool>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -74,6 +91,7 @@ impl SegmentTable {
             segments,
             parquet_metadata_cache,
             sorted_column: None,
+            sort_direction_hint: None,
         }
     }
 
@@ -96,6 +114,26 @@ impl SegmentTable {
     #[must_use]
     pub fn segments(&self) -> &[Arc<ParquetSegment>] {
         &self.segments
+    }
+
+    /// FLA-131: attach a sort-direction hint so `scan()` orders file groups by
+    /// `sorted_column` max value instead of insertion order. `Some(true)` =
+    /// descending (newest-first), `Some(false)` = ascending (oldest-first).
+    /// Set by `SortHintOptimizer` after it confirms the hint's column matches
+    /// this table's `sorted_column` — never fabricate a hint without that
+    /// check, since ordering by an arbitrary column would be meaningless.
+    #[must_use]
+    pub const fn with_sort_direction_hint(mut self, descending: Option<bool>) -> Self {
+        self.sort_direction_hint = descending;
+        self
+    }
+
+    /// FLA-131: the table's declared `sorted_column` name, if any. Used by
+    /// `SortHintOptimizer` to check whether a `Sort` node's key matches this
+    /// table's physical sort column before attaching a direction hint.
+    #[must_use]
+    pub fn sorted_column_name(&self) -> Option<&str> {
+        self.sorted_column.as_deref()
     }
 }
 
@@ -179,8 +217,9 @@ impl TableProvider for SegmentTable {
         // construction / via `indexes.bloom()`), so `ensure_column_stats` /
         // `ensure_bloom` are no-ops for them and this pre-pass changes nothing on
         // the local / aggregation / star-tree paths. We only run it when there is
-        // at least one equality predicate — with no predicate there is nothing to
-        // prune by, so the no-filter path stays byte-for-byte unchanged.
+        // at least one equality predicate OR a sort-direction hint — with
+        // neither, there is nothing to prune by and no sort key to compute, so
+        // the byte-for-byte pre-FLA-131 path stays unchanged.
         //
         // This enables both plan-time pre-filters to prune non-matching S3
         // segments locally — so a point lookup no longer deserializes every
@@ -191,6 +230,15 @@ impl TableProvider for SegmentTable {
         //     whose value falls WITHIN every segment's min/max range (stats
         //     useless) but is absent from a segment's bloom filter.
         //
+        // FLA-131: a sort-direction hint ALSO needs column stats pre-loaded —
+        // `sort_column_max_i64` (used below when building `surviving`) reads the
+        // same `lazy_column_stats` this pre-pass populates, which is empty for
+        // an S3 segment until this runs. Without it, every S3 segment's sort key
+        // would be `None` and file groups would silently stay in insertion
+        // order even with a hint present. Bloom is NOT pre-loaded for the
+        // hint-only case (no equality predicate) — bloom has no bearing on sort
+        // order, so loading it there would be pure waste.
+        //
         // Each segment's stats+bloom load shares ONE footer read: `ensure_column_stats`
         // fetches and caches the footer, then `ensure_bloom` reuses the cached
         // `ParquetMetaData` and range-reads only the small bloom regions (never
@@ -199,7 +247,9 @@ impl TableProvider for SegmentTable {
         // env-overridable via FLAREDB_MAX_CONCURRENT_SCANS, default 16) so a wide
         // table (122+ segments on the live stack) cannot issue an unbounded burst
         // of concurrent object-store reads.
-        if !filter_request.predicates.is_empty() {
+        let has_predicates = !filter_request.predicates.is_empty();
+        let needs_sort_stats = self.sort_direction_hint.is_some() && self.sorted_column.is_some();
+        if has_predicates || needs_sort_stats {
             use futures::stream::{StreamExt as _, TryStreamExt as _};
 
             // Materialize the per-segment futures first: building the stream
@@ -213,7 +263,10 @@ impl TableProvider for SegmentTable {
                     // Stats first so it fetches+caches the footer; bloom then
                     // reuses the cached footer (one ranged footer read total).
                     seg.ensure_column_stats().await?;
-                    seg.ensure_bloom().await
+                    if has_predicates {
+                        seg.ensure_bloom().await?;
+                    }
+                    anyhow::Ok(())
                 })
                 .collect();
 
@@ -238,8 +291,12 @@ impl TableProvider for SegmentTable {
         // positions from the inverted index.
         let t_prune = std::time::Instant::now();
         let total_segments = self.segments.len();
-        // (url_or_path, size_bytes, bitmap)
-        let surviving: Vec<(String, u64, Option<RoaringBitmap>)> = self
+        // (url_or_path, size_bytes, bitmap, sort_key)
+        // FLA-131: sort_key is the segment's cached `sorted_column` max value
+        // (`None` if stats aren't loaded, or no `sorted_column` is configured)
+        // — used below to reorder file groups newest-/oldest-first when a
+        // direction hint is present.
+        let mut surviving: Vec<(String, u64, Option<RoaringBitmap>, Option<i64>)> = self
             .segments
             .iter()
             .filter_map(|seg| {
@@ -296,9 +353,36 @@ impl TableProvider for SegmentTable {
                     (None, Some(v)) => Some(v),
                     (None, None) => None,
                 };
-                Some((url, size, effective))
+                let sort_key = self
+                    .sorted_column
+                    .as_deref()
+                    .and_then(|col| seg.sort_column_max_i64(col));
+                Some((url, size, effective, sort_key))
             })
             .collect();
+
+        // FLA-131: reorder surviving file groups by `sorted_column` max value
+        // when a direction hint is present, so a `SortPreservingMergeExec`
+        // reading `ORDER BY <sorted_column> DESC/ASC LIMIT N` hits the
+        // newest/oldest segment(s) first and can early-terminate instead of
+        // reading every surviving segment. Segments with an unknown sort_key
+        // (stats not loaded) sort LAST regardless of direction — conservative:
+        // never claim a position we don't actually know.
+        if let Some(descending) = self.sort_direction_hint {
+            surviving.sort_by(|a, b| match (a.3, b.3) {
+                (Some(x), Some(y)) => {
+                    if descending {
+                        y.cmp(&x)
+                    } else {
+                        x.cmp(&y)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+
         let prune_us = t_prune.elapsed().as_micros();
         let after_prune = surviving.len();
 
@@ -359,7 +443,7 @@ impl TableProvider for SegmentTable {
         let mut groups: Vec<(
             ObjectStoreUrl,
             bool,
-            Vec<&(String, u64, Option<RoaringBitmap>)>,
+            Vec<&(String, u64, Option<RoaringBitmap>, Option<i64>)>,
         )> = Vec::new();
         for item in &surviving {
             let store_url = object_store_url_for_url(item.0.as_str())?;
@@ -451,7 +535,7 @@ impl SegmentTable {
         state: &dyn Session,
         store_url: &ObjectStoreUrl,
         is_local: bool,
-        files: &[&(String, u64, Option<RoaringBitmap>)],
+        files: &[&(String, u64, Option<RoaringBitmap>, Option<i64>)],
         predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
         projection: Option<&Vec<usize>>,
         limit: Option<usize>,
@@ -502,7 +586,7 @@ impl SegmentTable {
         // becomes its own partition, enabling parallel reads.
         let mut builder = FileScanConfigBuilder::new(store_url.clone(), Arc::new(source));
 
-        for (url, file_size, bitmap) in files {
+        for (url, file_size, bitmap, _sort_key) in files {
             // For local paths, strip the leading "/" so the object store path
             // doesn't double up the slash. For S3 URLs, strip the
             // "s3://bucket/" prefix — the object store path is relative to
