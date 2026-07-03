@@ -542,7 +542,18 @@ impl SegmentTable {
         statistics: Option<(Option<usize>, bool)>,
     ) -> datafusion::common::Result<datafusion::datasource::physical_plan::FileScanConfig> {
         // Build a ParquetSource with the table schema and optional predicate.
-        let mut source = ParquetSource::new(Arc::clone(&self.schema));
+        //
+        // FLA-132: honor the session-level `bloom_filter_on_read = false`
+        // (default_session_config, src/lib.rs). A bare `ParquetSource::new()` resets
+        // this to DataFusion's default `true`, and — unlike pushdown_filters, which
+        // the FilterPushdown optimizer rescues via `|| config` — nothing reconciles
+        // bloom_filter_on_read back from the session config. Left unset, DataFusion
+        // re-reads each file's Parquet bloom bitset from object storage at scan time,
+        // uncached, duplicating our own cached plan-time bloom pruning
+        // (parquet_segment.rs `bloom_proves_absent`). We rely solely on that
+        // plan-time pruning, so on-read bloom is pure wasted I/O here.
+        let mut source =
+            ParquetSource::new(Arc::clone(&self.schema)).with_bloom_filter_on_read(false);
         if let Some(pred) = predicate {
             source = source.with_predicate(pred);
         }

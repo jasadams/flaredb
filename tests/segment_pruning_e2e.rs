@@ -1206,8 +1206,8 @@ async fn assert_remote_bloom_point_lookup_prunes(
         .create_physical_plan()
         .await
         .expect("physical plan");
-    let surviving = count_scan_partitions(plan.as_ref())
-        .expect("should find DataSourceExec scan node in plan");
+    let surviving =
+        count_scan_partitions(plan.as_ref()).expect("should find DataSourceExec scan node in plan");
     assert!(
         surviving < num_segments,
         "FLA-128: point lookup for a value present in only 1 of {num_segments} segments left \
@@ -1231,7 +1231,11 @@ async fn assert_remote_bloom_point_lookup_prunes(
         "point lookup for {target_value} must return exactly 1 row"
     );
     let ids = collect_string_column(&results, "event_id");
-    assert_eq!(ids, vec![target_value.to_owned()], "returned id should match");
+    assert_eq!(
+        ids,
+        vec![target_value.to_owned()],
+        "returned id should match"
+    );
 }
 
 /// FLA-128 phase (b): a point lookup for a value present in NO segment must
@@ -1260,7 +1264,11 @@ async fn assert_remote_bloom_nonexistent_prunes_all(
     let results = collect(plan, task_ctx)
         .await
         .expect("collect should succeed");
-    assert_eq!(total_rows(&results), 0, "nonexistent lookup must return 0 rows");
+    assert_eq!(
+        total_rows(&results),
+        0,
+        "nonexistent lookup must return 0 rows"
+    );
 }
 
 /// Build one purely-S3-backed segment for the FLA-128 contract test: a segment
@@ -2621,5 +2629,367 @@ async fn sort_hint_excludes_validity_pruned_segment_from_reordering() {
         "FLA-131 x upsert: no returned row may fall in the invalidated segment's ts range \
          [{invalidated_ts_min}, {invalidated_ts_max}] — reordering must not change WHICH rows \
          are returned. Got: {ts_values:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FLA-132: on-read Parquet bloom filtering must be disabled on segment scans
+// ---------------------------------------------------------------------------
+
+/// Walk the executed plan tree and sum the RAW per-partition
+/// `bloom_filter_eval_time` `Time` metrics on the first node that has any.
+///
+/// `DataFusion`'s `ParquetFileMetrics::new` always REGISTERS this per-file
+/// `Time` metric, but the timer inside `prune_by_bloom_filters` only accrues
+/// when the on-read bloom pass actually runs (opener.rs:
+/// `if enable_bloom_filter && ...`). So a total of `0` proves the on-read bloom
+/// pass never executed for any file — no per-file bloom bitset was read from
+/// object storage — while a non-zero total proves it did. This is THE signal
+/// distinguishing the fixed path from the pre-fix path (which reset
+/// `bloom_filter_on_read` to `DataFusion`'s default `true` and spends
+/// milliseconds re-reading bloom bitsets).
+///
+/// We deliberately sum the raw per-metric `value()` rather than call
+/// `MetricsSet::sum_by_name`: `Time`'s aggregation adds a `.max(1)` 1ns floor
+/// PER metric instance (see `Time::add_duration`), so `sum_by_name` reports a
+/// small non-zero total (≈ one ns per registered per-file metric) even when
+/// every per-partition value is `0`/`NOT RECORDED`. Summing the underlying
+/// values directly reflects the true elapsed time with no synthetic floor.
+fn sum_bloom_filter_eval_time_ns(plan: &dyn ExecutionPlan) -> Option<usize> {
+    if let Some(metrics) = plan.metrics() {
+        let mut total: Option<usize> = None;
+        for metric in metrics.iter() {
+            if metric.value().name() == "bloom_filter_eval_time" {
+                *total.get_or_insert(0) += metric.value().as_usize();
+            }
+        }
+        if let Some(total) = total {
+            return Some(total);
+        }
+    }
+    for child in plan.children() {
+        if let Some(v) = sum_bloom_filter_eval_time_ns(child.as_ref()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// FLA-132 CONTRACT TEST — the on-read bloom pass must NOT run on our segment
+/// scans (it duplicates our cached plan-time bloom pruning and, for an S3
+/// segment, re-reads each file's bloom bitset from object storage uncached).
+///
+/// **Fixture:** 8 S3-backed segments where `tenant_id='acme'` appears in EVERY
+/// row and carries an embedded Parquet bloom filter. A `WHERE tenant_id='acme'`
+/// query therefore scans every segment (the value is present, so nothing is
+/// pruned) — the exact condition under which `DataFusion`'s on-read bloom pass
+/// would engage: an equality predicate on a bloom-covered column with surviving
+/// row groups.
+///
+/// **What this asserts (the MECHANISM, per CLAUDE.md):**
+///   (a) the scan actually ran the bloom decision point — the
+///       `row_groups_pruned_bloom_filter` metric shows the all-`add_matched`
+///       no-op shape (`matched > 0, pruned == 0`), i.e. row groups reached the
+///       opener's bloom branch.
+///   (b) `bloom_filter_eval_time == 0` — the opener took the DISABLED (`else`)
+///       branch and never read a bloom bitset. WITHOUT the
+///       `.with_bloom_filter_on_read(false)` fix in
+///       `SegmentTable::build_group_scan_config`, `bloom_filter_on_read`
+///       defaults to `true`, `prune_by_bloom_filters` runs, and this time is
+///       NON-ZERO — so this assertion fails on the pre-fix tree.
+#[tokio::test]
+async fn bloom_on_read_disabled_on_segment_scan() {
+    use rust_olap::index_cache::InvertedIndexCache;
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 8;
+    const ROWS_PER_SEGMENT: usize = 100;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla132-mech-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_segment_tenant_with_bloom_and_inverted(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+            &shared_inverted,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .expect("register table");
+
+    // `tenant_id='acme'` is present in every segment, so the value is NOT pruned
+    // — every segment is scanned. This is exactly when the on-read bloom pass
+    // would engage if it were enabled.
+    let sql = "SELECT user_id FROM events WHERE tenant_id = 'acme'";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("SQL should parse")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+
+    // Keep a handle to the plan so we can read its accumulated metrics AFTER
+    // execution — `collect` executes the same node instances behind this Arc.
+    // Use the session's task context so the runtime env carries the registered
+    // S3 object store (a default TaskContext has no store registered).
+    let plan_for_metrics = Arc::clone(&plan);
+    let results = collect(plan, ctx.task_ctx())
+        .await
+        .expect("query should succeed");
+
+    // Sanity: the scan actually ran and produced rows (so eval_time == 0 is
+    // meaningful — it isn't zero merely because everything was pruned away).
+    assert_eq!(
+        total_rows(&results),
+        NUM_SEGMENTS * ROWS_PER_SEGMENT,
+        "tenant_id='acme' matches every row in every segment"
+    );
+
+    // (a) The opener reached its bloom branch: with on-read bloom disabled it
+    //     takes the `else` arm and marks every remaining row group as matched
+    //     WITHOUT evaluating a bloom filter (matched > 0, pruned == 0).
+    let (matched, pruned) =
+        find_pruning_metric(plan_for_metrics.as_ref(), "row_groups_pruned_bloom_filter")
+            .expect("DataSourceExec must expose a row_groups_pruned_bloom_filter metric");
+    assert!(
+        matched > 0,
+        "FLA-132: expected row groups to reach the opener's bloom branch (matched > 0), got \
+         matched={matched}"
+    );
+    assert_eq!(
+        pruned, 0,
+        "FLA-132: tenant_id='acme' is present, so no row group can be pruned by bloom; \
+         got pruned={pruned}"
+    );
+
+    // (b) THE POINT: the on-read bloom pass never ran, so no per-file bloom
+    //     bitset was read from object storage. WITHOUT
+    //     `.with_bloom_filter_on_read(false)`, `bloom_filter_on_read` defaults
+    //     to `true`, `prune_by_bloom_filters` runs, and this total is
+    //     multi-millisecond (~5ms for this fixture on the pre-fix tree).
+    let eval_ns = sum_bloom_filter_eval_time_ns(plan_for_metrics.as_ref())
+        .expect("DataSourceExec must expose bloom_filter_eval_time metrics");
+    assert_eq!(
+        eval_ns, 0,
+        "FLA-132: total bloom_filter_eval_time={eval_ns}ns — DataFusion ran its on-read bloom \
+         pass, re-reading each segment's bloom bitset from object storage. It must be 0: \
+         SegmentTable::build_group_scan_config sets .with_bloom_filter_on_read(false), so on-read \
+         bloom is disabled and we rely solely on our cached plan-time bloom pruning."
+    );
+}
+
+/// FLA-132 NO-REGRESSION TEST — disabling on-read bloom must NOT disable our OWN
+/// plan-time bloom pruning (FLA-128), which prunes an S3 segment to `EmptyExec`
+/// when the looked-up value is absent from every segment's bloom filter.
+///
+/// **Fixture:** the FLA-128 overlapping-stats fixture — every segment shares
+/// identical `event_id` min/max sentinels (so footer stats cannot prune) and
+/// carries per-segment-unique `event_id` values with an embedded bloom filter
+/// and NO inverted index. The bloom filter is the SOLE structure that can prune.
+///
+/// **What this asserts:** `WHERE event_id = '<absent everywhere>'` still prunes
+/// ALL segments to an `EmptyExec` at plan time and returns 0 rows. If disabling
+/// on-read bloom had accidentally disabled our plan-time bloom pruning too, the
+/// plan would scan every segment and this `EmptyExec` assertion would fail.
+#[tokio::test]
+async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 6;
+    const ROWS_PER_SEGMENT: usize = 150;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla132-prune-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_bloom_segment_overlapping_stats(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .expect("register table");
+
+    // A value that sorts within every segment's min/max sentinels but is present
+    // in none — only our plan-time bloom pruning can eliminate it.
+    let nonexistent = "event_b_does_not_exist";
+    let sql = format!("SELECT event_id, payload FROM events WHERE event_id = '{nonexistent}'");
+    let plan = ctx
+        .sql(&sql)
+        .await
+        .expect("SQL should parse")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    assert!(
+        contains_empty_exec(plan.as_ref()),
+        "FLA-132: our plan-time bloom pruning (FLA-128) must still prune ALL {NUM_SEGMENTS} \
+         segments to an EmptyExec for a value absent from every bloom filter. Disabling on-read \
+         bloom must not disable our own plan-time bloom pruning."
+    );
+
+    let results = collect(plan, ctx.task_ctx())
+        .await
+        .expect("collect should succeed");
+    assert_eq!(
+        total_rows(&results),
+        0,
+        "a value absent from every segment must return 0 rows"
+    );
+}
+
+/// FLA-132 CORRECTNESS TEST — disabling on-read bloom is a pure pruning-path
+/// optimization and must NEVER change query results.
+///
+/// **Fixture:** the FLA-128 overlapping-stats fixture (bloom on `event_id`, one
+/// unique `event_id` per row). A point lookup for a value present in exactly one
+/// segment must return exactly that one row, byte-identical to what a correct
+/// full scan would return.
+#[tokio::test]
+async fn bloom_on_read_disabled_results_correct() {
+    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+
+    const NUM_SEGMENTS: usize = 6;
+    const ROWS_PER_SEGMENT: usize = 150;
+    const TARGET_SEGMENT: usize = 4;
+    const TARGET_ROW: usize = 88;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+    let config = Arc::new(ObjectStorageConfig {
+        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: format!("fla132-correct-{}", std::process::id()),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    });
+
+    let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
+    let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
+    for seg in 0..NUM_SEGMENTS {
+        let (seg_schema, seg_arc) = build_s3_bloom_segment_overlapping_stats(
+            seg,
+            ROWS_PER_SEGMENT,
+            &csv_dir,
+            &data_dir,
+            &config,
+        )
+        .await;
+        if schema.is_none() {
+            schema = Some(seg_schema);
+        }
+        segments.push(seg_arc);
+    }
+
+    let schema = schema.expect("at least one segment");
+    let segment_table = SegmentTable::new(
+        Arc::clone(&schema),
+        segments,
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+    );
+
+    let ctx = SessionContext::new();
+    rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
+    ctx.register_table("events", Arc::new(segment_table))
+        .expect("register table");
+
+    // This value is present in exactly one row of exactly one segment.
+    let target_value = format!("event_b{TARGET_SEGMENT}{TARGET_ROW:06}");
+    let sql = format!("SELECT event_id, payload FROM events WHERE event_id = '{target_value}'");
+    let results = ctx
+        .sql(&sql)
+        .await
+        .expect("SQL should parse")
+        .collect()
+        .await
+        .expect("query should succeed");
+
+    assert_eq!(
+        total_rows(&results),
+        1,
+        "FLA-132: point lookup for a present value must return exactly 1 row"
+    );
+    let ids = collect_string_column(&results, "event_id");
+    assert_eq!(
+        ids,
+        vec![target_value.clone()],
+        "FLA-132: disabling on-read bloom must not change results — the returned event_id must \
+         match the looked-up value"
+    );
+    let payloads = collect_string_column(&results, "payload");
+    assert_eq!(
+        payloads,
+        vec![format!("payload_{TARGET_SEGMENT}_{TARGET_ROW}")],
+        "FLA-132: the returned payload must be the exact row written for {target_value}"
     );
 }
