@@ -37,7 +37,6 @@ use crate::index_cache::{
 use crate::object_storage::ObjectStorageConfig;
 use crate::query_exec::SegmentQueryPlanner;
 use crate::schema_provider::OlapSchema;
-use crate::sort_hint_optimizer::SortHintOptimizer;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use crate::topk_pushdown::TopKPushdown;
 
@@ -191,7 +190,6 @@ pub async fn build_engine(
             .with_runtime_env(runtime_env)
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
-            .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build()
@@ -200,7 +198,6 @@ pub async fn build_engine(
             .with_config(session_config)
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
-            .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build()

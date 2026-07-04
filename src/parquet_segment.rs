@@ -1452,35 +1452,6 @@ impl ParquetSegment {
     pub const fn catalog_row_count(&self) -> usize {
         self.catalog_row_count
     }
-
-    /// FLA-131: the segment's cached max value for `column_name`, used by
-    /// `SegmentTable::scan` to order file groups newest-first (or
-    /// oldest-first) when a `SortHintOptimizer`-attached direction hint is
-    /// present. Returns `None` when column stats are unavailable (not yet
-    /// loaded — see `ensure_column_stats`) or when the column has no stats
-    /// entry — callers must treat that as "unknown position", never as
-    /// "sorts last" or "sorts first" on their own.
-    ///
-    /// Reads the same two-stage fallback as `stats_prove_no_match`: local
-    /// segments have `column_stats()` populated at construction time; S3
-    /// segments populate `lazy_column_stats` via the async
-    /// `ensure_column_stats()` pre-pass. `event_time` is `Timestamp(Millisecond)`,
-    /// which Parquet stores as a physical `INT64` column — `extract_min_max`
-    /// (`segment_indexes.rs`) normalizes it to `ColumnStatValue::Int64` in epoch
-    /// milliseconds, so this only ever needs to match the `Int64` variant.
-    #[must_use]
-    pub fn sort_column_max_i64(&self, column_name: &str) -> Option<i64> {
-        let stats = self
-            .indexes
-            .column_stats()
-            .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref))?;
-        let entry = stats.get(column_name)?;
-        match &entry.max {
-            crate::segment_indexes::ColumnStatValue::Int64(v) => Some(*v),
-            crate::segment_indexes::ColumnStatValue::Double(_)
-            | crate::segment_indexes::ColumnStatValue::Bytes(_) => None,
-        }
-    }
 }
 
 impl ParquetSegment {

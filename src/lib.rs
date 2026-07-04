@@ -33,7 +33,6 @@ pub mod segment;
 pub mod segment_indexes;
 pub mod segment_query;
 pub mod shared_validity;
-pub mod sort_hint_optimizer;
 pub mod star_tree;
 pub mod table_config;
 pub mod table_provider;
