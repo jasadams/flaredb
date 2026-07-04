@@ -296,7 +296,7 @@ impl TableProvider for SegmentTable {
         // (`None` if stats aren't loaded, or no `sorted_column` is configured)
         // — used below to reorder file groups newest-/oldest-first when a
         // direction hint is present.
-        let mut surviving: Vec<(String, u64, Option<RoaringBitmap>, Option<i64>)> = self
+        let mut surviving: Vec<(String, u64, Option<RoaringBitmap>, Option<i64>, Option<i64>)> = self
             .segments
             .iter()
             .filter_map(|seg| {
@@ -353,11 +353,10 @@ impl TableProvider for SegmentTable {
                     (None, Some(v)) => Some(v),
                     (None, None) => None,
                 };
-                let sort_key = self
-                    .sorted_column
-                    .as_deref()
-                    .and_then(|col| seg.sort_column_max_i64(col));
-                Some((url, size, effective, sort_key))
+                let sort_col = self.sorted_column.as_deref();
+                let sort_key = sort_col.and_then(|col| seg.sort_column_max_i64(col));
+                let sort_min = sort_col.and_then(|col| seg.sort_column_min_i64(col));
+                Some((url, size, effective, sort_key, sort_min))
             })
             .collect();
 
@@ -443,7 +442,7 @@ impl TableProvider for SegmentTable {
         let mut groups: Vec<(
             ObjectStoreUrl,
             bool,
-            Vec<&(String, u64, Option<RoaringBitmap>, Option<i64>)>,
+            Vec<&(String, u64, Option<RoaringBitmap>, Option<i64>, Option<i64>)>,
         )> = Vec::new();
         for item in &surviving {
             let store_url = object_store_url_for_url(item.0.as_str())?;
@@ -535,7 +534,7 @@ impl SegmentTable {
         state: &dyn Session,
         store_url: &ObjectStoreUrl,
         is_local: bool,
-        files: &[&(String, u64, Option<RoaringBitmap>, Option<i64>)],
+        files: &[&(String, u64, Option<RoaringBitmap>, Option<i64>, Option<i64>)],
         predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
         projection: Option<&Vec<usize>>,
         limit: Option<usize>,
@@ -597,7 +596,15 @@ impl SegmentTable {
         // becomes its own partition, enabling parallel reads.
         let mut builder = FileScanConfigBuilder::new(store_url.clone(), Arc::new(source));
 
-        for (url, file_size, bitmap, _sort_key) in files {
+        // FLA-134: find the sort column's index in the table schema for
+        // per-file statistics. Used by SegmentBoundaryTopKRule to skip
+        // file groups whose min/max prove they can't contribute rows.
+        let sort_col_idx = self
+            .sorted_column
+            .as_deref()
+            .and_then(|col| self.schema.index_of(col).ok());
+
+        for (url, file_size, bitmap, sort_max, sort_min) in files {
             // For local paths, strip the leading "/" so the object store path
             // doesn't double up the slash. For S3 URLs, strip the
             // "s3://bucket/" prefix — the object store path is relative to
@@ -643,6 +650,39 @@ impl SegmentTable {
                 if let Some(access_plan) = build_access_plan_from_bitmap(&metadata, bm) {
                     file = file.with_extensions(Arc::new(access_plan));
                 }
+            }
+
+            // FLA-134: set per-file statistics for the sort column so that
+            // SegmentBoundaryTopKRule can extract min/max for boundary skip.
+            // The rule reads these from the DataSourceExec's FileScanConfig
+            // to build SegmentBoundaryTopKExec with per-partition boundary
+            // stats.
+            if let (Some(col_idx), Some(max_val), Some(min_val)) =
+                (sort_col_idx, sort_max, sort_min)
+            {
+                let mut col_stats = vec![
+                    datafusion::common::ColumnStatistics::new_unknown();
+                    self.schema.fields().len()
+                ];
+                col_stats[col_idx] = datafusion::common::ColumnStatistics {
+                    null_count: Precision::Absent,
+                    min_value: Precision::Exact(ScalarValue::TimestampMillisecond(
+                        Some(*min_val),
+                        None,
+                    )),
+                    max_value: Precision::Exact(ScalarValue::TimestampMillisecond(
+                        Some(*max_val),
+                        None,
+                    )),
+                    sum_value: Precision::Absent,
+                    byte_size: Precision::Absent,
+                    distinct_count: Precision::Absent,
+                };
+                file = file.with_statistics(Arc::new(Statistics {
+                    num_rows: Precision::Absent,
+                    total_byte_size: Precision::Absent,
+                    column_statistics: col_stats,
+                }));
             }
 
             builder = builder.with_file(file);
