@@ -1481,6 +1481,23 @@ impl ParquetSegment {
             | crate::segment_indexes::ColumnStatValue::Bytes(_) => None,
         }
     }
+
+    /// FLA-134: the segment's cached min value for `column_name`, used by
+    /// `SegmentBoundaryTopKExec` to skip file groups whose min value falls
+    /// outside the boundary range. Symmetric to [`sort_column_max_i64`].
+    #[must_use]
+    pub fn sort_column_min_i64(&self, column_name: &str) -> Option<i64> {
+        let stats = self
+            .indexes
+            .column_stats()
+            .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref))?;
+        let entry = stats.get(column_name)?;
+        match &entry.min {
+            crate::segment_indexes::ColumnStatValue::Int64(v) => Some(*v),
+            crate::segment_indexes::ColumnStatValue::Double(_)
+            | crate::segment_indexes::ColumnStatValue::Bytes(_) => None,
+        }
+    }
 }
 
 impl ParquetSegment {
