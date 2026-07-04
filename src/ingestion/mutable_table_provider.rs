@@ -289,12 +289,6 @@ impl MutableTableProvider {
         let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
             crate::index_catalog::ManifestIndexCatalog::from_table(table_name, table_meta),
         );
-        // Capture the table's physical sort column so the rebuilt immutable
-        // SegmentTable declares an ASC NULLS LAST output_ordering on the cold scan
-        // (FLA-126). This provider serves the live `events` table via the
-        // public.<table> override, so without this the prod `/events` cold path
-        // would not benefit from sort-aware early termination.
-        let sorted_column = table_meta.sorted_column().map(str::to_owned);
         drop(cat);
         let segments: Vec<Arc<crate::parquet_segment::ParquetSegment>> = seg_data
             .iter()
@@ -341,14 +335,11 @@ impl MutableTableProvider {
                 Arc::new(ps)
             })
             .collect();
-        let new_immutable = Arc::new(
-            crate::table_provider::SegmentTable::new(
-                Arc::clone(&self.schema),
-                segments,
-                Arc::clone(&self.parquet_metadata_cache),
-            )
-            .with_sorted_column(sorted_column),
-        );
+        let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&self.schema),
+            segments,
+            Arc::clone(&self.parquet_metadata_cache),
+        ));
         self.swap_immutable(new_immutable);
         Ok(())
     }
