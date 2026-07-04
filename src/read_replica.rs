@@ -40,7 +40,6 @@ use crate::schema_provider::OlapSchema;
 use crate::sort_hint_optimizer::SortHintOptimizer;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use crate::topk_pushdown::TopKPushdown;
-use crate::segment_boundary_topk::SegmentBoundaryTopKRule;
 
 /// Tuning knobs for a read-replica engine. Cache sizes mirror the writer's CLI
 /// flags so a replica caches indexes the same way; `memory_limit_bytes == 0`
@@ -194,7 +193,6 @@ pub async fn build_engine(
             .with_optimizer_rule(Arc::new(optimizer))
             .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_physical_optimizer_rule(Arc::new(SegmentBoundaryTopKRule))
             .with_query_planner(Arc::new(query_planner))
             .build()
     } else {
@@ -204,7 +202,6 @@ pub async fn build_engine(
             .with_optimizer_rule(Arc::new(optimizer))
             .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_physical_optimizer_rule(Arc::new(SegmentBoundaryTopKRule))
             .with_query_planner(Arc::new(query_planner))
             .build()
     };

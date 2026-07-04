@@ -24,7 +24,6 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::sort_hint_optimizer::SortHintOptimizer;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::topk_pushdown::TopKPushdown;
-use rust_olap::segment_boundary_topk::SegmentBoundaryTopKRule;
 
 use cli::{Cli, parse_memory_size, resolve_memory_limit};
 use recovery::{recover_indexes, recover_ingestions};
@@ -305,7 +304,6 @@ async fn main() -> Result<()> {
             .with_optimizer_rule(Arc::new(optimizer))
             .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_physical_optimizer_rule(Arc::new(SegmentBoundaryTopKRule))
             .with_query_planner(Arc::new(query_planner))
             .build()
     } else {
@@ -315,7 +313,6 @@ async fn main() -> Result<()> {
             .with_optimizer_rule(Arc::new(optimizer))
             .with_optimizer_rule(Arc::new(SortHintOptimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_physical_optimizer_rule(Arc::new(SegmentBoundaryTopKRule))
             .with_query_planner(Arc::new(query_planner))
             .build()
     };

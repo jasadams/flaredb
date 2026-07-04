@@ -30,7 +30,6 @@ pub mod read_replica;
 pub mod retention;
 pub mod schema_provider;
 pub mod segment;
-pub mod segment_boundary_topk;
 pub mod segment_indexes;
 pub mod segment_query;
 pub mod shared_validity;
