@@ -1020,9 +1020,7 @@ impl StarTreeBuilder {
             .collect();
 
         // Set the current dimension to STAR_VALUE in all copied rows.
-        for val in &mut copied_dims[dimension_level] {
-            *val = STAR_VALUE;
-        }
+        copied_dims[dimension_level].fill(STAR_VALUE);
 
         // Sort by remaining dimensions (all dimensions after the current one).
         // The current dimension is now all STAR_VALUE so it won't differentiate,

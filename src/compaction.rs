@@ -15,6 +15,7 @@ use object_store::ObjectStoreExt as _;
 
 use crate::bitmap_registry::BitmapRegistry;
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::ingestion::mutable_table_provider::TableProviderRegistry;
 use crate::object_storage::ObjectStorageConfig;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
@@ -86,6 +87,7 @@ fn drain_deferred_deletes(
     queue: &DeferredDeleteQueue,
     config: Option<&ObjectStorageConfig>,
     now: DateTime<Utc>,
+    decoded_column_cache: Option<&DecodedColumnCache>,
 ) {
     let Some(config) = config else { return };
 
@@ -126,7 +128,13 @@ fn drain_deferred_deletes(
             continue;
         };
         let obj_path = object_store::path::Path::from(key);
-        match handle.block_on(store.delete(&obj_path)) {
+        let deleted = handle.block_on(store.delete(&obj_path));
+        // A query planned before logical retirement can fill during the grace
+        // window. Physical deletion retires those late cache fills as well.
+        if let Some(cache) = decoded_column_cache {
+            cache.invalidate_location(&entry.s3_url);
+        }
+        match deleted {
             Ok(()) => tracing::debug!(
                 "compaction: deferred-deleted superseded S3 object '{}'",
                 entry.s3_url
@@ -153,6 +161,7 @@ struct CompactionContext<'a> {
     pk_index_registry: &'a PkIndexRegistry,
     provider_registry: &'a TableProviderRegistry,
     parquet_metadata_cache: &'a ParquetMetadataCache,
+    decoded_column_cache: Option<&'a DecodedColumnCache>,
     object_store_config: Option<&'a ObjectStorageConfig>,
     /// Queue of superseded S3 objects awaiting deferred deletion (FLA-117).
     /// Enqueues here protect in-flight readers from a mid-scan object delete.
@@ -226,6 +235,7 @@ pub struct BackgroundCompactionTask {
     pk_index_registry: PkIndexRegistry,
     provider_registry: TableProviderRegistry,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    decoded_column_cache: Option<Arc<DecodedColumnCache>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     policy: CompactionPolicy,
@@ -272,6 +282,7 @@ impl BackgroundCompactionTask {
             pk_index_registry,
             provider_registry,
             parquet_metadata_cache,
+            decoded_column_cache: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             policy: CompactionPolicy::default(),
@@ -279,6 +290,11 @@ impl BackgroundCompactionTask {
             deferred_deletes: Arc::new(Mutex::new(Vec::new())),
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         }
+    }
+
+    /// Share storage cache invalidation with segment retirement and rewrites.
+    pub fn set_decoded_column_cache(&mut self, cache: Arc<DecodedColumnCache>) {
+        self.decoded_column_cache = Some(cache);
     }
 
     /// Configure object storage so compaction can handle remote (S3-backed)
@@ -327,6 +343,7 @@ impl BackgroundCompactionTask {
         let pk_index_registry = Arc::clone(&self.pk_index_registry);
         let provider_registry = Arc::clone(&self.provider_registry);
         let parquet_metadata_cache = Arc::clone(&self.parquet_metadata_cache);
+        let decoded_column_cache = self.decoded_column_cache.clone();
         let shutdown = Arc::clone(&self.shutdown);
         let scan_interval_secs = self.policy.scan_interval.as_secs();
         let policy = self.policy.clone();
@@ -357,6 +374,7 @@ impl BackgroundCompactionTask {
                     let pk_index_registry_c = Arc::clone(&pk_index_registry);
                     let provider_registry_c = Arc::clone(&provider_registry);
                     let cache_c = Arc::clone(&parquet_metadata_cache);
+                    let decoded_cache_c = decoded_column_cache.clone();
                     let osc_c = object_store_config.clone();
                     let deferred_c = Arc::clone(&deferred_deletes);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
@@ -367,15 +385,26 @@ impl BackgroundCompactionTask {
                             pk_index_registry: &pk_index_registry_c,
                             provider_registry: &provider_registry_c,
                             parquet_metadata_cache: &cache_c,
+                            decoded_column_cache: decoded_cache_c.as_deref(),
                             object_store_config: osc_c.as_deref(),
                             deferred_deletes: &deferred_c,
                             orphan_grace,
                         };
                         // Drain superseded objects whose grace has elapsed, then
                         // run the compaction scan (which may enqueue more).
-                        drain_deferred_deletes(&deferred_c, osc_c.as_deref(), Utc::now());
+                        drain_deferred_deletes(
+                            &deferred_c,
+                            osc_c.as_deref(),
+                            Utc::now(),
+                            decoded_cache_c.as_deref(),
+                        );
                         scan_and_compact(&ctx, &policy_c);
-                        drain_deferred_deletes(&deferred_c, osc_c.as_deref(), Utc::now());
+                        drain_deferred_deletes(
+                            &deferred_c,
+                            osc_c.as_deref(),
+                            Utc::now(),
+                            decoded_cache_c.as_deref(),
+                        );
                     })
                     .await
                     {
@@ -612,6 +641,7 @@ fn scan_and_compact(ctx: &CompactionContext<'_>, policy: &CompactionPolicy) {
         ctx.data_dir,
         ORPHAN_DIR_MIN_AGE,
         ctx.parquet_metadata_cache,
+        ctx.decoded_column_cache,
     ) {
         tracing::warn!("compaction: orphan directory sweep failed: {e:#}");
     }
@@ -827,6 +857,15 @@ fn delete_dead_segment(
             })?;
     }
 
+    invalidate_segment_columns(
+        ctx,
+        &ctx.data_dir
+            .join("tables")
+            .join(table_name)
+            .join(segment_id),
+        parquet_location,
+    )?;
+
     // Enqueue the S3 object for DEFERRED deletion (FLA-117). The catalog entry
     // is already removed so no NEW query can plan against this object, but an
     // already-planned in-flight query may still be issuing byte-range GETs
@@ -857,6 +896,27 @@ fn delete_dead_segment(
     Ok(())
 }
 
+/// Evict retired storage data without altering in-flight query-owned arrays.
+fn invalidate_segment_columns(
+    ctx: &CompactionContext<'_>,
+    segment_dir: &std::path::Path,
+    parquet_location: Option<&str>,
+) -> Result<()> {
+    let Some(cache) = ctx.decoded_column_cache else {
+        return Ok(());
+    };
+    if let Some(location) = parquet_location {
+        cache.invalidate_location(location);
+    }
+    let path = segment_dir.join("data.parquet");
+    if path.exists() {
+        let canonical = std::fs::canonicalize(&path)
+            .with_context(|| format!("resolve retired Parquet identity: {}", path.display()))?;
+        cache.invalidate_location(&canonical.to_string_lossy());
+    }
+    Ok(())
+}
+
 /// Delete segment directories that are no longer referenced by the catalog
 /// and are older than `min_age`.
 ///
@@ -876,6 +936,7 @@ fn remove_orphan_segment_dirs(
     data_dir: &std::path::Path,
     min_age: Duration,
     parquet_metadata_cache: &ParquetMetadataCache,
+    decoded_column_cache: Option<&DecodedColumnCache>,
 ) -> Result<()> {
     // Snapshot the referenced segment ids per table under a read lock.
     let referenced: Vec<(String, std::collections::HashSet<String>)> = {
@@ -932,6 +993,18 @@ fn remove_orphan_segment_dirs(
                 continue;
             }
 
+            let retired_location = if decoded_column_cache.is_some() {
+                let parquet_path = path.join("data.parquet");
+                let canonical = if parquet_path.exists() {
+                    std::fs::canonicalize(&parquet_path)
+                } else {
+                    std::fs::canonicalize(&path).map(|directory| directory.join("data.parquet"))
+                }
+                .with_context(|| format!("resolve orphan Parquet identity: {}", path.display()))?;
+                Some(canonical.to_string_lossy().into_owned())
+            } else {
+                None
+            };
             if let Err(e) = std::fs::remove_dir_all(&path) {
                 tracing::warn!(
                     "compaction: failed to remove orphan segment dir {}: {e}",
@@ -939,6 +1012,11 @@ fn remove_orphan_segment_dirs(
                 );
             } else {
                 parquet_metadata_cache.invalidate(&path.join("data.parquet"));
+                if let Some(cache) = decoded_column_cache
+                    && let Some(location) = retired_location
+                {
+                    cache.invalidate_location(&location);
+                }
                 tracing::info!(
                     "compaction: removed orphan segment dir {} (not referenced by catalog)",
                     path.display()
@@ -1253,6 +1331,7 @@ fn commit_segment_rewrite(
     // metadata cache so the next query loads the new file.
     ctx.parquet_metadata_cache
         .invalidate(&staged.segment_dir.join("data.parquet"));
+    invalidate_segment_columns(ctx, staged.segment_dir, None)?;
 
     // Still under the manager lock: repoint the PK index at the new doc_id
     // space by re-scanning the compacted file — the same correction the
@@ -1336,6 +1415,18 @@ fn upload_compacted_segment_to_s3(
             format!("compaction: failed to upload compacted segment '{segment_id}' to S3")
         })?;
 
+    // Capture the temporary local identity before removing that data copy.
+    let retired_local = if ctx.decoded_column_cache.is_some() {
+        Some(std::fs::canonicalize(&local_parquet).with_context(|| {
+            format!(
+                "resolve uploaded Parquet identity: {}",
+                local_parquet.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
     // Point the catalog at the new versioned object and remove the local copy.
     finish_s3_upload(
         ctx.catalog,
@@ -1344,6 +1435,13 @@ fn upload_compacted_segment_to_s3(
         &local_parquet,
         &new_s3_url,
     )?;
+
+    if let Some(cache) = ctx.decoded_column_cache {
+        cache.invalidate_location(old_s3_url);
+        if let Some(path) = retired_local {
+            cache.invalidate_location(&path.to_string_lossy());
+        }
+    }
 
     // The old object is now unreferenced (the catalog points at the versioned
     // URL). Enqueue it for deferred deletion rather than deleting in place — a
@@ -1744,6 +1842,33 @@ mod tests {
         Arc::new(Mutex::new(Vec::new()))
     }
 
+    async fn warm_decoded_columns(cache: &DecodedColumnCache, path: &std::path::Path) {
+        let path = std::fs::canonicalize(path).unwrap();
+        let location = path.to_string_lossy().into_owned();
+        let batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+                .unwrap()
+                .build()
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+        cache
+            .get_or_load_at(
+                &location,
+                &location,
+                test_schema(),
+                &[0],
+                |projection| async move {
+                    Ok(batches
+                        .iter()
+                        .map(|batch| batch.project(&projection).unwrap())
+                        .collect())
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     /// Helper: create a simple schema for testing.
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -1871,7 +1996,7 @@ mod tests {
             // Eligible far in the future — a drain at `now` must retain it.
             eligible_after: Utc::now() + chrono::Duration::hours(1),
         });
-        drain_deferred_deletes(&queue, None, Utc::now());
+        drain_deferred_deletes(&queue, None, Utc::now(), None);
         assert_eq!(
             queue.lock().expect("lock").len(),
             1,
@@ -2326,6 +2451,7 @@ mod tests {
             provider_registry:
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -2387,8 +2513,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compact_segment_deletes_when_no_live_rows() {
+    #[tokio::test]
+    async fn compact_segment_deletes_when_no_live_rows() {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path();
 
@@ -2432,7 +2558,14 @@ mod tests {
 
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
-        // Run compaction — should delete the segment.
+        // Warm the retired file's real physical id column. Correct catalog
+        // removal alone would not prove that the storage cache was invalidated.
+        let decoded_cache = DecodedColumnCache::new(1 << 20);
+        warm_decoded_columns(&decoded_cache, &seg_dir.join("data.parquet")).await;
+        assert!(decoded_cache.stats().bytes > 0);
+        assert_eq!(decoded_cache.stats().entries, 1);
+
+        // Run compaction — should delete the segment and retained columns.
         let dq = test_deferred_queue();
         let ctx = CompactionContext {
             catalog: &catalog_arc,
@@ -2442,21 +2575,28 @@ mod tests {
             provider_registry:
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: Some(&decoded_cache),
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
         compact_segment(&ctx, "users", "seg-dead").expect("compact should succeed");
+        assert_eq!(
+            decoded_cache.stats().bytes,
+            0,
+            "retirement must release cached buffers"
+        );
+        assert_eq!(decoded_cache.stats().entries, 0);
 
         // Segment should be removed from catalog.
-        let cat = catalog_arc.read().expect("read lock");
-        let table = cat.get_table("users").expect("table exists");
-        assert!(
-            table.segments().is_empty(),
-            "segment should be removed when all rows are dead"
-        );
-
-        drop(cat);
+        {
+            let cat = catalog_arc.read().expect("read lock");
+            let table = cat.get_table("users").expect("table exists");
+            assert!(
+                table.segments().is_empty(),
+                "segment should be removed when all rows are dead"
+            );
+        }
 
         // The directory survives until the orphan sweep (grace period for
         // in-flight queries).
@@ -2464,13 +2604,19 @@ mod tests {
             seg_dir.exists(),
             "segment directory should survive until the orphan sweep"
         );
+        // An already-planned query can start its fill during the grace window.
+        warm_decoded_columns(&decoded_cache, &seg_dir.join("data.parquet")).await;
+        assert_eq!(decoded_cache.stats().entries, 1);
         remove_orphan_segment_dirs(
             &catalog_arc,
             data_dir,
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            Some(&decoded_cache),
         )
         .expect("orphan sweep should succeed");
+        assert_eq!(decoded_cache.stats().entries, 0);
+        assert_eq!(decoded_cache.stats().bytes, 0);
         assert!(
             !seg_dir.exists(),
             "segment directory should be swept once unreferenced"
@@ -2514,6 +2660,7 @@ mod tests {
             pk_index_registry: &pk,
             provider_registry: &providers,
             parquet_metadata_cache: &cache,
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -2543,6 +2690,7 @@ mod tests {
             data_dir,
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            None,
         )
         .expect("orphan sweep should succeed");
         assert!(
@@ -2584,6 +2732,7 @@ mod tests {
             pk_index_registry: &pk,
             provider_registry: &providers,
             parquet_metadata_cache: &cache,
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -2850,6 +2999,7 @@ mod tests {
             provider_registry:
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -2920,6 +3070,7 @@ mod tests {
             pk_index_registry: &pk,
             provider_registry: &providers,
             parquet_metadata_cache: &cache,
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -2992,6 +3143,7 @@ mod tests {
             data_dir,
             Duration::from_secs(3600),
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            None,
         )
         .expect("sweep should succeed");
         assert!(orphan.exists(), "young orphan must survive the age guard");
@@ -3003,6 +3155,7 @@ mod tests {
             data_dir,
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            None,
         )
         .expect("sweep should succeed");
         assert!(!orphan.exists(), "old orphan dir should be swept");
@@ -3081,6 +3234,7 @@ mod tests {
             pk_index_registry: &pk,
             provider_registry: &providers,
             parquet_metadata_cache: &cache,
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -3275,6 +3429,7 @@ mod tests {
             pk_index_registry: &pk,
             provider_registry: &providers,
             parquet_metadata_cache: &cache,
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -3291,6 +3446,7 @@ mod tests {
             data_dir,
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            None,
         )
         .expect("orphan sweep should succeed");
         let dead_dir = data_dir.join("tables").join("events").join("dead-seg");
@@ -3407,6 +3563,7 @@ mod tests {
             provider_registry:
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -3449,6 +3606,7 @@ mod tests {
             provider_registry:
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -3508,6 +3666,7 @@ mod tests {
             provider_registry:
                 &crate::ingestion::mutable_table_provider::new_table_provider_registry(),
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
@@ -3631,6 +3790,7 @@ mod tests {
             pk_index_registry: &crate::upsert::new_pk_index_registry(),
             provider_registry: &providers,
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
+            decoded_column_cache: None,
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,

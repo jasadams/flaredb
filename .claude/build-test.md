@@ -7,8 +7,8 @@
   ```bash
   mkdir -p /home/jason/repos/rust-olap-worktrees
   BRANCH="feature/fla-NN-short-name"
-  git -C /home/jason/repos/rust-olap branch "$BRANCH" feature/fla-1-http-query-api
-  git -C /home/jason/repos/rust-olap worktree add "/home/jason/repos/rust-olap-worktrees/$BRANCH" "$BRANCH"
+  git -C /home/jason/repos/rust-olap fetch origin main
+  git -C /home/jason/repos/rust-olap worktree add -b "$BRANCH" "/home/jason/repos/rust-olap-worktrees/$BRANCH" origin/main
   ```
 - All sub-agent work runs in the worktree directory, NOT the main repo
 - Pass the worktree path to every sub-agent prompt
@@ -17,20 +17,76 @@
 - After merge: `git -C /home/jason/repos/rust-olap worktree remove "/home/jason/repos/rust-olap-worktrees/$BRANCH"`
 - Then: `git -C /home/jason/repos/rust-olap branch -d "$BRANCH"`
 
+## Local build queue
+
+Use `scripts/dev-build` for compilation. On this machine it delegates to
+`rust-build`, which queues builds across repositories and worktrees using
+`${XDG_CACHE_HOME:-$HOME/.cache}/rust-build/build.lock`. All local agents must
+use this entry point for Cargo, Trunk, and container build commands; direct
+invocations bypass the queue. On other machines and CI it runs the command
+directly if `rust-build` is unavailable.
+
+The lock covers compilation only. Build the executable first, then run it
+directly; do not queue `cargo run`, `cargo watch`, `trunk serve`, or a development
+server for its entire lifetime. Do not stop an existing build to adopt this setup.
+
 ## Build Commands
-- Quick check: `cargo build`
+- Quick check: `scripts/dev-build cargo check --locked`
+- Build: `scripts/dev-build cargo build --locked`
 - Run binary: `cargo run`
 
 ## Test Commands
-- `cargo test`
-- `cargo clippy` (pedantic + nursery enabled, zero warnings required)
+- `scripts/dev-build cargo test --locked`
+- Query-heavy local tests: `scripts/dev-build cargo test --locked --profile fast-test --test <target> <filter>` (light optimization, incremental; use `--release` for benchmarks)
+- `scripts/dev-build cargo clippy --locked` (pedantic + nursery enabled, zero warnings required)
 - `cargo fmt --check`
 
 ## Pre-commit Check
-- `cargo fmt --check && cargo clippy && cargo test`
+- `cargo fmt --check && scripts/dev-build cargo clippy --locked && scripts/dev-build cargo test --locked`
+
+## Efficient validation for backlog-fast
+
+`backlog-fast` reads this file before implementation. Use the following order
+to catch API and lint problems before paying for executable linking:
+
+1. Run `cargo fmt --check`, then the narrowest applicable
+   `scripts/dev-build cargo check --locked`. When dependencies or shared APIs
+   change, include `--tests` (or `--all-targets` when examples/binaries are also
+   affected) to catch fixture API errors without building test executables.
+2. Run `scripts/dev-build cargo clippy --locked -- -D warnings` and any
+   additional target/feature checks required by the ticket or CI. Fix findings
+   introduced by the change before building executables.
+3. Run focused behavioral tests for the change. Use the default test profile
+   for ordinary tests and `--profile fast-test` for query-heavy tests. Preserve
+   index-path, cache/IO, visibility, ordering, and corruption assertions.
+4. After the diff stabilizes, run the required broader tests and CI checks
+   once. Repeat only the checks affected by subsequent edits or failures.
+   Fast-worker handoff still requires the skill's review and green-CI gates.
+5. Reserve `--release` builds for explicitly requested release artifacts or
+   performance measurements. For benchmarks, preserve the baseline executable
+   and its provenance, finish correctness/lint repairs, then build and capture
+   the final optimized executable. Run timings only after competing builds
+   finish and the user has authorized the benchmark window.
+
+Keep the toolchain, features, profile, and target directory stable during each
+validation phase. Use the build queue above; avoid duplicate Cargo jobs and
+fresh target directories merely to run checks concurrently. Wait for the actual
+exit status and record the command and result; an active process is not a pass.
+
+An unrelated existing failure is separate work. Confirm its origin, record the
+evidence and a follow-up ticket, and keep new-code checks explicit. Do not expand
+a feature ticket into repository-wide lint cleanup or weaken assertions/lints
+to make a gate pass. If a required gate remains blocked, report that limitation
+and follow the skill's existing-failure procedure rather than claiming success.
+The test/example lint backlog discovered during FLA-18 is tracked in **FLA-140**.
+
+Lint cleanup must preserve fixture payloads. Numeric separators belong in Rust
+numeric literals, not inside CSV/SQL/JSON strings: changing a numeric CSV field
+to `13_960_000`, for example, changes schema inference to a string. Run the
+affected behavioral tests after cleanup instead of relying on a lint pass alone.
 
 ## Verification
-- Run `cargo test` to verify all tests pass
+- Run `scripts/dev-build cargo test --locked` to verify all tests pass
 - For star-tree index changes: run with `RUST_LOG=rust_olap=debug` and verify query log shows correct path (star-tree index vs parquet scan)
 - Manual REPL testing: use the quit/restart pattern from docs/TESTING.md as sync barrier for background indexer
 

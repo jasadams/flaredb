@@ -554,8 +554,7 @@ pub(crate) fn compute_hll_sketches_for_scan(
             raw_batches[0]
                 .schema()
                 .field_with_name(gb)
-                .ok()
-                .is_some_and(|f| *f.data_type() == DataType::Int32)
+                .is_ok_and(|f| *f.data_type() == DataType::Int32)
         });
 
     if gb_all_int32 {

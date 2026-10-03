@@ -444,7 +444,7 @@ pub async fn load_parquet_metadata(
         .head(&obj_path)
         .await
         .with_context(|| format!("failed to stat S3 object for {parquet_location}"))?;
-    let mut reader = parquet::arrow::async_reader::ParquetObjectReader::new(store, obj_path)
+    let mut reader = crate::parquet_object_reader::ObjectStoreParquetReader::new(store, obj_path)
         .with_file_size(head.size);
     let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
         .load_and_finish(&mut reader, head.size)
@@ -468,9 +468,10 @@ pub async fn read_record_batches(
     datafusion::arrow::datatypes::SchemaRef,
     Vec<datafusion::arrow::array::RecordBatch>,
 )> {
+    use crate::parquet_object_reader::ObjectStoreParquetReader;
     use futures::StreamExt as _;
     use parquet::arrow::ProjectionMask;
-    use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+    use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 
     let store = build_object_store(config)?;
     let key = key_from_s3_url(parquet_location, &config.bucket)
@@ -480,7 +481,7 @@ pub async fn read_record_batches(
         .head(&obj_path)
         .await
         .with_context(|| format!("failed to stat S3 object for key '{key}'"))?;
-    let reader = ParquetObjectReader::new(store, obj_path).with_file_size(head.size);
+    let reader = ObjectStoreParquetReader::new(store, obj_path).with_file_size(head.size);
 
     let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await

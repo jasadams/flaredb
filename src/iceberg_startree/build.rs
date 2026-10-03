@@ -194,7 +194,7 @@ pub async fn resolve_supported_snapshot(
     let mut refusals: Vec<String> = Vec::new();
     while let Some(task) = tasks.next().await {
         let task = task.with_context(|| format!("scan task error for '{namespace}.{table}'"))?;
-        for delete in &task.deletes {
+        for delete in task.deletes() {
             let kind = classify_delete(delete, is_scalar);
             if kind.is_applied() {
                 has_applied_delete = true;
@@ -202,7 +202,7 @@ pub async fn resolve_supported_snapshot(
                 refusals.push(format!("{} ({reason})", delete.file_path));
             }
         }
-        data_files.push(task.data_file_path.clone());
+        data_files.push(task.data_file_path().to_owned());
     }
 
     if !refusals.is_empty() {
@@ -456,6 +456,11 @@ mod tests {
             .with_file_path(path.to_owned())
             .with_file_size_in_bytes(0)
             .with_file_type(file_type)
+            .with_file_format(if path.ends_with(".puffin") {
+                iceberg::spec::DataFileFormat::Puffin
+            } else {
+                iceberg::spec::DataFileFormat::Parquet
+            })
             .with_partition_spec_id(0)
             .with_equality_ids(equality_ids)
             .build()

@@ -15,6 +15,15 @@ A single-binary columnar OLAP database written in pure Rust (name TBD — see sh
 - **Build ourselves**: star-tree indexing, segment management (real-time mutable → immutable Parquet), ingestion layer (Kafka/Redpanda consumer), horizontal scaling (later phase)
 - **Guiding principle**: Every architecture decision should be evaluated against "does this keep us single-binary and operationally simple?"
 
+## Execution architecture boundary — required for every agent
+
+**Keep storage access, local execution, and coordination cleanly separated.**
+Storage providers own data access and visibility; DataFusion operators execute
+locally within a worker; coordination owns distributed planning, scheduling, and
+exchange between workers. Preserve these boundaries so future MPP joins can build
+on the existing engine. Apply this rule during implementation, design, triage,
+and review. See `AGENTS.md` for the full architecture rule and review expectations.
+
 ## Reference codebases
 - **Apache Pinot** (`~/repos/pinot`) — the capability reference. Study for: star-tree construction algorithm, segment format, dual real-time/offline segment model, scatter-gather query fan-out. The Java implementation details don't carry over, but the data structure and algorithm designs do.
 - **InfluxDB 3.0** (`~/repos/influxdb`) — the integration reference. Rust TSDB built on the same DataFusion + Arrow + Parquet stack. Study for: custom `TableProvider` implementations, DataFusion optimizer extensions, workspace crate organization. Went single-node first, distributed later — same path we're taking.
@@ -53,13 +62,17 @@ Rules for every agent (implementation, triage, verification):
 - **Triage agents must include index-path assertions in acceptance criteria** for any ticket that touches optimizer, query planning, or index construction. Example criterion: "Query `X` uses `SegmentQuery` path (verified via `assert_uses_index`)".
 
 ## Build & quality commands
-- **Build**: `cargo build`
+- **Build**: `scripts/dev-build cargo build --locked`
 - **Run**: `cargo run`
-- **Test**: `cargo test`
-- **Lint**: `cargo clippy` (pedantic + nursery enabled — zero warnings required)
+- **Test**: `scripts/dev-build cargo test --locked` (or `--profile fast-test` for query-heavy local tests)
+- **Lint**: `scripts/dev-build cargo clippy --locked` (pedantic + nursery enabled — zero warnings required)
 - **Format**: `cargo fmt`
-- **Pre-commit check**: `cargo fmt --check && cargo clippy && cargo test`
+- **Pre-commit check**: `cargo fmt --check && scripts/dev-build cargo clippy --locked && scripts/dev-build cargo test --locked`
 - **Container build**: `podman build -t ghcr.io/jasadams/arcstream/flaredb:<version> -f Dockerfile .` — takes **15–20 minutes** (full release compilation inside the container)
+
+Use `scripts/dev-build` for all local compilation so agents share the machine build
+queue. Build before running a server; queueing `cargo run` holds the build lock for
+the server lifetime. See `.claude/build-test.md`. Release benchmarks keep `--release`.
 
 ## Engineering standards
 

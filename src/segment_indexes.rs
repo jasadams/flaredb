@@ -729,7 +729,7 @@ const fn timestamp_millis_conversion(
         };
     }
     match logical_type {
-        Some(LogicalType::Timestamp { unit, .. }) => match unit {
+        Some(LogicalType::Timestamp(timestamp)) => match timestamp.unit {
             ParquetTimeUnit::MILLIS => (1, 1),
             ParquetTimeUnit::MICROS => (1, 1_000),
             ParquetTimeUnit::NANOS => (1, 1_000_000),

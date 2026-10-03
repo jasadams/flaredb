@@ -22,13 +22,14 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use datafusion::execution::SessionStateBuilder;
-use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionContext;
 
+use crate::cache_memory_pool::SharedCacheMemoryPool;
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::iceberg_sink::{IcebergSink, OWNED_CATALOG_NAME};
 use crate::iceberg_startree::{IcebergSegmentSource, IcebergStarTreeRegistry};
 use crate::index_cache::{
@@ -53,7 +54,9 @@ pub struct ReadReplicaConfig {
     pub bloom_cache_bytes: usize,
     /// Max bytes for the range index LRU cache.
     pub range_cache_bytes: usize,
-    /// `DataFusion` query memory pool limit in bytes (0 = unbounded).
+    /// Decoded column retention ceiling within the shared budget (0 = disabled).
+    pub column_cache_bytes: usize,
+    /// Shared query and decoded-column limit in bytes (0 = unbounded without caching).
     pub memory_limit_bytes: usize,
     /// Prefix for the **shared** star-tree index store.
     ///
@@ -85,6 +88,32 @@ impl std::fmt::Debug for ReadReplicaEngine {
     }
 }
 
+impl ReadReplicaConfig {
+    fn memory_resources(&self) -> Result<(Arc<DecodedColumnCache>, Arc<SharedCacheMemoryPool>)> {
+        ensure!(
+            self.column_cache_bytes == 0 || self.memory_limit_bytes > 0,
+            "read-replica: decoded column caching requires a shared memory limit"
+        );
+        ensure!(
+            self.column_cache_bytes <= self.memory_limit_bytes,
+            "read-replica: column cache ceiling exceeds the shared memory limit"
+        );
+        let memory_pool = Arc::new(SharedCacheMemoryPool::new(
+            if self.memory_limit_bytes == 0 {
+                usize::MAX
+            } else {
+                self.memory_limit_bytes
+            },
+        ));
+        let column_cache = DecodedColumnCache::with_memory_pool(
+            self.column_cache_bytes,
+            Arc::clone(&memory_pool),
+            const { std::num::NonZeroUsize::new(16).unwrap() },
+        );
+        Ok((column_cache, memory_pool))
+    }
+}
+
 /// Build a stateless cold read-replica engine from a connected Iceberg sink.
 ///
 /// Registers the owned catalog + shared index store on a fresh registry,
@@ -103,6 +132,7 @@ pub async fn build_engine(
     data_dir: &Path,
     config: &ReadReplicaConfig,
 ) -> Result<ReadReplicaEngine> {
+    let (column_cache, memory_pool) = config.memory_resources()?;
     // A fresh registry pointed at the SHARED index store: the owned catalog is
     // registered so the planner can resolve owned tables for cold reads, and the
     // index store is set so `hydrate_replica_catalog` can rediscover committed
@@ -164,6 +194,7 @@ pub async fn build_engine(
         Some(Arc::clone(&bloom_cache)),
         Some(Arc::clone(&range_cache)),
     )
+    .with_column_cache(Arc::clone(&column_cache))
     .with_object_store_config(Arc::clone(object_store_config))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source))
     .with_iceberg_sink(Arc::clone(sink))
@@ -172,36 +203,24 @@ pub async fn build_engine(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],
     };
-    let session_config = crate::default_session_config().with_information_schema(true);
+    let session_config = crate::default_session_config()
+        .with_information_schema(true)
+        .with_extension(Arc::clone(&column_cache));
 
-    let state = if config.memory_limit_bytes > 0 {
-        const TOP_CONSUMERS: std::num::NonZeroUsize =
-            const { std::num::NonZeroUsize::new(5).unwrap() };
-        let pool = Arc::new(TrackConsumersPool::new(
-            FairSpillPool::new(config.memory_limit_bytes),
-            TOP_CONSUMERS,
-        ));
+    let mut builder = SessionStateBuilder::new()
+        .with_config(session_config)
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(TopKPushdown))
+        .with_query_planner(Arc::new(query_planner));
+    if config.memory_limit_bytes > 0 {
         let runtime_env = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool)
+            .with_memory_pool(memory_pool)
             .build_arc()
             .context("read-replica: build DataFusion RuntimeEnv with memory pool")?;
-        SessionStateBuilder::new()
-            .with_config(session_config)
-            .with_runtime_env(runtime_env)
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_query_planner(Arc::new(query_planner))
-            .build()
-    } else {
-        SessionStateBuilder::new()
-            .with_config(session_config)
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_query_planner(Arc::new(query_planner))
-            .build()
-    };
+        builder = builder.with_runtime_env(runtime_env);
+    }
+    let state = builder.build();
 
     let ctx = SessionContext::new_with_state(state);
     ctx.register_udaf(crate::udaf::distinctcounthll_udaf_owned());

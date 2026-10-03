@@ -5,16 +5,25 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::streaming::StreamingTable;
 use datafusion::datasource::MemTable;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::PartitionStream;
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::*;
+use futures::TryStreamExt as _;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use roaring::RoaringBitmap;
 
+use crate::cached_parquet_source::CachedParquetSource;
+use crate::column_cache::DecodedColumnCache;
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
 use crate::index_cache::{
@@ -39,6 +48,30 @@ use crate::table_provider::build_access_plan_from_bitmap;
 const VALID_DOCS_FILENAME: &str = "valid_docs.bitmap";
 
 // ─── ParquetSegment ─────────────────────────────────────────────────────
+
+/// Keep fallback aggregation input streaming instead of collecting an entire
+/// file into a `MemTable`. The worker runtime owns operator memory reservations.
+#[derive(Debug)]
+struct ParquetScanPartition {
+    plan: Arc<dyn ExecutionPlan>,
+    schema: SchemaRef,
+}
+
+impl PartitionStream for ParquetScanPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        match self.plan.execute(0, ctx) {
+            Ok(stream) => stream,
+            Err(error) => Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                futures::stream::once(async move { Err(error) }),
+            )),
+        }
+    }
+}
 
 /// A queryable segment backed by a Parquet file on disk, with an optional
 /// star-tree pre-aggregation index and optional validity bitmap for upsert
@@ -95,6 +128,8 @@ pub struct ParquetSegment {
     /// object store on the ephemeral `SessionContext` it creates. `None` for
     /// all local segments.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Shared storage cache for complete decoded physical columns.
+    column_cache: Option<Arc<DecodedColumnCache>>,
     /// Cached Parquet footer metadata, used to build the validity access plan
     /// without re-fetching the footer on every query. Segments are immutable,
     /// so this is loaded once (a ranged S3 read for remote segments, a file
@@ -134,6 +169,7 @@ impl std::fmt::Debug for ParquetSegment {
         f.debug_struct("ParquetSegment")
             .field("segment_dir", &self.segment_dir)
             .field("schema", &self.schema)
+            .field("column_cache", &self.column_cache)
             .field("star_tree_config", &self.star_tree_config)
             .field("indexes", &self.indexes)
             .field("has_star_tree_file", &self.has_star_tree_file)
@@ -254,6 +290,7 @@ impl ParquetSegment {
             parquet_location: None,
             parquet_size_bytes_cached,
             object_store_config: None,
+            column_cache: None,
             parquet_metadata: std::sync::OnceLock::new(),
             lazy_column_stats: std::sync::OnceLock::new(),
             lazy_bloom: std::sync::OnceLock::new(),
@@ -364,10 +401,18 @@ impl ParquetSegment {
             parquet_location,
             parquet_size_bytes_cached,
             object_store_config: None,
+            column_cache: None,
             parquet_metadata: std::sync::OnceLock::new(),
             lazy_column_stats: std::sync::OnceLock::new(),
             lazy_bloom: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attach the shared storage cache used by fallback Parquet scans.
+    #[must_use]
+    pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
+        self.column_cache = Some(cache);
+        self
     }
 
     /// Set the S3 object storage configuration for this segment.
@@ -653,6 +698,79 @@ impl ParquetSegment {
         Ok(Some(plan))
     }
 
+    /// Build one projected physical file scan, shared by streaming and existing
+    /// bitmap/S3 materialization paths.
+    fn projected_parquet_scan(
+        &self,
+        target: &ScanTarget<'_>,
+        request: &AggregationRequest,
+        preloaded: Option<(Arc<ParquetMetaData>, Arc<dyn object_store::ObjectStore>)>,
+        access_plan: Option<ParquetAccessPlan>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Project to only the columns the query needs, by file-schema index,
+        // mirroring DataFusion's projection pushdown.
+        let needed = needed_columns(request);
+        let projection_indices = needed
+            .iter()
+            .map(|c| {
+                self.schema
+                    .index_of(c)
+                    .with_context(|| format!("column '{c}' not in segment schema"))
+            })
+            .collect::<Result<Vec<usize>>>()?;
+
+        let mut source = ParquetSource::new(Arc::clone(&self.schema));
+        if let Some((metadata, store)) = preloaded {
+            // Reuse the already-fetched footer so the reader doesn't re-read it
+            // from object storage (eliminates a per-query footer round-trip for
+            // remote segments).
+            source = source.with_parquet_file_reader_factory(Arc::new(
+                crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(metadata, store),
+            ));
+        }
+
+        let mut file = PartitionedFile::new(target.scan_location.to_owned(), target.file_size);
+        if let Some(plan) = access_plan {
+            file = file.with_extension(plan);
+        }
+
+        let source: Arc<dyn FileSource> = match self.column_cache.as_ref() {
+            Some(cache) if cache.budget_bytes() != 0 => Arc::new(CachedParquetSource::new(
+                Arc::new(source),
+                Arc::clone(cache),
+                target.object_store_url.as_str().to_owned(),
+            )),
+            _ => Arc::new(source),
+        };
+        let config = FileScanConfigBuilder::new(target.object_store_url.clone(), source)
+            .with_file(file)
+            .with_projection_indices(Some(projection_indices))
+            .context("failed to apply projection to Parquet scan")?
+            .build();
+        Ok(DataSourceExec::from_data_source(config))
+    }
+
+    async fn streaming_scan_dataframe(
+        &self,
+        ctx: &SessionContext,
+        target: &ScanTarget<'_>,
+        request: &AggregationRequest,
+    ) -> Result<DataFrame> {
+        let plan = self.projected_parquet_scan(target, request, None, None)?;
+        let schema = plan.schema();
+        let partition: Arc<dyn PartitionStream> = Arc::new(ParquetScanPartition {
+            plan,
+            schema: Arc::clone(&schema),
+        });
+        let provider = StreamingTable::try_new(schema, vec![partition])
+            .context("failed to create streaming Parquet scan provider")?;
+        ctx.register_table("segment_data", Arc::new(provider))
+            .context("failed to register streaming Parquet scan provider")?;
+        ctx.table("segment_data")
+            .await
+            .context("failed to read streaming Parquet scan provider")
+    }
+
     /// Scan a single Parquet file via a [`FileScanConfig`], collect the
     /// (projected, optionally validity-filtered) batches into a `MemTable`
     /// registered as `segment_data`, and return it as a [`DataFrame`] plus the
@@ -679,43 +797,24 @@ impl ParquetSegment {
         preloaded: Option<(Arc<ParquetMetaData>, Arc<dyn object_store::ObjectStore>)>,
         access_plan: Option<ParquetAccessPlan>,
     ) -> Result<Option<(DataFrame, usize)>> {
-        // Project to only the columns the query needs, by file-schema index,
-        // mirroring DataFusion's projection pushdown.
-        let needed = needed_columns(request);
-        let projection_indices = needed
-            .iter()
-            .map(|c| {
-                self.schema
-                    .index_of(c)
-                    .with_context(|| format!("column '{c}' not in segment schema"))
-            })
-            .collect::<Result<Vec<usize>>>()?;
+        let plan = self.projected_parquet_scan(target, request, preloaded, access_plan)?;
 
-        let mut source = ParquetSource::new(Arc::clone(&self.schema));
-        if let Some((metadata, store)) = preloaded {
-            // Reuse the already-fetched footer so the reader doesn't re-read it
-            // from object storage (eliminates a per-query footer round-trip for
-            // remote segments).
-            source = source.with_parquet_file_reader_factory(Arc::new(
-                crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(metadata, store),
-            ));
-        }
-
-        let mut file = PartitionedFile::new(target.scan_location.to_owned(), target.file_size);
-        if let Some(plan) = access_plan {
-            file = file.with_extensions(Arc::new(plan));
-        }
-
-        let config = FileScanConfigBuilder::new(target.object_store_url.clone(), Arc::new(source))
-            .with_file(file)
-            .with_projection_indices(Some(projection_indices))
-            .context("failed to apply projection to Parquet scan")?
-            .build();
-        let plan = DataSourceExec::from_data_source(config);
-
-        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        let mut stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())
+            .context("failed to execute Parquet scan")?;
+        let mut batches = Vec::new();
+        while let Some(batch) = stream
+            .try_next()
             .await
-            .context("failed to collect Parquet scan batches")?;
+            .context("failed to read Parquet scan batch")?
+        {
+            // Account before retaining a decoded batch in the legacy MemTable.
+            // Cached arrays already carry their leases; claiming is idempotent.
+            let batch = match &self.column_cache {
+                Some(cache) => cache.claim_batch(batch)?,
+                None => batch,
+            };
+            batches.push(batch);
+        }
         let rows: usize = batches
             .iter()
             .map(datafusion::arrow::array::RecordBatch::num_rows)
@@ -786,7 +885,24 @@ impl ParquetSegment {
             .any(|a| a.function == AggFunction::DistinctCountHll);
 
         let t0 = std::time::Instant::now();
-        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        let mut session_config = crate::default_session_config();
+        if let Some(cache) = &self.column_cache {
+            session_config = session_config.with_extension(Arc::clone(cache));
+        }
+        let ctx = match self
+            .column_cache
+            .as_ref()
+            .and_then(|cache| cache.memory_pool())
+        {
+            Some(pool) => {
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build_arc()
+                    .context("failed to build shared-memory segment scan runtime")?;
+                SessionContext::new_with_config_rt(session_config, runtime)
+            }
+            None => SessionContext::new_with_config(session_config),
+        };
 
         // Resolve (object store URL, file path within that store, register URL,
         // file size). For S3 the object store is registered on this ephemeral
@@ -910,6 +1026,23 @@ impl ParquetSegment {
                 let schema = build_empty_result_schema(request, &self.schema)?;
                 return Ok(RecordBatch::new_empty(schema));
             }
+        } else if self
+            .column_cache
+            .as_ref()
+            .is_some_and(|cache| cache.budget_bytes() != 0)
+            && self.catalog_row_count != 0
+            && request.predicates.is_empty()
+            && request.range_predicates.is_empty()
+            && request.exclusion_predicates.is_empty()
+        {
+            // Complete local scans use the same cache-aware source without
+            // retaining every input batch. Oversized files remain streaming;
+            // aggregates can reclaim future cached chunks for their workspace.
+            (
+                self.streaming_scan_dataframe(&ctx, &scan_target, request)
+                    .await?,
+                0,
+            )
         } else {
             // Local, no validity bitmap. Register parquet directly —
             // DataFusion handles column pruning and predicate pushdown, reading
@@ -1700,65 +1833,6 @@ impl ParquetSegment {
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-impl ParquetSegment {
-    /// Invalidate a row by clearing its bit in the validity bitmap.
-    ///
-    /// Called by the PK manager when a newer record supersedes this row.
-    /// Returns an error if the segment has no validity bitmap (append-only).
-    pub(crate) fn invalidate_row(&self, row_index: u32) -> Result<()> {
-        let bitmap_lock = self
-            .valid_doc_ids
-            .as_ref()
-            .context("cannot invalidate rows on an append-only segment (no validity bitmap)")?;
-        bitmap_lock
-            .write()
-            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}"))?
-            .remove(row_index);
-        Ok(())
-    }
-
-    /// Persist the validity bitmap to disk as `valid_docs.bitmap` in the
-    /// segment directory.
-    ///
-    /// Uses atomic write: writes to a `.tmp` file first, then renames to
-    /// the final path. This ensures readers never see a partial bitmap.
-    pub(crate) fn save_bitmap(&self) -> Result<()> {
-        let bitmap_lock = self
-            .valid_doc_ids
-            .as_ref()
-            .context("cannot save bitmap for an append-only segment")?;
-
-        let final_path = self.segment_dir.join(VALID_DOCS_FILENAME);
-        let tmp_path = self.segment_dir.join(format!("{VALID_DOCS_FILENAME}.tmp"));
-
-        {
-            let bitmap = bitmap_lock
-                .read()
-                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on save: {e}"))?;
-            let file = std::fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temp bitmap file: {}", tmp_path.display())
-            })?;
-            let mut writer = std::io::BufWriter::new(file);
-            bitmap
-                .serialize_into(&mut writer)
-                .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
-            // `bitmap` read lock and `writer` (file handle) are dropped here,
-            // releasing the lock and flushing the file before the rename.
-        }
-
-        std::fs::rename(&tmp_path, &final_path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                final_path.display()
-            )
-        })?;
-
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 mod tests {

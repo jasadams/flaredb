@@ -2,19 +2,32 @@
 name = "rust-olap"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+
+# Keep local builds small and retain source locations in panic/backtrace output.
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+# For query-heavy local tests: some optimization without a full release build.
+# Performance measurements still use --release.
+[profile.fast-test]
+inherits = "dev"
+opt-level = 1
 
 [profile.release]
 strip = true
 
 [dependencies]
 anyhow = "1"
-arrow-flight = { version = "58", features = ["flight-sql-experimental"] }
+arrow-flight = { version = "59.2", features = ["flight-sql-experimental"] }
 async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-datafusion = "53"
-parquet = { version = "58", features = ["crc"] }
+datafusion = "55.1"
+datafusion-datasource = { version = "55.1", default-features = false }
+parquet = { version = "59.2", features = ["crc"] }
 futures = "0.3"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
@@ -41,19 +54,18 @@ bytes = "1"
 object_store = { version = "0.13", features = ["aws"] }
 url = "2"
 tempfile = "3"
-# Iceberg read-path (Phase 0). Git-pinned to iceberg-rust main @ b4c73df because
-# crates.io 0.9.x is built against datafusion-52/arrow-57 and cannot share a
-# SessionContext with FlareDB's datafusion-53/arrow-58 stack. This rev is on
-# datafusion 53.1 / arrow 58 — verified to unify cleanly with zero new FFI.
-# Temporary pin: swap for a crates.io release once one ships on datafusion 53.
-iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df", default-features = false }
-iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df" }
-iceberg-datafusion = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df" }
+# Keep all Iceberg crates on the same revision as the DataFusion 55 / Arrow 59.2
+# upgrade (apache/iceberg-rust#2958). Published iceberg-datafusion 0.10.1 still
+# depends on DataFusion 53.1. This revision retains the integration before its
+# move to apache/datafusion-iceberg; replace the pin with a compatible release.
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879", default-features = false }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879" }
+iceberg-datafusion = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879" }
 # RestCatalog at this rev REQUIRES an explicit StorageFactory (no built-in S3
 # default) — this OpenDAL-backed S3 factory supplies the FileIO. Pure-Rust:
 # opendal's S3 service + reqsign use reqwest (rustls) with zero new FFI. Not in
 # the original 3-crate plan; added because the rev's RestCatalog mandates it.
-iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "b4c73df", default-features = false, features = ["opendal-s3"] }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "665c64e48e8d33797ecb1a421f327edd9b024879", default-features = false, features = ["opendal-s3"] }
 # Pinned as a direct dependency (not just transitive) to force the unified TLS
 # backend to rustls — iceberg + iceberg-catalog-rest pull reqwest, and the
 # pure-Rust policy forbids the native-tls/OpenSSL path. Feature unification across

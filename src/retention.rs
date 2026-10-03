@@ -7,6 +7,7 @@ use chrono::Utc;
 use tokio::task::JoinHandle;
 
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::parquet_metadata_cache::ParquetMetadataCache;
 
 // ---------------------------------------------------------------------------
@@ -28,6 +29,7 @@ pub struct BackgroundRetentionTask {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    decoded_column_cache: Option<Arc<DecodedColumnCache>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -45,9 +47,15 @@ impl BackgroundRetentionTask {
             catalog,
             data_dir,
             parquet_metadata_cache,
+            decoded_column_cache: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
         }
+    }
+
+    /// Share the storage cache so expired segments release retained columns.
+    pub fn set_decoded_column_cache(&mut self, cache: Arc<DecodedColumnCache>) {
+        self.decoded_column_cache = Some(cache);
     }
 
     /// Spawn the background scanning loop if it is not already running.
@@ -64,6 +72,7 @@ impl BackgroundRetentionTask {
         let catalog = Arc::clone(&self.catalog);
         let data_dir = self.data_dir.clone();
         let parquet_metadata_cache = Arc::clone(&self.parquet_metadata_cache);
+        let decoded_column_cache = self.decoded_column_cache.clone();
         let shutdown = Arc::clone(&self.shutdown);
 
         let handle = tokio::spawn(async move {
@@ -76,8 +85,14 @@ impl BackgroundRetentionTask {
                     let catalog_c = Arc::clone(&catalog);
                     let data_dir_c = data_dir.clone();
                     let cache_c = Arc::clone(&parquet_metadata_cache);
+                    let decoded_cache_c = decoded_column_cache.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        scan_and_delete_expired(&catalog_c, &data_dir_c, &cache_c);
+                        scan_and_delete_expired(
+                            &catalog_c,
+                            &data_dir_c,
+                            &cache_c,
+                            decoded_cache_c.as_deref(),
+                        );
                     })
                     .await
                     {
@@ -131,6 +146,7 @@ fn scan_and_delete_expired(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     parquet_metadata_cache: &ParquetMetadataCache,
+    decoded_column_cache: Option<&DecodedColumnCache>,
 ) {
     // Phase 1: Collect expired segments under a read lock.
     let expired = match collect_expired_segments(catalog) {
@@ -155,6 +171,24 @@ fn scan_and_delete_expired(
     for (table_name, segment_id) in expired {
         // Step 1: Delete segment files from disk.
         let segment_dir = data_dir.join("tables").join(&table_name).join(&segment_id);
+        // Capture canonical identity before unlinking, then invalidate after
+        // retirement so active fills cannot repopulate retained columns.
+        let parquet_path = segment_dir.join("data.parquet");
+        let retired_location = if decoded_column_cache.is_some() && parquet_path.exists() {
+            let canonical = match std::fs::canonicalize(&parquet_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(
+                        "retention: cannot resolve cache identity for {}: {error}",
+                        parquet_path.display()
+                    );
+                    continue;
+                }
+            };
+            Some(canonical.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         if segment_dir.exists()
             && let Err(e) = std::fs::remove_dir_all(&segment_dir)
         {
@@ -166,6 +200,11 @@ fn scan_and_delete_expired(
                 segment_dir.display()
             );
             continue;
+        }
+        if let Some(cache) = decoded_column_cache
+            && let Some(location) = retired_location
+        {
+            cache.invalidate_location(&location);
         }
         // Evict the segment's Parquet footer from the metadata cache so any
         // in-flight reader that still holds a path reference does not see
@@ -404,7 +443,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run the scan-and-delete.
-        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0));
+        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0), None);
 
         // Verify: expired segment removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -454,7 +493,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Should not panic even if the directory doesn't exist.
-        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0));
+        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0), None);
 
         // Segment should still be removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -507,7 +546,7 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run the scan-and-delete — directory deletion should fail.
-        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0));
+        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0), None);
 
         // Restore permissions so TempDir cleanup works.
         std::fs::set_permissions(&table_dir, original_perms).expect("restore permissions");

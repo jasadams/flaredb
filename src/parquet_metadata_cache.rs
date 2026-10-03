@@ -14,9 +14,11 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::arrow::async_reader::{AsyncFileReader, ParquetObjectReader};
+use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
+
+use crate::parquet_object_reader::ObjectStoreParquetReader;
 
 // ─── ParquetMetadataCache ─────────────────────────────────────────────────
 
@@ -239,7 +241,7 @@ impl ParquetMetadataCache {
             .ok_or_else(|| ParquetError::General(format!("non-UTF-8 path: {}", path.display())))?;
         let obj_path = object_store::path::Path::from(path_str.trim_start_matches('/'));
         let mut reader =
-            ParquetObjectReader::new(Arc::clone(store), obj_path).with_file_size(current_size);
+            ObjectStoreParquetReader::new(Arc::clone(store), obj_path).with_file_size(current_size);
 
         let metadata = ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Optional)
@@ -301,7 +303,7 @@ impl ParquetMetadataCache {
         let real_size = head.size;
 
         let mut reader =
-            ParquetObjectReader::new(Arc::clone(store), key.clone()).with_file_size(real_size);
+            ObjectStoreParquetReader::new(Arc::clone(store), key.clone()).with_file_size(real_size);
 
         let metadata = ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Optional)
@@ -462,7 +464,7 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             },
         };
 
-        let mut inner = ParquetObjectReader::new(Arc::clone(&self.store), obj_location)
+        let mut inner = ObjectStoreParquetReader::new(Arc::clone(&self.store), obj_location)
             .with_file_size(file_size);
 
         if let Some(hint) = metadata_size_hint {
@@ -497,11 +499,11 @@ enum ReaderKey {
 // ─── CachedParquetReader ─────────────────────────────────────────────────
 
 /// An [`AsyncFileReader`] that delegates byte reads to a
-/// [`ParquetObjectReader`] while serving [`ParquetMetaData`] from the shared
+/// [`ObjectStoreParquetReader`] while serving [`ParquetMetaData`] from the shared
 /// [`ParquetMetadataCache`].
 pub struct CachedParquetReader {
     pub file_metrics: ParquetFileMetrics,
-    pub inner: ParquetObjectReader,
+    inner: ObjectStoreParquetReader,
     partitioned_file: PartitionedFile,
     key: ReaderKey,
     cache: Arc<ParquetMetadataCache>,
@@ -622,7 +624,7 @@ impl ParquetFileReaderFactory for PreloadedMetadataReaderFactory {
             partitioned_file.object_meta.location.as_ref(),
             metrics,
         );
-        let mut inner = ParquetObjectReader::new(
+        let mut inner = ObjectStoreParquetReader::new(
             Arc::clone(&self.store),
             partitioned_file.object_meta.location.clone(),
         )
@@ -642,7 +644,7 @@ impl ParquetFileReaderFactory for PreloadedMetadataReaderFactory {
 /// `get_metadata` (no footer fetch) and delegates byte reads to the store.
 struct PreloadedMetadataReader {
     file_metrics: ParquetFileMetrics,
-    inner: ParquetObjectReader,
+    inner: ObjectStoreParquetReader,
     metadata: Arc<ParquetMetaData>,
 }
 

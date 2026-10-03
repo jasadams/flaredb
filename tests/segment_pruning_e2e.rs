@@ -108,7 +108,7 @@ fn total_rows(results: &[datafusion::arrow::array::RecordBatch]) -> usize {
 /// `FilterExec` (because `supports_filters_pushdown` returns `Inexact`), so
 /// we walk the plan tree to find it.
 fn contains_empty_exec(plan: &dyn ExecutionPlan) -> bool {
-    if plan.as_any().downcast_ref::<EmptyExec>().is_some() {
+    if plan.downcast_ref::<EmptyExec>().is_some() {
         return true;
     }
     for child in plan.children() {

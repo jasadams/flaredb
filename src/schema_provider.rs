@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -144,10 +143,6 @@ impl OlapSchema {
 
 #[async_trait]
 impl SchemaProvider for OlapSchema {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn table_names(&self) -> Vec<String> {
         let mut names: Vec<String> = match self.catalog.read() {
             Ok(catalog) => catalog

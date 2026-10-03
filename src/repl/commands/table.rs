@@ -57,21 +57,52 @@ pub fn handle_drop(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     table_name: &str,
+    decoded_column_cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
 ) -> Result<()> {
-    {
+    let retired_locations = {
         let mut cat = catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        let mut locations = Vec::new();
+        if decoded_column_cache.is_some() {
+            let table = cat
+                .get_table(table_name)
+                .with_context(|| format!("table '{table_name}' not found"))?;
+            for segment in table.segments() {
+                if let Some(location) = &segment.parquet_location {
+                    locations.push(location.clone());
+                }
+                let path = data_dir
+                    .join("tables")
+                    .join(table_name)
+                    .join(&segment.id)
+                    .join("data.parquet");
+                if path.exists() {
+                    let canonical = std::fs::canonicalize(&path).with_context(|| {
+                        format!("resolve dropped Parquet identity: {}", path.display())
+                    })?;
+                    locations.push(canonical.to_string_lossy().into_owned());
+                }
+            }
+        }
         cat.drop_table(table_name)?;
         cat.save().context("failed to save catalog after drop")?;
-    }
+        locations
+    };
 
     let table_dir = data_dir.join("tables").join(table_name);
-    if table_dir.exists() {
-        std::fs::remove_dir_all(&table_dir).with_context(|| {
-            format!("failed to delete table directory: {}", table_dir.display())
-        })?;
+    let deletion = if table_dir.exists() {
+        std::fs::remove_dir_all(&table_dir)
+    } else {
+        Ok(())
+    };
+    if let Some(cache) = decoded_column_cache {
+        for location in retired_locations {
+            cache.invalidate_location(&location);
+        }
     }
+    deletion
+        .with_context(|| format!("failed to delete table directory: {}", table_dir.display()))?;
 
     println!("Dropped table '{table_name}'");
     Ok(())

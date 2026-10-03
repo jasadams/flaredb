@@ -125,7 +125,9 @@ fn write_validity_sidecar(data_dir: &Path, segment_id: &str, valid_doc_ids: &[u3
     let path = segment_dir.join("valid_docs.bitmap");
     let file = std::fs::File::create(&path).expect("create sidecar");
     let mut writer = std::io::BufWriter::new(file);
-    bitmap.serialize_into(&mut writer).expect("serialize sidecar");
+    bitmap
+        .serialize_into(&mut writer)
+        .expect("serialize sidecar");
     std::io::Write::flush(&mut writer).expect("flush sidecar");
 }
 
@@ -262,7 +264,11 @@ async fn mutable_provider_applies_registry_validity_on_committed_upsert_segment(
 
     // AC2 (path/metric): the rebuilt immutable segment must carry validity.
     let flags = provider.immutable_validity_flags();
-    assert_eq!(flags, vec![true], "committed segment must carry valid_doc_ids");
+    assert_eq!(
+        flags,
+        vec![true],
+        "committed segment must carry valid_doc_ids"
+    );
 
     // AC1: filtered count == valid count (M), NOT physical count (N).
     let count = count_non_null_first_seen(&provider).await;
