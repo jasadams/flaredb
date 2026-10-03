@@ -9,14 +9,21 @@
 //! upload/download/delete code paths execute without a network service.
 //!
 //! It asserts:
-//!   (a) /health stays responsive throughout — a non-blocking catalog read (the
-//!       operation `health_check` performs) always succeeds quickly even while
+//!   (a) the actual /health HTTP handler returns healthy within 500ms while
 //!       writers churn the catalog write lock and many scans run concurrently;
+//!       a held writer also verifies its documented fallback counts;
 //!   (b) no flush hits the "data.parquet not found" showstopper that stopped
 //!       consumption (bug #1) — the flush → PK-index-rebuild → local-removal
 //!       ordering is reproduced exactly;
 //!   (c) results are correct — validity bitmaps are applied to S3-backed upsert
 //!       segments, and the append table's S3 segments are fully scanned.
+
+#[path = "../src/http_api.rs"]
+mod http_api;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use tower::ServiceExt;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -324,6 +331,87 @@ async fn group_by_country(ctx: &SessionContext, table: &str) -> Vec<(String, i64
     pairs
 }
 
+fn health_state(ctx: SessionContext, catalog: Arc<RwLock<Catalog>>) -> http_api::AppState {
+    http_api::AppState {
+        ctx,
+        catalog,
+        start_time: Instant::now(),
+        ingestion_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        task_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        recovery: rust_olap::health::new_recovery_registry(),
+        query_timeout: Duration::from_secs(30),
+        metrics_handle: None,
+    }
+}
+
+fn health_router(ctx: SessionContext, catalog: Arc<RwLock<Catalog>>) -> axum::Router {
+    http_api::create_router(health_state(ctx, catalog))
+}
+
+#[tokio::test]
+async fn http_startup_reports_occupied_listener() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve HTTP address");
+    let address = occupied.local_addr().expect("occupied address");
+    let tmp = TempDir::new().expect("HTTP catalog directory");
+    let catalog = Arc::new(RwLock::new(
+        Catalog::load(tmp.path()).expect("HTTP catalog"),
+    ));
+    let state = health_state(SessionContext::new(), catalog);
+    let error = http_api::start_http_server(address, state)
+        .await
+        .expect_err("HTTP startup must reject an occupied listener");
+    let source = error
+        .downcast_ref::<std::io::Error>()
+        .expect("startup preserves the socket bind error");
+    assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
+    assert!(error.to_string().contains("failed to bind HTTP server"));
+    drop(occupied);
+}
+
+async fn request_health(router: axum::Router) -> serde_json::Value {
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .expect("health request"),
+        )
+        .await
+        .expect("health handler response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("health response body");
+    let health: serde_json::Value = serde_json::from_slice(&body).expect("health JSON");
+    assert_eq!(health["status"], "healthy");
+    health
+}
+
+/// Hold a real writer until the HTTP handler has returned, so retry exhaustion
+/// must produce healthy fallback counts rather than waiting for the writer.
+async fn assert_health_with_held_writer(router: axum::Router, catalog: Arc<RwLock<Catalog>>) {
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = catalog.write().expect("held catalog writer");
+        acquired_tx.send(()).expect("signal held writer");
+        release_rx.recv().expect("release held writer");
+    });
+    acquired_rx.await.expect("writer acquired lock");
+    let request = tokio::spawn(request_health(router));
+    let response = tokio::time::timeout(Duration::from_millis(500), request).await;
+    release_tx.send(()).expect("release catalog writer");
+    writer.join().expect("writer must not panic");
+    let health = response
+        .expect("health must respond within 500ms with a held catalog writer")
+        .expect("health request must not panic");
+    assert_eq!(health["tables"], 0, "contended counts use the fallback");
+    assert_eq!(
+        health["total_segments"], 0,
+        "contended counts use the fallback"
+    );
+}
+
 // ─── The test ────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -427,6 +515,9 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
         total_event_rows,
         "events COUNT(*) must read all S3 segments"
     );
+
+    let router = health_router(ctx.clone(), Arc::clone(&catalog));
+    assert_health_with_held_writer(router.clone(), Arc::clone(&catalog)).await;
 
     // ── Concurrent phase ──
     let stop = Arc::new(AtomicBool::new(false));
@@ -534,38 +625,23 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
         }));
     }
 
-    // (4) /health responsiveness probe: the exact operation health_check does —
-    //     a bounded non-blocking catalog read. It must ALWAYS succeed quickly.
+    // (4) Exercise the actual HTTP route, including its response status/body.
+    // Exhausted count retries are a healthy fallback, not a wedged endpoint.
     let max_health_wait_us = Arc::new(AtomicU64::new(0));
-    let health_wedged = Arc::new(AtomicBool::new(false));
+    let health_runs = Arc::new(AtomicU64::new(0));
     {
-        let catalog = Arc::clone(&catalog);
         let stop = Arc::clone(&stop);
         let max_wait = Arc::clone(&max_health_wait_us);
-        let wedged = Arc::clone(&health_wedged);
+        let runs = Arc::clone(&health_runs);
         handles.push(tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 let start = Instant::now();
-                // Mirror http_api::read_segment_counts_nonblocking: bounded
-                // try_read, never block.
-                let mut got = None;
-                for _ in 0..8 {
-                    match catalog.try_read() {
-                        Ok(cat) => {
-                            got = Some(cat.list_tables().len());
-                            break;
-                        }
-                        Err(std::sync::TryLockError::WouldBlock) => {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(std::sync::TryLockError::Poisoned(_)) => break,
-                    }
-                }
+                tokio::time::timeout(Duration::from_millis(500), request_health(router.clone()))
+                    .await
+                    .expect("health HTTP response must remain below 500ms");
                 let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
                 max_wait.fetch_max(elapsed_us, Ordering::Relaxed);
-                if got.is_none() {
-                    wedged.store(true, Ordering::Relaxed);
-                }
+                runs.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }));
@@ -581,16 +657,15 @@ async fn s3_upsert_append_stay_correct_and_responsive_under_concurrency() {
 
     // ── Assertions ──
 
-    // (a) /health stayed responsive: never wedged, and the worst-case
-    //     non-blocking read stayed well under a second.
+    // (a) Actual HTTP health responses stayed healthy and below 500ms.
     assert!(
-        !health_wedged.load(Ordering::Relaxed),
-        "/health non-blocking catalog read wedged under concurrent load"
+        health_runs.load(Ordering::Relaxed) > 0,
+        "health probes made progress"
     );
     let worst_us = max_health_wait_us.load(Ordering::Relaxed);
     assert!(
         worst_us < 500_000,
-        "/health read took {worst_us}us — should stay sub-second under contention"
+        "/health HTTP response took {worst_us}us — must stay below 500ms under contention"
     );
 
     // (b) no flush hit the showstopper (flush_segment_to_s3 panics on failure,

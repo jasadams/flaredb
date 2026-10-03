@@ -582,6 +582,95 @@ impl SegmentBuffer {
         Ok(out)
     }
 
+    /// Assemble only live physical windows; keep original doc IDs until filtering.
+    /// This avoids constructing dictionary/key arrays for dead chunks and trims
+    /// dead prefixes/suffixes before Arrow filtering or dictionary casts.
+    fn raw_live_batches(&self, bitmap: &RoaringBitmap) -> Result<Vec<RecordBatch>> {
+        if bitmap.is_empty() || self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dict_values: Vec<ArrayRef> = self.dicts.iter().map(DictColumn::values_array).collect();
+        let mut out = Vec::with_capacity(self.frozen_lens.len() + 1);
+        let mut offset = 0usize;
+        for (index, &len) in self.frozen_lens.iter().enumerate() {
+            let ns_cols: &[ArrayRef] = if self.ns_builders.is_empty() {
+                &[]
+            } else {
+                self.ns_frozen
+                    .get(index)
+                    .context("missing frozen primitive chunk in mutable snapshot")?
+                    .columns()
+            };
+            if let Some(batch) =
+                self.assemble_live_window(ns_cols, offset, len, bitmap, &dict_values)?
+            {
+                out.push(batch);
+            }
+            offset += len;
+        }
+        if self.active_rows > 0 {
+            let end =
+                u32::try_from(offset + self.active_rows).context("mutable row count overflow")?;
+            let start = u32::try_from(offset).context("mutable row offset overflow")?;
+            if bitmap.range_cardinality(start..end) > 0 {
+                let ns_cols: Vec<ArrayRef> = self
+                    .ns_builders
+                    .iter()
+                    .map(datafusion::arrow::array::ArrayBuilder::finish_cloned)
+                    .collect();
+                if let Some(batch) = self.assemble_live_window(
+                    &ns_cols,
+                    offset,
+                    self.active_rows,
+                    bitmap,
+                    &dict_values,
+                )? {
+                    out.push(batch);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn assemble_live_window(
+        &self,
+        ns_cols: &[ArrayRef],
+        offset: usize,
+        len: usize,
+        bitmap: &RoaringBitmap,
+        dict_values: &[ArrayRef],
+    ) -> Result<Option<RecordBatch>> {
+        let start = u32::try_from(offset).context("mutable row offset overflow")?;
+        let end = u32::try_from(offset + len).context("mutable row count overflow")?;
+        let mut live = bitmap.range(start..end);
+        let Some(first) = live.next() else {
+            return Ok(None);
+        };
+        let last = live.next_back().unwrap_or(first);
+        let window_len = usize::try_from(last - first).context("live window overflow")? + 1;
+        let local_offset = usize::try_from(first - start).context("live window offset overflow")?;
+        let columns: Vec<ArrayRef> = ns_cols
+            .iter()
+            .map(|column| column.slice(local_offset, window_len))
+            .collect();
+        let batch = self.assemble(
+            &columns,
+            usize::try_from(first).context("live doc ID overflow")?,
+            window_len,
+            dict_values,
+        )?;
+        if bitmap.range_cardinality(first..=last) == u64::try_from(window_len)? {
+            return Ok(Some(batch));
+        }
+        let keep: datafusion::arrow::array::BooleanArray = (first..=last)
+            .map(|doc_id| Some(bitmap.contains(doc_id)))
+            .collect();
+        Ok(Some(
+            datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+                .context("failed to filter mutable live window")?,
+        ))
+    }
+
     /// Build aggregation-specific batches directly from storage, bypassing
     /// `raw_batches()`.
     ///
@@ -895,6 +984,9 @@ pub struct MutableSegment {
     agg_snapshot_build_counter: AtomicU64,
     #[cfg(test)]
     snapshot_build_counter: AtomicU64,
+    /// Rows presented to full-schema snapshot casts, excluding memoized returns.
+    #[cfg(test)]
+    snapshot_cast_row_counter: AtomicUsize,
 }
 
 impl std::fmt::Debug for MutableSegment {
@@ -927,6 +1019,8 @@ impl MutableSegment {
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            snapshot_cast_row_counter: AtomicUsize::new(0),
         }
     }
 
@@ -949,6 +1043,8 @@ impl MutableSegment {
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            snapshot_cast_row_counter: AtomicUsize::new(0),
         }
     }
 
@@ -1119,37 +1215,38 @@ impl MutableSegment {
         #[cfg(test)]
         self.snapshot_build_counter.fetch_add(1, Ordering::Relaxed);
 
-        let raw_batches = {
+        let filtered_batches = {
             let guard = self
                 .buffer
                 .read()
                 .map_err(|e| anyhow::anyhow!("mutable segment lock poisoned on snapshot: {e}"))?;
-            guard.raw_batches()?
+            if let Some(ref bitmap_lock) = self.valid_doc_ids {
+                // Match append/freeze lock order: buffer before validity.
+                let bitmap = bitmap_lock
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
+                guard.raw_live_batches(&bitmap)?
+            } else {
+                guard.raw_batches()?
+            }
         };
 
-        if raw_batches.is_empty() {
+        if filtered_batches.is_empty() {
             self.with_cache_entry(gen_before, |entry| {
                 entry.full = Some(Arc::new(Vec::new()));
             })?;
             return Ok(vec![]);
         }
 
-        // Filter by validity bitmap BEFORE casting dict→Utf8 so dead rows
-        // are never materialized. Arrow's filter_record_batch handles
-        // Dictionary arrays natively.
-        let filtered_batches = if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let bitmap = bitmap_lock
-                .read()
-                .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on snapshot: {e}"))?;
-            filter_batches_by_bitmap(&raw_batches, &bitmap)?
-        } else {
-            raw_batches
-        };
-
         // Build full-schema snapshot (all columns cast to table schema types).
         let full_batches: Vec<RecordBatch> = filtered_batches
             .into_iter()
-            .map(|b| cast_to_table_schema(&b, &self.schema))
+            .map(|batch| {
+                #[cfg(test)]
+                self.snapshot_cast_row_counter
+                    .fetch_add(batch.num_rows(), Ordering::Relaxed);
+                cast_to_table_schema(&batch, &self.schema)
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let arc_batches = Arc::new(full_batches);
@@ -1422,6 +1519,12 @@ impl MutableSegment {
     #[cfg(test)]
     pub fn snapshot_build_count(&self) -> u64 {
         self.snapshot_build_counter.load(Ordering::Relaxed)
+    }
+
+    /// Actual input rows at the full-schema snapshot cast boundary.
+    #[cfg(test)]
+    pub fn snapshot_cast_row_count(&self) -> usize {
+        self.snapshot_cast_row_counter.load(Ordering::Relaxed)
     }
 
     /// Number of times an aggregation-shaped snapshot (fan-out query path)
@@ -3075,25 +3178,76 @@ mod tests {
             "None projection returns all columns"
         );
     }
-    // ─── Filter-before-cast performance test ─────────────────────────────
+    #[test]
+    fn live_snapshot_preserves_physical_positions_across_dead_chunks_and_tail() {
+        let schema = segment_test_schema();
+        let segment = MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0);
+        // Three frozen physical chunks and a six-row active tail. The middle
+        // frozen chunk is entirely dead; surviving chunks also contain gaps.
+        for (start, end) in [
+            (0, 10_000),
+            (10_000, 20_000),
+            (20_000, 30_000),
+            (30_000, 30_006),
+        ] {
+            let cities: Vec<String> = (start..end).map(|row| format!("city_{row}")).collect();
+            let countries: Vec<String> = (start..end)
+                .map(|row| format!("country_{}", row % 50))
+                .collect();
+            let populations: Vec<i64> = (start..end).map(i64::from).collect();
+            let city_refs: Vec<&str> = cities.iter().map(String::as_str).collect();
+            let country_refs: Vec<&str> = countries.iter().map(String::as_str).collect();
+            segment
+                .append(
+                    make_city_batch(&schema, &city_refs, &country_refs, &populations),
+                    i64::from(end - 1),
+                )
+                .expect("append physical chunk");
+        }
+        let live = [3_u32, 9_998, 20_002, 29_997, 30_003];
+        for row in 0..30_006 {
+            if !live.contains(&row) {
+                segment
+                    .invalidate_row(row)
+                    .expect("invalidate physical row");
+            }
+        }
+        let batches = segment.snapshot().expect("sparse live snapshot");
+        let mut actual = Vec::new();
+        for batch in batches {
+            let cities = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let countries = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let populations = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let physical = populations.value(row);
+                assert_eq!(cities.value(row), format!("city_{physical}"));
+                assert_eq!(countries.value(row), format!("country_{}", physical % 50));
+                actual.push(physical);
+            }
+        }
+        assert_eq!(actual, live.map(i64::from));
+        assert_eq!(segment.snapshot_cast_row_count(), live.len());
+    }
 
-    /// Verify that snapshot() scales with live rows, not physical rows.
-    ///
-    /// FLA-39 reordered snapshot to filter dead rows by bitmap BEFORE casting
-    /// dict→Utf8. This test creates a segment with 10x write amplification
-    /// (10,000 physical rows, 1,000 live) and compares snapshot time against
-    /// a baseline segment with only 1,000 physical rows. If the optimization
-    /// works, the amplified segment should be FASTER than baseline (it
-    /// casts 10x fewer rows).
-    ///
-    /// The assertion uses 2x as the threshold: with filter-before-cast,
-    /// the amplified segment casts only 1,000 live rows vs the baseline's
-    /// 10,000, so it should actually be faster. We allow up to 2x to
-    /// absorb CI variance, but the real ratio should be well below 1.0.
+    // ─── Filter-before-cast work regression ──────────────────────────────
+
+    /// FLA-39 must cast only live snapshot rows after applying validity.
+    /// FLA-142 retains the matched latency objective alongside actual cast input
+    /// counts. Paired cold rebuilds alternate order without changing live rows.
     #[test]
     fn snapshot_scales_with_live_rows_not_physical_rows() {
-        use std::time::Instant;
-
         // Use a schema with multiple Utf8 columns to make the dict→Utf8 cast
         // cost dominate over bitmap filtering overhead.
         let schema = segment_test_schema(); // city (Utf8), country (Utf8), population (Int64)
@@ -3138,78 +3292,95 @@ mod tests {
                 .expect("invalidate should succeed");
         }
 
-        // Each iteration must measure a cache miss so the filter-before-cast
-        // savings are visible. A repeated snapshot() on an unchanged segment
-        // hits the memoization cache and collapses the ratio to ~1.0.
-        // Toggling row 0 valid/invalid before every call bumps the generation
-        // counter, causing a cold rebuild each time. Row 0 toggles dead/live
-        // each iteration; the live-row count stays near `live_rows` and is
-        // never close to `physical_rows`.
-        let iterations = 50;
-
-        let baseline_start = Instant::now();
-        for i in 0..iterations {
-            if i % 2 == 0 {
-                baseline_seg.invalidate_row(0).unwrap();
-            } else {
-                baseline_seg.mark_row_valid(0).unwrap();
-            }
-            let snap = baseline_seg
-                .snapshot()
-                .expect("baseline snapshot should succeed");
-            std::hint::black_box(&snap);
-        }
-        let baseline_elapsed = baseline_start.elapsed();
-
-        let amplified_start = Instant::now();
-        for i in 0..iterations {
-            if i % 2 == 0 {
-                amplified_seg.invalidate_row(0).unwrap();
-            } else {
-                amplified_seg.mark_row_valid(0).unwrap();
-            }
-            let snap = amplified_seg
-                .snapshot()
-                .expect("amplified snapshot should succeed");
-            std::hint::black_box(&snap);
-        }
-        let amplified_elapsed = amplified_start.elapsed();
-
-        // ─── Verify correctness ──────────────────────────────────────────
-        // Restore the amplified segment's row 0 to its original invalidated
-        // state (the timed loop may have left it valid on the last iteration).
-        amplified_seg.invalidate_row(0).unwrap();
-        let snap = amplified_seg
-            .snapshot()
-            .expect("snapshot for correctness check");
-        let snap_rows: usize = snap.iter().map(RecordBatch::num_rows).sum();
+        let baseline = baseline_seg.snapshot().expect("baseline snapshot");
+        let amplified = amplified_seg.snapshot().expect("amplified snapshot");
+        let physical_rows = usize::try_from(physical_rows).expect("physical rows fit usize");
+        let live_rows = usize::try_from(live_rows).expect("live rows fit usize");
         assert_eq!(
-            snap_rows,
-            usize::try_from(live_rows).expect("live_rows fits usize"),
-            "amplified snapshot should contain only live rows"
+            baseline.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            physical_rows
+        );
+        assert_eq!(
+            amplified.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            live_rows
+        );
+        assert_eq!(
+            baseline_seg.snapshot_cast_row_count(),
+            physical_rows,
+            "the baseline presents all physical rows to the cast"
+        );
+        assert_eq!(
+            amplified_seg.snapshot_cast_row_count(),
+            live_rows,
+            "filtering must reduce cast input to the live rows"
         );
 
-        // ─── Performance assertion ───────────────────────────────────────
-        // Both segments have identical physical layout (10k rows, same
-        // frozen batches). The only difference: the amplified segment has
-        // 9,000 invalidated rows, so filter-before-cast means it casts
-        // only 1,000 rows vs the baseline's 10,000.
-        //
-        // Expected: amplified_time < baseline_time (casting 10x fewer rows).
-        // Threshold 0.95: requires amplified to be faster than baseline.
-        // Without filter-before-cast, amplified would be SLOWER (same cast
-        // + extra bitmap walk ≈ 1.1-1.3x). Being faster at all is only
-        // possible when the optimization is active.
-        let ratio = amplified_elapsed.as_nanos() as f64 / baseline_elapsed.as_nanos() as f64;
+        let mut expected_row = i64::from(dead_count);
+        for batch in &amplified {
+            let cities = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let countries = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let populations = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(cities.value(row), format!("city_{expected_row}"));
+                assert_eq!(
+                    countries.value(row),
+                    format!("country_{}", expected_row % 50)
+                );
+                assert_eq!(populations.value(row), expected_row);
+                expected_row += 1;
+            }
+        }
+        assert_eq!(expected_row, i64::try_from(physical_rows).unwrap());
+        drop(amplified_seg.snapshot().expect("cached snapshot"));
+        assert_eq!(
+            amplified_seg.snapshot_cast_row_count(),
+            live_rows,
+            "a memoized snapshot performs no additional casts"
+        );
 
+        // Fixed paired samples retain the original <0.95 latency objective.
+        // Alternate order to limit systematic drift; never retry failed samples.
+        let measure = |segment: &MutableSegment| {
+            let start = Instant::now();
+            std::hint::black_box(segment.snapshot().expect("timed snapshot"));
+            start.elapsed()
+        };
+        let mut baseline_elapsed = std::time::Duration::ZERO;
+        let mut amplified_elapsed = std::time::Duration::ZERO;
+        for pair in 0..50 {
+            baseline_seg
+                .mark_row_valid(0)
+                .expect("invalidate baseline cache");
+            amplified_seg
+                .invalidate_row(0)
+                .expect("invalidate amplified cache");
+            if pair % 2 == 0 {
+                baseline_elapsed += measure(&baseline_seg);
+                amplified_elapsed += measure(&amplified_seg);
+            } else {
+                amplified_elapsed += measure(&amplified_seg);
+                baseline_elapsed += measure(&baseline_seg);
+            }
+        }
         assert!(
-            ratio < 0.95,
-            "Amplified snapshot (1k live / 10k physical) took {ratio:.2}x vs baseline \
-             (10k live / 10k physical). baseline: {baseline_elapsed:?}, \
-             amplified: {amplified_elapsed:?}. \
-             Expected < 0.95x — filter-before-cast should make the amplified case \
-             faster since it casts 10x fewer rows."
+            amplified_elapsed.as_nanos() * 100 < baseline_elapsed.as_nanos() * 95,
+            "FLA-142: 1k-live snapshot must take <0.95x the matched 10k-live baseline: \
+             amplified={amplified_elapsed:?}, baseline={baseline_elapsed:?}"
         );
+        assert_eq!(baseline_seg.snapshot_cast_row_count(), physical_rows * 51);
+        assert_eq!(amplified_seg.snapshot_cast_row_count(), live_rows * 51);
     }
 
     /// Regression test: aggregation/snapshot time must scale with `total_rows`,
