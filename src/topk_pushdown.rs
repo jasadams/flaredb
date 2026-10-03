@@ -24,9 +24,11 @@ use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 /// Physical optimizer rule that pushes `ORDER BY ... LIMIT` down to
@@ -99,7 +101,10 @@ impl TopKPushdown {
                 .into_iter()
                 .map(|child| Self::rewrite_plan(Arc::clone(child)))
                 .collect::<Result<Vec<_>>>()?;
-            return rewritten.with_new_children(new_children);
+            return rewritten.replace_children(
+                new_children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            );
         }
 
         // Recursively rewrite children.
@@ -113,7 +118,10 @@ impl TopKPushdown {
             .map(|child| Self::rewrite_plan(Arc::clone(child)))
             .collect::<Result<Vec<_>>>()?;
 
-        plan.with_new_children(new_children)
+        plan.replace_children(
+            new_children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     /// Attempt to match the pattern and produce the rewritten plan.
@@ -121,7 +129,7 @@ impl TopKPushdown {
     /// Returns `None` if the pattern does not match at this node.
     fn try_rewrite(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
         // Step 1: Match GlobalLimitExec at the top.
-        let limit = plan.as_any().downcast_ref::<GlobalLimitExec>()?;
+        let limit = plan.downcast_ref::<GlobalLimitExec>()?;
 
         // Must have a finite fetch (LIMIT clause present).
         let fetch = limit.fetch()?;
@@ -129,7 +137,7 @@ impl TopKPushdown {
 
         // Step 2: Match SortExec as the child of GlobalLimitExec.
         let limit_child = limit.input();
-        let sort = limit_child.as_any().downcast_ref::<SortExec>()?;
+        let sort = limit_child.downcast_ref::<SortExec>()?;
 
         // Only rewrite if the sort has no pre-existing fetch limit.
         if sort.fetch().is_some() {
@@ -138,9 +146,7 @@ impl TopKPushdown {
 
         // Step 3: Match CoalescePartitionsExec as the child of SortExec.
         let sort_child = sort.input();
-        let coalesce = sort_child
-            .as_any()
-            .downcast_ref::<CoalescePartitionsExec>()?;
+        let coalesce = sort_child.downcast_ref::<CoalescePartitionsExec>()?;
 
         // Step 4: The child of CoalescePartitionsExec must have > 1 partition.
         let coalesce_child = coalesce.input();
@@ -189,7 +195,9 @@ impl TopKPushdown {
         // Query overall statistics for the multi-partition source.  We need an
         // exact row count; anything else (Absent, Inexact) means we cannot safely
         // compute new_skip, so we fall back to the Phase 1 plan.
-        let Ok(stats) = coalesce_child.partition_statistics(None) else {
+        let Ok(stats) =
+            StatisticsContext::new().compute(coalesce_child.as_ref(), &StatisticsArgs::new())
+        else {
             return Some(base_plan);
         };
         let Precision::Exact(total_rows) = stats.num_rows else {
@@ -326,7 +334,6 @@ mod tests {
 
         // Top node should still be GlobalLimitExec.
         let limit = optimized
-            .as_any()
             .downcast_ref::<GlobalLimitExec>()
             .expect("top should be GlobalLimitExec");
         assert_eq!(limit.skip(), 0);
@@ -335,7 +342,6 @@ mod tests {
         // Child should be SortPreservingMergeExec with fetch=10.
         let merge = limit
             .input()
-            .as_any()
             .downcast_ref::<SortPreservingMergeExec>()
             .expect("child of limit should be SortPreservingMergeExec");
         assert_eq!(
@@ -347,7 +353,6 @@ mod tests {
         // Child of merge should be SortExec with fetch=10 and preserve_partitioning=true.
         let sort = merge
             .input()
-            .as_any()
             .downcast_ref::<SortExec>()
             .expect("child of merge should be SortExec");
         assert_eq!(
@@ -378,7 +383,6 @@ mod tests {
         let optimized = TopKPushdown.optimize(plan, &config).expect("optimize");
 
         let limit = optimized
-            .as_any()
             .downcast_ref::<GlobalLimitExec>()
             .expect("top should be GlobalLimitExec");
         assert_eq!(limit.skip(), 5);
@@ -386,7 +390,6 @@ mod tests {
 
         let merge = limit
             .input()
-            .as_any()
             .downcast_ref::<SortPreservingMergeExec>()
             .expect("child of limit should be SortPreservingMergeExec");
         assert_eq!(
@@ -397,7 +400,6 @@ mod tests {
 
         let sort = merge
             .input()
-            .as_any()
             .downcast_ref::<SortExec>()
             .expect("child of merge should be SortExec");
         assert_eq!(
@@ -418,25 +420,20 @@ mod tests {
 
         // Should NOT be rewritten — SortPreservingMergeExec should NOT appear.
         assert!(
-            optimized
-                .as_any()
-                .downcast_ref::<GlobalLimitExec>()
-                .is_some(),
+            optimized.downcast_ref::<GlobalLimitExec>().is_some(),
             "top should be GlobalLimitExec"
         );
         let limit = optimized
-            .as_any()
             .downcast_ref::<GlobalLimitExec>()
             .expect("GlobalLimitExec");
         // The child should still be SortExec (not SortPreservingMergeExec).
         assert!(
-            limit.input().as_any().downcast_ref::<SortExec>().is_some(),
+            limit.input().downcast_ref::<SortExec>().is_some(),
             "child of limit should still be SortExec (no rewrite for single partition)"
         );
         assert!(
             limit
                 .input()
-                .as_any()
                 .downcast_ref::<SortPreservingMergeExec>()
                 .is_none(),
             "SortPreservingMergeExec should NOT be present for single partition"
@@ -459,13 +456,11 @@ mod tests {
 
         // Should NOT be rewritten — no fetch means no LIMIT.
         let limit = optimized
-            .as_any()
             .downcast_ref::<GlobalLimitExec>()
             .expect("top should be GlobalLimitExec");
         assert!(
             limit
                 .input()
-                .as_any()
                 .downcast_ref::<SortPreservingMergeExec>()
                 .is_none(),
             "SortPreservingMergeExec should NOT appear without a LIMIT"
@@ -488,13 +483,11 @@ mod tests {
 
         // Should NOT be rewritten — sort already has its own fetch limit.
         let limit = optimized
-            .as_any()
             .downcast_ref::<GlobalLimitExec>()
             .expect("top should be GlobalLimitExec");
         assert!(
             limit
                 .input()
-                .as_any()
                 .downcast_ref::<SortPreservingMergeExec>()
                 .is_none(),
             "SortPreservingMergeExec should NOT appear when sort already has fetch"
@@ -551,14 +544,12 @@ mod tests {
 
         // Top node must be the re-sort SortExec (restoring original order).
         let restore_sort = optimized
-            .as_any()
             .downcast_ref::<SortExec>()
             .expect("top should be SortExec (restore sort for flip optimization)");
 
         // Its child must be GlobalLimitExec with new_skip=90 and fetch=10.
         let inner_limit = restore_sort
             .input()
-            .as_any()
             .downcast_ref::<GlobalLimitExec>()
             .expect("child of restore sort should be GlobalLimitExec");
         assert_eq!(
@@ -571,7 +562,6 @@ mod tests {
         // The child of GlobalLimitExec must be SortPreservingMergeExec with fetch=100.
         let merge = inner_limit
             .input()
-            .as_any()
             .downcast_ref::<SortPreservingMergeExec>()
             .expect("child of inner limit should be SortPreservingMergeExec");
         assert_eq!(
@@ -595,10 +585,7 @@ mod tests {
 
         // Top node should be GlobalLimitExec (Phase 1, no flip).
         assert!(
-            optimized
-                .as_any()
-                .downcast_ref::<GlobalLimitExec>()
-                .is_some(),
+            optimized.downcast_ref::<GlobalLimitExec>().is_some(),
             "top should be GlobalLimitExec when flip does not trigger"
         );
     }
@@ -621,10 +608,7 @@ mod tests {
 
         // Top node should be GlobalLimitExec (Phase 1, no flip).
         assert!(
-            optimized
-                .as_any()
-                .downcast_ref::<GlobalLimitExec>()
-                .is_some(),
+            optimized.downcast_ref::<GlobalLimitExec>().is_some(),
             "top should be GlobalLimitExec when query is out of bounds"
         );
     }
@@ -644,10 +628,7 @@ mod tests {
 
         // Top node should be GlobalLimitExec (Phase 1, no flip).
         assert!(
-            optimized
-                .as_any()
-                .downcast_ref::<GlobalLimitExec>()
-                .is_some(),
+            optimized.downcast_ref::<GlobalLimitExec>().is_some(),
             "top should be GlobalLimitExec at exact midpoint (flip not triggered)"
         );
     }
@@ -680,8 +661,14 @@ mod tests {
             "UnknownStatsExec"
         }
 
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
+        fn apply_expressions(
+            &self,
+            f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            )
+                -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            self.inner.apply_expressions(f)
         }
 
         fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
@@ -696,7 +683,10 @@ mod tests {
             self: Arc<Self>,
             children: Vec<Arc<dyn ExecutionPlan>>,
         ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-            let new_inner = Arc::clone(&self.inner).with_new_children(children)?;
+            let new_inner = Arc::clone(&self.inner).replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
             Ok(Arc::new(Self { inner: new_inner }))
         }
 
@@ -712,8 +702,10 @@ mod tests {
         fn partition_statistics(
             &self,
             _partition: Option<usize>,
-        ) -> datafusion::common::Result<datafusion::common::Statistics> {
-            Ok(datafusion::common::Statistics::new_unknown(&self.schema()))
+        ) -> datafusion::common::Result<Arc<datafusion::common::Statistics>> {
+            Ok(Arc::new(datafusion::common::Statistics::new_unknown(
+                &self.schema(),
+            )))
         }
     }
 
@@ -738,10 +730,7 @@ mod tests {
 
         // Top node should be GlobalLimitExec (Phase 1, no flip).
         assert!(
-            optimized
-                .as_any()
-                .downcast_ref::<GlobalLimitExec>()
-                .is_some(),
+            optimized.downcast_ref::<GlobalLimitExec>().is_some(),
             "top should be GlobalLimitExec when statistics are not exact"
         );
     }
@@ -772,7 +761,7 @@ mod tests {
 
         // Verify the flip did trigger (top node is SortExec, not GlobalLimitExec).
         assert!(
-            optimized.as_any().downcast_ref::<SortExec>().is_some(),
+            optimized.downcast_ref::<SortExec>().is_some(),
             "flip should have triggered for skip=80, fetch=10 over 100 rows"
         );
 

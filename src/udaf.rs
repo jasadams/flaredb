@@ -10,7 +10,6 @@
 //! estimate. Internally, the accumulator state is a serialized HLL sketch
 //! (`Binary`), enabling correct merge across partitions and segments.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, BinaryArray};
@@ -51,10 +50,6 @@ impl DistinctCountHllUdaf {
 }
 
 impl AggregateUDFImpl for DistinctCountHllUdaf {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &'static str {
         "distinctcounthll"
     }

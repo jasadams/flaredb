@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use datafusion::common::ToDFSchema;
 use datafusion::common::stats::Precision;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
@@ -79,10 +78,6 @@ impl SegmentTable {
 #[allow(clippy::too_many_lines)]
 #[async_trait]
 impl TableProvider for SegmentTable {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -309,13 +304,7 @@ impl TableProvider for SegmentTable {
             let df_schema = self.schema.clone().to_dfschema_ref()?;
             let physical_exprs = filters
                 .iter()
-                .map(|expr| {
-                    datafusion::physical_expr::create_physical_expr(
-                        expr,
-                        &df_schema,
-                        state.execution_props(),
-                    )
-                })
+                .map(|expr| state.create_physical_expr(expr.clone(), &df_schema))
                 .collect::<datafusion::common::Result<Vec<_>>>()?;
 
             // Conjoin all predicates with AND.
@@ -488,7 +477,19 @@ impl SegmentTable {
 
         // Build a FileScanConfig with one file per segment. Each segment file
         // becomes its own partition, enabling parallel reads.
-        let mut builder = FileScanConfigBuilder::new(store_url.clone(), Arc::new(source));
+        let source: Arc<dyn FileSource> = match state
+            .config()
+            .get_extension::<crate::column_cache::DecodedColumnCache>()
+            .filter(|cache| cache.budget_bytes() > 0)
+        {
+            Some(cache) => Arc::new(crate::cached_parquet_source::CachedParquetSource::new(
+                Arc::new(source),
+                cache,
+                store_url.as_str().to_owned(),
+            )),
+            None => Arc::new(source),
+        };
+        let mut builder = FileScanConfigBuilder::new(store_url.clone(), source);
 
         for (url, file_size, bitmap) in files {
             // For local paths, strip the leading "/" so the object store path
@@ -534,7 +535,7 @@ impl SegmentTable {
                     ))
                 })?;
                 if let Some(access_plan) = build_access_plan_from_bitmap(&metadata, bm) {
-                    file = file.with_extensions(Arc::new(access_plan));
+                    file = file.with_extension(access_plan);
                 }
             }
 
@@ -2034,10 +2035,7 @@ mod tests {
     fn find_union_exec(
         plan: &dyn ExecutionPlan,
     ) -> Option<&datafusion::physical_plan::union::UnionExec> {
-        if let Some(u) = plan
-            .as_any()
-            .downcast_ref::<datafusion::physical_plan::union::UnionExec>()
-        {
+        if let Some(u) = plan.downcast_ref::<datafusion::physical_plan::union::UnionExec>() {
             return Some(u);
         }
         for child in plan.children() {
@@ -2052,7 +2050,6 @@ mod tests {
     /// [`DataSourceExec`](datafusion::datasource::source::DataSourceExec).
     fn contains_data_source_exec(plan: &dyn ExecutionPlan) -> bool {
         if plan
-            .as_any()
             .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
             .is_some()
         {

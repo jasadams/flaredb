@@ -1,0 +1,493 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.
+// SPDX-License-Identifier: Apache-2.0
+
+//! One worker-local memory budget shared by query operators and decoded storage
+//! buffers. Queries reclaim idle cache entries before the normal spill policy.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use datafusion::arrow::array::ArrayData;
+use datafusion::arrow::array::{Array, RecordBatch, RecordBatchOptions, make_array};
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, TrackConsumersPool,
+};
+
+use crate::column_cache::DecodedColumnCache;
+
+/// Retains spill fairness and consumer diagnostics while enforcing the total
+/// across both spillable query reservations and unspillable decoded buffers.
+#[derive(Debug)]
+pub struct SharedCacheMemoryPool {
+    limit: usize,
+    inner: TrackConsumersPool<FairSpillPool>,
+    total: Mutex<usize>,
+    peak: AtomicUsize,
+    cache: Mutex<Weak<DecodedColumnCache>>,
+    buffers: Mutex<HashMap<usize, Weak<BufferLease>>>,
+}
+
+impl SharedCacheMemoryPool {
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            inner: TrackConsumersPool::new(FairSpillPool::new(limit), NonZeroUsize::MIN),
+            total: Mutex::new(0),
+            peak: AtomicUsize::new(0),
+            cache: Mutex::new(Weak::new()),
+            buffers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[must_use]
+    pub const fn limit_bytes(&self) -> usize {
+        self.limit
+    }
+
+    #[must_use]
+    pub fn peak_reserved_bytes(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn attach_cache(&self, cache: Weak<DecodedColumnCache>) {
+        *self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cache;
+    }
+
+    fn reclaim_one(&self) -> bool {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade();
+        cache.is_some_and(|cache| cache.reclaim_one())
+    }
+
+    /// Attach checked reservations to actual Arrow backing buffers. Repeated
+    /// claims share existing reservations, including slices and nested arrays.
+    ///
+    /// # Errors
+    /// Returns an admission error if decoded buffers cannot fit after eviction,
+    /// or an Arrow error if reconstructing the unchanged data layout fails.
+    pub fn claim_batch(self: &Arc<Self>, batch: RecordBatch) -> Result<RecordBatch> {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|array| self.claim_data(array.to_data()).map(make_array))
+            .collect::<Result<Vec<_>>>()?;
+        let schema = batch.schema();
+        let rows = batch.num_rows();
+        drop(batch);
+        Ok(RecordBatch::try_new_with_options(
+            schema,
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// Bytes-owned buffers report zero Arrow capacity. Restore their charged
+    /// backing sizes for cache retention accounting, including nested/null data.
+    pub(crate) fn array_memory_size(&self, array: &dyn Array) -> usize {
+        array.get_array_memory_size() + self.claimed_capacity(&array.to_data())
+    }
+
+    fn claimed_capacity(&self, data: &ArrayData) -> usize {
+        let buffers = data
+            .buffers()
+            .iter()
+            .chain(data.nulls().map(NullBuffer::buffer));
+        let own: usize = buffers
+            .map(|buffer| {
+                let key = buffer.data_ptr().as_ptr() as usize;
+                let lease = self
+                    .buffers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    .and_then(Weak::upgrade);
+                lease.map_or(0, |lease| {
+                    lease.reservation.size().saturating_sub(buffer.capacity())
+                })
+            })
+            .sum();
+        own + data
+            .child_data()
+            .iter()
+            .map(|child| self.claimed_capacity(child))
+            .sum::<usize>()
+    }
+
+    fn claim_data(self: &Arc<Self>, data: ArrayData) -> Result<ArrayData> {
+        let buffers = data
+            .buffers()
+            .iter()
+            .map(|buffer| self.claim_buffer(buffer))
+            .collect::<Result<Vec<_>>>()?;
+        let children = data
+            .child_data()
+            .iter()
+            .map(|child| self.claim_data(child.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let nulls = data
+            .nulls()
+            .map(|nulls| {
+                self.claim_buffer(nulls.buffer()).map(|buffer| {
+                    NullBuffer::new(BooleanBuffer::new(buffer, nulls.offset(), nulls.len()))
+                })
+            })
+            .transpose()?;
+        Ok(data
+            .into_builder()
+            .buffers(buffers)
+            .child_data(children)
+            .nulls(nulls)
+            .build()?)
+    }
+
+    fn claim_buffer(self: &Arc<Self>, buffer: &Buffer) -> Result<Buffer> {
+        if buffer.is_empty() && buffer.capacity() == 0 {
+            return Ok(buffer.clone());
+        }
+        let key = buffer.data_ptr().as_ptr() as usize;
+        let existing = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .and_then(Weak::upgrade);
+        let lease = existing.map_or_else(|| self.reserve_buffer(key, buffer), Ok)?;
+        let wrapped = Buffer::from(bytes::Bytes::from_owner(BufferOwner {
+            buffer: buffer.clone(),
+            _lease: Arc::clone(&lease),
+        }));
+        let alias = wrapped.data_ptr().as_ptr() as usize;
+        if alias != key {
+            let inserted = {
+                let mut buffers = self
+                    .buffers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let existing = buffers
+                    .get(&alias)
+                    .is_some_and(|existing| std::ptr::eq(existing.as_ptr(), Arc::as_ptr(&lease)));
+                if !existing {
+                    buffers.insert(alias, Arc::downgrade(&lease));
+                }
+                drop(buffers);
+                !existing
+            };
+            if inserted {
+                lease
+                    .aliases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(alias);
+            }
+        }
+        Ok(wrapped)
+    }
+
+    fn reserve_buffer(self: &Arc<Self>, key: usize, buffer: &Buffer) -> Result<Arc<BufferLease>> {
+        let pool: Arc<dyn MemoryPool> = Arc::clone(self) as Arc<dyn MemoryPool>;
+        let reservation = MemoryConsumer::new("decoded-column-buffers").register(&pool);
+        reservation
+            .try_grow(buffer.capacity().max(buffer.len()))
+            .map_err(|error| DataFusionError::External(Box::new(CacheAdmissionDenied(error))))?;
+        let lease = Arc::new(BufferLease {
+            _backing: buffer.clone(),
+            reservation,
+            pool: Arc::downgrade(self),
+            aliases: Mutex::new(vec![key]),
+        });
+        let previous = {
+            let mut buffers = self
+                .buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = buffers.get(&key).and_then(Weak::upgrade);
+            let previous = previous.map_or_else(
+                || {
+                    buffers.insert(key, Arc::downgrade(&lease));
+                    None
+                },
+                Some,
+            );
+            drop(buffers);
+            previous
+        };
+        Ok(previous.unwrap_or(lease))
+    }
+}
+
+impl fmt::Display for SharedCacheMemoryPool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "shared-cache({})", self.inner)
+    }
+}
+
+impl MemoryPool for SharedCacheMemoryPool {
+    fn name(&self) -> &'static str {
+        "shared-cache"
+    }
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        // The DataFusion trait cannot deny infallible growth. Reclaim idle
+        // buffers first, then record any unavoidable pinned/transient overcommit.
+        while additional > self.limit.saturating_sub(self.reserved()) && self.reclaim_one() {}
+        let mut total = self
+            .total
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.grow(reservation, additional);
+        *total += additional;
+        self.peak.fetch_max(*total, Ordering::Relaxed);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        let mut total = self
+            .total
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.shrink(reservation, shrink);
+        *total -= shrink;
+    }
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        loop {
+            let result = {
+                let mut total = self
+                    .total
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if additional > self.limit.saturating_sub(*total) {
+                    let reserved = *total;
+                    drop(total);
+                    Err(DataFusionError::ResourcesExhausted(format!(
+                        "shared memory budget {} bytes: {} reserved, {} requested",
+                        self.limit, reserved, additional
+                    )))
+                } else {
+                    let result = self.inner.try_grow(reservation, additional).map(|()| {
+                        *total += additional;
+                        self.peak.fetch_max(*total, Ordering::Relaxed);
+                    });
+                    drop(total);
+                    result
+                }
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if !self.reclaim_one() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+    fn reserved(&self) -> usize {
+        *self
+            .total
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.limit)
+    }
+}
+
+#[derive(Debug)]
+struct BufferLease {
+    // Retain the allocation through alias removal, preventing address reuse
+    // while another thread could still upgrade the weak registry entry.
+    _backing: Buffer,
+    reservation: MemoryReservation,
+    pool: Weak<SharedCacheMemoryPool>,
+    aliases: Mutex<Vec<usize>>,
+}
+
+impl Drop for BufferLease {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            let mut buffers = pool
+                .buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let aliases = self
+                .aliases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for alias in aliases.iter() {
+                if buffers
+                    .get(alias)
+                    .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
+                {
+                    buffers.remove(alias);
+                }
+            }
+        }
+        // The reservation releases after registry locks have been dropped.
+    }
+}
+
+struct BufferOwner {
+    buffer: Buffer,
+    _lease: Arc<BufferLease>,
+}
+
+impl AsRef<[u8]> for BufferOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+}
+
+/// A cache-fill admission failure, distinguishable from errors in the reader.
+#[derive(Debug)]
+struct CacheAdmissionDenied(DataFusionError);
+
+impl fmt::Display for CacheAdmissionDenied {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "decoded column cache admission denied: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CacheAdmissionDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(crate) fn is_cache_admission_denied(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(error) if error.is::<CacheAdmissionDenied>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    #[test]
+    fn recursive_claim_preserves_types_nulls_and_sliced_buffer_pins() {
+        let fields = vec![
+            Arc::new(Field::new("id", DataType::Int64, true)),
+            Arc::new(Field::new("name", DataType::Utf8, true)),
+        ];
+        let array = StructArray::new(
+            fields.clone().into(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("one"), None, Some("three")])) as ArrayRef,
+            ],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "nested",
+            DataType::Struct(fields.into()),
+            false,
+        )]));
+        let original = RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
+        let claimed = pool.claim_batch(original.clone()).unwrap();
+        assert_eq!(claimed, original);
+        assert_eq!(
+            pool.array_memory_size(claimed.column(0).as_ref()),
+            original.column(0).get_array_memory_size(),
+            "retention footprint preserves original backing capacities"
+        );
+        let bytes = pool.reserved();
+        assert!(bytes > 0);
+        let slice = claimed.slice(1, 1);
+        let second = pool.claim_batch(slice).unwrap();
+        assert_eq!(
+            pool.reserved(),
+            bytes,
+            "repeated sliced claims share backing reservations"
+        );
+        drop(original);
+        drop(claimed);
+        assert_eq!(
+            pool.reserved(),
+            bytes,
+            "nested slice retains all referenced buffers"
+        );
+        let nested = second
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(nested.column(0).is_null(0));
+        assert!(nested.column(1).is_null(0));
+        drop(second);
+        assert_eq!(pool.reserved(), 0);
+        assert!(pool.buffers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_slice_still_accounts_its_backing_allocation() {
+        let values = Int64Array::from(vec![1, 2, 3, 4]);
+        let slice = values.slice(0, 0);
+        let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(slice)]).unwrap();
+        let batch = pool.claim_batch(batch).unwrap();
+        assert!(
+            pool.reserved() > 0,
+            "zero rows do not imply zero allocated buffers"
+        );
+        drop(values);
+        drop(batch);
+        assert_eq!(pool.reserved(), 0);
+    }
+    #[test]
+    fn dictionary_keys_and_values_are_zero_copy_and_accounted() {
+        use datafusion::arrow::array::{DictionaryArray, Int8Array};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        let dictionary = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(StringArray::from(vec!["red", "blue"])),
+        )
+        .unwrap();
+        let data = dictionary.to_data();
+        let keys = data.buffers()[0].as_ptr();
+        let values = data.child_data()[0].buffers()[1].as_ptr();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "label",
+            dictionary.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(dictionary)]).unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
+        let claimed = pool.claim_batch(batch).unwrap();
+        let claimed_data = claimed.column(0).to_data();
+        assert_eq!(claimed_data.buffers()[0].as_ptr(), keys);
+        assert_eq!(claimed_data.child_data()[0].buffers()[1].as_ptr(), values);
+        assert!(claimed.column(0).is_null(1));
+        assert!(pool.reserved() > 0);
+        drop(data);
+        drop(claimed);
+        assert!(
+            pool.reserved() > 0,
+            "ArrayData copies retain buffer reservations"
+        );
+        drop(claimed_data);
+        assert_eq!(pool.reserved(), 0);
+    }
+}

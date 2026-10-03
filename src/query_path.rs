@@ -109,7 +109,7 @@ fn walk_plan(
     metadata_only_found: &mut bool,
     inverted_count_found: &mut bool,
 ) {
-    if let Some(exec) = plan.as_any().downcast_ref::<SegmentQueryExec>() {
+    if let Some(exec) = plan.downcast_ref::<SegmentQueryExec>() {
         *found = true;
         if exec.is_metadata_only() {
             *metadata_only_found = true;

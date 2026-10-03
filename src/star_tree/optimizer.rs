@@ -1397,15 +1397,13 @@ impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
     async fn create_physical_plan(
         &self,
         logical_plan: &LogicalPlan,
-        session_state: &datafusion::execution::SessionState,
+        session: &dyn datafusion::catalog::Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_planner::PhysicalPlanner;
         let planner = datafusion::physical_planner::DefaultPhysicalPlanner::with_extension_planners(
             self.extension_planners.clone(),
         );
-        planner
-            .create_physical_plan(logical_plan, session_state)
-            .await
+        planner.create_physical_plan(logical_plan, session).await
     }
 }
 

@@ -100,6 +100,8 @@ pub struct ReplState {
     /// background retention/compaction tasks so file replacements and
     /// deletions can invalidate stale entries.
     pub parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// Shared storage cache, invalidated by retention, compaction, and DROP.
+    pub decoded_column_cache: Option<Arc<rust_olap::column_cache::DecodedColumnCache>>,
     /// Zero-budget star-tree LRU cache shared with the live
     /// `MutableTableProvider` native-scan path so all four index caches are
     /// threaded from the single construction point in `main.rs` (FLA-113). The
@@ -133,6 +135,17 @@ pub struct ReplState {
 }
 
 impl ReplState {
+    pub(crate) fn set_decoded_column_cache(
+        &mut self,
+        cache: Arc<rust_olap::column_cache::DecodedColumnCache>,
+    ) {
+        self.retention_task
+            .set_decoded_column_cache(Arc::clone(&cache));
+        self.compaction_task
+            .set_decoded_column_cache(Arc::clone(&cache));
+        self.decoded_column_cache = Some(cache);
+    }
+
     pub(crate) fn new(
         catalog: &Arc<RwLock<Catalog>>,
         data_dir: &std::path::Path,
@@ -188,6 +201,7 @@ impl ReplState {
             bitmap_registry,
             table_provider_registry,
             parquet_metadata_cache,
+            decoded_column_cache: None,
             object_store_config,
             star_tree_cache,
             inverted_cache,
@@ -336,7 +350,12 @@ async fn handle_input(
         if repl_state.active_ingestions.contains_key(table_name) {
             handle_stop(ctx, table_name, catalog, repl_state).await?;
         }
-        handle_drop(catalog, data_dir, table_name)?;
+        handle_drop(
+            catalog,
+            data_dir,
+            table_name,
+            repl_state.decoded_column_cache.as_deref(),
+        )?;
         return Ok(false);
     }
 

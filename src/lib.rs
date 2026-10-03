@@ -5,7 +5,10 @@
 
 pub mod bitmap_registry;
 pub mod bloom_filter;
+pub mod cache_memory_pool;
+pub mod cached_parquet_source;
 pub mod catalog;
+pub mod column_cache;
 pub mod compaction;
 pub mod cube_index;
 pub mod health;
@@ -22,6 +25,7 @@ pub mod ingestion;
 pub mod inverted_index;
 pub mod object_storage;
 pub mod parquet_metadata_cache;
+pub(crate) mod parquet_object_reader;
 pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;

@@ -30,7 +30,7 @@ pub struct Cli {
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
 
-    /// Memory limit for `DataFusion` query execution (e.g. 3G, 512M, 1073741824).
+    /// Shared memory limit for queries and decoded columns (e.g. 3G, 512M).
     /// Defaults to 75% of available system memory.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
@@ -40,6 +40,12 @@ pub struct Cli {
     /// under memory pressure.
     #[arg(long, default_value = "256M", env = "FLAREDB_INDEX_CACHE_SIZE")]
     pub index_cache_size: String,
+
+    /// Decoded column retention ceiling within the shared memory limit.
+    /// Default: auto (borrow unused shared memory). Queries reclaim idle entries.
+    /// Set 0 to disable retention, or specify a ceiling such as 512M or 2G.
+    #[arg(long, default_value = "auto", env = "FLAREDB_COLUMN_CACHE_SIZE")]
+    pub column_cache_size: String,
 
     /// Maximum memory for the inverted index LRU cache (e.g. 256M, 1G).
     /// Default: 256M. Inverted indexes are loaded lazily on first query and
@@ -250,7 +256,7 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<usize> {
         tracing::info!(
             detected_mb = total / (1024 * 1024),
             limit_mb = limit / (1024 * 1024),
-            "Auto-detected system memory, using 75% for DataFusion memory pool"
+            "Auto-detected system memory, using 75% for queries and decoded columns"
         );
         return Ok(limit);
     }
@@ -261,9 +267,43 @@ pub fn resolve_memory_limit(cli_memory_limit: Option<&str>) -> Result<usize> {
     Ok(0)
 }
 
+/// Resolve the retention ceiling; cached columns share the query memory budget.
+pub fn resolve_column_cache_size(value: &str, memory_limit: usize) -> Result<usize> {
+    if value.eq_ignore_ascii_case("auto") {
+        if memory_limit == 0 {
+            bail!(
+                "cannot size the decoded column cache without a memory limit; specify --memory-limit"
+            );
+        }
+        return Ok(memory_limit);
+    }
+    let bytes = parse_memory_size(value)
+        .with_context(|| format!("invalid --column-cache-size value: '{value}'"))?;
+    if bytes > 0 && memory_limit == 0 {
+        bail!("decoded column caching requires a shared memory limit; specify --memory-limit");
+    }
+    if bytes > memory_limit {
+        bail!("--column-cache-size must not exceed the shared --memory-limit");
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_column_cache_uses_shared_budget() {
+        assert_eq!(resolve_column_cache_size("auto", 1 << 30).unwrap(), 1 << 30);
+        assert_eq!(
+            resolve_column_cache_size("auto", 16 << 30).unwrap(),
+            16 << 30
+        );
+        assert_eq!(resolve_column_cache_size("0", 0).unwrap(), 0);
+        assert!(resolve_column_cache_size("auto", 0).is_err());
+        assert!(resolve_column_cache_size("1G", 0).is_err());
+        assert!(resolve_column_cache_size("2G", 1 << 30).is_err());
+    }
 
     #[test]
     fn parse_memory_size_gigabytes() {

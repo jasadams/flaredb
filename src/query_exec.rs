@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -10,6 +9,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchemaRef, DataFusionError, Result};
 use datafusion::execution::TaskContext;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, PlanProperties};
@@ -21,6 +21,7 @@ use datafusion::physical_plan::{
 use rayon::prelude::*;
 
 use crate::catalog::Catalog;
+use crate::column_cache::DecodedColumnCache;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
@@ -271,12 +272,31 @@ impl SegmentQueryExec {
     ///
     /// Pre-registers scan-path parquet files into a cached
     /// `SessionContext` so `execute()` doesn't pay setup cost per query.
+    #[cfg(test)]
     pub(crate) fn new(
         table_name: String,
         segments: Vec<Arc<dyn Segment>>,
         request: AggregationRequest,
         schema: SchemaRef,
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    ) -> Self {
+        Self::new_with_runtime(
+            table_name,
+            segments,
+            request,
+            schema,
+            object_store_config,
+            None,
+        )
+    }
+
+    fn new_with_runtime(
+        table_name: String,
+        segments: Vec<Arc<dyn Segment>>,
+        request: AggregationRequest,
+        schema: SchemaRef,
+        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+        runtime: Option<&Arc<RuntimeEnv>>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -337,7 +357,7 @@ impl SegmentQueryExec {
         let scan_ctx = if scan_paths.is_empty() {
             None
         } else {
-            match Self::build_scan_context(&scan_paths, &request, object_store_config) {
+            match Self::build_scan_context(&scan_paths, &request, object_store_config, runtime) {
                 Ok(sc) => Some(Arc::new(sc)),
                 Err(e) => {
                     tracing::warn!("failed to build scan context: {e}");
@@ -354,6 +374,7 @@ impl SegmentQueryExec {
                 &request,
                 cube_dimensions.as_deref().unwrap_or(&[]),
                 object_store_config,
+                runtime,
             ) {
                 Ok(sc) => Some(Arc::new(sc)),
                 Err(e) => {
@@ -378,13 +399,12 @@ impl SegmentQueryExec {
         scan_paths: &[String],
         request: &AggregationRequest,
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+        runtime: Option<&Arc<RuntimeEnv>>,
     ) -> anyhow::Result<ScanContext> {
         let handle = tokio::runtime::Handle::current();
         tokio::task::block_in_place(|| {
             handle.block_on(async {
-                let ctx = datafusion::prelude::SessionContext::new_with_config(
-                    crate::default_session_config(),
-                );
+                let ctx = Self::local_context(runtime);
                 if let Some(s3_config) = object_store_config {
                     crate::register_s3_object_store(&ctx, s3_config)
                         .map_err(|e| anyhow::anyhow!("register S3 object store: {e}"))?;
@@ -423,18 +443,33 @@ impl SegmentQueryExec {
         })
     }
 
+    /// Worker-local scan and cube operators share the calling query's runtime
+    /// so they reserve memory from the same pool as its other operators.
+    fn local_context(runtime: Option<&Arc<RuntimeEnv>>) -> datafusion::prelude::SessionContext {
+        runtime.map_or_else(
+            || {
+                datafusion::prelude::SessionContext::new_with_config(crate::default_session_config())
+            },
+            |runtime| {
+                datafusion::prelude::SessionContext::new_with_config_rt(
+                    crate::default_session_config(),
+                    Arc::clone(runtime),
+                )
+            },
+        )
+    }
+
     fn build_cube_context(
         cube_paths: &[String],
         request: &AggregationRequest,
         dimensions: &[String],
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+        runtime: Option<&Arc<RuntimeEnv>>,
     ) -> anyhow::Result<ScanContext> {
         let handle = tokio::runtime::Handle::current();
         tokio::task::block_in_place(|| {
             handle.block_on(async {
-                let ctx = datafusion::prelude::SessionContext::new_with_config(
-                    crate::default_session_config(),
-                );
+                let ctx = Self::local_context(runtime);
                 if let Some(s3_config) = object_store_config {
                     crate::register_s3_object_store(&ctx, s3_config)
                         .map_err(|e| anyhow::anyhow!("register S3 object store for cube: {e}"))?;
@@ -583,8 +618,14 @@ impl ExecutionPlan for SegmentQueryExec {
         "SegmentQueryExec"
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        // This leaf executes an aggregation request, with no physical expressions.
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -1139,6 +1180,8 @@ pub struct SegmentQueryPlanner {
     /// `SegmentQueryExec` and on each `ParquetSegment` that has a remote
     /// `parquet_location`.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// Storage cache shared with native scans and fallback segment readers.
+    column_cache: Option<Arc<DecodedColumnCache>>,
     /// SEAM 2: resolves foreign Iceberg tables to index-only star-tree segments.
     /// `None` until an Iceberg catalog is attached. When set, a qualified
     /// `SegmentQueryNode` naming a foreign catalog routes here instead of the
@@ -1189,9 +1232,17 @@ impl SegmentQueryPlanner {
             bloom_cache,
             range_cache,
             object_store_config: None,
+            column_cache: None,
             iceberg_segment_source: None,
             iceberg_sink: None,
         }
+    }
+
+    /// Attach storage-owned decoded columns to fallback segment readers.
+    #[must_use]
+    pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
+        self.column_cache = Some(cache);
+        self
     }
 
     /// Attach the owned-table Iceberg sink (Phase 4 hybrid read). Owned tables
@@ -1528,6 +1579,10 @@ impl SegmentQueryPlanner {
                 seg.parquet_location.clone(),
                 seg.size_bytes,
             );
+            let ps = match &self.column_cache {
+                Some(cache) => ps.with_column_cache(Arc::clone(cache)),
+                None => ps,
+            };
             // Wire in the S3 config for segments with remote Parquet locations
             // so query_via_scan_async can register the object store on its
             // ephemeral SessionContext. Fail early if the config is missing —
@@ -1598,7 +1653,8 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
         node: &dyn datafusion::logical_expr::UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
         _physical_inputs: &[Arc<dyn ExecutionPlan>],
-        _session_state: &datafusion::execution::SessionState,
+        session: &dyn datafusion::catalog::Session,
+        _planning_ctx: &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(query_node) = node.as_any().downcast_ref::<SegmentQueryNode>() else {
             return Ok(None); // Not our node — delegate to another planner.
@@ -1616,12 +1672,13 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                     foreign.qualified()
                 ))
             })?;
-            let exec = SegmentQueryExec::new(
+            let exec = SegmentQueryExec::new_with_runtime(
                 foreign.qualified(),
                 segments,
                 query_node.request().clone(),
                 query_node.output_arrow_schema(),
                 self.object_store_config.as_deref(),
+                Some(session.runtime_env()),
             );
             return Ok(Some(Arc::new(exec)));
         }
@@ -1689,12 +1746,13 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             }
         }
 
-        let exec = SegmentQueryExec::new(
+        let exec = SegmentQueryExec::new_with_runtime(
             query_node.table_name().to_owned(),
             segments,
             query_node.request().clone(),
             query_node.output_arrow_schema(),
             self.object_store_config.as_deref(),
+            Some(session.runtime_env()),
         );
         Ok(Some(Arc::new(exec)))
     }

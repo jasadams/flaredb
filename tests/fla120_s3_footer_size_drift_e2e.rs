@@ -234,7 +234,11 @@ fn catalog_row_count(
         .map(|s| s.row_count)
 }
 
-fn catalog_size_bytes(catalog: &Arc<RwLock<Catalog>>, table: &str, segment_id: &str) -> Option<u64> {
+fn catalog_size_bytes(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment_id: &str,
+) -> Option<u64> {
     let cat = catalog.read().expect("catalog read");
     cat.get_table(table)?
         .segments()
@@ -293,7 +297,10 @@ async fn run_compaction_until<F: FnMut() -> bool>(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     task.shutdown().await;
-    assert!(satisfied, "compaction did not reach the expected state within 10s");
+    assert!(
+        satisfied,
+        "compaction did not reach the expected state within 10s"
+    );
 }
 
 /// Drive the real `BackgroundIndexer` to rewrite the segment Parquet with a
@@ -498,7 +505,9 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
     //    ParquetMetadataCache holds a warm footer. ──
     drop(catalog);
     drop(bitmaps);
-    let catalog2 = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("reload catalog")));
+    let catalog2 = Arc::new(RwLock::new(
+        Catalog::load(&data_dir).expect("reload catalog"),
+    ));
 
     // The reloaded catalog still carries the drifted size_bytes and no local file.
     let reloaded_size = catalog_size_bytes(&catalog2, "profiles", &segment_id).expect("size");

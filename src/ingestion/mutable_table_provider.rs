@@ -7,7 +7,6 @@
 //! in-memory mutable segments for real-time query access during streaming
 //! ingestion.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -237,7 +236,7 @@ impl MutableTableProvider {
             .read()
             .expect("immutable_table lock poisoned");
         guard
-            .as_any()
+            .as_ref()
             .downcast_ref::<crate::table_provider::SegmentTable>()
             .expect("immutable backing table is always a SegmentTable")
             .segments()
@@ -347,10 +346,6 @@ impl MutableTableProvider {
 
 #[async_trait]
 impl TableProvider for MutableTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -449,10 +444,7 @@ impl TableProvider for MutableTableProvider {
 
         // Determine whether the immutable plan produces any data. An EmptyExec
         // with no rows means there are no Parquet segments.
-        let immutable_is_empty = immutable_plan
-            .as_any()
-            .downcast_ref::<EmptyExec>()
-            .is_some();
+        let immutable_is_empty = immutable_plan.downcast_ref::<EmptyExec>().is_some();
         let plan = match (immutable_is_empty, mutable_plans.is_empty()) {
             // No mutable data — return the immutable plan as-is (may be
             // EmptyExec if there are no Parquet segments either).

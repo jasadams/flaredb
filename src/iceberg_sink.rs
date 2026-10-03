@@ -674,8 +674,8 @@ impl IcebergSink {
             files.push(CommittedDataFile {
                 segment_id: segment_id.clone(),
                 url,
-                record_count: task.record_count.unwrap_or(0),
-                size_bytes: task.length,
+                record_count: task.record_count().unwrap_or(0),
+                size_bytes: task.length(),
             });
         }
         Ok(files)

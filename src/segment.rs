@@ -58,7 +58,7 @@ pub(crate) fn build_writer_properties(
                 .set_column_bloom_filter_enabled(col_path.clone(), true)
                 .set_column_bloom_filter_fpp(col_path.clone(), config.fpp);
             if let Some(ndv) = config.ndv {
-                builder = builder.set_column_bloom_filter_ndv(col_path, ndv);
+                builder = builder.set_column_bloom_filter_max_ndv(col_path, ndv);
             }
         }
     }
@@ -1042,161 +1042,111 @@ mod tests {
         }
     }
 
-    /// Serialize a thrift struct to bytes using the compact protocol.
-    #[allow(deprecated)]
-    fn serialize_thrift<T: parquet::thrift::TSerializable>(value: &T) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut protocol = parquet::thrift::TCompactOutputProtocol::new(&mut buf);
-        value
-            .write_to_out_protocol(&mut protocol)
-            .expect("thrift serialization should succeed");
-        buf
+    /// Encode one consecutive i32 field in the Thrift compact protocol.
+    /// The fixture's field IDs are consecutive, so each field uses delta=1
+    /// and compact type=5 (i32). Values use unsigned varints after zigzag.
+    fn write_next_compact_i32(bytes: &mut Vec<u8>, value: i32) {
+        bytes.push(0x15);
+        let mut encoded = value.cast_unsigned().wrapping_shl(1) ^ (value >> 31).cast_unsigned();
+        while encoded >= 0x80 {
+            bytes.push(u8::try_from(encoded & 0x7f).expect("seven bits fit in u8") | 0x80);
+            encoded >>= 7;
+        }
+        bytes.push(u8::try_from(encoded).expect("final varint byte fits in u8"));
     }
 
-    /// Build the thrift `FileMetaData` footer for a single INT32 column.
-    #[allow(deprecated)]
+    /// Build the public metadata representation for one required INT32 column.
     fn build_int32_footer(
         num_values: usize,
         data_page_offset: i64,
         column_total_size: i64,
-    ) -> parquet::format::FileMetaData {
-        use parquet::format::{
-            self, ColumnChunk, ColumnMetaData, CompressionCodec, Encoding, FieldRepetitionType,
-            FileMetaData, RowGroup, SchemaElement, Type,
+    ) -> parquet::file::metadata::ParquetMetaData {
+        use parquet::basic::{Compression, Encoding, Repetition, Type as PhysicalType};
+        use parquet::file::metadata::{
+            ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
         };
+        use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
 
-        let num_values_i64 = i64::try_from(num_values).expect("num values fits in i64");
-
-        let schema = vec![
-            SchemaElement::new(
-                None::<Type>,
-                None::<i32>,
-                None::<FieldRepetitionType>,
-                "schema".to_owned(),
-                1_i32,
-                None::<format::ConvertedType>,
-                None::<i32>,
-                None::<i32>,
-                None::<i32>,
-                None::<format::LogicalType>,
-            ),
-            SchemaElement::new(
-                Type::INT32,
-                None::<i32>,
-                FieldRepetitionType::REQUIRED,
-                "value".to_owned(),
-                None::<i32>,
-                None::<format::ConvertedType>,
-                None::<i32>,
-                None::<i32>,
-                None::<i32>,
-                None::<format::LogicalType>,
-            ),
-        ];
-
-        let col_metadata = ColumnMetaData::new(
-            Type::INT32,
-            vec![Encoding::PLAIN],
-            vec!["value".to_owned()],
-            CompressionCodec::UNCOMPRESSED,
-            num_values_i64,
-            column_total_size,
-            column_total_size,
-            None::<Vec<format::KeyValue>>,
-            data_page_offset,
-            None::<i64>,
-            None::<i64>,
-            None::<format::Statistics>,
-            None::<Vec<format::PageEncodingStats>>,
-            None::<i64>,
-            None::<i32>,
-            None::<format::SizeStatistics>,
-            None::<format::GeospatialStatistics>,
-        );
-
-        let column_chunk = ColumnChunk::new(
-            None::<String>,
-            0_i64,
-            col_metadata,
-            None::<i64>,
-            None::<i32>,
-            None::<i64>,
-            None::<i32>,
-            None::<format::ColumnCryptoMetaData>,
-            None::<Vec<u8>>,
-        );
-
-        let row_group = RowGroup::new(
-            vec![column_chunk],
-            column_total_size,
-            num_values_i64,
-            None::<Vec<format::SortingColumn>>,
-            data_page_offset,
-            column_total_size,
-            None::<i16>,
-        );
-
-        FileMetaData::new(
+        let num_values = i64::try_from(num_values).expect("num values fit in i64");
+        let field = SchemaType::primitive_type_builder("value", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .expect("required INT32 field should be valid");
+        let schema = SchemaType::group_type_builder("schema")
+            .with_fields(vec![Arc::new(field)])
+            .build()
+            .expect("schema should be valid");
+        let descriptor = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+        let column = ColumnChunkMetaData::builder(descriptor.column(0))
+            .set_encodings(vec![Encoding::PLAIN])
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_num_values(num_values)
+            .set_total_compressed_size(column_total_size)
+            .set_total_uncompressed_size(column_total_size)
+            .set_data_page_offset(data_page_offset)
+            .build()
+            .expect("column metadata should be valid");
+        let row_group = RowGroupMetaData::builder(Arc::clone(&descriptor))
+            .set_num_rows(num_values)
+            .set_total_byte_size(column_total_size)
+            .set_file_offset(data_page_offset)
+            .set_column_metadata(vec![column])
+            .build()
+            .expect("row group metadata should be valid");
+        let file = FileMetaData::new(
             1,
-            schema,
-            num_values_i64,
-            vec![row_group],
-            None::<Vec<format::KeyValue>>,
-            "rust-olap test".to_owned(),
-            None::<Vec<format::ColumnOrder>>,
-            None::<format::EncryptionAlgorithm>,
-            None::<Vec<u8>>,
-        )
+            num_values,
+            Some("rust-olap test".to_owned()),
+            None,
+            descriptor,
+            None,
+        );
+        ParquetMetaData::new(file, vec![row_group])
     }
 
-    /// Build a minimal valid Parquet file from scratch with CRC32 checksums
-    /// in every page header.
-    ///
-    /// The file contains a single column of INT32 PLAIN-encoded values with
-    /// no compression, no dictionary, and no repetition/definition levels.
-    #[allow(deprecated)]
+    /// Build one PLAIN INT32 page with a CRC-bearing compact `PageHeader`.
+    /// Required values have no compression, dictionary, or level payloads.
     fn build_parquet_with_crc(values: &[i32]) -> Vec<u8> {
-        use parquet::format::{self, DataPageHeader, Encoding, PageHeader, PageType};
+        use parquet::file::metadata::ParquetMetaDataWriter;
 
-        let page_data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let page_data: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let page_size = i32::try_from(page_data.len()).expect("page data fits in i32");
         let crc = crc32fast::hash(&page_data);
+        let mut header = Vec::new();
+        // PageHeader: 1=DATA_PAGE enum, 2=uncompressed size,
+        // 3=compressed size, 4=CRC (signed i32, preserving all bits).
+        for value in [0, page_size, page_size, crc.cast_signed()] {
+            write_next_compact_i32(&mut header, value);
+        }
+        // Field 5 is DataPageHeader: delta=1, compact type=12 (struct).
+        header.push(0x1c);
+        // DataPageHeader: 1=num_values, 2=PLAIN value encoding,
+        // 3=PLAIN definition-level encoding, 4=PLAIN repetition encoding.
+        for value in [
+            i32::try_from(values.len()).expect("value count fits in i32"),
+            0,
+            0,
+            0,
+        ] {
+            write_next_compact_i32(&mut header, value);
+        }
+        header.extend_from_slice(&[0, 0]); // STOP nested struct, then PageHeader.
 
-        let page_header = PageHeader::new(
-            PageType::DATA_PAGE,
-            page_size,
-            page_size,
-            crc.cast_signed(),
-            DataPageHeader::new(
-                i32::try_from(values.len()).expect("value count fits in i32"),
-                Encoding::PLAIN,
-                Encoding::PLAIN,
-                Encoding::PLAIN,
-                None::<format::Statistics>,
-            ),
-            None::<format::IndexPageHeader>,
-            None::<format::DictionaryPageHeader>,
-            None::<format::DataPageHeaderV2>,
-        );
-
-        let header_bytes = serialize_thrift(&page_header);
-
-        let magic = b"PAR1";
-        let data_page_offset = i64::try_from(magic.len()).expect("offset fits in i64");
+        let data_page_offset = 4;
         let column_total_size =
-            i64::try_from(header_bytes.len() + page_data.len()).expect("total size fits in i64");
-
-        let footer = build_int32_footer(values.len(), data_page_offset, column_total_size);
-        let footer_bytes = serialize_thrift(&footer);
-        let footer_len = u32::try_from(footer_bytes.len()).expect("footer length fits in u32");
-
+            i64::try_from(header.len() + page_data.len()).expect("column size fits in i64");
+        let metadata = build_int32_footer(values.len(), data_page_offset, column_total_size);
         let mut file_bytes = Vec::new();
-        file_bytes.extend_from_slice(magic);
-        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(b"PAR1");
+        file_bytes.extend_from_slice(&header);
         file_bytes.extend_from_slice(&page_data);
-        file_bytes.extend_from_slice(&footer_bytes);
-        file_bytes.extend_from_slice(&footer_len.to_le_bytes());
-        file_bytes.extend_from_slice(magic);
+        // The public writer appends the footer, its little-endian length, and PAR1.
+        ParquetMetaDataWriter::new(&mut file_bytes, &metadata)
+            .finish()
+            .expect("footer serialization should succeed");
         file_bytes
     }
 

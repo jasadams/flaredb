@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::*;
 use rust_olap::catalog::Catalog;
@@ -24,7 +23,7 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::topk_pushdown::TopKPushdown;
 
-use cli::{Cli, parse_memory_size, resolve_memory_limit};
+use cli::{Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit};
 use recovery::{recover_indexes, recover_ingestions};
 use repl::{ReplState, repl_loop, spawn_task_monitor};
 use table_config_loader::load_table_configs;
@@ -123,6 +122,26 @@ async fn main() -> Result<()> {
         256 * 1024 * 1024,
     ));
 
+    let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
+    let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?;
+    let memory_pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
+        if memory_limit_bytes == 0 {
+            usize::MAX
+        } else {
+            memory_limit_bytes
+        },
+    ));
+    let column_cache = rust_olap::column_cache::DecodedColumnCache::with_memory_pool(
+        column_cache_bytes,
+        Arc::clone(&memory_pool),
+        const { std::num::NonZeroUsize::new(16).unwrap() },
+    );
+    tracing::info!(
+        column_cache_bytes,
+        memory_limit_bytes,
+        "Decoded columns share query memory"
+    );
+
     let parquet_metadata_cache =
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(1024));
 
@@ -164,6 +183,10 @@ async fn main() -> Result<()> {
             range: Some(Arc::clone(&range_cache)),
         },
     );
+
+    if column_cache_bytes > 0 {
+        repl_state.set_decoded_column_cache(Arc::clone(&column_cache));
+    }
 
     // Single-copy step 4.4 (F2): share the validity-bitmap registry (populated by
     // recovery) with the native-scan provider so a bare `SELECT *` on an upsert
@@ -260,6 +283,7 @@ async fn main() -> Result<()> {
         Some(Arc::clone(&bloom_cache)),
         Some(Arc::clone(&range_cache)),
     )
+    .with_column_cache(Arc::clone(&column_cache))
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source));
@@ -275,25 +299,19 @@ async fn main() -> Result<()> {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let config = rust_olap::default_session_config().with_information_schema(true);
-
-    let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
+    let config = rust_olap::default_session_config()
+        .with_information_schema(true)
+        .with_extension(Arc::clone(&column_cache));
 
     let state = if memory_limit_bytes > 0 {
-        const TOP_CONSUMERS: std::num::NonZeroUsize =
-            const { std::num::NonZeroUsize::new(5).unwrap() };
-        let pool = Arc::new(TrackConsumersPool::new(
-            FairSpillPool::new(memory_limit_bytes),
-            TOP_CONSUMERS,
-        ));
         let runtime_env = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool)
+            .with_memory_pool(memory_pool)
             .build_arc()
             .context("failed to build DataFusion RuntimeEnv with memory pool")?;
 
         tracing::info!(
             memory_limit_mb = memory_limit_bytes / (1024 * 1024),
-            "DataFusion memory pool configured"
+            "Shared query and decoded-column memory pool configured"
         );
 
         SessionStateBuilder::new()
@@ -783,6 +801,7 @@ async fn run_read_replica(
 fn build_replica_config(cli: &Cli) -> Result<rust_olap::read_replica::ReadReplicaConfig> {
     let index_prefix = std::env::var("FLAREDB_ICEBERG_INDEX_PREFIX")
         .unwrap_or_else(|_| "flaredb-iceberg-startree".to_owned());
+    let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
     Ok(rust_olap::read_replica::ReadReplicaConfig {
         index_cache_bytes: parse_memory_size(&cli.index_cache_size).with_context(|| {
             format!(
@@ -804,8 +823,9 @@ fn build_replica_config(cli: &Cli) -> Result<rust_olap::read_replica::ReadReplic
                 cli.bloom_filter_cache_size
             )
         })?,
+        column_cache_bytes: resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?,
         range_cache_bytes: 256 * 1024 * 1024,
-        memory_limit_bytes: resolve_memory_limit(cli.memory_limit.as_deref())?,
+        memory_limit_bytes,
         index_prefix,
     })
 }

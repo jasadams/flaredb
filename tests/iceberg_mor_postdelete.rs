@@ -250,6 +250,7 @@ async fn star_tree_over_post_delete_rows_excludes_deleted() {
         .with_file_path(delete_file.file_path().to_owned())
         .with_file_size_in_bytes(delete_file.file_size_in_bytes())
         .with_file_type(delete_file.content_type())
+        .with_file_format(delete_file.file_format())
         .with_partition_spec_id(0)
         .with_equality_ids(delete_file.equality_ids())
         .build();
@@ -263,7 +264,8 @@ async fn star_tree_over_post_delete_rows_excludes_deleted() {
         .with_project_field_ids(vec![1, 2, 3])
         .with_deletes(vec![eq_delete])
         .with_case_sensitive(false)
-        .build();
+        .build()
+        .expect("valid equality-delete file scan task");
 
     // Drive the reader — the same engine `TableScan::to_arrow()` uses.
     let reader = ArrowReaderBuilder::new(file_io, Runtime::current()).build();

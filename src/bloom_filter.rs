@@ -3,9 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use datafusion::parquet::arrow::async_reader::{
-    ParquetObjectReader, ParquetRecordBatchStreamBuilder,
-};
+use datafusion::parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
@@ -13,6 +11,7 @@ use std::sync::Arc;
 
 use crate::index_cache::CacheableIndex;
 use crate::object_storage::{self, ObjectStorageConfig};
+use crate::parquet_object_reader::ObjectStoreParquetReader;
 
 // ---------------------------------------------------------------------------
 // BloomFilterSet — cached bloom filter data for a single segment
@@ -110,7 +109,7 @@ impl BloomFilterSet {
 
         // Reuse the cached footer so the builder issues NO footer read. The
         // reader only ever services the ranged bloom-region gets below.
-        let reader = ParquetObjectReader::new(store, obj_path);
+        let reader = ObjectStoreParquetReader::new(store, obj_path);
         let arrow_meta = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())
             .with_context(|| format!("failed to wrap Parquet metadata for {url}"))?;
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Queue compilation on hosts with rust-build; remain usable on other machines/CI.
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+    echo "Usage: scripts/dev-build <command> [arguments...]" >&2
+    exit 2
+fi
+if command -v rust-build >/dev/null 2>&1; then
+    exec rust-build "$@"
+fi
+exec "$@"

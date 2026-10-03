@@ -108,7 +108,7 @@ fn total_rows(results: &[datafusion::arrow::array::RecordBatch]) -> usize {
 /// `FilterExec` (because `supports_filters_pushdown` returns `Inexact`), so
 /// we walk the plan tree to find it.
 fn contains_empty_exec(plan: &dyn ExecutionPlan) -> bool {
-    if plan.as_any().downcast_ref::<EmptyExec>().is_some() {
+    if plan.downcast_ref::<EmptyExec>().is_some() {
         return true;
     }
     for child in plan.children() {
@@ -1758,7 +1758,7 @@ async fn build_s3_segment_tenant_with_bloom_and_inverted(
 }
 
 /// Build one S3-backed segment for the FLA-129 companion test: same fixture as
-/// `build_s3_segment_tenant_with_bloom_and_inverted` (tenant_id='acme' in all
+/// `build_s3_segment_tenant_with_bloom_and_inverted` (`tenant_id='acme'` in all
 /// rows) but with an inverted index on `tenant_id` and NO bloom filter.
 /// `with_index_columns` tells the segment that `tenant_id` is inverted-indexed
 /// but NOT bloom-covered, so `should_probe_bloom` returns `false` and the
@@ -1845,43 +1845,213 @@ async fn build_s3_segment_tenant_inverted_only(
 // FLA-132: on-read Parquet bloom filtering must be disabled on segment scans
 // ---------------------------------------------------------------------------
 
-/// Walk the executed plan tree and sum the RAW per-partition
-/// `bloom_filter_eval_time` `Time` metrics on the first node that has any.
-///
-/// `DataFusion`'s `ParquetFileMetrics::new` always REGISTERS this per-file
-/// `Time` metric, but the timer inside `prune_by_bloom_filters` only accrues
-/// when the on-read bloom pass actually runs (opener.rs:
-/// `if enable_bloom_filter && ...`). So a total of `0` proves the on-read bloom
-/// pass never executed for any file — no per-file bloom bitset was read from
-/// object storage — while a non-zero total proves it did. This is THE signal
-/// distinguishing the fixed path from the pre-fix path (which reset
-/// `bloom_filter_on_read` to `DataFusion`'s default `true` and spends
-/// milliseconds re-reading bloom bitsets).
-///
-/// We deliberately sum the raw per-metric `value()` rather than call
-/// `MetricsSet::sum_by_name`: `Time`'s aggregation adds a `.max(1)` 1ns floor
-/// PER metric instance (see `Time::add_duration`), so `sum_by_name` reports a
-/// small non-zero total (≈ one ns per registered per-file metric) even when
-/// every per-partition value is `0`/`NOT RECORDED`. Summing the underlying
-/// values directly reflects the true elapsed time with no synthetic floor.
-fn sum_bloom_filter_eval_time_ns(plan: &dyn ExecutionPlan) -> Option<usize> {
-    if let Some(metrics) = plan.metrics() {
-        let mut total: Option<usize> = None;
-        for metric in metrics.iter() {
-            if metric.value().name() == "bloom_filter_eval_time" {
-                *total.get_or_insert(0) += metric.value().as_usize();
-            }
+/// Records dedicated bloom-filter range requests, rather than timing a branch.
+/// `DataFusion` 55 starts its bloom timer even when on-read bloom is disabled.
+#[derive(Debug)]
+struct BloomReadStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    bloom_offsets: std::collections::HashMap<object_store::path::Path, Vec<u64>>,
+    bloom_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl BloomReadStore {
+    fn read_count(&self) -> usize {
+        self.bloom_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Display for BloomReadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BloomReadStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for BloomReadStore {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if let Some(object_store::GetRange::Bounded(range)) = &opts.range
+            && self
+                .bloom_offsets
+                .get(path)
+                .is_some_and(|offsets| offsets.contains(&range.start))
+        {
+            self.bloom_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(total) = total {
-            return Some(total);
-        }
+        self.inner.get_opts(path, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// Read footer offsets before installing the observer. Dedicated Parquet bloom
+/// reads start at these offsets; footer and column-data requests do not.
+async fn observe_bloom_reads(
+    ctx: &SessionContext,
+    bucket: &str,
+    num_segments: usize,
+) -> Arc<BloomReadStore> {
+    use object_store::ObjectStoreExt as _;
+    let url = url::Url::parse(&format!("s3://{bucket}")).expect("object store URL");
+    let store_url = datafusion::execution::object_store::ObjectStoreUrl::parse(url.as_str())
+        .expect("object store authority");
+    let inner = ctx
+        .runtime_env()
+        .object_store(store_url)
+        .expect("registered store");
+    let mut bloom_offsets = std::collections::HashMap::new();
+    for seg in 0..num_segments {
+        let path =
+            object_store::path::Path::from(format!("tables/events/fla129bloom{seg}/data.parquet"));
+        let bytes = inner
+            .get(&path)
+            .await
+            .expect("read fixture")
+            .bytes()
+            .await
+            .expect("fixture bytes");
+        let reader = datafusion::parquet::file::reader::SerializedFileReader::new(bytes)
+            .expect("fixture footer");
+        let offsets = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|group| {
+                group.columns().iter().filter_map(
+                    datafusion::parquet::file::metadata::ColumnChunkMetaData::bloom_filter_offset,
+                )
+            })
+            .map(|offset| u64::try_from(offset).expect("nonnegative bloom offset"))
+            .collect::<Vec<_>>();
+        assert!(
+            !offsets.is_empty(),
+            "fixture must contain embedded bloom filters"
+        );
+        bloom_offsets.insert(path, offsets);
+    }
+    let observer = Arc::new(BloomReadStore {
+        inner,
+        bloom_offsets,
+        bloom_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    ctx.register_object_store(
+        &url,
+        Arc::clone(&observer) as Arc<dyn object_store::ObjectStore>,
+    );
+    observer
+}
+
+fn assert_scan_bloom_option(plan: &dyn ExecutionPlan, enabled: bool) -> usize {
+    use datafusion::datasource::physical_plan::ParquetSource;
+    use datafusion::datasource::source::DataSourceExec;
+    let mut scans = 0;
+    if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
+        let (_, source) = exec
+            .downcast_to_file_source::<ParquetSource>()
+            .expect("fixture scans must use a typed ParquetSource");
+        assert_eq!(
+            source.table_parquet_options().global.bloom_filter_on_read,
+            enabled
+        );
+        scans += 1;
     }
     for child in plan.children() {
-        if let Some(v) = sum_bloom_filter_eval_time_ns(child.as_ref()) {
-            return Some(v);
-        }
+        scans += assert_scan_bloom_option(child.as_ref(), enabled);
     }
-    None
+    scans
+}
+
+async fn enabled_bloom_control(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    bucket: &str,
+    observer: &BloomReadStore,
+) -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::ScalarValue;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use object_store::ObjectStoreExt as _;
+
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new(
+            "tenant_id",
+            schema.index_of("tenant_id").expect("tenant column"),
+        )),
+        Operator::Eq,
+        Arc::new(Literal::new(ScalarValue::Utf8(Some("acme".to_owned())))),
+    ));
+    let source = ParquetSource::new(Arc::clone(schema))
+        .with_bloom_filter_on_read(true)
+        .with_predicate(predicate);
+    assert!(
+        source.filter().is_some(),
+        "control requires a physical predicate"
+    );
+    let path = object_store::path::Path::from("tables/events/fla129bloom0/data.parquet");
+    let meta = observer
+        .inner
+        .head(&path)
+        .await
+        .expect("control file metadata");
+    let config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse(format!("s3://{bucket}")).expect("control object store URL"),
+        Arc::new(source),
+    )
+    .with_file(PartitionedFile::new(path.to_string(), meta.size))
+    .build();
+    DataSourceExec::from_data_source(config)
 }
 
 /// FLA-132 CONTRACT TEST — the on-read bloom pass must NOT run on our segment
@@ -1900,12 +2070,9 @@ fn sum_bloom_filter_eval_time_ns(plan: &dyn ExecutionPlan) -> Option<usize> {
 ///       `row_groups_pruned_bloom_filter` metric shows the all-`add_matched`
 ///       no-op shape (`matched > 0, pruned == 0`), i.e. row groups reached the
 ///       opener's bloom branch.
-///   (b) `bloom_filter_eval_time == 0` — the opener took the DISABLED (`else`)
-///       branch and never read a bloom bitset. WITHOUT the
-///       `.with_bloom_filter_on_read(false)` fix in
-///       `SegmentTable::build_group_scan_config`, `bloom_filter_on_read`
-///       defaults to `true`, `prune_by_bloom_filters` runs, and this time is
-///       NON-ZERO — so this assertion fails on the pre-fix tree.
+///   (b) the typed scan source disables on-read bloom and executes zero
+///       dedicated bloom range requests. An enabled direct Parquet scan of the
+///       same object must issue bloom requests, proving the observer detects I/O.
 #[tokio::test]
 async fn bloom_on_read_disabled_on_segment_scan() {
     use rust_olap::index_cache::InvertedIndexCache;
@@ -1959,6 +2126,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     rust_olap::register_s3_object_store(&ctx, &config).expect("register s3 store");
     ctx.register_table("events", Arc::new(segment_table))
         .expect("register table");
+    let observer = observe_bloom_reads(&ctx, &config.bucket, NUM_SEGMENTS).await;
 
     // `tenant_id='acme'` is present in every segment, so the value is NOT pruned
     // — every segment is scanned. This is exactly when the on-read bloom pass
@@ -1972,6 +2140,11 @@ async fn bloom_on_read_disabled_on_segment_scan() {
         .await
         .expect("physical plan");
 
+    assert!(assert_scan_bloom_option(plan.as_ref(), false) > 0);
+    observer
+        .bloom_reads
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+
     // Keep a handle to the plan so we can read its accumulated metrics AFTER
     // execution — `collect` executes the same node instances behind this Arc.
     // Use the session's task context so the runtime env carries the registered
@@ -1981,8 +2154,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
         .await
         .expect("query should succeed");
 
-    // Sanity: the scan actually ran and produced rows (so eval_time == 0 is
-    // meaningful — it isn't zero merely because everything was pruned away).
+    // The scan must execute every segment: zero I/O cannot be due to pruning.
     assert_eq!(
         total_rows(&results),
         NUM_SEGMENTS * ROWS_PER_SEGMENT,
@@ -2006,19 +2178,27 @@ async fn bloom_on_read_disabled_on_segment_scan() {
          got pruned={pruned}"
     );
 
-    // (b) THE POINT: the on-read bloom pass never ran, so no per-file bloom
-    //     bitset was read from object storage. WITHOUT
-    //     `.with_bloom_filter_on_read(false)`, `bloom_filter_on_read` defaults
-    //     to `true`, `prune_by_bloom_filters` runs, and this total is
-    //     multi-millisecond (~5ms for this fixture on the pre-fix tree).
-    let eval_ns = sum_bloom_filter_eval_time_ns(plan_for_metrics.as_ref())
-        .expect("DataSourceExec must expose bloom_filter_eval_time metrics");
     assert_eq!(
-        eval_ns, 0,
-        "FLA-132: total bloom_filter_eval_time={eval_ns}ns — DataFusion ran its on-read bloom \
-         pass, re-reading each segment's bloom bitset from object storage. It must be 0: \
-         SegmentTable::build_group_scan_config sets .with_bloom_filter_on_read(false), so on-read \
-         bloom is disabled and we rely solely on our cached plan-time bloom pruning."
+        observer.read_count(),
+        0,
+        "disabled segment scans must not read embedded bloom filters"
+    );
+
+    // Construct the enabled control with an explicit physical predicate.
+    // SQL optimization can eliminate tenant_id='acme' for this constant-column
+    // fixture, which would skip bloom reads even when the option is enabled.
+    let control = enabled_bloom_control(&schema, &config.bucket, &observer).await;
+    assert!(assert_scan_bloom_option(control.as_ref(), true) > 0);
+    observer
+        .bloom_reads
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let control_rows = collect(control, ctx.task_ctx())
+        .await
+        .expect("enabled control scan");
+    assert_eq!(total_rows(&control_rows), ROWS_PER_SEGMENT);
+    assert!(
+        observer.read_count() > 0,
+        "enabled positive control must issue dedicated bloom range requests"
     );
 }
 
