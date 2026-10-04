@@ -212,7 +212,7 @@ impl Harness {
     /// `QUERY_STATS` slot plus the single-row COUNT value.
     async fn execute(&self, sql: &str) -> ExecOutcome {
         let (stats, count) = QUERY_STATS
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
                 let df = self
                     .ctx
                     .sql(sql)
@@ -233,7 +233,8 @@ impl Harness {
                             .value(0)
                     })
                     .unwrap_or(0);
-                let stats = QUERY_STATS.with(|slot| slot.borrow().clone());
+                let stats =
+                    QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
                 (stats, count)
             })
             .await;

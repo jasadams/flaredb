@@ -1845,12 +1845,12 @@ async fn build_s3_segment_tenant_inverted_only(
 // FLA-132: on-read Parquet bloom filtering must be disabled on segment scans
 // ---------------------------------------------------------------------------
 
-/// Records dedicated bloom-filter range requests, rather than timing a branch.
+/// Records any object-store read overlapping embedded bloom bytes.
 /// `DataFusion` 55 starts its bloom timer even when on-read bloom is disabled.
 #[derive(Debug)]
 struct BloomReadStore {
     inner: Arc<dyn object_store::ObjectStore>,
-    bloom_offsets: std::collections::HashMap<object_store::path::Path, Vec<u64>>,
+    bloom_ranges: std::collections::HashMap<object_store::path::Path, Vec<std::ops::Range<u64>>>,
     bloom_reads: std::sync::atomic::AtomicUsize,
 }
 
@@ -1890,16 +1890,19 @@ impl object_store::ObjectStore for BloomReadStore {
         path: &object_store::path::Path,
         opts: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if let Some(object_store::GetRange::Bounded(range)) = &opts.range
-            && self
-                .bloom_offsets
-                .get(path)
-                .is_some_and(|offsets| offsets.contains(&range.start))
+        let is_head = opts.head;
+        let result = self.inner.get_opts(path, opts).await?;
+        if !is_head
+            && self.bloom_ranges.get(path).is_some_and(|blooms| {
+                blooms
+                    .iter()
+                    .any(|bloom| result.range.start < bloom.end && bloom.start < result.range.end)
+            })
         {
             self.bloom_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.inner.get_opts(path, opts).await
+        Ok(result)
     }
 
     fn delete_stream(
@@ -1933,8 +1936,8 @@ impl object_store::ObjectStore for BloomReadStore {
     }
 }
 
-/// Read footer offsets before installing the observer. Dedicated Parquet bloom
-/// reads start at these offsets; footer and column-data requests do not.
+/// Read bloom ranges from footer offsets and lengths before installing the
+/// observer. Counting overlaps also catches coalesced and whole-object reads.
 async fn observe_bloom_reads(
     ctx: &SessionContext,
     bucket: &str,
@@ -1948,10 +1951,10 @@ async fn observe_bloom_reads(
         .runtime_env()
         .object_store(store_url)
         .expect("registered store");
-    let mut bloom_offsets = std::collections::HashMap::new();
+    let mut bloom_ranges = std::collections::HashMap::new();
     for seg in 0..num_segments {
         let path =
-            object_store::path::Path::from(format!("tables/events/fla129bloom{seg}/data.parquet"));
+            object_store::path::Path::from(format!("tables/events/bloomseg{seg}/data.parquet"));
         let bytes = inner
             .get(&path)
             .await
@@ -1961,26 +1964,27 @@ async fn observe_bloom_reads(
             .expect("fixture bytes");
         let reader = datafusion::parquet::file::reader::SerializedFileReader::new(bytes)
             .expect("fixture footer");
-        let offsets = reader
+        let ranges = reader
             .metadata()
             .row_groups()
             .iter()
-            .flat_map(|group| {
-                group.columns().iter().filter_map(
-                    datafusion::parquet::file::metadata::ColumnChunkMetaData::bloom_filter_offset,
-                )
+            .flat_map(|group| group.columns())
+            .filter_map(|column| {
+                column.bloom_filter_offset().map(|offset| {
+                    let start = u64::try_from(offset).expect("nonnegative bloom offset");
+                    let length =
+                        u64::try_from(column.bloom_filter_length().expect("fixture bloom length"))
+                            .expect("nonnegative bloom length");
+                    start..start + length
+                })
             })
-            .map(|offset| u64::try_from(offset).expect("nonnegative bloom offset"))
             .collect::<Vec<_>>();
-        assert!(
-            !offsets.is_empty(),
-            "fixture must contain embedded bloom filters"
-        );
-        bloom_offsets.insert(path, offsets);
+        assert!(!ranges.is_empty(), "fixture must contain embedded blooms");
+        bloom_ranges.insert(path, ranges);
     }
     let observer = Arc::new(BloomReadStore {
         inner,
-        bloom_offsets,
+        bloom_ranges,
         bloom_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     ctx.register_object_store(
@@ -2014,6 +2018,7 @@ async fn enabled_bloom_control(
     schema: &datafusion::arrow::datatypes::SchemaRef,
     bucket: &str,
     observer: &BloomReadStore,
+    num_segments: usize,
 ) -> Arc<dyn ExecutionPlan> {
     use datafusion::common::ScalarValue;
     use datafusion::datasource::listing::PartitionedFile;
@@ -2026,31 +2031,44 @@ async fn enabled_bloom_control(
 
     let predicate = Arc::new(BinaryExpr::new(
         Arc::new(Column::new(
-            "tenant_id",
-            schema.index_of("tenant_id").expect("tenant column"),
+            "event_id",
+            schema.index_of("event_id").expect("event column"),
         )),
         Operator::Eq,
-        Arc::new(Literal::new(ScalarValue::Utf8(Some("acme".to_owned())))),
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(
+            "event_aaaaaaaa".to_owned(),
+        )))),
     ));
     let source = ParquetSource::new(Arc::clone(schema))
         .with_bloom_filter_on_read(true)
+        .with_pushdown_filters(true)
+        // Avoid incidental bloom bytes in an oversized footer prefetch: the
+        // positive control must detect the bloom loader's own requests.
+        .with_metadata_size_hint(8)
         .with_predicate(predicate);
     assert!(
         source.filter().is_some(),
         "control requires a physical predicate"
     );
-    let path = object_store::path::Path::from("tables/events/fla129bloom0/data.parquet");
-    let meta = observer
-        .inner
-        .head(&path)
-        .await
-        .expect("control file metadata");
-    let config = FileScanConfigBuilder::new(
+    let mut builder = FileScanConfigBuilder::new(
         ObjectStoreUrl::parse(format!("s3://{bucket}")).expect("control object store URL"),
         Arc::new(source),
     )
-    .with_file(PartitionedFile::new(path.to_string(), meta.size))
-    .build();
+    .with_projection_indices(Some(vec![
+        schema.index_of("payload").expect("payload column"),
+    ]))
+    .expect("control payload projection");
+    for seg in 0..num_segments {
+        let path =
+            object_store::path::Path::from(format!("tables/events/bloomseg{seg}/data.parquet"));
+        let meta = observer
+            .inner
+            .head(&path)
+            .await
+            .expect("control file metadata");
+        builder = builder.with_file(PartitionedFile::new(path.to_string(), meta.size));
+    }
+    let config = builder.build();
     DataSourceExec::from_data_source(config)
 }
 
@@ -2058,24 +2076,17 @@ async fn enabled_bloom_control(
 /// scans (it duplicates our cached plan-time bloom pruning and, for an S3
 /// segment, re-reads each file's bloom bitset from object storage uncached).
 ///
-/// **Fixture:** 8 S3-backed segments where `tenant_id='acme'` appears in EVERY
-/// row and carries an embedded Parquet bloom filter. A `WHERE tenant_id='acme'`
-/// query therefore scans every segment (the value is present, so nothing is
-/// pruned) — the exact condition under which `DataFusion`'s on-read bloom pass
-/// would engage: an equality predicate on a bloom-covered column with surviving
-/// row groups.
+/// **Fixture:** 8 S3-backed segments with embedded blooms and overlapping
+/// `event_id` statistics. Each contains `event_aaaaaaaa`, so all files survive
+/// plan-time pruning. Other values prevent statistics from eliminating the
+/// equality predicate on the enabled control.
 ///
-/// **What this asserts (the MECHANISM, per CLAUDE.md):**
-///   (a) the scan actually ran the bloom decision point — the
-///       `row_groups_pruned_bloom_filter` metric shows the all-`add_matched`
-///       no-op shape (`matched > 0, pruned == 0`), i.e. row groups reached the
-///       opener's bloom branch.
-///   (b) the typed scan source disables on-read bloom and executes zero
-///       dedicated bloom range requests. An enabled direct Parquet scan of the
-///       same object must issue bloom requests, proving the observer detects I/O.
+/// **What this asserts (the MECHANISM, per CLAUDE.md):** remaining row groups
+/// reach the bloom decision point and execution reads no bytes overlapping
+/// embedded blooms. An enabled direct Parquet control scans the same eight files,
+/// fetches bloom bytes and returns exactly the same payload rows.
 #[tokio::test]
 async fn bloom_on_read_disabled_on_segment_scan() {
-    use rust_olap::index_cache::InvertedIndexCache;
     use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
 
     const NUM_SEGMENTS: usize = 8;
@@ -2095,18 +2106,15 @@ async fn bloom_on_read_disabled_on_segment_scan() {
         allow_http: true,
     });
 
-    let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
-
     let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
     let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
     for seg in 0..NUM_SEGMENTS {
-        let (seg_schema, seg_arc) = build_s3_segment_tenant_with_bloom_and_inverted(
+        let (seg_schema, seg_arc) = build_s3_bloom_segment_overlapping_stats(
             seg,
             ROWS_PER_SEGMENT,
             &csv_dir,
             &data_dir,
             &config,
-            &shared_inverted,
         )
         .await;
         if schema.is_none() {
@@ -2119,7 +2127,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     let segment_table = SegmentTable::new(
         Arc::clone(&schema),
         segments,
-        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(NUM_SEGMENTS)),
     );
 
     let ctx = SessionContext::new();
@@ -2128,10 +2136,8 @@ async fn bloom_on_read_disabled_on_segment_scan() {
         .expect("register table");
     let observer = observe_bloom_reads(&ctx, &config.bucket, NUM_SEGMENTS).await;
 
-    // `tenant_id='acme'` is present in every segment, so the value is NOT pruned
-    // — every segment is scanned. This is exactly when the on-read bloom pass
-    // would engage if it were enabled.
-    let sql = "SELECT user_id FROM events WHERE tenant_id = 'acme'";
+    // Every file survives; the observed I/O must come only from execution.
+    let sql = "SELECT payload FROM events WHERE event_id = 'event_aaaaaaaa'";
     let plan = ctx
         .sql(sql)
         .await
@@ -2140,7 +2146,17 @@ async fn bloom_on_read_disabled_on_segment_scan() {
         .await
         .expect("physical plan");
 
-    assert!(assert_scan_bloom_option(plan.as_ref(), false) > 0);
+    assert_bloom_scan_contract(plan, &ctx, &schema, &config.bucket, &observer, NUM_SEGMENTS).await;
+}
+
+async fn assert_bloom_scan_contract(
+    plan: Arc<dyn ExecutionPlan>,
+    ctx: &SessionContext,
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    bucket: &str,
+    observer: &BloomReadStore,
+    num_segments: usize,
+) {
     observer
         .bloom_reads
         .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2157,8 +2173,8 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     // The scan must execute every segment: zero I/O cannot be due to pruning.
     assert_eq!(
         total_rows(&results),
-        NUM_SEGMENTS * ROWS_PER_SEGMENT,
-        "tenant_id='acme' matches every row in every segment"
+        num_segments,
+        "the sentinel must match one row in every segment"
     );
 
     // (a) The opener reached its bloom branch: with on-read bloom disabled it
@@ -2174,7 +2190,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     );
     assert_eq!(
         pruned, 0,
-        "FLA-132: tenant_id='acme' is present, so no row group can be pruned by bloom; \
+        "FLA-132: the sentinel is present, so no row group can be pruned by bloom; \
          got pruned={pruned}"
     );
 
@@ -2184,10 +2200,10 @@ async fn bloom_on_read_disabled_on_segment_scan() {
         "disabled segment scans must not read embedded bloom filters"
     );
 
-    // Construct the enabled control with an explicit physical predicate.
-    // SQL optimization can eliminate tenant_id='acme' for this constant-column
-    // fixture, which would skip bloom reads even when the option is enabled.
-    let control = enabled_bloom_control(&schema, &config.bucket, &observer).await;
+    // Keep the production CachedParquetSource intact in the disabled run.
+    // Actual storage reads prove the contract without exposing its private
+    // inner source or allowing execution to rebind away a reader observer.
+    let control = enabled_bloom_control(schema, bucket, observer, num_segments).await;
     assert!(assert_scan_bloom_option(control.as_ref(), true) > 0);
     observer
         .bloom_reads
@@ -2195,10 +2211,18 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     let control_rows = collect(control, ctx.task_ctx())
         .await
         .expect("enabled control scan");
-    assert_eq!(total_rows(&control_rows), ROWS_PER_SEGMENT);
+    assert_eq!(total_rows(&control_rows), num_segments);
     assert!(
-        observer.read_count() > 0,
-        "enabled positive control must issue dedicated bloom range requests"
+        observer.read_count() >= num_segments,
+        "enabled positive control must issue bloom range requests for all files"
+    );
+    let mut disabled_payloads = collect_string_column(&results, "payload");
+    let mut enabled_payloads = collect_string_column(&control_rows, "payload");
+    disabled_payloads.sort();
+    enabled_payloads.sort();
+    assert_eq!(
+        disabled_payloads, enabled_payloads,
+        "enabled control must return the same rows"
     );
 }
 

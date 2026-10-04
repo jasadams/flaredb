@@ -1213,10 +1213,10 @@ async fn segment_query_populates_query_stats_for_http_include_stats() {
 
     let sql = "SELECT country, SUM(duration_ms) FROM t GROUP BY country";
     let stats = QUERY_STATS
-        .scope(std::cell::RefCell::new(None), async {
+        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
             let df = h.ctx.sql(sql).await.expect("SQL parse");
             let _batches = df.collect().await.expect("collect");
-            QUERY_STATS.with(|slot| slot.borrow().clone())
+            QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
         })
         .await;
 

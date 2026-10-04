@@ -78,8 +78,37 @@ cargo test --test iceberg_attach_e2e -- --ignored --nocapture
 
 ## Dependency note
 
-The Iceberg crates are git-pinned to `iceberg-rust` `main` @ `b4c73df` because
-the crates.io 0.9.x release is built against datafusion-52/arrow-57 and cannot
-share a `SessionContext` with FlareDB's datafusion-53/arrow-58 stack. This pin is
-temporary — swap it for a crates.io release once one ships on datafusion 53. The
-pin adds zero new FFI; TLS is forced to rustls.
+The query stack uses DataFusion **55.1**, Arrow/Parquet **59.3**, and
+`object_store` **0.13.2**, as resolved in `Cargo.lock`. Rust **1.95 or newer** is
+required by the Iceberg revision.
+
+All four Iceberg dependencies use the upstream revision
+`665c64e48e8d33797ecb1a421f327edd9b024879`, the merge of
+[iceberg-rust's DataFusion 55 / Arrow 59.2 upgrade](https://github.com/apache/iceberg-rust/pull/2958).
+The core Iceberg and DataFusion integration crates are patched to the vendored
+copy in `vendor/iceberg-rust`. That revision retains `iceberg-datafusion` before its move to
+`apache/datafusion-iceberg`. The published `iceberg-datafusion` 0.10.1 still
+requires DataFusion 53.1, so it cannot supply a provider to our DataFusion 55
+session. Keep the Iceberg crates on one revision and the DataFusion/Arrow
+versions unified; matching crate names across different major versions does
+not make their Rust types compatible.
+
+The original June 2026 pin, `b4c73df`, matched DataFusion 53 / Arrow 58. Its
+version constraint was the reason an independent DataFusion upgrade was blocked.
+See `vendor/iceberg-rust/PATCHES.md` for the local storage-reader and delete-cache
+extensions. Replace the vendored integration when a compatible maintained
+integration with these hooks is adopted.
+The upgrade adds no new `-sys` crates to the existing dependency graph; TLS
+remains configured for rustls.
+
+The custom planner uses DataFusion's session and physical planning context
+interfaces. Storage readers implement Parquet's `AsyncFileReader` directly,
+and the decoded-column scan adapter uses DataFusion's morsel API, forwarding
+filter, projection, expression traversal, and sort negotiation to the underlying
+Parquet source. Sort negotiation uses the underlying source directly to keep
+reordered rows out of the cache of columns in physical row order. These remain
+worker-local storage and execution integrations; they do not introduce remote
+scheduling or exchange behavior. The segment operator returns a lazy stream
+before doing scan or index work, because DataFusion may initialize it while
+holding a repartition lock. Query statistics follow the query across spawned
+execution tasks.
