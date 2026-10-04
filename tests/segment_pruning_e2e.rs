@@ -1968,7 +1968,7 @@ async fn observe_bloom_reads(
             .metadata()
             .row_groups()
             .iter()
-            .flat_map(|group| group.columns())
+            .flat_map(datafusion::parquet::file::metadata::RowGroupMetaData::columns)
             .filter_map(|column| {
                 column.bloom_filter_offset().map(|offset| {
                     let start = u64::try_from(offset).expect("nonnegative bloom offset");

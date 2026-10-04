@@ -977,6 +977,9 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         "compacted segment must use a versioned data-<version>.parquet key, got {new_url}"
     );
 
+    // The reusable physical plan owns its file lease until it is dropped.
+    drop(planned);
+
     // ── Eventual delete (no leak): after the grace elapses, a drain pass must
     //    physically remove the old object. The task keeps scanning, so poll. ──
     let deadline = Instant::now() + Duration::from_secs(10);
