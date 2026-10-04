@@ -541,7 +541,7 @@ async fn query_sql(
 
     let start = Instant::now();
     let (result, path_label, captured_stats) = rust_olap::query_exec::QUERY_STATS
-        .scope(std::cell::RefCell::new(None), async {
+        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
             let r = match tokio::time::timeout(
                 state.query_timeout,
                 execute_query(&state.ctx, &req.sql),
@@ -551,7 +551,18 @@ async fn query_sql(
                 Ok(inner) => inner,
                 Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
             };
-            let captured = rust_olap::query_exec::QUERY_STATS.with(|slot| slot.borrow().clone());
+            let captured = match rust_olap::query_exec::QUERY_STATS
+                .with(rust_olap::query_exec::QueryStatsSlot::snapshot)
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    return (
+                        Err(QueryError::Execution(error)),
+                        "DATAFUSION".to_owned(),
+                        None,
+                    );
+                }
+            };
             let path = captured
                 .as_ref()
                 .map_or_else(|| "DATAFUSION".to_owned(), |s| s.path.clone());

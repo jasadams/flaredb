@@ -162,10 +162,10 @@ async fn startree_serves_foreign_iceberg_aggregation() {
 
     // ── Runtime assertion: the star-tree actually RAN. ───────────────────────
     let (stats, batches) = QUERY_STATS
-        .scope(std::cell::RefCell::new(None), async {
+        .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
             let df = engine.ctx.sql(sql).await.expect("sql");
             let batches = df.collect().await.expect("collect");
-            let stats = QUERY_STATS.with(|slot| slot.borrow().clone());
+            let stats = QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"));
             (stats, batches)
         })
         .await;

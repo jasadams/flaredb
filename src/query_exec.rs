@@ -1,8 +1,7 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -99,14 +98,39 @@ pub struct QueryStats {
     pub rows_scanned: usize,
 }
 
-tokio::task_local! {
-    /// Task-local slot for passing [`QueryStats`] from the DataFusion
-    /// execution plan back to the HTTP handler without changing the
-    /// `ExecutionPlan::execute()` return type.
+/// Query-owned statistics shared with `DataFusion`'s spawned execution tasks.
+/// Each query scope creates its own slot; cloning only shares that query's sink.
+#[derive(Clone, Debug, Default)]
+pub struct QueryStatsSlot {
+    inner: Arc<Mutex<Option<QueryStats>>>,
+}
+
+impl QueryStatsSlot {
+    /// Read the statistics published by this query, if execution has begun.
     ///
-    /// Each tokio task gets its own independent slot, so concurrent
-    /// queries never interfere with each other.
-    pub static QUERY_STATS: RefCell<Option<QueryStats>>;
+    /// # Errors
+    /// Returns an error if the statistics lock was poisoned.
+    pub fn snapshot(&self) -> Result<Option<QueryStats>> {
+        self.inner
+            .lock()
+            .map(|stats| stats.clone())
+            .map_err(|e| DataFusionError::Execution(format!("query statistics lock poisoned: {e}")))
+    }
+
+    fn publish(&self, stats: QueryStats) -> Result<()> {
+        let mut slot = self.inner.lock().map_err(|e| {
+            DataFusionError::Execution(format!("query statistics lock poisoned: {e}"))
+        })?;
+        *slot = Some(stats);
+        drop(slot);
+        Ok(())
+    }
+}
+
+tokio::task_local! {
+    /// Query scope whose shared sink is captured during planning/initialization,
+    /// before `DataFusion` moves execution into spawned tasks.
+    pub static QUERY_STATS: QueryStatsSlot;
 }
 
 /// Shared registry mapping table names to their active mutable segments.
@@ -247,6 +271,8 @@ pub(crate) struct SegmentQueryExec {
     /// Cached `SessionContext` with cube index parquet files pre-registered.
     cube_ctx: Option<Arc<ScanContext>>,
     cube_segments: Vec<Arc<dyn Segment>>,
+    /// Planning-time sink for child execution initialized on a spawned task.
+    query_stats: Option<QueryStatsSlot>,
 }
 
 /// Pre-built `DataFusion` context for batched parquet scanning.
@@ -398,6 +424,7 @@ impl SegmentQueryExec {
             filtered_count_snapshot,
             cube_ctx,
             cube_segments,
+            query_stats: QUERY_STATS.try_with(Clone::clone).ok(),
         })
     }
 
@@ -406,6 +433,7 @@ impl SegmentQueryExec {
         &self,
         _partition: usize,
         context: Arc<TaskContext>,
+        query_stats: Option<&QueryStatsSlot>,
     ) -> Result<SendableRecordBatchStream> {
         let query_start = std::time::Instant::now();
 
@@ -430,15 +458,15 @@ impl SegmentQueryExec {
                     seg_count = self.segments.len(),
                 );
 
-                let _ = QUERY_STATS.try_with(|slot| {
-                    *slot.borrow_mut() = Some(QueryStats {
+                if let Some(slot) = query_stats {
+                    slot.publish(QueryStats {
                         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                         path: "METADATA".to_owned(),
                         segments_total: self.segments.len(),
                         segments_indexed: 0,
                         rows_scanned: 0,
-                    });
-                });
+                    })?;
+                }
 
                 let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
                 return Ok(Box::pin(stream));
@@ -471,15 +499,15 @@ impl SegmentQueryExec {
                 seg_count = self.segments.len(),
             );
 
-            let _ = QUERY_STATS.try_with(|slot| {
-                *slot.borrow_mut() = Some(QueryStats {
+            if let Some(slot) = query_stats {
+                slot.publish(QueryStats {
                     elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                     path: "INDEX_COUNT".to_owned(),
                     segments_total: self.segments.len(),
                     segments_indexed: self.segments.len(),
                     rows_scanned: 0,
-                });
-            });
+                })?;
+            }
 
             let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
             return Ok(Box::pin(stream));
@@ -494,15 +522,15 @@ impl SegmentQueryExec {
                 "PRUNED    | {table:<16} | {elapsed:>5.0?} | all segments pruned by index",
                 table = self.table_name,
             );
-            let _ = QUERY_STATS.try_with(|slot| {
-                *slot.borrow_mut() = Some(QueryStats {
+            if let Some(slot) = query_stats {
+                slot.publish(QueryStats {
                     elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                     path: "PRUNED".to_owned(),
                     segments_total: 0,
                     segments_indexed: 0,
                     rows_scanned: 0,
-                });
-            });
+                })?;
+            }
             let empty = RecordBatch::new_empty(Arc::clone(&self.schema));
             let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
             return Ok(Box::pin(stream));
@@ -845,18 +873,17 @@ impl SegmentQueryExec {
             "execute phases",
         );
 
-        // Store stats in the task-local if one is set by the HTTP handler.
-        // The `try_with` silently succeeds if no task-local scope is active
-        // (e.g. REPL queries), so this is zero-cost when stats are not requested.
-        let _ = QUERY_STATS.try_with(|slot| {
-            *slot.borrow_mut() = Some(QueryStats {
+        // Publish to the captured query sink even when a spawned DataFusion task
+        // polls this stream. Queries without a statistics scope need no sink.
+        if let Some(slot) = query_stats {
+            slot.publish(QueryStats {
                 elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 path: path_label.to_owned(),
                 segments_total: self.segments.len(),
                 segments_indexed: index_segments,
                 rows_scanned,
-            });
-        });
+            })?;
+        }
 
         let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
         Ok(Box::pin(stream))
@@ -1145,9 +1172,19 @@ impl ExecutionPlan for SegmentQueryExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         use futures::TryStreamExt as _;
+        // Repartition initializes child streams under its mutex, then may poll
+        // them on spawned tasks. Keep execution lazy and carry the query-owned
+        // statistics sink across that task boundary.
+        let query_stats = QUERY_STATS
+            .try_with(Clone::clone)
+            .ok()
+            .or_else(|| self.query_stats.clone());
         let plan = self.clone();
         let schema = Arc::clone(&self.schema);
-        let future = async move { plan.execute_async(partition, context).await };
+        let future = async move {
+            plan.execute_async(partition, context, query_stats.as_ref())
+                .await
+        };
         Ok(Box::pin(
             datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
                 schema,
@@ -2571,6 +2608,203 @@ mod tests {
         );
     }
 
+    /// Counts actual fan-out calls independently of plan setup/pruning.
+    #[derive(Debug)]
+    struct CountingSegment {
+        batch: RecordBatch,
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+        indexed: bool,
+    }
+
+    impl Segment for CountingSegment {
+        fn query(&self, _request: &AggregationRequest) -> anyhow::Result<RecordBatch> {
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.batch.clone())
+        }
+
+        fn can_use_index(&self, _request: &AggregationRequest) -> bool {
+            self.indexed
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_defers_fanout_until_stream_poll_and_preserves_query_path() {
+        use futures::TryStreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Cover both the index path and the async individual-scan path.
+        // In particular, DataFusion repartition may initialize this stream while
+        // holding its mutex; execute must return before launching nested queries.
+        for indexed in [false, true] {
+            let queries = Arc::new(AtomicUsize::new(0));
+            let segment = Arc::new(CountingSegment {
+                batch: make_test_batch(&["US"], &[100]),
+                queries: Arc::clone(&queries),
+                indexed,
+            }) as Arc<dyn Segment>;
+            let exec = SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![segment],
+                test_request(),
+                test_schema(),
+                None,
+            )
+            .await;
+
+            QUERY_STATS
+                .scope(QueryStatsSlot::default(), async {
+                    let stream = exec
+                        .execute(0, Arc::new(TaskContext::default()))
+                        .expect("stream initialization should succeed");
+                    assert_eq!(
+                        queries.load(Ordering::Relaxed),
+                        0,
+                        "execute must return without querying a segment"
+                    );
+                    assert!(
+                        QUERY_STATS
+                            .with(|slot| slot.snapshot().expect("query statistics lock").is_none()),
+                        "unpolled streams must not publish execution statistics"
+                    );
+
+                    let batches: Vec<RecordBatch> = stream
+                        .try_collect()
+                        .await
+                        .expect("polling should execute the query");
+                    assert_eq!(queries.load(Ordering::Relaxed), 1);
+                    assert_eq!(batches.len(), 1);
+                    assert_eq!(
+                        batches[0]
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("sum column")
+                            .value(0),
+                        100
+                    );
+                    let stats = QUERY_STATS
+                        .with(|slot| slot.snapshot().expect("query statistics lock"))
+                        .expect("polling task should receive query statistics");
+                    assert_eq!(stats.segments_total, 1);
+                    assert_eq!(stats.segments_indexed, usize::from(indexed));
+                    assert_eq!(stats.path, if indexed { "STAR_TREE" } else { "FULL_SCAN" });
+                })
+                .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reused_plan_publishes_to_current_query_scope() {
+        let planning_slot = QueryStatsSlot::default();
+        let exec = QUERY_STATS
+            .scope(planning_slot.clone(), async {
+                let segment = Arc::new(FixedSegment {
+                    batch: make_test_batch(&["US"], &[100]),
+                }) as Arc<dyn Segment>;
+                Arc::new(
+                    SegmentQueryExec::new(
+                        "test".to_owned(),
+                        vec![segment],
+                        test_request(),
+                        test_schema(),
+                        None,
+                    )
+                    .await,
+                )
+            })
+            .await;
+        let execution_slot = QueryStatsSlot::default();
+        QUERY_STATS
+            .scope(execution_slot.clone(), async {
+                datafusion::physical_plan::collect(exec, Arc::new(TaskContext::default()))
+                    .await
+                    .expect("collect reused plan");
+            })
+            .await;
+        assert!(
+            planning_slot
+                .snapshot()
+                .expect("planning stats lock")
+                .is_none()
+        );
+        assert_eq!(
+            execution_slot
+                .snapshot()
+                .expect("execution stats lock")
+                .expect("current query receives statistics")
+                .path,
+            "FULL_SCAN",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nested_repartition_preserves_query_stats_and_concurrent_scope_isolation() {
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let run_query = |indexed, population| async move {
+            QUERY_STATS
+                .scope(QueryStatsSlot::default(), async move {
+                    let segment = Arc::new(CountingSegment {
+                        batch: make_test_batch(&["US"], &[population]),
+                        queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        indexed,
+                    }) as Arc<dyn Segment>;
+                    // Planning captures this query's shared sink before the
+                    // outer repartition initializes children in a spawned task.
+                    let exec = Arc::new(
+                        SegmentQueryExec::new(
+                            "test".to_owned(),
+                            vec![segment],
+                            test_request(),
+                            test_schema(),
+                            None,
+                        )
+                        .await,
+                    ) as Arc<dyn ExecutionPlan>;
+                    let inner = Arc::new(
+                        RepartitionExec::try_new(exec, Partitioning::RoundRobinBatch(2))
+                            .expect("inner repartition"),
+                    ) as Arc<dyn ExecutionPlan>;
+                    let outer = Arc::new(
+                        RepartitionExec::try_new(inner, Partitioning::RoundRobinBatch(4))
+                            .expect("outer repartition"),
+                    ) as Arc<dyn ExecutionPlan>;
+                    let batches = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        datafusion::physical_plan::collect(outer, Arc::new(TaskContext::default())),
+                    )
+                    .await
+                    .expect("repartition must finish without starving segment scans")
+                    .expect("collect should succeed");
+                    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+                    let batch = batches
+                        .iter()
+                        .find(|batch| batch.num_rows() > 0)
+                        .expect("one output row");
+                    assert_eq!(
+                        batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("sum column")
+                            .value(0),
+                        population,
+                    );
+                    let stats = QUERY_STATS
+                        .with(QueryStatsSlot::snapshot)
+                        .expect("query statistics lock")
+                        .expect("spawned repartition execution must publish query statistics");
+                    assert_eq!(stats.path, if indexed { "STAR_TREE" } else { "FULL_SCAN" });
+                    assert_eq!(stats.segments_indexed, usize::from(indexed));
+                    assert_eq!(stats.segments_total, 1);
+                })
+                .await;
+        };
+        // Different paths make any cross-query sink contamination observable.
+        tokio::join!(run_query(false, 100), run_query(true, 200));
+    }
+
     // ─── QueryStats task-local tests ──────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2591,12 +2825,12 @@ mod tests {
         );
 
         let stats = QUERY_STATS
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(QueryStatsSlot::default(), async {
                 let ctx = Arc::new(TaskContext::default());
                 let _batches = datafusion::physical_plan::collect(exec, ctx)
                     .await
                     .expect("collect should succeed");
-                QUERY_STATS.with(|slot| slot.borrow().clone())
+                QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
             })
             .await;
 
@@ -2920,7 +3154,7 @@ mod tests {
         );
 
         let stats = QUERY_STATS
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(QueryStatsSlot::default(), async {
                 let ctx = Arc::new(TaskContext::default());
                 let batches = datafusion::physical_plan::collect(exec, ctx)
                     .await
@@ -2938,7 +3172,7 @@ mod tests {
                     .value(0);
                 assert_eq!(count, 350, "COUNT(*) should be 100 + 250 = 350");
 
-                QUERY_STATS.with(|slot| slot.borrow().clone())
+                QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
             })
             .await;
 
@@ -2984,7 +3218,7 @@ mod tests {
         );
 
         let stats = QUERY_STATS
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(QueryStatsSlot::default(), async {
                 let ctx = Arc::new(TaskContext::default());
                 let batches = datafusion::physical_plan::collect(exec, ctx)
                     .await
@@ -3000,7 +3234,7 @@ mod tests {
                     .value(0);
                 assert_eq!(count, 42, "should fall through to normal query() path");
 
-                QUERY_STATS.with(|slot| slot.borrow().clone())
+                QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
             })
             .await;
 
@@ -3041,7 +3275,7 @@ mod tests {
         );
 
         let stats = QUERY_STATS
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(QueryStatsSlot::default(), async {
                 let ctx = Arc::new(TaskContext::default());
                 let batches = datafusion::physical_plan::collect(exec, ctx)
                     .await
@@ -3055,7 +3289,7 @@ mod tests {
                     .value(0);
                 assert_eq!(count, 53, "50 from stub + 3 from mutable = 53");
 
-                QUERY_STATS.with(|slot| slot.borrow().clone())
+                QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
             })
             .await;
 
@@ -3097,7 +3331,7 @@ mod tests {
         );
 
         let stats = QUERY_STATS
-            .scope(std::cell::RefCell::new(None), async {
+            .scope(QueryStatsSlot::default(), async {
                 let ctx = Arc::new(TaskContext::default());
                 let batches = datafusion::physical_plan::collect(exec, ctx)
                     .await
@@ -3111,7 +3345,7 @@ mod tests {
                     .value(0);
                 assert_eq!(count, 3, "5 rows - 2 invalidated = 3 live rows");
 
-                QUERY_STATS.with(|slot| slot.borrow().clone())
+                QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
             })
             .await;
 
