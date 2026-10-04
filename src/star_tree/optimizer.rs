@@ -317,7 +317,7 @@ fn extract_literal_as_string(expr: &Expr) -> Option<String> {
 /// Supports `col op literal` and `literal op col` forms for `>`, `>=`,
 /// `<`, and `<=` operators. The reversed form (`literal op col`) is
 /// normalised to the `col op literal` equivalent.
-fn extract_range_predicate(expr: &Expr) -> Option<RangePredicate> {
+pub(crate) fn extract_range_predicate(expr: &Expr) -> Option<RangePredicate> {
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };

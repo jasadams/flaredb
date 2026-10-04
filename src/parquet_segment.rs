@@ -5,24 +5,9 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::streaming::StreamingTable;
-use datafusion::datasource::MemTable;
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
-use datafusion::datasource::source::DataSourceExec;
-use datafusion::execution::TaskContext;
-use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::PartitionStream;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use datafusion::prelude::*;
-use futures::TryStreamExt as _;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringBitmap;
 
-use crate::cached_parquet_source::CachedParquetSource;
 use crate::column_cache::DecodedColumnCache;
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
@@ -33,45 +18,26 @@ use crate::index_filter::{
     AndFilter, IndexFilter, InvertedIndexFilter, RangeIndexFilter, ValidDocIdsFilter,
 };
 use crate::segment_indexes::SegmentIndexes;
-use crate::segment_query::{
-    AggFunction, AggregateExpr, AggregationRequest, Segment, build_datafusion_agg_expr,
-    build_empty_result_schema, compute_hll_sketches_for_scan, hll_column_names,
-};
+use crate::segment_query::{AggregationRequest, Segment};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::StarTreeConfig;
 use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-use crate::table_provider::build_access_plan_from_bitmap;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
 /// Filename for the validity bitmap persisted alongside `data.parquet`.
 const VALID_DOCS_FILENAME: &str = "valid_docs.bitmap";
 
+type RemoteBloomColumns = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            Arc<tokio::sync::OnceCell<Arc<crate::bloom_filter::BloomFilterSet>>>,
+        >,
+    >,
+>;
+
 // ─── ParquetSegment ─────────────────────────────────────────────────────
-
-/// Keep fallback aggregation input streaming instead of collecting an entire
-/// file into a `MemTable`. The worker runtime owns operator memory reservations.
-#[derive(Debug)]
-struct ParquetScanPartition {
-    plan: Arc<dyn ExecutionPlan>,
-    schema: SchemaRef,
-}
-
-impl PartitionStream for ParquetScanPartition {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        match self.plan.execute(0, ctx) {
-            Ok(stream) => stream,
-            Err(error) => Box::pin(RecordBatchStreamAdapter::new(
-                Arc::clone(&self.schema),
-                futures::stream::once(async move { Err(error) }),
-            )),
-        }
-    }
-}
 
 /// A queryable segment backed by a Parquet file on disk, with an optional
 /// star-tree pre-aggregation index and optional validity bitmap for upsert
@@ -85,8 +51,13 @@ impl PartitionStream for ParquetScanPartition {
 /// the segment is append-only with zero overhead. When `Some`, each bit
 /// corresponds to a row in the Parquet file — bit set means the row is
 /// valid, bit cleared means the row was superseded by a newer record.
+#[derive(Clone)]
 pub struct ParquetSegment {
     segment_dir: PathBuf,
+    local_generation: Option<std::result::Result<String, Arc<str>>>,
+    index_generation: Option<String>,
+    /// Retain the directory inode so replacement sidecars cannot reuse its identity.
+    index_directory_handle: Option<Arc<std::fs::File>>,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
     /// Per-segment handle for accessing all index types (star-tree,
@@ -119,14 +90,14 @@ pub struct ParquetSegment {
     parquet_location: Option<String>,
     /// Size of the Parquet file in bytes, from the catalog metadata.
     ///
-    /// For local segments this is populated at construction from `SegmentMetadata`.
-    /// Used by `table_provider.rs` to avoid `std::fs::metadata` calls, which
-    /// don't work for remote files.
+    /// Local readers use the actual filesystem size captured at construction;
+    /// remote readers start with the catalog size and validate through storage.
+    /// The catalog tuple is retained separately for segment-handle reuse.
     parquet_size_bytes_cached: u64,
-    /// S3 object storage configuration. When `parquet_location` is `Some`, this
-    /// must also be `Some` so that `query_via_scan_async` can register the S3
-    /// object store on the ephemeral `SessionContext` it creates. `None` for
-    /// all local segments.
+    /// Catalog tuple identity is distinct from the actual reader file size.
+    catalog_size_bytes: u64,
+    /// Remote backend configuration for standalone scans. Worker scans retain
+    /// the invoking execution context's registered storage and resources.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
     /// Shared storage cache for complete decoded physical columns.
     column_cache: Option<Arc<DecodedColumnCache>>,
@@ -135,7 +106,7 @@ pub struct ParquetSegment {
     /// so this is loaded once (a ranged S3 read for remote segments, a file
     /// read for local ones) and reused for the life of the cached segment
     /// instance. Populated lazily on the first bitmap-filtered scan.
-    parquet_metadata: std::sync::OnceLock<Arc<ParquetMetaData>>,
+    parquet_metadata: Arc<std::sync::OnceLock<Arc<ParquetMetaData>>>,
     /// Footer-derived per-column min/max statistics for S3-backed segments.
     ///
     /// Local segments compute their stats at construction and store them in
@@ -146,22 +117,17 @@ pub struct ParquetSegment {
     /// for split-storage segments too (FLA-124). The inner `Option` records the
     /// extraction result (including a legitimate `None` when the footer carries
     /// no usable statistics) so the work happens at most once per segment.
-    lazy_column_stats: std::sync::OnceLock<
-        Option<std::collections::HashMap<String, crate::segment_indexes::ColumnStats>>,
+    lazy_column_stats: Arc<
+        std::sync::OnceLock<
+            Option<std::collections::HashMap<String, crate::segment_indexes::ColumnStats>>,
+        >,
     >,
-    /// Bloom filters loaded from object storage for S3-backed segments (FLA-128).
-    ///
-    /// Local segments resolve their bloom filters from the on-disk `data.parquet`
-    /// via `indexes.bloom()`. S3 segments have no local Parquet, so that returns
-    /// `None` for them — and a high-cardinality equality whose value falls within
-    /// every segment's min/max range can only be pruned by the bloom filter. This
-    /// `OnceLock` is populated once, lazily, by range-reading just the bloom
-    /// regions from object storage (reusing the cached footer) via
-    /// [`Self::ensure_bloom`], so bloom pruning works for split-storage segments
-    /// too. The inner `Option` records the load result (including a legitimate
-    /// `None` when the footer carries no bloom filters) so the work runs at most
-    /// once per segment.
-    lazy_bloom: std::sync::OnceLock<Option<Arc<crate::bloom_filter::BloomFilterSet>>>,
+    /// Requested-column remote bloom coverage, shared by immutable snapshots.
+    /// Each file-schema column initializes independently; missing coverage is
+    /// cached conservatively without suppressing a later different predicate.
+    lazy_bloom: RemoteBloomColumns,
+    metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    native_scan_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -192,18 +158,12 @@ impl std::fmt::Debug for ParquetSegment {
                 "lazy_column_stats_populated",
                 &self.lazy_column_stats.get().is_some(),
             )
-            .field("lazy_bloom_populated", &self.lazy_bloom.get().is_some())
-            .finish()
+            .field(
+                "remote_bloom_columns",
+                &self.lazy_bloom.lock().map_or(0, |columns| columns.len()),
+            )
+            .finish_non_exhaustive()
     }
-}
-
-/// Identifies the single Parquet file a scan reads: the object store it lives
-/// in, its path within that store, and its size. Bundled so the shared scan
-/// helper takes one parameter instead of three positional ones.
-struct ScanTarget<'a> {
-    object_store_url: &'a ObjectStoreUrl,
-    scan_location: &'a str,
-    file_size: u64,
 }
 
 impl ParquetSegment {
@@ -239,6 +199,11 @@ impl ParquetSegment {
         valid_doc_ids: Option<RoaringBitmap>,
         catalog_row_count: usize,
     ) -> Self {
+        let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
+        let local_generation = (true).then(|| {
+            crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
+                .map_err(|error| Arc::<str>::from(error.to_string()))
+        });
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
         let has_cube_index_file =
@@ -278,6 +243,9 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
+            local_generation,
+            index_generation,
+            index_directory_handle,
             schema,
             star_tree_config,
             indexes,
@@ -289,11 +257,16 @@ impl ParquetSegment {
             catalog_row_count,
             parquet_location: None,
             parquet_size_bytes_cached,
+            catalog_size_bytes: parquet_size_bytes_cached,
             object_store_config: None,
             column_cache: None,
-            parquet_metadata: std::sync::OnceLock::new(),
-            lazy_column_stats: std::sync::OnceLock::new(),
-            lazy_bloom: std::sync::OnceLock::new(),
+            metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
+                1024,
+            )),
+            native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            parquet_metadata: Arc::new(std::sync::OnceLock::new()),
+            lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
+            lazy_bloom: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -359,6 +332,11 @@ impl ParquetSegment {
         parquet_location: Option<String>,
         size_bytes: u64,
     ) -> Self {
+        let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
+        let local_generation = (parquet_location.is_none()).then(|| {
+            crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
+                .map_err(|error| Arc::<str>::from(error.to_string()))
+        });
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
         let has_cube_index_file =
@@ -389,6 +367,9 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
+            local_generation,
+            index_generation,
+            index_directory_handle,
             schema,
             star_tree_config,
             indexes,
@@ -400,11 +381,16 @@ impl ParquetSegment {
             catalog_row_count,
             parquet_location,
             parquet_size_bytes_cached,
+            catalog_size_bytes: size_bytes,
             object_store_config: None,
             column_cache: None,
-            parquet_metadata: std::sync::OnceLock::new(),
-            lazy_column_stats: std::sync::OnceLock::new(),
-            lazy_bloom: std::sync::OnceLock::new(),
+            metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
+                1024,
+            )),
+            native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            parquet_metadata: Arc::new(std::sync::OnceLock::new()),
+            lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
+            lazy_bloom: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -417,6 +403,16 @@ impl ParquetSegment {
 
     /// Set the S3 object storage configuration for this segment.
     ///
+    pub(crate) fn remote_lease_key(&self, location: &str) -> anyhow::Result<String> {
+        self.object_store_config.as_ref().map_or_else(
+            || Ok(location.to_owned()), // Explicit unconfigured/injected-store fixture contract.
+            |config| {
+                crate::file_lifetime::remote_store_config_authority(config)
+                    .map(|authority| crate::file_lifetime::scoped_remote_key(&authority, location))
+            },
+        )
+    }
+
     /// Must be called when `parquet_location` is `Some` so that
     /// `query_via_scan_async` can register the S3 object store on the
     /// ephemeral `SessionContext` it creates.
@@ -497,18 +493,21 @@ impl ParquetSegment {
             // to force the safe (scan) path.
             return true;
         };
-        // The bitmap contains only the valid row IDs. If any row was
-        // removed, the bitmap length (max key + 1) exceeds its cardinality.
-        // An empty bitmap with no rows removed is also fine (no data).
         if bitmap.is_empty() {
-            // If the bitmap lock exists (upsert enabled) but the bitmap is
-            // empty, all rows were invalidated. Return true so star-tree is
-            // bypassed — pre-aggregated values include the now-dead rows.
             return true;
         }
-        let max_id = bitmap.max().unwrap_or(0);
-        let expected_len = u64::from(max_id) + 1;
-        bitmap.len() < expected_len
+        // A removed final row leaves a contiguous prefix. Its maximum cannot
+        // reveal that invalidation: compare against the physical catalog count.
+        let expected = if self.catalog_row_count == 0 {
+            u64::from(bitmap.max().unwrap_or(0)) + 1
+        } else {
+            self.catalog_row_count as u64
+        };
+        bitmap.len() != expected
+            || bitmap.min() != Some(0)
+            || bitmap
+                .max()
+                .is_none_or(|max| u64::from(max) + 1 != expected)
     }
 
     /// Load a validity bitmap from `valid_docs.bitmap` in the given segment
@@ -566,7 +565,42 @@ impl ParquetSegment {
             .context("cube index config not set")?;
 
         let cube_path = self.segment_dir.join(CUBE_INDEX_FILENAME);
-        CubeQuerier::query(&cube_path, request, &config.dimensions_split_order)
+        let (lease, ()) = crate::file_lifetime::acquire_local_snapshot(&cube_path, |_| {
+            self.validate_index_generation()?;
+            Ok(())
+        })?;
+        CubeQuerier::query(
+            lease.path().context("missing cube lease path")?,
+            request,
+            &config.dimensions_split_order,
+        )
+    }
+
+    async fn query_via_cube_async(
+        &self,
+        request: &AggregationRequest,
+        execution: Option<&crate::query_exec::ScanExecutionContext>,
+    ) -> Result<RecordBatch> {
+        let config = self
+            .cube_index_config
+            .as_ref()
+            .context("cube index config not set")?;
+        let segment = self.clone();
+        let lease = tokio::task::spawn_blocking(move || {
+            let path = segment.segment_dir.join(CUBE_INDEX_FILENAME);
+            crate::file_lifetime::acquire_local_snapshot(&path, |_| {
+                segment.validate_index_generation()
+            })
+            .map(|(lease, ())| lease)
+        })
+        .await??;
+        CubeQuerier::query_async_with_execution(
+            lease.path().context("missing cube lease path")?,
+            request,
+            &config.dimensions_split_order,
+            execution,
+        )
+        .await
     }
 
     /// Whether a star-tree index is available for this segment.
@@ -585,7 +619,29 @@ impl ParquetSegment {
     fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
         self.indexes
             .star_tree()?
-            .context("star-tree index not available")
+            .ok_or_else(|| crate::segment_query::IndexSnapshotUnavailable.into())
+    }
+
+    fn index_generation_matches(&self) -> bool {
+        let Some(expected) = self.index_generation.as_ref() else {
+            return false;
+        };
+        self.index_directory_handle.as_ref().is_some_and(|handle| {
+            handle
+                .metadata()
+                .ok()
+                .and_then(|metadata| index_metadata_generation(&metadata))
+                .as_ref()
+                == Some(expected)
+                && index_directory_generation(&self.segment_dir).as_ref() == Some(expected)
+        })
+    }
+
+    fn validate_index_generation(&self) -> Result<()> {
+        if !self.index_generation_matches() || self.has_invalidated_rows() {
+            return Err(crate::segment_query::IndexSnapshotUnavailable.into());
+        }
+        Ok(())
     }
 
     /// Query via the star-tree pre-aggregation index.
@@ -595,7 +651,10 @@ impl ParquetSegment {
     /// tracing target. Enable with `RUST_LOG=query_profile=debug`.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_load = std::time::Instant::now();
-        let index = self.get_star_tree_index()?;
+        let index = crate::file_lifetime::with_local_mutation(|| {
+            self.validate_index_generation()?;
+            self.get_star_tree_index()
+        })?;
         let load_us = t_load.elapsed().as_micros();
 
         // Delegate to the shared serve path so the owned and foreign-Iceberg
@@ -640,200 +699,24 @@ impl ParquetSegment {
             return Ok(Arc::clone(metadata));
         }
         let metadata = if let Some((url, config)) = s3 {
-            crate::object_storage::load_parquet_metadata(config, url).await?
+            let store = crate::object_storage::build_object_store(config)?;
+            let authority = crate::table_provider::object_store_url_for_url(url)?;
+            let key = object_store::path::Path::from(
+                crate::table_provider::url_to_object_store_path(url),
+            );
+            self.metadata_cache
+                .get_or_load_native(&store, &key, authority.as_str(), None)
+                .await?
         } else {
             let path = self.segment_dir.join("data.parquet");
-            let file = std::fs::File::open(&path)
-                .with_context(|| format!("failed to open Parquet file: {}", path.display()))?;
-            let meta = ParquetMetaDataReader::new()
-                .parse_and_finish(&file)
-                .with_context(|| format!("failed to load Parquet metadata: {}", path.display()))?;
-            Arc::new(meta)
+            let store: Arc<dyn object_store::ObjectStore> =
+                Arc::new(object_store::local::LocalFileSystem::new());
+            self.metadata_cache.get_or_load(&store, &path).await?
         };
         // Race-tolerant: an immutable segment yields identical metadata, so if
         // a concurrent query set it first we just use ours and drop the set.
         let _ = self.parquet_metadata.set(Arc::clone(&metadata));
         Ok(metadata)
-    }
-
-    /// Build the validity [`ParquetAccessPlan`] from already-loaded footer
-    /// metadata. Shared by the local-file and S3-streaming scan paths so the
-    /// bitmap-to-row-group mapping logic lives in exactly one place.
-    fn build_validity_access_plan_from_metadata(
-        &self,
-        metadata: &ParquetMetaData,
-    ) -> Result<Option<ParquetAccessPlan>> {
-        let Some(ref bitmap_lock) = self.valid_doc_ids else {
-            return Ok(None);
-        };
-        let bitmap = bitmap_lock
-            .read()
-            .map_err(|e| anyhow::anyhow!("valid_doc_ids lock poisoned on query: {e}"))?
-            .clone();
-
-        let total_rows = u64::try_from(metadata.file_metadata().num_rows())
-            .context("Parquet file reports a negative row count")?;
-        // RoaringBitmap addresses rows as u32. A segment beyond u32::MAX rows
-        // cannot be represented by the validity bitmap at all, and the access
-        // plan builder would conservatively over-scan — which is an
-        // optimization concession for index pruning but a correctness bug for
-        // validity filtering. Fail loudly instead.
-        anyhow::ensure!(
-            u32::try_from(total_rows).is_ok(),
-            "upsert segment {} has {total_rows} rows, exceeding the u32 validity bitmap address space",
-            self.segment_dir.display()
-        );
-
-        if bitmap.len() >= total_rows {
-            // Every row is live — a plain scan needs no filtering.
-            return Ok(None);
-        }
-
-        let plan = build_access_plan_from_bitmap(metadata, &bitmap).ok_or_else(|| {
-            anyhow::anyhow!(
-                "failed to build validity access plan for {} (malformed row-group metadata)",
-                self.segment_dir.display()
-            )
-        })?;
-        Ok(Some(plan))
-    }
-
-    /// Build one projected physical file scan, shared by streaming and existing
-    /// bitmap/S3 materialization paths.
-    fn projected_parquet_scan(
-        &self,
-        target: &ScanTarget<'_>,
-        request: &AggregationRequest,
-        preloaded: Option<(Arc<ParquetMetaData>, Arc<dyn object_store::ObjectStore>)>,
-        access_plan: Option<ParquetAccessPlan>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Project to only the columns the query needs, by file-schema index,
-        // mirroring DataFusion's projection pushdown.
-        let needed = needed_columns(request);
-        let projection_indices = needed
-            .iter()
-            .map(|c| {
-                self.schema
-                    .index_of(c)
-                    .with_context(|| format!("column '{c}' not in segment schema"))
-            })
-            .collect::<Result<Vec<usize>>>()?;
-
-        let mut source = ParquetSource::new(Arc::clone(&self.schema));
-        if let Some((metadata, store)) = preloaded {
-            // Reuse the already-fetched footer so the reader doesn't re-read it
-            // from object storage (eliminates a per-query footer round-trip for
-            // remote segments).
-            source = source.with_parquet_file_reader_factory(Arc::new(
-                crate::parquet_metadata_cache::PreloadedMetadataReaderFactory::new(metadata, store),
-            ));
-        }
-
-        let mut file = PartitionedFile::new(target.scan_location.to_owned(), target.file_size);
-        if let Some(plan) = access_plan {
-            file = file.with_extension(plan);
-        }
-
-        let source: Arc<dyn FileSource> = match self.column_cache.as_ref() {
-            Some(cache) if cache.budget_bytes() != 0 => Arc::new(CachedParquetSource::new(
-                Arc::new(source),
-                Arc::clone(cache),
-                target.object_store_url.as_str().to_owned(),
-            )),
-            _ => Arc::new(source),
-        };
-        let config = FileScanConfigBuilder::new(target.object_store_url.clone(), source)
-            .with_file(file)
-            .with_projection_indices(Some(projection_indices))
-            .context("failed to apply projection to Parquet scan")?
-            .build();
-        Ok(DataSourceExec::from_data_source(config))
-    }
-
-    async fn streaming_scan_dataframe(
-        &self,
-        ctx: &SessionContext,
-        target: &ScanTarget<'_>,
-        request: &AggregationRequest,
-    ) -> Result<DataFrame> {
-        let plan = self.projected_parquet_scan(target, request, None, None)?;
-        let schema = plan.schema();
-        let partition: Arc<dyn PartitionStream> = Arc::new(ParquetScanPartition {
-            plan,
-            schema: Arc::clone(&schema),
-        });
-        let provider = StreamingTable::try_new(schema, vec![partition])
-            .context("failed to create streaming Parquet scan provider")?;
-        ctx.register_table("segment_data", Arc::new(provider))
-            .context("failed to register streaming Parquet scan provider")?;
-        ctx.table("segment_data")
-            .await
-            .context("failed to read streaming Parquet scan provider")
-    }
-
-    /// Scan a single Parquet file via a [`FileScanConfig`], collect the
-    /// (projected, optionally validity-filtered) batches into a `MemTable`
-    /// registered as `segment_data`, and return it as a [`DataFrame`] plus the
-    /// number of rows read.
-    ///
-    /// Shared by the validity-bitmap branch (which passes `access_plan =
-    /// Some(..)`) and the S3 no-bitmap branch (which passes `None`). Both
-    /// project to only the columns the query needs (mirroring `DataFusion`'s
-    /// projection pushdown) and both hand the reader an already-loaded footer
-    /// via [`PreloadedMetadataReaderFactory`] when a `preloaded` `(metadata,
-    /// store)` pair is supplied, so the footer is never re-read from object
-    /// storage. The local-bitmap case passes `preloaded = None`: the footer is
-    /// read from the local page cache cheaply, so no factory is wired (matching
-    /// the prior behavior).
-    ///
-    /// Returns an empty-result `DataFrame` sentinel via `Ok(None)` when the
-    /// scan produced no batches, so the caller can short-circuit to an empty
-    /// result schema (the scan path has no rows to aggregate).
-    async fn collect_via_scan_to_memtable(
-        &self,
-        ctx: &SessionContext,
-        target: &ScanTarget<'_>,
-        request: &AggregationRequest,
-        preloaded: Option<(Arc<ParquetMetaData>, Arc<dyn object_store::ObjectStore>)>,
-        access_plan: Option<ParquetAccessPlan>,
-    ) -> Result<Option<(DataFrame, usize)>> {
-        let plan = self.projected_parquet_scan(target, request, preloaded, access_plan)?;
-
-        let mut stream = datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())
-            .context("failed to execute Parquet scan")?;
-        let mut batches = Vec::new();
-        while let Some(batch) = stream
-            .try_next()
-            .await
-            .context("failed to read Parquet scan batch")?
-        {
-            // Account before retaining a decoded batch in the legacy MemTable.
-            // Cached arrays already carry their leases; claiming is idempotent.
-            let batch = match &self.column_cache {
-                Some(cache) => cache.claim_batch(batch)?,
-                None => batch,
-            };
-            batches.push(batch);
-        }
-        let rows: usize = batches
-            .iter()
-            .map(datafusion::arrow::array::RecordBatch::num_rows)
-            .sum();
-
-        if batches.is_empty() {
-            return Ok(None);
-        }
-
-        let batch_schema = batches[0].schema();
-        let mem_table = MemTable::try_new(batch_schema, vec![batches])
-            .context("failed to create MemTable from Parquet scan data")?;
-        ctx.register_table("segment_data", std::sync::Arc::new(mem_table))
-            .context("failed to register MemTable in session context")?;
-        let df = ctx
-            .table("segment_data")
-            .await
-            .context("failed to read MemTable as DataFrame")?;
-        Ok(Some((df, rows)))
     }
 
     /// Query by scanning the raw Parquet data via `DataFusion`.
@@ -848,382 +731,112 @@ impl ParquetSegment {
         tokio::task::block_in_place(|| handle.block_on(self.query_via_scan_async(request)))
     }
 
-    /// Async implementation of the Parquet scan query.
-    ///
-    /// When a validity bitmap is present, the raw Parquet data is first
-    /// filtered to exclude invalidated rows before aggregation.
-    ///
-    /// S3-backed segments are streamed directly from object storage via ranged
-    /// reads — never copied to local disk. Compute/storage separation: raw
-    /// Parquet stays in S3, only indexes live locally. For upsert tables any
-    /// S3-backed segment can accrue a validity bitmap (later upserts supersede
-    /// its rows); the bitmap is pushed into the read as a `ParquetAccessPlan`
-    /// built from a footer-only metadata fetch, so filtering happens in-reader
-    /// against the S3 object store without a local copy.
-    #[allow(clippy::too_many_lines)]
+    /// Raw fallback uses the same storage provider as row-returning SQL.
     async fn query_via_scan_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        let t_total = std::time::Instant::now();
+        self.query_via_scan_with_execution(request, None).await
+    }
 
-        // Resolve how to read this segment WITHOUT copying it locally.
-        // S3-backed: stream via the registered object store (ranged reads).
-        // Local: read from the filesystem.
-        let s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)> = match (
-            self.parquet_location.as_deref(),
-            self.object_store_config.as_deref(),
-        ) {
-            (Some(url), Some(cfg)) => Some((url, cfg)),
-            (Some(_), None) => anyhow::bail!(
-                "S3-backed segment has no object_store_config — call \
-                 with_object_store_config() when constructing S3-backed segments"
-            ),
-            _ => None,
-        };
-
-        let has_hll = request
-            .aggregates
-            .iter()
-            .any(|a| a.function == AggFunction::DistinctCountHll);
-
-        let t0 = std::time::Instant::now();
-        let mut session_config = crate::default_session_config();
-        if let Some(cache) = &self.column_cache {
-            session_config = session_config.with_extension(Arc::clone(cache));
+    async fn query_via_scan_with_execution(
+        &self,
+        request: &AggregationRequest,
+        execution: Option<&crate::query_exec::ScanExecutionContext>,
+    ) -> Result<RecordBatch> {
+        let ctx = crate::query_exec::local_scan_context(execution, self.column_cache.as_ref())?;
+        if let Some(config) = self.object_store_config.as_deref() {
+            crate::register_s3_object_store(&ctx, config)?;
         }
-        let ctx = match self
-            .column_cache
-            .as_ref()
-            .and_then(|cache| cache.memory_pool())
-        {
-            Some(pool) => {
-                let runtime = RuntimeEnvBuilder::new()
-                    .with_memory_pool(pool)
-                    .build_arc()
-                    .context("failed to build shared-memory segment scan runtime")?;
-                SessionContext::new_with_config_rt(session_config, runtime)
-            }
-            None => SessionContext::new_with_config(session_config),
-        };
-
-        // Resolve (object store URL, file path within that store, register URL,
-        // file size). For S3 the object store is registered on this ephemeral
-        // context so DataFusion streams ranged reads from it.
-        let (object_store_url, scan_location, register_location, file_size) =
-            if let Some((url, config)) = s3 {
-                crate::register_s3_object_store(&ctx, config)
-                    .context("failed to register S3 object store for segment scan")?;
-                let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
-                    .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-                (
-                    crate::table_provider::object_store_url_for_url(url)
-                        .map_err(|e| anyhow::anyhow!("invalid S3 object store URL '{url}': {e}"))?,
-                    key.to_owned(),
-                    url.to_owned(),
-                    self.parquet_size_bytes_cached,
-                )
-            } else {
-                let local = self.segment_dir.join("data.parquet");
-                let local_str = local
-                    .to_str()
-                    .context("segment parquet path is not valid UTF-8")?
-                    .to_owned();
-                let size = std::fs::metadata(&local)
-                    .with_context(|| format!("failed to stat Parquet file: {}", local.display()))?
-                    .len();
-                (
-                    ObjectStoreUrl::local_filesystem(),
-                    local_str.clone(),
-                    local_str,
-                    size,
-                )
-            };
-        let ctx_us = t0.elapsed().as_micros();
-
-        // For upsert segments with a partial validity bitmap, the bitmap is
-        // pushed INTO the Parquet read as a ParquetAccessPlan (row-group
-        // skips + per-row selections), so dead rows are excluded by file
-        // position inside the reader. Filtering collected batches
-        // positionally after the fact is incorrect here: a multi-partition
-        // scan's batch arrival order is not the file's row order, so a
-        // positional filter attributes validity bits to the wrong rows
-        // (FLA-105: per-group counts drifted run-to-run on upsert tables).
-        // The footer metadata is read once and cached on the segment (an S3
-        // ranged read for remote segments, the local file otherwise), so
-        // repeated queries don't re-fetch it.
-        let (validity_plan, footer_metadata) = if self.valid_doc_ids.is_some() {
-            let metadata = self.segment_footer_metadata(s3).await?;
-            (
-                self.build_validity_access_plan_from_metadata(&metadata)?,
-                Some(metadata),
-            )
-        } else {
-            (None, None)
-        };
-
-        // Two paths:
-        // - No filtering needed (no bitmap, or bitmap covers every row):
-        //   register parquet as external table so DataFusion pushes column
-        //   projection + predicates into the parquet reader.
-        // - Partial bitmap: read via a FileScanConfig carrying the validity
-        //   access plan (projected to needed columns), then register the
-        //   already-filtered batches as a MemTable for the aggregation.
-        let t0 = std::time::Instant::now();
-        let scan_target = ScanTarget {
-            object_store_url: &object_store_url,
-            scan_location: &scan_location,
-            file_size,
-        };
-        let (mut df, read_rows) = if let Some(access_plan) = validity_plan {
-            // Validity-bitmap branch: read via a FileScanConfig carrying the
-            // access plan so dead rows are excluded in-reader. Reuse the footer
-            // already fetched for the access plan when this is an S3 segment so
-            // the reader doesn't re-read it; local segments read the footer from
-            // the page cache cheaply, so no factory is wired there.
-            let preloaded = match (s3, footer_metadata.as_ref()) {
-                (Some((_, config)), Some(metadata)) => {
-                    let store = crate::object_storage::build_object_store(config)?;
-                    Some((Arc::clone(metadata), store))
-                }
-                _ => None,
-            };
-
-            if let Some(df_rows) = self
-                .collect_via_scan_to_memtable(
-                    &ctx,
-                    &scan_target,
-                    request,
-                    preloaded,
-                    Some(access_plan),
-                )
-                .await?
-            {
-                df_rows
-            } else {
-                let schema = build_empty_result_schema(request, &self.schema)?;
-                return Ok(RecordBatch::new_empty(schema));
-            }
-        } else if let Some((_, config)) = s3 {
-            // S3-backed, no validity bitmap. DataFusion's register_parquet
-            // would re-read the Parquet footer from object storage on every
-            // query. Instead, fetch the footer once (cached on the per-segment
-            // OnceLock) and hand it to a PreloadedMetadataReaderFactory so the
-            // reader never re-fetches it — sharing the scan/collect/MemTable
-            // path with the bitmap branch above, but WITHOUT an access plan.
-            let metadata = self.segment_footer_metadata(s3).await?;
-            let store = crate::object_storage::build_object_store(config)?;
-
-            if let Some(df_rows) = self
-                .collect_via_scan_to_memtable(
-                    &ctx,
-                    &scan_target,
-                    request,
-                    Some((metadata, store)),
-                    None,
-                )
-                .await?
-            {
-                df_rows
-            } else {
-                let schema = build_empty_result_schema(request, &self.schema)?;
-                return Ok(RecordBatch::new_empty(schema));
-            }
-        } else if self
-            .column_cache
-            .as_ref()
-            .is_some_and(|cache| cache.budget_bytes() != 0)
-            && self.catalog_row_count != 0
-            && request.predicates.is_empty()
-            && request.range_predicates.is_empty()
-            && request.exclusion_predicates.is_empty()
-        {
-            // Complete local scans use the same cache-aware source without
-            // retaining every input batch. Oversized files remain streaming;
-            // aggregates can reclaim future cached chunks for their workspace.
-            (
-                self.streaming_scan_dataframe(&ctx, &scan_target, request)
-                    .await?,
-                0,
-            )
-        } else {
-            // Local, no validity bitmap. Register parquet directly —
-            // DataFusion handles column pruning and predicate pushdown, reading
-            // only the columns the query needs from the local page cache.
-            ctx.register_parquet(
-                "segment_data",
-                register_location.as_str(),
-                ParquetReadOptions::default(),
-            )
-            .await
-            .with_context(|| format!("failed to register Parquet file: {register_location}"))?;
-
-            let df = ctx
-                .table("segment_data")
-                .await
-                .context("failed to read registered Parquet table")?;
-            (df, 0)
-        };
-        let read_us = t0.elapsed().as_micros();
-
-        // Apply equality predicates as filters.
-        for predicate in &request.predicates {
-            df = df
-                .filter(col(&predicate.column).eq(lit(&predicate.value)))
-                .with_context(|| {
-                    format!(
-                        "failed to apply filter: {} = '{}'",
-                        predicate.column, predicate.value
-                    )
-                })?;
-        }
-
-        // Apply range predicates as filters, typed to the column's schema
-        // type (raw timestamp bounds arrive as epoch-millisecond strings).
-        for rp in &request.range_predicates {
-            let field = self.schema.field_with_name(&rp.column).with_context(|| {
-                format!(
-                    "range predicate column '{}' not in segment schema",
-                    rp.column
-                )
-            })?;
-            for bound_expr in rp.filter_exprs(field.data_type())? {
-                df = df
-                    .filter(bound_expr)
-                    .with_context(|| format!("failed to apply range filter on '{}'", rp.column))?;
-            }
-        }
-
-        // Apply exclusion predicates as filters.
-        for ep in &request.exclusion_predicates {
-            for value in &ep.values {
-                df = df
-                    .filter(col(&ep.column).not_eq(lit(value.as_str())))
-                    .with_context(|| {
-                        format!(
-                            "failed to apply exclusion filter: {} != '{}'",
-                            ep.column, value
-                        )
-                    })?;
-            }
-        }
-
-        // HLL input must come from the SAME filtered DataFrame the non-HLL
-        // aggregates run on, so sketches honor the validity bitmap AND every
-        // predicate. On the no-bitmap branch the filters push down into the
-        // Parquet scan, pruning row groups instead of reading the segment.
-        let raw_for_hll = if has_hll {
-            let hll_col_names = hll_column_names(request);
-            let select_exprs: Vec<Expr> = hll_col_names.iter().map(|c| col(*c)).collect();
-            Some(
-                df.clone()
-                    .select(select_exprs)?
-                    .collect()
-                    .await
-                    .context("failed to collect filtered data for HLL")?,
-            )
-        } else {
-            None
-        };
-
-        let non_hll_aggs: Vec<&AggregateExpr> = request
-            .aggregates
-            .iter()
-            .filter(|a| a.function != AggFunction::DistinctCountHll)
-            .collect();
-
-        let base_batch = if non_hll_aggs.is_empty() {
-            // All aggregates are HLL — no DataFusion aggregate needed.
-            // Build a base batch with just the distinct GROUP BY keys
-            // (or a single empty row if no GROUP BY).
-            build_group_keys_only(&df, &request.group_by).await?
-        } else {
-            let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
-            let agg_exprs: Vec<Expr> = non_hll_aggs
-                .iter()
-                .map(|a| build_datafusion_agg_expr(a))
-                .collect();
-
-            let df = df
-                .aggregate(group_exprs, agg_exprs)
-                .context("failed to run DataFrame aggregate")?;
-
-            let batches = df
-                .collect()
-                .await
-                .context("failed to collect aggregation results")?;
-
-            if batches.is_empty() {
-                let schema = build_empty_result_schema(request, &self.schema)?;
-                RecordBatch::new_empty(schema)
-            } else if batches.len() == 1 {
-                batches
-                    .into_iter()
-                    .next()
-                    .context("internal error: batch count was 1 but iterator was empty")?
-            } else {
-                let result_schema = batches[0].schema();
-                datafusion::arrow::compute::concat_batches(&result_schema, &batches)
-                    .context("failed to concatenate result batches")?
-            }
-        };
-
-        let agg_us = t0.elapsed().as_micros();
-
-        tracing::debug!(
-            target: "query_profile",
-            segment = %self
-                .segment_dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy(),
-            ctx_us,
-            read_us,
-            read_rows,
-            agg_us,
-            total_us = t_total.elapsed().as_micros(),
-            "parquet scan"
-        );
-
-        if !has_hll {
-            return Ok(base_batch);
-        }
-
-        compute_hll_sketches_for_scan(
-            &raw_for_hll.expect("raw_for_hll set when has_hll is true"),
-            &base_batch,
-            request,
+        let provider = crate::table_provider::SegmentTable::new(
+            Arc::clone(&self.schema),
+            vec![Arc::new(self.clone())],
+            Arc::clone(&self.metadata_cache),
         )
-    }
-}
-
-/// Build a batch with just the distinct GROUP BY keys (or a single empty
-/// row if there are no GROUP BY columns). Used when all aggregates are HLL
-/// and we don't need `DataFusion` to compute any non-HLL aggregates.
-async fn build_group_keys_only(df: &DataFrame, group_by: &[String]) -> Result<RecordBatch> {
-    use datafusion::arrow::datatypes::{DataType as DT, Field as F, Schema as S};
-
-    if group_by.is_empty() {
-        let schema = Arc::new(S::empty());
-        return Ok(RecordBatch::new_empty(schema));
+        .with_scan_policy(
+            crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns,
+        );
+        ctx.register_table("segment_data", Arc::new(provider))?;
+        crate::query_exec::execute_scan_query_public(&ctx, "segment_data", request).await
     }
 
-    let group_exprs: Vec<Expr> = group_by.iter().map(col).collect();
-    let df = df.clone().select(group_exprs)?.distinct()?;
-    let batches = df
-        .collect()
-        .await
-        .context("failed to collect distinct group keys")?;
-
-    if batches.is_empty() {
-        let fields: Vec<F> = group_by.iter().map(|n| F::new(n, DT::Utf8, true)).collect();
-        return Ok(RecordBatch::new_empty(Arc::new(S::new(fields))));
+    /// The native storage contract used by SQL and aggregation consumers.
+    #[must_use]
+    pub fn scan_provider(&self) -> Arc<dyn datafusion::catalog::TableProvider> {
+        Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&self.schema),
+            vec![Arc::new(self.clone())],
+            Arc::clone(&self.metadata_cache),
+        ))
     }
 
-    if batches.len() == 1 {
-        return Ok(batches.into_iter().next().unwrap());
+    pub(crate) fn validate_file_lease(
+        &self,
+        lease: &crate::file_lifetime::FileLease,
+    ) -> Result<()> {
+        if let Some(generation) = lease.generation() {
+            let expected = self
+                .local_generation
+                .as_ref()
+                .context("native segment missing construction file generation")?
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("capture native generation: {error}"))?;
+            anyhow::ensure!(
+                expected == generation,
+                "native segment file generation changed; refresh storage snapshot: {}",
+                self.segment_dir.display()
+            );
+        }
+        Ok(())
     }
 
-    let schema = batches[0].schema();
-    datafusion::arrow::compute::concat_batches(&schema, &batches)
-        .context("failed to concatenate group key batches")
+    /// Sidecars belong to the directory generation captured with this segment.
+    /// A remote object remains readable after its local sidecars are replaced;
+    /// its scan then uses predicates on raw rows instead of foreign row IDs.
+    pub(crate) fn scan_index_bitmap(&self, request: &AggregationRequest) -> Option<RoaringBitmap> {
+        if self.footer_proves_no_match(request) {
+            return Some(RoaringBitmap::new());
+        }
+        if !self.index_generation_matches() {
+            return None;
+        }
+        self.build_filter_snapshot(request)
+            .and_then(|filter| filter.bitmap())
+    }
+
+    pub(crate) fn matches_catalog_file(
+        &self,
+        row_count: usize,
+        size: u64,
+        location: Option<&str>,
+    ) -> bool {
+        self.catalog_row_count == row_count
+            && self.catalog_size_bytes == size
+            && self.parquet_location.as_deref() == location
+    }
+
+    /// Number of native provider plans created for this shared segment handle.
+    #[must_use]
+    pub fn native_scan_count(&self) -> u64 {
+        self.native_scan_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn column_cache(&self) -> Option<Arc<DecodedColumnCache>> {
+        self.column_cache.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn record_native_scan(&self) {
+        self.native_scan_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Use the worker's common footer cache on both SQL and raw fallback scans.
+    #[must_use]
+    pub fn with_metadata_cache(
+        mut self,
+        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    ) -> Self {
+        self.metadata_cache = cache;
+        self
+    }
 }
 
 /// Collect the set of column names a query needs (group-by + predicates + metrics).
@@ -1264,8 +877,74 @@ pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
 
 #[async_trait::async_trait]
 impl Segment for ParquetSegment {
+    async fn query_async_with_execution(
+        &self,
+        request: &AggregationRequest,
+        execution: &crate::query_exec::ScanExecutionContext,
+    ) -> Result<RecordBatch> {
+        if self.can_use_cube_index(request) && self.star_tree_request(request).is_none() {
+            self.query_via_cube_async(request, Some(execution)).await
+        } else if self.can_use_index(request) {
+            self.query_async(request).await
+        } else {
+            self.query_via_scan_with_execution(request, Some(execution))
+                .await
+        }
+    }
+
+    fn scan_provider(&self) -> Option<Arc<dyn datafusion::catalog::TableProvider>> {
+        Some(Self::scan_provider(self))
+    }
+
+    async fn prepare_scan_provider(
+        self: Arc<Self>,
+        request: &AggregationRequest,
+    ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(self.parquet_path().map(|_| {
+                Arc::new(
+                    crate::table_provider::SegmentTable::new(
+                        Arc::clone(&self.schema),
+                        vec![Arc::clone(&self)],
+                        Arc::clone(&self.metadata_cache),
+                    )
+                    .with_index_pushdown(!self.can_use_index(&request))
+                    .with_scan_policy(crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns),
+                ) as Arc<dyn datafusion::catalog::TableProvider>
+            }))
+        })
+        .await?
+    }
+
+    fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.star_tree_request(request).map_or_else(
+            || {
+                if self.can_use_cube_index(request) {
+                    self.query_via_cube(request)
+                } else {
+                    Err(crate::segment_query::IndexSnapshotUnavailable.into())
+                }
+            },
+            |request| self.query_star_tree(&request),
+        )
+    }
+
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
         self.star_tree_request(request).is_some() || self.can_use_cube_index(request)
+    }
+
+    fn index_storage_available(&self, request: &AggregationRequest) -> bool {
+        crate::file_lifetime::with_local_mutation(|| {
+            Ok(!self.has_invalidated_rows()
+                && self.index_generation_matches()
+                && if self.star_tree_request(request).is_some() {
+                    self.segment_dir.join(STAR_TREE_INDEX_FILENAME).is_file()
+                } else {
+                    self.segment_dir.join(CUBE_INDEX_FILENAME).is_file()
+                })
+        })
+        .unwrap_or(false)
     }
 
     /// Async query: the Parquet-scan branch is awaited directly (no
@@ -1274,9 +953,11 @@ impl Segment for ParquetSegment {
     /// (star-tree / cube) are CPU-bound and run inline.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         if let Some(st_request) = self.star_tree_request(request) {
-            self.query_star_tree(&st_request)
+            let segment = self.clone();
+            let request = st_request.into_owned();
+            tokio::task::spawn_blocking(move || segment.query_star_tree(&request)).await?
         } else if self.can_use_cube_index(request) {
-            self.query_via_cube(request)
+            self.query_via_cube_async(request, None).await
         } else {
             self.query_via_scan_async(request).await
         }
@@ -1363,202 +1044,19 @@ impl Segment for ParquetSegment {
     }
 
     fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
-        // 1. Stats pruning first — handles ALL predicate types (equality,
-        //    range, exclusion). If stats prove no rows can match, return an
-        //    empty filter immediately.
-        if self.stats_prove_no_match(request) {
-            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
-        }
-
-        // 2. Bloom pruning — handles equality predicates only. If bloom
-        //    filters prove no equality predicate value exists, return an
-        //    empty filter immediately. Gate the (multi-MB) bloom-filter load on
-        //    column membership: a predicate column with no bloom filter can
-        //    never be pruned by it, so loading the filter set is pure waste
-        //    (FLA-119, same gate as can_prune).
-        if !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
-        {
-            let eq_pairs: Vec<(String, String)> = request
-                .predicates
-                .iter()
-                .map(|p| (p.column.clone(), p.value.clone()))
-                .collect();
-            if self.bloom_proves_absent(&eq_pairs) {
-                return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
-            }
-        }
-
-        // 3. Collect available index filters into a composable set.
-        let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
-
-        // FLA-129: check if bloom was available for the predicate columns.
-        // We already ran the bloom check in step 2 — if bloom was available
-        // but couldn't prune, the inverted probe is unlikely to help (the
-        // value is likely present). If bloom was NOT available, the inverted
-        // probe may still be valuable.
-        // `bloom_columns_are_known()` guards against the conservative default
-        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
-        // returns `true` for any predicate — in that case we must not skip the
-        // inverted probe because we cannot confirm bloom is actually present.
-        let bloom_was_available = !request.predicates.is_empty()
-            && self.indexes.bloom_columns_are_known()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
-
-        // 3a. Inverted index — for equality predicates. FLA-129 selectivity
-        //     gate: when stats (step 1) and bloom (step 2) both indicate the
-        //     value might be present (bloom IS available but couldn't prune),
-        //     the inverted index is unlikely to produce a meaningful bitmap —
-        //     skip the multi-MB load. If bloom is NOT available (column has no
-        //     bloom filter), the inverted probe may still be valuable.
-        if !bloom_was_available
-            && !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
-            && let Some(matching_bitmap) = self.inverted_match_internal(&request.predicates)
-        {
-            filters.push(Box::new(InvertedIndexFilter::new(matching_bitmap)));
-        }
-
-        // 3b. Range index — for range predicates where the column has a
-        //     range index on disk.
-        for rp in &request.range_predicates {
-            if let Some(range_bitmap) = self.range_match_internal(&rp.column) {
-                let lower = rp.lower.as_ref().and_then(|v| v.parse::<i64>().ok());
-                let upper = rp.upper.as_ref().and_then(|v| v.parse::<i64>().ok());
-                filters.push(Box::new(RangeIndexFilter::new(
-                    range_bitmap,
-                    lower,
-                    rp.lower_inclusive,
-                    upper,
-                    rp.upper_inclusive,
-                )));
-            }
-        }
-
-        // If no index filters were collected, signal no optimization.
-        if filters.is_empty() {
-            return None;
-        }
-
-        // 4. If this segment has a validity bitmap (upsert table), add it
-        //    to the AND composition.
-        if let Some(ref bitmap_lock) = self.valid_doc_ids {
-            let valid_bitmap = match bitmap_lock.read() {
-                Ok(guard) => guard.clone(),
-                Err(e) => {
-                    tracing::error!("valid_doc_ids lock poisoned in build_filter: {e}");
-                    return None;
-                }
-            };
-            filters.push(Box::new(ValidDocIdsFilter::new(valid_bitmap)));
-        }
-
-        // Compose all filters with AND.
-        if filters.len() == 1 {
-            filters.into_iter().next()
-        } else {
-            Some(Box::new(AndFilter::new(filters)))
-        }
+        crate::file_lifetime::with_local_mutation(|| Ok(self.build_filter_snapshot(request)))
+            .unwrap_or_else(|error| {
+                tracing::error!("cannot capture index filter snapshot: {error:#}");
+                None
+            })
     }
 
     fn can_prune(&self, request: &AggregationRequest) -> bool {
-        // 1. Stats pruning — O(1) check against per-column min/max. ALWAYS
-        //    runs: it is in-memory, free, and orthogonal to the star-tree
-        //    (a value outside this segment's min/max is absent regardless of
-        //    how the request is served).
-        if self.stats_prove_no_match(request) {
-            return true;
-        }
-
-        // FLA-119 Fix C: when this segment can serve the request via its
-        // star-tree, the star-tree itself serves AND prunes the equality
-        // predicate during execution (its descent over the split dimensions
-        // yields an empty result for an absent value), so loading the
-        // multi-MB inverted/bloom index here to prune-probe yields NO
-        // additional pruning — it is pure plan-time cost (the symptom this
-        // ticket fixes: an equality on an inverted-indexed split dimension
-        // loading every segment's inverted.idx during planning). Skip both
-        // the bloom (step 2) and inverted (step 3) prune-probes in that case.
-        //
-        // Correctness-neutral: pruning is purely a plan-time optimization. An
-        // absent split-dimension value descends to an empty star-tree result
-        // whether or not we prune here, so no segment is wrongly included or
-        // excluded and results are byte-identical. `can_use_star_tree` already
-        // verifies (via `all_predicates_covered`) that every equality-predicate
-        // column is a split dimension, so the star-tree genuinely covers the
-        // equality. The stats prune above is intentionally NOT gated by this.
-        //
-        // This uses `can_use_star_tree(request)` directly, NOT the broader
-        // `star_tree_request` (which can additionally make a segment servable by
-        // eliding vacuously-true range predicates). That is deliberate and
-        // conservative: an elision-only-servable request is treated as
-        // non-servable here, so it may still load the index to prune-probe. The
-        // gate can therefore never SUPPRESS legitimate pruning — at worst it
-        // leaves a small optimization gap for the rarer elision case.
-        let star_tree_servable = self.can_use_star_tree(request);
-
-        // 2. Bloom pruning — O(1) per predicate hash probe.
-        //    Gate the (potentially multi-MB) bloom-filter file load on whether
-        //    any predicate column is actually covered by a bloom filter. A
-        //    column with no bloom filter can never be pruned by it, so loading
-        //    the filter set for such a predicate is pure waste (FLA-119).
-        if !star_tree_servable
-            && !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
-        {
-            let eq_pairs: Vec<(String, String)> = request
-                .predicates
-                .iter()
-                .map(|p| (p.column.clone(), p.value.clone()))
-                .collect();
-            if self.bloom_proves_absent(&eq_pairs) {
-                return true;
-            }
-        }
-
-        // FLA-129 selectivity gate: when stats and bloom both indicate the
-        // value might be present (bloom IS available but couldn't prune),
-        // the inverted probe is unlikely to add meaningful pruning. If bloom
-        // is NOT available, the inverted probe may still be valuable.
-        // `bloom_columns_are_known()` guards against the conservative default
-        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
-        // returns `true` for any predicate — in that case we must not skip the
-        // inverted probe because we cannot confirm bloom is actually present.
-        let bloom_was_available = !star_tree_servable
-            && !request.predicates.is_empty()
-            && self.indexes.bloom_columns_are_known()
-            && self
-                .indexes
-                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
-
-        // 3. Inverted index — FLA-129 selectivity gate: skip the probe when
-        //    bloom was available but couldn't prune (same logic as build_filter).
-        //    If the bitmap is empty, no rows match the equality part. Since all
-        //    filters are composed via AND, the final result is zero regardless
-        //    of any range or exclusion predicates.
-        //    Does NOT intersect with the validity bitmap — intentionally
-        //    less precise than build_filter() but avoids O(dead-rows) cost.
-        if !bloom_was_available
-            && !star_tree_servable
-            && !request.predicates.is_empty()
-            && self
-                .indexes
-                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
-            && let Some(bitmap) = self.inverted_match_internal(&request.predicates)
-            && bitmap.is_empty()
-        {
-            return true;
-        }
-
-        false
+        crate::file_lifetime::with_local_mutation(|| Ok(self.can_prune_snapshot(request)))
+            .unwrap_or_else(|error| {
+                tracing::error!("cannot capture index pruning snapshot: {error:#}");
+                false
+            })
     }
 
     fn has_validity_bitmap(&self) -> bool {
@@ -1575,6 +1073,23 @@ impl ParquetSegment {
     pub fn valid_doc_ids_snapshot(&self) -> Option<RoaringBitmap> {
         let lock = self.valid_doc_ids.as_ref()?;
         lock.read().ok().map(|bm| bm.clone())
+    }
+
+    /// Capture visibility once for a provider plan. Predicate indexes operate
+    /// independently of validity, then intersect this authoritative snapshot.
+    pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<RoaringBitmap>)> {
+        let validity = self
+            .valid_doc_ids
+            .as_ref()
+            .map(|lock| {
+                lock.read()
+                    .map(|bitmap| bitmap.clone())
+                    .map_err(|error| anyhow::anyhow!("validity lock poisoned: {error}"))
+            })
+            .transpose()?;
+        let mut indexes = self.clone();
+        indexes.valid_doc_ids = None;
+        Ok((indexes, validity))
     }
 
     /// The PHYSICAL row count of the segment's Parquet (the catalog count),
@@ -1649,44 +1164,65 @@ impl ParquetSegment {
         Ok(())
     }
 
-    /// Populate object-storage-loaded bloom filters for an S3-backed segment so
-    /// the in-memory `bloom_proves_absent` pre-filter can prune it at plan time
-    /// (FLA-128).
-    ///
-    /// No-op for local segments (their bloom filters resolve from the on-disk
-    /// `data.parquet` via `indexes.bloom()`) and when the bloom filters were
-    /// already populated. Only S3-backed segments (a `parquet_location` with an
-    /// `object_store_config`) ever do work here.
-    ///
-    /// Reuses the cached footer fetched by [`Self::ensure_column_stats`] (or
-    /// fetches it once if this runs first) and range-reads ONLY the bloom
-    /// regions from object storage — the rest of the Parquet is never
-    /// transferred. The load result (including a legitimate `None` when the
-    /// footer carries no bloom filters) is stored so the work runs at most once.
-    pub(crate) async fn ensure_bloom(&self) -> Result<()> {
-        if self.lazy_bloom.get().is_some() {
-            return Ok(());
-        }
-
-        let s3 = match (
+    /// Load only equality-predicate bloom columns from the leased remote file.
+    /// Per-column initialization shares concurrent reads and records missing
+    /// coverage without pretending other file columns have already been loaded.
+    pub(crate) async fn ensure_bloom(
+        &self,
+        predicates: &[crate::segment_query::EqualityPredicate],
+    ) -> Result<()> {
+        let (Some(url), Some(cfg)) = (
             self.parquet_location.as_deref(),
             self.object_store_config.as_deref(),
-        ) {
-            (Some(url), Some(cfg)) => (url, cfg),
-            // Local segment (bloom resolves from the local Parquet), or an S3
-            // segment missing its object-store config. Neither loads a remote
-            // bloom here; leave the pre-filter to `indexes.bloom()`.
-            _ => return Ok(()),
+        ) else {
+            return Ok(());
         };
-
-        let metadata = self.segment_footer_metadata(Some(s3)).await?;
-        let (url, cfg) = s3;
-        let bloom =
-            crate::bloom_filter::BloomFilterSet::load_from_object_store(cfg, url, metadata).await?;
-        // Race-tolerant: an immutable segment yields identical bloom data, so if
-        // a concurrent pre-pass set it first we keep theirs and drop ours.
-        let _ = self.lazy_bloom.set(Some(Arc::new(bloom)));
+        let cells = {
+            let mut columns = self
+                .lazy_bloom
+                .lock()
+                .map_err(|_| anyhow::anyhow!("remote bloom coverage lock poisoned"))?;
+            predicates
+                .iter()
+                .filter(|predicate| self.schema.field_with_name(&predicate.column).is_ok())
+                .map(|predicate| {
+                    let cell = columns
+                        .entry(predicate.column.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()));
+                    (predicate.column.clone(), Arc::clone(cell))
+                })
+                .collect::<Vec<_>>()
+        };
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let metadata = self.segment_footer_metadata(Some((url, cfg))).await?;
+        for (column, cell) in cells {
+            cell.get_or_try_init(|| async {
+                let bloom = crate::bloom_filter::BloomFilterSet::load_columns_from_object_store(
+                    cfg,
+                    url,
+                    Arc::clone(&metadata),
+                    &[column],
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(Arc::new(bloom))
+            })
+            .await?;
+        }
         Ok(())
+    }
+
+    fn remote_bloom_proves_absent(&self, predicates: &[(String, String)]) -> bool {
+        let Ok(columns) = self.lazy_bloom.lock() else {
+            return false;
+        };
+        predicates.iter().any(|(column, value)| {
+            columns
+                .get(column)
+                .and_then(|cell| cell.get())
+                .is_some_and(|bloom| bloom.is_absent(column, value.as_bytes()))
+        })
     }
 
     /// Returns `true` if bloom filters prove that at least one equality
@@ -1702,10 +1238,7 @@ impl ParquetSegment {
         if let Some(local) = self.indexes.bloom().ok().flatten() {
             return local.should_prune(predicates);
         }
-        self.lazy_bloom
-            .get()
-            .and_then(Option::as_ref)
-            .is_some_and(|bf| bf.should_prune(predicates))
+        self.remote_bloom_proves_absent(predicates)
     }
 
     /// Query the inverted index for matching row IDs given a set of
@@ -1832,10 +1365,274 @@ impl ParquetSegment {
     }
 }
 
+fn capture_index_directory(directory: &Path) -> (Option<String>, Option<Arc<std::fs::File>>) {
+    let captured = (|| {
+        let handle = std::fs::File::open(directory).ok()?;
+        let metadata = handle.metadata().ok()?;
+        let generation = index_metadata_generation(&metadata)?;
+        if index_directory_generation(directory).as_ref() != Some(&generation) {
+            return None;
+        }
+        Some((generation, Arc::new(handle)))
+    })();
+    captured.map_or((None, None), |(generation, handle)| {
+        (Some(generation), Some(handle))
+    })
+}
+
+fn index_directory_generation(directory: &Path) -> Option<String> {
+    index_metadata_generation(&std::fs::metadata(directory).ok()?)
+}
+
+fn index_metadata_generation(metadata: &std::fs::Metadata) -> Option<String> {
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        metadata
+            .created()
+            .ok()
+            .map(|created| format!("{created:?}"))
+    }
+}
+
+impl ParquetSegment {
+    fn footer_proves_no_match(&self, request: &AggregationRequest) -> bool {
+        // Footer-derived metadata belongs to the immutable remote object even
+        // when a replica has no sidecar directory, or compaction replaced it.
+        if self.stats_prove_no_match(request) {
+            return true;
+        }
+        let predicates: Vec<_> = request
+            .predicates
+            .iter()
+            .map(|predicate| (predicate.column.clone(), predicate.value.clone()))
+            .collect();
+        if self.remote_bloom_proves_absent(&predicates) {
+            return true;
+        }
+        false
+    }
+
+    fn build_filter_snapshot(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
+        // 1. Stats pruning first — handles ALL predicate types (equality,
+        //    range, exclusion). If stats prove no rows can match, return an
+        //    empty filter immediately.
+        if self.footer_proves_no_match(request) {
+            return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+        }
+
+        if !self.index_generation_matches() {
+            return None;
+        }
+
+        // 2. Bloom pruning — handles equality predicates only. If bloom
+        //    filters prove no equality predicate value exists, return an
+        //    empty filter immediately. Gate the (multi-MB) bloom-filter load on
+        //    column membership: a predicate column with no bloom filter can
+        //    never be pruned by it, so loading the filter set is pure waste
+        //    (FLA-119, same gate as can_prune).
+        if !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
+        {
+            let eq_pairs: Vec<(String, String)> = request
+                .predicates
+                .iter()
+                .map(|p| (p.column.clone(), p.value.clone()))
+                .collect();
+            if self.bloom_proves_absent(&eq_pairs) {
+                return Some(Box::new(InvertedIndexFilter::new(RoaringBitmap::new())));
+            }
+        }
+
+        // 3. Collect available index filters into a composable set.
+        let mut filters: Vec<Box<dyn IndexFilter>> = Vec::new();
+
+        // FLA-129: check if bloom was available for the predicate columns.
+        // We already ran the bloom check in step 2 — if bloom was available
+        // but couldn't prune, the inverted probe is unlikely to help (the
+        // value is likely present). If bloom was NOT available, the inverted
+        // probe may still be valuable.
+        // `bloom_columns_are_known()` guards against the conservative default
+        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
+        // returns `true` for any predicate — in that case we must not skip the
+        // inverted probe because we cannot confirm bloom is actually present.
+        let bloom_was_available = !request.predicates.is_empty()
+            && self.indexes.bloom_columns_are_known()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
+
+        // 3a. Inverted index — for equality predicates. FLA-129 selectivity
+        //     gate: when stats (step 1) and bloom (step 2) both indicate the
+        //     value might be present (bloom IS available but couldn't prune),
+        //     the inverted index is unlikely to produce a meaningful bitmap —
+        //     skip the multi-MB load. If bloom is NOT available (column has no
+        //     bloom filter), the inverted probe may still be valuable.
+        if !bloom_was_available
+            && !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
+            && let Some(matching_bitmap) = self.inverted_match_internal(&request.predicates)
+        {
+            filters.push(Box::new(InvertedIndexFilter::new(matching_bitmap)));
+        }
+
+        // 3b. Range index — for range predicates where the column has a
+        //     range index on disk.
+        for rp in &request.range_predicates {
+            if let Some(range_bitmap) = self.range_match_internal(&rp.column) {
+                let lower = rp.lower.as_ref().and_then(|v| v.parse::<i64>().ok());
+                let upper = rp.upper.as_ref().and_then(|v| v.parse::<i64>().ok());
+                filters.push(Box::new(RangeIndexFilter::new(
+                    range_bitmap,
+                    lower,
+                    rp.lower_inclusive,
+                    upper,
+                    rp.upper_inclusive,
+                )));
+            }
+        }
+
+        // If no index filters were collected, signal no optimization.
+        if filters.is_empty() {
+            return None;
+        }
+
+        // 4. If this segment has a validity bitmap (upsert table), add it
+        //    to the AND composition.
+        if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            let valid_bitmap = match bitmap_lock.read() {
+                Ok(guard) => guard.clone(),
+                Err(e) => {
+                    tracing::error!("valid_doc_ids lock poisoned in build_filter: {e}");
+                    return None;
+                }
+            };
+            filters.push(Box::new(ValidDocIdsFilter::new(valid_bitmap)));
+        }
+
+        // Compose all filters with AND.
+        if filters.len() == 1 {
+            filters.into_iter().next()
+        } else {
+            Some(Box::new(AndFilter::new(filters)))
+        }
+    }
+
+    fn can_prune_snapshot(&self, request: &AggregationRequest) -> bool {
+        // 1. Stats pruning — O(1) check against per-column min/max. ALWAYS
+        //    runs: it is in-memory, free, and orthogonal to the star-tree
+        //    (a value outside this segment's min/max is absent regardless of
+        //    how the request is served).
+        if self.footer_proves_no_match(request) {
+            return true;
+        }
+
+        if !self.index_generation_matches() {
+            return false;
+        }
+
+        // FLA-119 Fix C: when this segment can serve the request via its
+        // star-tree, the star-tree itself serves AND prunes the equality
+        // predicate during execution (its descent over the split dimensions
+        // yields an empty result for an absent value), so loading the
+        // multi-MB inverted/bloom index here to prune-probe yields NO
+        // additional pruning — it is pure plan-time cost (the symptom this
+        // ticket fixes: an equality on an inverted-indexed split dimension
+        // loading every segment's inverted.idx during planning). Skip both
+        // the bloom (step 2) and inverted (step 3) prune-probes in that case.
+        //
+        // Correctness-neutral: pruning is purely a plan-time optimization. An
+        // absent split-dimension value descends to an empty star-tree result
+        // whether or not we prune here, so no segment is wrongly included or
+        // excluded and results are byte-identical. `can_use_star_tree` already
+        // verifies (via `all_predicates_covered`) that every equality-predicate
+        // column is a split dimension, so the star-tree genuinely covers the
+        // equality. The stats prune above is intentionally NOT gated by this.
+        //
+        // This uses `can_use_star_tree(request)` directly, NOT the broader
+        // `star_tree_request` (which can additionally make a segment servable by
+        // eliding vacuously-true range predicates). That is deliberate and
+        // conservative: an elision-only-servable request is treated as
+        // non-servable here, so it may still load the index to prune-probe. The
+        // gate can therefore never SUPPRESS legitimate pruning — at worst it
+        // leaves a small optimization gap for the rarer elision case.
+        let star_tree_servable = self.can_use_star_tree(request);
+
+        // 2. Bloom pruning — O(1) per predicate hash probe.
+        //    Gate the (potentially multi-MB) bloom-filter file load on whether
+        //    any predicate column is actually covered by a bloom filter. A
+        //    column with no bloom filter can never be pruned by it, so loading
+        //    the filter set for such a predicate is pure waste (FLA-119).
+        if !star_tree_servable
+            && !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()))
+        {
+            let eq_pairs: Vec<(String, String)> = request
+                .predicates
+                .iter()
+                .map(|p| (p.column.clone(), p.value.clone()))
+                .collect();
+            if self.bloom_proves_absent(&eq_pairs) {
+                return true;
+            }
+        }
+
+        // FLA-129 selectivity gate: when stats and bloom both indicate the
+        // value might be present (bloom IS available but couldn't prune),
+        // the inverted probe is unlikely to add meaningful pruning. If bloom
+        // is NOT available, the inverted probe may still be valuable.
+        // `bloom_columns_are_known()` guards against the conservative default
+        // where `bloom_columns` is `None` (unknown) and `should_probe_bloom`
+        // returns `true` for any predicate — in that case we must not skip the
+        // inverted probe because we cannot confirm bloom is actually present.
+        let bloom_was_available = !star_tree_servable
+            && !request.predicates.is_empty()
+            && self.indexes.bloom_columns_are_known()
+            && self
+                .indexes
+                .should_probe_bloom(request.predicates.iter().map(|p| p.column.as_str()));
+
+        // 3. Inverted index — FLA-129 selectivity gate: skip the probe when
+        //    bloom was available but couldn't prune (same logic as build_filter).
+        //    If the bitmap is empty, no rows match the equality part. Since all
+        //    filters are composed via AND, the final result is zero regardless
+        //    of any range or exclusion predicates.
+        //    Does NOT intersect with the validity bitmap — intentionally
+        //    less precise than build_filter() but avoids O(dead-rows) cost.
+        if !bloom_was_available
+            && !star_tree_servable
+            && !request.predicates.is_empty()
+            && self
+                .indexes
+                .should_probe_inverted(request.predicates.iter().map(|p| p.column.as_str()))
+            && let Some(bitmap) = self.inverted_match_internal(&request.predicates)
+            && bitmap.is_empty()
+        {
+            return true;
+        }
+
+        false
+    }
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    use datafusion::prelude::*;
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Array, AsArray, Int64Array};
@@ -1849,6 +1646,80 @@ mod tests {
     use crate::segment_query::ExclusionPredicate;
     use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_index_directory_handle_rejects_replacement_and_survives_clone() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let directory = temporary.path().join("segment");
+        std::fs::create_dir(&directory).expect("create sidecar directory");
+        let segment = ParquetSegment::new(
+            directory.clone(),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            None,
+            0,
+        );
+        assert!(segment.index_generation_matches());
+        let captured = segment.index_generation.clone();
+        let cloned = segment.clone();
+        assert!(Arc::ptr_eq(
+            segment
+                .index_directory_handle
+                .as_ref()
+                .expect("captured handle"),
+            cloned
+                .index_directory_handle
+                .as_ref()
+                .expect("cloned handle"),
+        ));
+
+        let retired = temporary.path().join("retired");
+        std::fs::rename(&directory, &retired).expect("retire directory");
+        std::fs::remove_dir(&retired).expect("remove retired directory");
+        std::fs::create_dir(&directory).expect("replace sidecar directory");
+        drop(segment);
+
+        let metadata = cloned
+            .index_directory_handle
+            .as_ref()
+            .expect("retained directory handle")
+            .metadata()
+            .expect("read unlinked directory identity");
+        assert_eq!(index_metadata_generation(&metadata), captured);
+        assert_ne!(index_directory_generation(&directory), captured);
+        assert!(!cloned.index_generation_matches());
+        assert!(cloned.validate_index_generation().is_err());
+    }
+
+    #[test]
+    fn absent_sidecar_directory_has_no_generation_handle() {
+        let temporary = TempDir::new().expect("temporary directory");
+        let (generation, handle) = capture_index_directory(&temporary.path().join("absent"));
+        assert!(generation.is_none());
+        assert!(handle.is_none());
+    }
+
+    async fn assert_s3_footer_reused(
+        segment: &ParquetSegment,
+        s3_url: &str,
+        config: &crate::object_storage::ObjectStorageConfig,
+    ) {
+        let cached_footer = segment
+            .segment_footer_metadata(Some((s3_url, config)))
+            .await
+            .expect("shared footer");
+
+        // A direct footer fetch must return the SAME Arc — proving no re-read.
+        let refetched = segment
+            .segment_footer_metadata(Some((s3_url, config)))
+            .await
+            .expect("segment_footer_metadata should succeed");
+        assert!(
+            Arc::ptr_eq(&cached_footer, &refetched),
+            "index metadata access must reuse the native provider footer cache"
+        );
+    }
 
     // ─── Test helpers ───────────────────────────────────────────────────
 
@@ -2775,26 +2646,17 @@ mod tests {
             .query_via_scan_async(&request)
             .await
             .expect("first S3 scan query should succeed");
-        assert!(
-            segment.parquet_metadata.get().is_some(),
-            "no-bitmap S3 scan must populate the footer OnceLock (old register_parquet path did not)"
+        assert_eq!(
+            segment.native_scan_count(),
+            1,
+            "raw fallback must plan through SegmentTable"
         );
-        let cached_footer = Arc::clone(
-            segment
-                .parquet_metadata
-                .get()
-                .expect("footer cached after first query"),
+        assert_eq!(
+            segment.metadata_cache.miss_count(),
+            1,
+            "shared provider caches footer once"
         );
-
-        // A direct footer fetch must return the SAME Arc — proving no re-read.
-        let refetched = segment
-            .segment_footer_metadata(Some((s3_url.as_str(), &config)))
-            .await
-            .expect("segment_footer_metadata should succeed");
-        assert!(
-            Arc::ptr_eq(&cached_footer, &refetched),
-            "footer must be served from the OnceLock, not re-fetched from S3"
-        );
+        assert_s3_footer_reused(&segment, &s3_url, &config).await;
 
         // Second query — results must be identical (footer still served once).
         let result2 = segment
@@ -2802,6 +2664,16 @@ mod tests {
             .await
             .expect("second S3 scan query should succeed");
 
+        assert_eq!(
+            segment.native_scan_count(),
+            2,
+            "both raw fallbacks must use the native provider"
+        );
+        assert_eq!(
+            segment.metadata_cache.miss_count(),
+            1,
+            "warm fallback must reuse shared footer"
+        );
         let rows1 = extract_sorted_string_i64(&result1);
         let rows2 = extract_sorted_string_i64(&result2);
         assert_eq!(
@@ -3064,6 +2936,18 @@ mod tests {
             segment.has_invalidated_rows(),
             "segment with removed row should report invalidated rows"
         );
+    }
+
+    #[test]
+    fn final_row_invalidation_uses_physical_row_count() {
+        let segment = ParquetSegment::new(
+            PathBuf::from("/tmp/fake"),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some((0..9).collect()),
+            10,
+        );
+        assert!(segment.has_invalidated_rows());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4640,6 +4524,549 @@ mod tests {
             !segment.can_prune(&request),
             "can_prune must NOT check validity bitmap — all-dead-rows \
              segment should NOT be pruned (by design)"
+        );
+    }
+
+    async fn assert_direct_cube_worker_context(
+        segment: &ParquetSegment,
+        execution: &crate::query_exec::ScanExecutionContext,
+    ) {
+        let context = crate::cube_index::query::cube_scan_context(Some(execution)).unwrap();
+        let actual = context.runtime_env();
+        assert!(Arc::ptr_eq(&actual, &execution.runtime));
+        assert!(Arc::ptr_eq(
+            &actual.memory_pool,
+            &execution.runtime.memory_pool
+        ));
+        assert!(Arc::ptr_eq(
+            &actual.disk_manager,
+            &execution.runtime.disk_manager
+        ));
+        assert_eq!(context.copied_config().batch_size(), 1);
+        assert_eq!(context.copied_config().target_partitions(), 1);
+        let batches = context
+            .read_parquet(
+                segment
+                    .segment_dir
+                    .join(CUBE_INDEX_FILENAME)
+                    .to_str()
+                    .unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(
+            batches.len() > 1,
+            "actual supplied-context cube reader produces multiple batches"
+        );
+        assert!(
+            batches.iter().all(|batch| batch.num_rows() == 1),
+            "worker batch size reaches physical cube reads"
+        );
+    }
+
+    async fn verify_direct_cube_uses_supplied_worker_execution_on_single_thread() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let (_temporary, directory, schema, config) = setup_cube_segment().await;
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        let segment =
+            ParquetSegment::with_cube_config(directory, schema, None, Some(config), None, 6)
+                .with_column_cache(Arc::clone(&cache));
+        let request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![AggregateExpr {
+                column: "population".to_owned(),
+                function: AggFunction::Sum,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        assert!(segment.can_use_cube_index(&request));
+        assert!(segment.star_tree_request(&request).is_none());
+        let config = crate::default_session_config()
+            .with_target_partitions(1)
+            .with_batch_size(1)
+            .with_extension(Arc::clone(&cache));
+        let normal = SessionContext::new_with_config(config.clone());
+        let execution = crate::query_exec::ScanExecutionContext {
+            config: normal.copied_config(),
+            runtime: normal.runtime_env(),
+        };
+        let result = segment
+            .query_async_with_execution(&request, &execution)
+            .await
+            .unwrap();
+        assert_eq!(
+            extract_sorted_string_i64(&result),
+            vec![
+                ("DE".to_owned(), 5_200_000),
+                ("JP".to_owned(), 14_000_000),
+                ("US".to_owned(), 14_700_000),
+            ]
+        );
+        assert_eq!(
+            segment.native_scan_count(),
+            0,
+            "direct execution actually uses the cube artifact"
+        );
+        assert_eq!(
+            cache.stats().decoded_rows,
+            0,
+            "cube execution never decodes raw columns"
+        );
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let constrained = SessionContext::new_with_config_rt(config, runtime);
+        let execution = crate::query_exec::ScanExecutionContext {
+            config: constrained.copied_config(),
+            runtime: constrained.runtime_env(),
+        };
+        assert_direct_cube_worker_context(&segment, &execution).await;
+        let supplied = segment
+            .query_async_with_execution(&request, &execution)
+            .await
+            .unwrap();
+        assert_eq!(
+            extract_sorted_string_i64(&supplied),
+            extract_sorted_string_i64(&result)
+        );
+        assert_eq!(segment.native_scan_count(), 0);
+        assert_eq!(cache.stats().decoded_rows, 0);
+    }
+
+    #[test]
+    fn direct_cube_async_execution_honors_worker_resources_without_nested_blocking() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                verify_direct_cube_uses_supplied_worker_execution_on_single_thread(),
+            )
+            .await
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        result.expect("direct cube async execution must complete on a single blocking worker");
+    }
+
+    async fn direct_cube_mixed_quote_fixture(
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+    ) -> (TempDir, ParquetSegment) {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let temporary = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("country", DataType::Utf8, false),
+            Field::new("population", DataType::Int64, false),
+        ]));
+        let raw = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["O'Reilly", "O'Reilly", "Other"])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(temporary.path().join("data.parquet")).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&raw).unwrap();
+        writer.close().unwrap();
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::DistinctCountHll,
+                ],
+            }],
+            max_leaf_records: 1,
+        };
+        build_cube_for_segment(temporary.path(), &config).await;
+        let segment = ParquetSegment::with_cube_config(
+            temporary.path().to_owned(),
+            schema,
+            None,
+            Some(config),
+            None,
+            3,
+        )
+        .with_column_cache(Arc::clone(cache));
+        (temporary, segment)
+    }
+
+    fn assert_direct_grouped_quote_totals(result: &RecordBatch) {
+        use datafusion::arrow::array::StringArray;
+
+        let countries = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sums = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = result
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut actual = (0..result.num_rows())
+            .map(|row| {
+                (
+                    countries.value(row).to_owned(),
+                    sums.value(row),
+                    counts.value(row),
+                )
+            })
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            vec![("O'Reilly".to_owned(), 30, 2), ("Other".to_owned(), 30, 1)]
+        );
+    }
+
+    async fn verify_direct_cube_grouped_mixed_states_and_quoted_predicate() {
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        let (_temporary, segment) = direct_cube_mixed_quote_fixture(&cache).await;
+        let ctx = SessionContext::new_with_config(
+            crate::default_session_config()
+                .with_target_partitions(1)
+                .with_batch_size(1)
+                .with_extension(Arc::clone(&cache)),
+        );
+        let execution = crate::query_exec::ScanExecutionContext {
+            config: ctx.copied_config(),
+            runtime: ctx.runtime_env(),
+        };
+        let mut request = AggregationRequest {
+            group_by: vec!["country".to_owned()],
+            aggregates: vec![
+                AggregateExpr {
+                    column: "population".to_owned(),
+                    function: AggFunction::Sum,
+                },
+                AggregateExpr {
+                    column: "population".to_owned(),
+                    function: AggFunction::DistinctCountHll,
+                },
+            ],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        assert!(segment.can_use_cube_index(&request));
+        let raw = segment
+            .query_async_with_execution(&request, &execution)
+            .await
+            .unwrap();
+        let result = crate::segment_query::finalize_hll_columns(&raw, &request).unwrap();
+        assert_direct_grouped_quote_totals(&result);
+        request.group_by.clear();
+        request.predicates.push(EqualityPredicate {
+            column: "country".to_owned(),
+            value: "O'Reilly".to_owned(),
+        });
+        assert!(segment.can_use_cube_index(&request));
+        let raw_filtered = segment
+            .query_async_with_execution(&request, &execution)
+            .await
+            .unwrap();
+        let filtered = crate::segment_query::finalize_hll_columns(&raw_filtered, &request).unwrap();
+        assert_eq!(filtered.num_rows(), 1);
+        assert_eq!(
+            filtered
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            30
+        );
+        assert_eq!(
+            filtered
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+        assert_eq!(
+            segment.native_scan_count(),
+            0,
+            "mixed and quoted requests remain direct cube execution"
+        );
+        assert_eq!(cache.stats().decoded_rows, 0);
+    }
+
+    #[test]
+    fn direct_cube_async_grouped_sum_hll_and_quoted_predicate_finish_with_single_blocking_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                verify_direct_cube_grouped_mixed_states_and_quoted_predicate(),
+            )
+            .await
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        result.expect(
+            "direct mixed cube execution must avoid nested blocking and preserve predicates",
+        );
+    }
+
+    async fn direct_float_cube_fixture(
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+    ) -> (TempDir, ParquetSegment) {
+        use datafusion::arrow::array::{Float64Array, StringArray};
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let temporary = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Country", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["O'Reilly", "O'Reilly", "Other"])),
+                Arc::new(Float64Array::from(vec![1.25, 2.5, -0.5])),
+            ],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(temporary.path().join("data.parquet")).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["Country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                    AggregationFunction::DistinctCountHll,
+                ],
+            }],
+            max_leaf_records: 1,
+        };
+        build_cube_for_segment(temporary.path(), &config).await;
+        let segment = ParquetSegment::with_cube_config(
+            temporary.path().to_owned(),
+            schema,
+            None,
+            Some(config),
+            None,
+            3,
+        )
+        .with_column_cache(Arc::clone(cache));
+        (temporary, segment)
+    }
+
+    async fn assert_empty_direct_float_cube_schema(
+        segment: &ParquetSegment,
+        execution: &crate::query_exec::ScanExecutionContext,
+        request: &AggregationRequest,
+    ) {
+        let mut missing = request.clone();
+        missing.group_by = vec!["Country".to_owned()];
+        missing.predicates.push(EqualityPredicate {
+            column: "Country".to_owned(),
+            value: "missing".to_owned(),
+        });
+        assert!(segment.can_use_cube_index(&missing));
+        let empty = segment
+            .query_async_with_execution(&missing, execution)
+            .await
+            .unwrap();
+        assert_eq!(empty.num_rows(), 0);
+        let fields = empty.schema();
+        for (index, name, data_type) in [
+            (0, "Country", DataType::Utf8),
+            (1, "sum(value)", DataType::Float64),
+            (2, "min(value)", DataType::Float64),
+            (3, "max(value)", DataType::Float64),
+            (4, "distinctcounthll(value)", DataType::Binary),
+        ] {
+            assert_eq!(fields.field(index).name(), name);
+            assert_eq!(fields.field(index).data_type(), &data_type);
+        }
+        assert_eq!(
+            crate::segment_query::finalize_hll_columns(&empty, &missing)
+                .unwrap()
+                .num_rows(),
+            0
+        );
+    }
+
+    async fn assert_mixed_case_quoted_direct_float_cube(
+        segment: &ParquetSegment,
+        execution: &crate::query_exec::ScanExecutionContext,
+        request: &AggregationRequest,
+    ) {
+        use datafusion::arrow::array::Float64Array;
+
+        let mut quoted = request.clone();
+        quoted.group_by = vec!["Country".to_owned()];
+        quoted.predicates.push(EqualityPredicate {
+            column: "Country".to_owned(),
+            value: "O'Reilly".to_owned(),
+        });
+        let selected = segment
+            .query_async_with_execution(&quoted, execution)
+            .await
+            .unwrap();
+        assert_eq!(selected.num_rows(), 1);
+        assert_eq!(
+            selected
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .unwrap()
+                .value(0),
+            "O'Reilly"
+        );
+        assert_eq!(
+            selected
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0)
+                .to_bits(),
+            3.75_f64.to_bits()
+        );
+        let selected = crate::segment_query::finalize_hll_columns(&selected, &quoted).unwrap();
+        assert_eq!(
+            selected
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_float_cube_preserves_sum_min_max_types_and_hll_sketch() {
+        use datafusion::arrow::array::{BinaryArray, Float64Array};
+
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        let (_temporary, segment) = direct_float_cube_fixture(&cache).await;
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: [
+                AggFunction::Sum,
+                AggFunction::Min,
+                AggFunction::Max,
+                AggFunction::DistinctCountHll,
+            ]
+            .into_iter()
+            .map(|function| AggregateExpr {
+                column: "value".to_owned(),
+                function,
+            })
+            .collect(),
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        assert!(segment.can_use_cube_index(&request));
+        assert!(segment.star_tree_request(&request).is_none());
+        let ctx = SessionContext::new_with_config(
+            crate::default_session_config()
+                .with_batch_size(1)
+                .with_target_partitions(1)
+                .with_extension(Arc::clone(&cache)),
+        );
+        let execution = crate::query_exec::ScanExecutionContext {
+            config: ctx.copied_config(),
+            runtime: ctx.runtime_env(),
+        };
+        let raw = segment
+            .query_async_with_execution(&request, &execution)
+            .await
+            .unwrap();
+        for (column, expected) in [(0, 3.25_f64), (1, -0.5), (2, 2.5)] {
+            assert_eq!(raw.column(column).data_type(), &DataType::Float64);
+            assert_eq!(
+                raw.column(column)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(0)
+                    .to_bits(),
+                expected.to_bits()
+            );
+        }
+        let mut oracle = crate::hll::HyperLogLog::new(crate::hll::DEFAULT_LOG2M);
+        for value in ["1.25", "2.5", "-0.5"] {
+            oracle.insert_value(value);
+        }
+        assert_eq!(
+            raw.column(3)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(0),
+            oracle.serialize()
+        );
+        let final_result = crate::segment_query::finalize_hll_columns(&raw, &request).unwrap();
+        assert_eq!(
+            final_result
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            3
+        );
+        assert_mixed_case_quoted_direct_float_cube(&segment, &execution, &request).await;
+        assert_empty_direct_float_cube_schema(&segment, &execution, &request).await;
+        assert_eq!(segment.native_scan_count(), 0);
+        assert_eq!(
+            cache.stats().decoded_rows,
+            0,
+            "fractional values use the genuine cube artifact"
         );
     }
 }

@@ -687,7 +687,7 @@ impl SegmentBuffer {
         &self,
         emit_plan: &[AggColEmit],
         out_schema: &SchemaRef,
-    ) -> Result<(Vec<RecordBatch>, HashMap<String, ArrayRef>)> {
+    ) -> Result<MutableAggregationSnapshot> {
         if self.is_empty() {
             return Ok((Vec::new(), HashMap::new()));
         }
@@ -1539,7 +1539,46 @@ impl MutableSegment {
 
 // ─── Segment trait implementation ──────────────────────────────────────
 
+#[async_trait::async_trait]
 impl Segment for MutableSegment {
+    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.query_async_with_context(request, None, None).await
+    }
+
+    async fn query_async_with_execution(
+        &self,
+        request: &AggregationRequest,
+        execution: &crate::query_exec::ScanExecutionContext,
+    ) -> Result<RecordBatch> {
+        self.query_async_with_context(request, Some(execution), None)
+            .await
+    }
+
+    async fn prepare_scan_provider(
+        self: Arc<Self>,
+        request: &AggregationRequest,
+    ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        let request = request.clone();
+        let provider =
+            tokio::task::spawn_blocking(move || self.admitted_aggregation_provider(&request))
+                .await??;
+        Ok(Some(provider))
+    }
+
+    async fn query_owned_with_execution(
+        self: Arc<Self>,
+        request: AggregationRequest,
+        execution: crate::query_exec::ScanExecutionContext,
+    ) -> Result<RecordBatch> {
+        let segment = Arc::clone(&self);
+        let snapshot_request = request.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || segment.aggregation_snapshot(&snapshot_request))
+                .await??;
+        self.query_async_with_context(&request, Some(&execution), Some(snapshot))
+            .await
+    }
+
     fn can_use_index(&self, _request: &AggregationRequest) -> bool {
         // Mutable segments have no star-tree index.
         false
@@ -1739,6 +1778,8 @@ impl Segment for MutableSegment {
 /// Built once from the request, then used to construct the emit plan from the
 /// buffer's column sources. Factored out of `aggregation_snapshot` to keep that
 /// function under the clippy line-count limit.
+type MutableAggregationSnapshot = (Vec<RecordBatch>, HashMap<String, ArrayRef>);
+
 struct EmitClassifier<'a> {
     /// Columns that must stay Utf8 (range/exclusion predicate columns).
     keep_utf8: HashSet<&'a str>,
@@ -1844,6 +1885,52 @@ impl MutableSegment {
     /// the same shape (the steady state for dashboard aggregations fanned out
     /// via `SegmentQueryExec`) get Arc-cheap clones of the cached batches
     /// instead of re-running the dict→Utf8 casts and bitmap filtering.
+    /// Freeze only needed columns using the existing generation-keyed aggregation
+    /// snapshot cache, restoring physical dictionary IDs to their table types.
+    fn admitted_aggregation_provider(
+        &self,
+        request: &AggregationRequest,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        let needed = crate::parquet_segment::needed_columns(request);
+        let projection = needed
+            .iter()
+            .map(|name| self.schema.index_of(name))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let schema = Arc::new(self.schema.project(&projection)?);
+        let (batches, values_map) = self.aggregation_snapshot(request)?;
+        let batches = batches
+            .into_iter()
+            .map(|batch| {
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, column)| {
+                        let name = &needed[index];
+                        if let Some(values) = values_map.get(name)
+                            && let Some(ids) = column.as_any().downcast_ref::<Int32Array>()
+                        {
+                            let decoded =
+                                datafusion::arrow::compute::take(values.as_ref(), ids, None)?;
+                            return datafusion::arrow::compute::cast(
+                                decoded.as_ref(),
+                                schema.field(index).data_type(),
+                            );
+                        }
+                        datafusion::arrow::compute::cast(
+                            column.as_ref(),
+                            schema.field(index).data_type(),
+                        )
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let options = datafusion::arrow::array::RecordBatchOptions::new()
+                    .with_row_count(Some(batch.num_rows()));
+                RecordBatch::try_new_with_options(Arc::clone(&schema), columns, &options)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Arc::new(MemTable::try_new(schema, vec![batches])?))
+    }
+
     fn aggregation_snapshot(
         &self,
         request: &AggregationRequest,
@@ -1964,9 +2051,18 @@ impl MutableSegment {
             .context("failed to map dict IDs back to strings")
     }
 
+    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.query_async_with_context(request, None, None).await
+    }
+
     /// Async implementation of the in-memory aggregation query.
     #[allow(clippy::too_many_lines)]
-    async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+    async fn query_async_with_context(
+        &self,
+        request: &AggregationRequest,
+        execution: Option<&crate::query_exec::ScanExecutionContext>,
+        prepared: Option<MutableAggregationSnapshot>,
+    ) -> Result<RecordBatch> {
         let t_total = Instant::now();
 
         let has_hll = request
@@ -1978,7 +2074,8 @@ impl MutableSegment {
         // Group-by dictionary columns are emitted as Int32 dict keys (grouped on
         // integers, not strings); HLL metric columns stay Utf8. The HLL sketch
         // computation groups in the same Int32 dict-ID space.
-        let (batches, values_map) = self.aggregation_snapshot(request)?;
+        let (batches, values_map) =
+            prepared.map_or_else(|| self.aggregation_snapshot(request), Ok)?;
         let snapshot_us = t0.elapsed().as_micros();
 
         if batches.is_empty() {
@@ -1999,10 +2096,15 @@ impl MutableSegment {
         let memtable_us = t0.elapsed().as_micros();
 
         let t0 = Instant::now();
-        let ctx = self.query_ctx.get_or_init(|| {
-            SessionContext::new_with_config(
-                datafusion::prelude::SessionConfig::new().with_target_partitions(1),
-            )
+        let provided_ctx = execution
+            .map(|execution| crate::query_exec::local_scan_context(Some(execution), None))
+            .transpose()?;
+        let ctx = provided_ctx.as_ref().unwrap_or_else(|| {
+            self.query_ctx.get_or_init(|| {
+                SessionContext::new_with_config(
+                    datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+                )
+            })
         });
         let mut df = ctx
             .read_table(Arc::new(mem_table))

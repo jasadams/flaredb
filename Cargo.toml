@@ -89,3 +89,9 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+# FLA-134: preserve the pinned Iceberg reader while exposing shared cache seams.
+[patch."https://github.com/apache/iceberg-rust"]
+iceberg = { path = "vendor/iceberg-rust/crates/iceberg" }
+iceberg-datafusion = { path = "vendor/iceberg-rust/crates/integrations/datafusion" }
+iceberg-property-macro = { path = "vendor/iceberg-rust/crates/property-macro" }

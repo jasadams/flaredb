@@ -81,6 +81,11 @@ impl AsyncFileReader for ObjectStoreParquetReader {
             let mut reader = ParquetMetaDataReader::new()
                 .with_metadata_options(options.map(|options| options.metadata_options().clone()))
                 .with_prefetch_hint(self.metadata_size_hint);
+            reader = reader.with_decryption_properties(
+                options
+                    .and_then(ArrowReaderOptions::file_decryption_properties)
+                    .cloned(),
+            );
             if let Some(options) = options {
                 reader = reader
                     .with_column_index_policy(options.column_index_policy())

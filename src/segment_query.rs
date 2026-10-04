@@ -17,6 +17,24 @@ use crate::hll::HyperLogLog;
 use crate::star_tree::config::AggregationFunction;
 use crate::udaf::distinctcounthll_udaf;
 
+/// Requests already contain resolved storage field names, not SQL identifiers.
+/// Preserve their case and literal dots through every local expression seam.
+pub(crate) fn storage_column(name: impl AsRef<str>) -> Expr {
+    Expr::Column(datafusion::common::Column::from_name(name.as_ref()))
+}
+
+/// A planned specialized index lost its generation or visibility before acquisition.
+#[derive(Debug)]
+pub(crate) struct IndexSnapshotUnavailable;
+
+impl std::fmt::Display for IndexSnapshotUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("planned index snapshot is no longer available")
+    }
+}
+
+impl std::error::Error for IndexSnapshotUnavailable {}
+
 // ─── Public types ────────────────────────────────────────────────────────
 
 /// Which aggregation function to apply.
@@ -74,18 +92,18 @@ impl RangePredicate {
             let bound = typed_bound_lit(lower, data_type)
                 .with_context(|| format!("lower bound on column '{}'", self.column))?;
             exprs.push(if self.lower_inclusive {
-                col(&self.column).gt_eq(bound)
+                storage_column(&self.column).gt_eq(bound)
             } else {
-                col(&self.column).gt(bound)
+                storage_column(&self.column).gt(bound)
             });
         }
         if let Some(ref upper) = self.upper {
             let bound = typed_bound_lit(upper, data_type)
                 .with_context(|| format!("upper bound on column '{}'", self.column))?;
             exprs.push(if self.upper_inclusive {
-                col(&self.column).lt_eq(bound)
+                storage_column(&self.column).lt_eq(bound)
             } else {
-                col(&self.column).lt(bound)
+                storage_column(&self.column).lt(bound)
             });
         }
         Ok(exprs)
@@ -196,6 +214,20 @@ pub fn is_filtered_count_star(request: &AggregationRequest) -> bool {
 /// A queryable segment — the segment decides how to answer a query.
 #[async_trait::async_trait]
 pub trait Segment: Send + Sync {
+    /// Storage provider for streaming raw-data fallback. Specialized indexes
+    /// remain segment-owned; local operators consume this explicit interface.
+    fn scan_provider(&self) -> Option<Arc<dyn datafusion::catalog::TableProvider>> {
+        None
+    }
+
+    /// Resolve snapshot metadata for admission before a local physical plan is exposed.
+    async fn prepare_scan_provider(
+        self: Arc<Self>,
+        _request: &AggregationRequest,
+    ) -> anyhow::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        Ok(self.scan_provider())
+    }
+
     /// Answer an aggregation query using the best available strategy.
     /// Returns a pre-aggregated `RecordBatch` (GROUP BY keys + metric values).
     fn query(&self, request: &AggregationRequest) -> anyhow::Result<RecordBatch>;
@@ -211,8 +243,37 @@ pub trait Segment: Send + Sync {
         self.query(request)
     }
 
+    /// Run raw fallback operators using the caller's worker memory/runtime.
+    /// CPU/index implementations keep their existing execution strategy.
+    async fn query_async_with_execution(
+        &self,
+        request: &AggregationRequest,
+        _execution: &crate::query_exec::ScanExecutionContext,
+    ) -> anyhow::Result<RecordBatch> {
+        self.query_async(request).await
+    }
+
+    /// Own the storage handle while obtaining a finite snapshot off async workers.
+    async fn query_owned_with_execution(
+        self: Arc<Self>,
+        request: AggregationRequest,
+        execution: crate::query_exec::ScanExecutionContext,
+    ) -> Result<RecordBatch> {
+        self.query_async_with_execution(&request, &execution).await
+    }
+
     /// Whether this segment can fully answer the request from its index.
     fn can_use_index(&self, request: &AggregationRequest) -> bool;
+
+    /// Execute only a specialized index; never reopen mutable raw storage.
+    fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.query(request)
+    }
+
+    /// Whether the selected index still belongs to this storage generation.
+    fn index_storage_available(&self, _request: &AggregationRequest) -> bool {
+        true
+    }
 
     /// Return the segment's total live row count from metadata, if available.
     ///
@@ -299,21 +360,21 @@ pub struct CubeIndexInfo {
 /// Build a `DataFusion` aggregate expression from our [`AggregateExpr`].
 pub(crate) fn build_datafusion_agg_expr(agg: &AggregateExpr) -> Expr {
     match agg.function {
-        AggFunction::Sum => sum(col(&agg.column)),
+        AggFunction::Sum => sum(storage_column(&agg.column)),
         AggFunction::Count => {
             if agg.column == "*" {
                 count(lit(1))
             } else {
-                count(col(&agg.column))
+                count(storage_column(&agg.column))
             }
         }
-        AggFunction::Min => min(col(&agg.column)),
-        AggFunction::Max => max(col(&agg.column)),
+        AggFunction::Min => min(storage_column(&agg.column)),
+        AggFunction::Max => max(storage_column(&agg.column)),
         AggFunction::DistinctCountHll => {
             Expr::AggregateFunction(datafusion::logical_expr::expr::AggregateFunction {
                 func: distinctcounthll_udaf(),
                 params: datafusion::logical_expr::expr::AggregateFunctionParams {
-                    args: vec![col(&agg.column)],
+                    args: vec![storage_column(&agg.column)],
                     distinct: false,
                     filter: None,
                     order_by: vec![],
@@ -631,24 +692,43 @@ fn emit_hll_result<K: Eq + std::hash::Hash + Clone>(
 /// - Group key strings are interned into a `Vec<HyperLogLog>` indexed by
 ///   a stable integer ID, avoiding per-row `String` and `Vec<String>`
 ///   allocation and per-row `HashMap` lookup.
-#[allow(clippy::too_many_lines)]
 fn compute_hll_string_path(
     raw_batches: &[RecordBatch],
     base_batch: &RecordBatch,
     request: &AggregationRequest,
     hll_aggs: &[(usize, &AggregateExpr)],
 ) -> Result<RecordBatch> {
-    let num_gb = request.group_by.len();
-
-    // Intern group keys: map composite string key → integer index.
-    // This avoids per-row String allocation and HashMap lookup in the hot loop.
-    let mut key_intern: HashMap<Vec<String>, usize> = HashMap::new();
-    let mut key_order: Vec<Vec<String>> = Vec::new(); // index → key for reverse mapping
-
-    // Pre-allocate sketch vecs (grow lazily as new group keys are discovered).
-    let mut sketch_vecs: Vec<Vec<Option<HyperLogLog>>> = vec![Vec::new(); hll_aggs.len()];
-
+    let mut accumulator = ScanHllAccumulator::new(hll_aggs.len());
     for batch in raw_batches {
+        accumulator.update(batch, request, hll_aggs)?;
+    }
+    accumulator.finish(base_batch, request)
+}
+
+/// Retain only mergeable HLL sketches and group keys while consuming a raw
+/// provider stream. Arrow input buffers are released after each batch.
+pub(crate) struct ScanHllAccumulator {
+    key_intern: HashMap<Vec<String>, usize>,
+    key_order: Vec<Vec<String>>,
+    sketch_vecs: Vec<Vec<Option<HyperLogLog>>>,
+}
+
+impl ScanHllAccumulator {
+    pub(crate) fn new(aggregate_count: usize) -> Self {
+        Self {
+            key_intern: HashMap::new(),
+            key_order: Vec::new(),
+            sketch_vecs: vec![Vec::new(); aggregate_count],
+        }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        batch: &RecordBatch,
+        request: &AggregationRequest,
+        hll_aggs: &[(usize, &AggregateExpr)],
+    ) -> Result<()> {
+        let num_gb = request.group_by.len();
         // Pre-extract group-by columns to avoid repeated column_by_name lookups.
         let gb_cols: Vec<ArrayRef> = request
             .group_by
@@ -671,10 +751,10 @@ fn compute_hll_string_path(
         let n_rows = batch.num_rows();
         let row_group_ids: Vec<usize> = if num_gb == 0 {
             // No GROUP BY: all rows belong to group 0.
-            if key_intern.is_empty() {
-                key_intern.insert(vec![], 0);
-                key_order.push(vec![]);
-                for sv in &mut sketch_vecs {
+            if self.key_intern.is_empty() {
+                self.key_intern.insert(vec![], 0);
+                self.key_order.push(vec![]);
+                for sv in &mut self.sketch_vecs {
                     sv.push(None);
                 }
             }
@@ -687,10 +767,10 @@ fn compute_hll_string_path(
                     .map(|col| extract_string_from_scan_column(col.as_ref(), row))
                     .collect::<Result<Vec<_>>>()?;
 
-                let next_id = key_intern.len();
-                let id = *key_intern.entry(key.clone()).or_insert_with(|| {
-                    key_order.push(key);
-                    for sv in &mut sketch_vecs {
+                let next_id = self.key_intern.len();
+                let id = *self.key_intern.entry(key.clone()).or_insert_with(|| {
+                    self.key_order.push(key);
+                    for sv in &mut self.sketch_vecs {
                         sv.push(None);
                     }
                     next_id
@@ -703,7 +783,7 @@ fn compute_hll_string_path(
         // Hot loop: iterate rows, look up group by pre-computed index.
         for (row, &group_idx) in row_group_ids.iter().enumerate() {
             for (h_idx, hll_col) in hll_cols.iter().enumerate() {
-                let sketch = sketch_vecs[h_idx][group_idx]
+                let sketch = self.sketch_vecs[h_idx][group_idx]
                     .get_or_insert_with(|| HyperLogLog::new(crate::hll::DEFAULT_LOG2M));
 
                 match hll_col {
@@ -720,31 +800,42 @@ fn compute_hll_string_path(
                 }
             }
         }
+        Ok(())
     }
 
-    // Convert to HashMap for the emit function.
-    let mut hll_maps: Vec<HashMap<Vec<String>, HyperLogLog>> = vec![HashMap::new(); hll_aggs.len()];
-    for (h_idx, sketches) in sketch_vecs.into_iter().enumerate() {
-        for (idx, maybe_sketch) in sketches.into_iter().enumerate() {
-            if let Some(sketch) = maybe_sketch {
-                hll_maps[h_idx].insert(key_order[idx].clone(), sketch);
+    pub(crate) fn finish(
+        self,
+        base_batch: &RecordBatch,
+        request: &AggregationRequest,
+    ) -> Result<RecordBatch> {
+        let num_gb = request.group_by.len();
+        // Convert to HashMap for the emit function.
+        let mut hll_maps: Vec<HashMap<Vec<String>, HyperLogLog>> =
+            vec![HashMap::new(); self.sketch_vecs.len()];
+        for (h_idx, sketches) in self.sketch_vecs.into_iter().enumerate() {
+            for (idx, maybe_sketch) in sketches.into_iter().enumerate() {
+                if let Some(sketch) = maybe_sketch {
+                    hll_maps[h_idx].insert(self.key_order[idx].clone(), sketch);
+                }
             }
         }
+
+        let ordered_keys: Vec<Vec<String>> = if num_gb == 0 {
+            vec![vec![]]
+        } else {
+            (0..base_batch.num_rows())
+                .map(|row| {
+                    (0..num_gb)
+                        .map(|g| {
+                            extract_string_from_scan_column(base_batch.column(g).as_ref(), row)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        emit_hll_result(base_batch, request, &hll_maps, &ordered_keys)
     }
-
-    let ordered_keys: Vec<Vec<String>> = if num_gb == 0 {
-        vec![vec![]]
-    } else {
-        (0..base_batch.num_rows())
-            .map(|row| {
-                (0..num_gb)
-                    .map(|g| extract_string_from_scan_column(base_batch.column(g).as_ref(), row))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    emit_hll_result(base_batch, request, &hll_maps, &ordered_keys)
 }
 
 /// Extract `HllColVariant` for each HLL aggregate column in a batch.

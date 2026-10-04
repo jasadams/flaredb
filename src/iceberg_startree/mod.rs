@@ -30,7 +30,9 @@
 //! `MoR` is Phase 2b.
 
 pub mod build;
+pub mod cache_hooks;
 pub mod ddl;
+pub mod metadata_hooks;
 pub mod registry;
 pub mod scan_segment;
 pub mod segment;

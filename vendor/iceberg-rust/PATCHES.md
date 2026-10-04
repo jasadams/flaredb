@@ -1,0 +1,96 @@
+# Pinned Iceberg storage hooks
+
+Upstream: Apache Iceberg Rust, https://github.com/apache/iceberg-rust,
+commit `665c64e48e8d33797ecb1a421f327edd9b024879` (version 0.10.1).
+Apache-2.0 license and upstream NOTICE are retained at this directory root.
+
+`UPSTREAM_INVENTORY.json` lists the SHA-256 and byte size of every unmodified
+source file copied from that commit, before applying this patch. The 293 inventoried files (including the original upstream lockfile)
+occupy 5,663,607 bytes. The four copied crates include all their upstream tests,
+fixtures and READMEs: iceberg, iceberg-property-macro, iceberg_test_utils and
+iceberg-datafusion. Other upstream workspace members are omitted. Workspace
+package metadata, dependency versions/features and lints are inherited unchanged;
+the workspace member list is restricted to these four crates. No new dependencies,
+FFI, catalog implementations or distributed execution runtime are introduced.
+
+## Patch surface
+
+- `arrow/reader/hooks.rs`: new optional `ParquetReadHooks`,
+  `ParquetReadContext` and `RawParquetScan` storage interfaces.
+- `arrow/reader/mod.rs`, `pipeline.rs`: install the hook after the normal
+  ArrowFileReader is configured and before metadata loading. Offer eligible raw
+  streams after physical projection/selection planning, before row-ID synthesis
+  and the existing schema transformer. `None` uses the original configured
+  stream builder. The default builder has no hooks and retains upstream behavior.
+- `arrow/delete_file_loader.rs`, `caching_delete_file_loader.rs`: use the same
+  metadata-reader hook for Parquet delete files and preserve it when changing
+  scan metrics. Delete decoding/filtering remains upstream.
+- `io/file_io.rs`: nonpersistent UUID authority/configuration cache identity,
+  retained by clones and replaced on deserialization. No properties or secrets
+  are exposed by this identity; hook context Debug redacts FileIO and task data.
+- `scan/mod.rs`: additive `to_arrow_with_hooks` and metadata-only
+  `PreparedTableScan`. Admission collects file task metadata and storage guards
+  before exposing a physical plan; every new stream retains those guards while
+  sharing the original reader configuration, projection/delete tasks and runtime.
+- DataFusion `physical_plan/scan.rs`, `mod.rs`, `lib.rs`: typed
+  `IcebergParquetReadHooks` and `IcebergParquetReadHooksFactory` SessionConfig
+  extensions route foreign row SQL through the same hooks. The factory uses the
+  invoking TaskContext through a named callback trait-object alias. `table/mod.rs`
+  admits metadata tasks during async physical
+  planning; the existing leaf retains its prepared snapshot and task guards.
+  No replacement DataFusion operators are added.
+
+Decoded-cache delegation is allowed only for whole flat physical files with no
+predicate, deletes, encryption, virtual-column projection or physical INT96.
+Split reads, nested data, filter/delete evaluation, row positions, encryption
+options and type coercion continue through the configured Iceberg reader. Footer
+wrappers must preserve ArrowReaderOptions and distinguish the metadata page/index
+loading policy in cache keys. Stable cache authority for reconstructed filesystem
+or remote FileIO can use a private hash of canonical serialized factory/config;
+in-memory/custom authority additionally requires its process-local identity.
+Cache bridges must not retain serialized credentials or emit them in logs.
+
+The embedding FlareDB storage adapter owns immutable identity, footer/decoded
+caches and FileIO range access. Iceberg owns physical projection, snapshot/delete
+semantics and schema evolution. Worker-local execution consumes Arrow streams;
+coordination and future scheduling/exchanges remain outside the hook interfaces.
+
+## Integration and verification
+
+The parent manifest patches the pinned Git source for iceberg and
+iceberg-datafusion to these paths; iceberg-property-macro is resolved through the
+local workspace dependency. Update the parent lockfile deliberately, then use the
+project scripts/dev-build for compilation and tests. This nested workspace is not
+an additional parent workspace member. Format only patched Rust files with
+`rustfmt --edition 2024 --config skip_children=true` to avoid unrelated upstream
+format churn.
+
+Two pipeline tests exercise actual hook calls: raw replacement plus Iceberg field
+rename/type promotion and declined replacement/default reader; virtual row-ID
+bypass plus delete-file metadata wrapping. Parent bridge tests must verify shared
+worker caches through native/Iceberg fallback/foreign SQL entry points, filtered
+and delete-bearing metadata reuse, and changed snapshot identities.
+
+The private `strict_metrics_evaluator` module is compiled under `cfg(test)`: all
+callers are its upstream unit tests; upstream already marks its constructor and
+evaluator unused in production. This preserves the tests while avoiding the
+otherwise newly exposed path-dependency dead-code warning. Raw replacement hooks
+receive the original scan byte counter so FileIO bridge reads retain IO accounting.
+
+The nested Cargo.lock retains only the 457 package identities reachable by this
+reduced workspace from the original 811 identities; no dependency versions were
+added or upgraded. Query-bound DataFusion hook factories use the current
+TaskContext configuration/runtime, rather than capturing worker startup options.
+
+Strict upstream Clippy on Rust 1.98 fails the unchanged
+`spec/values/literal.rs:806` `chunks_exact_to_as_chunks` lint. The same failure was
+reproduced with every inventoried Rust source restored from the exact upstream
+commit and the same reachable locked dependency identities. **FLA-144** tracks
+that independent upstream cleanup; hook validation may allow only that specific
+preexisting lint on the command line, without changing upstream source or
+production lint policy.
+
+Prepared admission receives the original FileIO alongside file tasks, allowing the
+embedding lease registry to bind physical endpoint authority for data and delete
+files. This changes only the opaque guard interface, not task paths, storage
+configuration, reader options or Iceberg schema/delete processing.

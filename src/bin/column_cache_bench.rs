@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::MemoryPool;
@@ -23,6 +23,11 @@ use rust_olap::index_cache::StarTreeIndexCache;
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
+use rust_olap::segment_query::{
+    AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, Segment, reaggregate,
+};
+use rust_olap::star_tree::builder::StarTreeBuilder;
+use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::table_provider::SegmentTable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -59,6 +64,97 @@ struct Args {
     /// Shared query and decoded-column budget in bytes.
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
     memory_limit_bytes: usize,
+    /// SQL table scans, actual star-tree Segment queries, or raw Segment fallbacks.
+    #[arg(long, value_enum, default_value_t = Mode::Sql)]
+    mode: Mode,
+    /// JSON array of `{name, group_by, aggregates:[{column,function}], predicates}`.
+    #[arg(long, required_if_eq_any = [("mode", "indexed"), ("mode", "fallback")])]
+    segment_workload: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Mode {
+    Sql,
+    Indexed,
+    Fallback,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SegmentWorkload {
+    name: String,
+    group_by: Vec<String>,
+    aggregates: Vec<SegmentAggregate>,
+    #[serde(default)]
+    predicates: Vec<SegmentPredicate>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SegmentAggregate {
+    column: String,
+    function: SegmentFunction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SegmentFunction {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Hll,
+}
+
+impl SegmentFunction {
+    const fn request_function(self) -> AggFunction {
+        match self {
+            Self::Count => AggFunction::Count,
+            Self::Sum => AggFunction::Sum,
+            Self::Min => AggFunction::Min,
+            Self::Max => AggFunction::Max,
+            Self::Hll => AggFunction::DistinctCountHll,
+        }
+    }
+    const fn index_function(self) -> AggregationFunction {
+        match self {
+            Self::Count => AggregationFunction::Count,
+            Self::Sum => AggregationFunction::Sum,
+            Self::Min => AggregationFunction::Min,
+            Self::Max => AggregationFunction::Max,
+            Self::Hll => AggregationFunction::DistinctCountHll,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SegmentPredicate {
+    column: String,
+    value: String,
+}
+
+impl SegmentWorkload {
+    fn request(&self) -> AggregationRequest {
+        AggregationRequest {
+            group_by: self.group_by.clone(),
+            aggregates: self
+                .aggregates
+                .iter()
+                .map(|agg| AggregateExpr {
+                    column: agg.column.clone(),
+                    function: agg.function.request_function(),
+                })
+                .collect(),
+            predicates: self
+                .predicates
+                .iter()
+                .map(|pred| EqualityPredicate {
+                    column: pred.column.clone(),
+                    value: pred.value.clone(),
+                })
+                .collect(),
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -199,6 +295,7 @@ struct PreparedDataset {
     table: SegmentTable,
     metadata_cache: Arc<ParquetMetadataCache>,
     inventory: Vec<serde_json::Value>,
+    star_tree_cache: Arc<StarTreeIndexCache>,
 }
 
 fn dataset_files(args: &Args) -> Result<Vec<PathBuf>> {
@@ -283,10 +380,40 @@ async fn remote_source(args: &Args) -> Result<RemoteSource> {
     })
 }
 
-fn prepare_dataset(files: &[PathBuf], remote: &RemoteSource) -> Result<PreparedDataset> {
+fn matching_remote_object<'a>(
+    provenance: &'a S3Provenance,
+    path: &Path,
+    bytes: u64,
+) -> Result<&'a S3Object> {
+    let matching: Vec<_> = provenance
+        .objects
+        .iter()
+        .filter(|o| path.ends_with(&o.key))
+        .collect();
+    ensure!(
+        matching.len() == 1,
+        "expected exactly one provenance object for {}",
+        path.display()
+    );
+    let object = matching[0];
+    ensure!(
+        bytes == object.size,
+        "local/provenance size mismatch for {}",
+        path.display()
+    );
+    Ok(object)
+}
+
+fn prepare_dataset(
+    files: &[PathBuf],
+    remote: &RemoteSource,
+    index_config: Option<&StarTreeConfig>,
+    column_cache: &Arc<DecodedColumnCache>,
+) -> Result<PreparedDataset> {
     let provenance = &remote.provenance;
     let object_config = &remote.object_config;
     let scratch = tempfile::tempdir()?;
+    let star_tree_cache = Arc::new(StarTreeIndexCache::new(usize::MAX));
     let mut schema = None;
     let mut segments = Vec::new();
     let mut inventory = Vec::new();
@@ -312,35 +439,30 @@ fn prepare_dataset(files: &[PathBuf], remote: &RemoteSource) -> Result<PreparedD
         if provenance.is_none() {
             std::os::unix::fs::symlink(path, directory.join("data.parquet"))?;
         }
+        if let Some(config) = index_config {
+            ensure!(
+                valid.as_ref().is_none_or(|ids| ids.len() == rows as u64),
+                "indexed benchmark requires no invalidated rows: {}",
+                path.display()
+            );
+            let batches = builder.build()?.collect::<Result<Vec<_>, _>>()?;
+            let tree = StarTreeBuilder::build(&batches, config)?;
+            tree.write_to(&directory.join("startree.idx"))?;
+        }
         inventory.push(
             serde_json::json!({"path": path, "bytes": bytes, "rows": rows,
             "valid_rows": valid.as_ref().map(roaring::RoaringBitmap::len)}),
         );
         let segment = if let Some(provenance) = provenance {
-            let matching: Vec<_> = provenance
-                .objects
-                .iter()
-                .filter(|o| path.ends_with(&o.key))
-                .collect();
-            ensure!(
-                matching.len() == 1,
-                "expected exactly one provenance object for {}",
-                path.display()
-            );
-            let object = matching[0];
-            ensure!(
-                bytes == object.size,
-                "local/provenance size mismatch for {}",
-                path.display()
-            );
+            let object = matching_remote_object(provenance, path, bytes)?;
             ParquetSegment::with_index_cache_and_location(
                 directory,
                 file_schema,
-                None,
+                index_config.cloned(),
                 None,
                 valid.map(|bitmap| Arc::new(std::sync::RwLock::new(bitmap))),
                 rows,
-                Arc::new(StarTreeIndexCache::new(0)),
+                Arc::clone(&star_tree_cache),
                 None,
                 None,
                 None,
@@ -354,9 +476,22 @@ fn prepare_dataset(files: &[PathBuf], remote: &RemoteSource) -> Result<PreparedD
                     .clone(),
             )
         } else {
-            ParquetSegment::new(directory, file_schema, None, valid, rows)
+            ParquetSegment::with_index_cache(
+                directory,
+                file_schema,
+                index_config.cloned(),
+                None,
+                valid.map(|ids| Arc::new(std::sync::RwLock::new(ids))),
+                rows,
+                Arc::clone(&star_tree_cache),
+                None,
+                None,
+                None,
+            )
         };
-        segments.push(Arc::new(segment));
+        segments.push(Arc::new(
+            segment.with_column_cache(Arc::clone(column_cache)),
+        ));
     }
     let metadata_cache = Arc::new(ParquetMetadataCache::new(files.len() * 2));
     let table = SegmentTable::new(
@@ -369,6 +504,7 @@ fn prepare_dataset(files: &[PathBuf], remote: &RemoteSource) -> Result<PreparedD
         table,
         metadata_cache,
         inventory,
+        star_tree_cache,
     })
 }
 
@@ -404,7 +540,9 @@ async fn benchmark_query(
     let mut physical_plan = String::new();
     let mut bytes_scanned = Vec::new();
     let mut cache_samples = Vec::new();
+    let mut sample_windows = Vec::new();
     for iteration in 0..=samples {
+        let sample_started_utc = chrono::Utc::now().to_rfc3339();
         let start = Instant::now();
         let frame = ctx.sql(&query.sql).await?;
         // Record the actual first execution plan without executing twice.
@@ -416,6 +554,10 @@ async fn benchmark_query(
         };
         let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        sample_windows.push(
+            serde_json::json!({"iteration":iteration, "started_utc":sample_started_utc,
+            "finished_utc":chrono::Utc::now().to_rfc3339()}),
+        );
         bytes_scanned.push(scan_bytes(plan.as_ref()));
         cache_samples.push(cache_stats(column_cache));
         let result = canonical_result(&batches)?;
@@ -448,13 +590,166 @@ async fn benchmark_query(
     Ok(serde_json::json!({"query": query, "first_ms": cold_ms,
         "warm_ms": warm_ms, "median_ms": median_ms, "min_ms": sorted[0],
         "max_ms": sorted[sorted.len()-1], "result_sha256": digest,
-        "bytes_scanned_first_then_warm": bytes_scanned,
+        "bytes_scanned_first_then_warm": bytes_scanned, "sample_windows_first_then_warm":sample_windows,
         "started_utc": query_started_utc, "finished_utc": chrono::Utc::now().to_rfc3339(),
         "host_before": host_before, "host_after": host_snapshot()?,
         "cache_before": cache_before, "cache_after": cache_stats(column_cache),
         "cache_stats_first_then_warm": cache_samples,
         "result": result, "physical_plan": physical_plan, "rss_kib": rss_kib("VmRSS:"),
         "peak_rss_kib": rss_kib("VmHWM:"), "metadata_cache_misses": metadata_cache.miss_count()}))
+}
+
+fn segment_index_config(workload: &[SegmentWorkload]) -> StarTreeConfig {
+    let mut dimensions = Vec::new();
+    let mut metrics: Vec<MetricAggregation> = Vec::new();
+    for query in workload {
+        for column in query
+            .group_by
+            .iter()
+            .chain(query.predicates.iter().map(|pred| &pred.column))
+        {
+            if !dimensions.contains(column) {
+                dimensions.push(column.clone());
+            }
+        }
+        for agg in &query.aggregates {
+            let function = agg.function.index_function();
+            if let Some(metric) = metrics
+                .iter_mut()
+                .find(|metric| metric.column == agg.column)
+            {
+                if !metric.functions.contains(&function) {
+                    metric.functions.push(function);
+                }
+            } else {
+                metrics.push(MetricAggregation {
+                    column: agg.column.clone(),
+                    functions: vec![function],
+                });
+            }
+        }
+    }
+    StarTreeConfig {
+        dimensions_split_order: dimensions,
+        metric_aggregations: metrics,
+        max_leaf_records: 1000,
+    }
+}
+
+fn process_io() -> Result<std::collections::BTreeMap<String, u64>> {
+    std::fs::read_to_string("/proc/self/io")?
+        .lines()
+        .map(|line| {
+            let (key, value) = line.split_once(':').context("invalid process IO counter")?;
+            Ok((key.to_owned(), value.trim().parse()?))
+        })
+        .collect()
+}
+
+async fn benchmark_segment_query(
+    segments: &[Arc<ParquetSegment>],
+    query: &SegmentWorkload,
+    args: &Args,
+    column_cache: &DecodedColumnCache,
+    star_tree_cache: &StarTreeIndexCache,
+) -> Result<serde_json::Value> {
+    let request = query.request();
+    let indexed = args.mode == Mode::Indexed;
+    for segment in segments {
+        ensure!(
+            segment.can_use_index(&request) == indexed,
+            "{} segment path differs from requested {:?}",
+            query.name,
+            args.mode
+        );
+    }
+    let started_utc = chrono::Utc::now().to_rfc3339();
+    let host_before = host_snapshot()?;
+    let mut times = Vec::new();
+    let mut io_samples = Vec::new();
+    let mut cache_samples = Vec::new();
+    let mut sample_windows = Vec::new();
+    let mut expected = None;
+    let cache_entries_before = star_tree_cache.entry_count();
+    for iteration in 0..=args.samples {
+        let io_before = process_io()?;
+        let sample_started_utc = chrono::Utc::now().to_rfc3339();
+        let start = Instant::now();
+        let batches: Vec<_> = futures::stream::iter(segments.iter().map(|segment| {
+            let request = &request;
+            async move { segment.query_async(request).await }
+        }))
+        .buffer_unordered(args.threads)
+        .collect()
+        .await;
+        let batches: Vec<_> = batches.into_iter().collect::<Result<_>>()?;
+        let batch = reaggregate(&batches, &request)?;
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        sample_windows.push(
+            serde_json::json!({"iteration":iteration, "started_utc":sample_started_utc,
+            "finished_utc":chrono::Utc::now().to_rfc3339()}),
+        );
+        let io_after = process_io()?;
+        io_samples.push(
+            io_after
+                .into_iter()
+                .map(|(key, value)| {
+                    let before = io_before.get(&key).context("missing IO counter")?;
+                    Ok((key, value.saturating_sub(*before)))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
+        );
+        let result = canonical_result(&[batch])?;
+        if iteration == 0 {
+            expected = Some(result);
+        } else {
+            ensure!(
+                expected.as_ref() == Some(&result),
+                "segment result changed: {}",
+                query.name
+            );
+        }
+        if indexed {
+            ensure!(
+                star_tree_cache.entry_count() == segments.len(),
+                "actual indexed execution must load each star-tree into the shared cache"
+            );
+        } else {
+            ensure!(
+                star_tree_cache.entry_count() == 0 && star_tree_cache.miss_count() == 0,
+                "raw fallback must not load a star-tree"
+            );
+        }
+        cache_samples.push(cache_stats(column_cache));
+    }
+    let warm_ms = &times[1..];
+    let mut sorted = warm_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median = if sorted.len().is_multiple_of(2) {
+        f64::midpoint(sorted[sorted.len() / 2 - 1], sorted[sorted.len() / 2])
+    } else {
+        sorted[sorted.len() / 2]
+    };
+    let result = expected.context("segment result missing")?;
+    eprintln!(
+        "{} ({:?}): first {:.2} ms, warm median {median:.2} ms",
+        query.name, args.mode, times[0]
+    );
+    Ok(
+        serde_json::json!({"query":query,"first_ms":times[0],"warm_ms":warm_ms,"median_ms":median,
+        "min_ms":sorted[0],"max_ms":sorted[sorted.len()-1], "result":result,
+        "result_sha256":format!("{:x}", Sha256::digest(serde_json::to_vec(&result)?)),
+        "started_utc":started_utc,"finished_utc":chrono::Utc::now().to_rfc3339(),
+        "host_before":host_before,"host_after":host_snapshot()?,
+        "peak_rss_kib":rss_kib("VmHWM:"),"rss_kib":rss_kib("VmRSS:"),
+        "process_io_first_then_warm":io_samples,"sample_windows_first_then_warm":sample_windows,
+        "io_definition":"Linux process IO counters; read_bytes is physical local disk IO; rchar includes process reads. These counters do not measure S3 network bytes.",
+        "cache_stats_first_then_warm":cache_samples,
+        "path_evidence":{"segment_query_async":true,"expected_indexed":indexed,"segments":segments.len(),
+            "star_tree_cache_entries_before":cache_entries_before,"star_tree_cache_entries_after":star_tree_cache.entry_count(),
+            "star_tree_cache_loads":star_tree_cache.miss_count(),"star_tree_cache_bytes":star_tree_cache.current_bytes(),
+            "raw_fallback_has_no_index_artifacts": !indexed}}),
+    )
 }
 
 #[tokio::main]
@@ -468,12 +763,6 @@ async fn main() -> Result<()> {
     );
     let files = dataset_files(&args)?;
     let remote = remote_source(&args).await?;
-    let PreparedDataset {
-        scratch: _scratch,
-        table,
-        metadata_cache,
-        inventory,
-    } = prepare_dataset(&files, &remote)?;
     ensure!(args.memory_limit_bytes > 0, "memory limit must be positive");
     let cache_bytes = args.cache_bytes.unwrap_or(args.memory_limit_bytes);
     ensure!(
@@ -488,6 +777,25 @@ async fn main() -> Result<()> {
         Arc::clone(&memory_pool),
         const { std::num::NonZeroUsize::new(16).unwrap() },
     );
+    let segment_workload: Vec<SegmentWorkload> = args
+        .segment_workload
+        .as_ref()
+        .map(|path| -> Result<_> { Ok(serde_json::from_reader(File::open(path)?)?) })
+        .transpose()?
+        .unwrap_or_default();
+    if args.mode != Mode::Sql {
+        ensure!(!segment_workload.is_empty(), "segment workload is empty");
+    }
+    let index_config =
+        (args.mode == Mode::Indexed).then(|| segment_index_config(&segment_workload));
+    let PreparedDataset {
+        scratch: _scratch,
+        table,
+        metadata_cache,
+        inventory,
+        star_tree_cache,
+    } = prepare_dataset(&files, &remote, index_config.as_ref(), &column_cache)?;
+    let segments = table.segments().to_vec();
     let config = rust_olap::default_session_config()
         .with_target_partitions(args.threads)
         .with_extension(Arc::clone(&column_cache));
@@ -499,22 +807,30 @@ async fn main() -> Result<()> {
         rust_olap::register_s3_object_store(&ctx, config)?;
     }
     ctx.register_table("events", Arc::new(table))?;
-    let queries = workload(&args)?;
     let start_rss = rss_kib("VmRSS:");
-    let mut results = Vec::with_capacity(queries.len());
-    for query in &queries {
-        results.push(
-            benchmark_query(&ctx, query, args.samples, &metadata_cache, &column_cache).await?,
-        );
+    let mut results = Vec::new();
+    if args.mode == Mode::Sql {
+        for query in &workload(&args)? {
+            results.push(
+                benchmark_query(&ctx, query, args.samples, &metadata_cache, &column_cache).await?,
+            );
+        }
+    } else {
+        for query in &segment_workload {
+            results.push(
+                benchmark_segment_query(&segments, query, &args, &column_cache, &star_tree_cache)
+                    .await?,
+            );
+        }
     }
-    let result = serde_json::json!({"label": args.label, "samples": args.samples,
+    let result = serde_json::json!({"label": args.label, "samples": args.samples, "mode": format!("{:?}", args.mode),
         "started_utc": started_utc, "finished_utc": chrono::Utc::now().to_rfc3339(),
         "host_before": host_before, "host_after": host_snapshot()?,
         "cache_bytes": cache_bytes, "cache_final": cache_stats(&column_cache),
         "memory_limit_bytes": args.memory_limit_bytes, "memory_reserved_final": memory_pool.reserved(),
         "memory_reserved_peak": memory_pool.peak_reserved_bytes(),
         "storage": if remote.provenance.is_some() { "nas_s3" } else { "local_download" },
-        "threads": args.threads, "cold_definition": "First query execution in process; footer inventory read during setup; OS page cache retained. Later queries may reuse columns from earlier queries.",
+        "threads": args.threads, "cold_definition": "First query execution in process; footer inventory and indexed-mode star-tree construction read local files during setup; OS page cache retained. Index files first loaded by timed queries. Later queries may reuse columns and indexes from earlier queries.",
         "schema": 1, "dataset": inventory, "start_rss_kib": start_rss,
         "end_rss_kib": rss_kib("VmRSS:"), "peak_rss_kib": rss_kib("VmHWM:"), "queries": results});
     if let Some(parent) = args

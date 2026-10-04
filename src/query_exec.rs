@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -14,6 +15,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, PlanProperties};
 use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
 };
@@ -50,43 +52,32 @@ pub(crate) fn max_concurrent_segment_scans() -> usize {
     })
 }
 
-/// Scan I/O-bound segments concurrently, returning one result per segment.
-///
-/// Each scan is `tokio::spawn`ed as its own task so it runs across the runtime's
-/// worker threads — overlapping both the S3 read latency AND the per-segment
-/// `DataFusion` work (driving them all on a single `block_on` thread only
-/// overlaps the I/O, leaving the CPU/setup serialized, which measured as
-/// near-serial against real object storage). Bounded by
-/// [`max_concurrent_segment_scans`] so a wide fan-out can't spawn unbounded
-/// concurrent object-store requests. Requires a multi-threaded runtime.
-fn scan_segments_concurrently(
-    handle: &tokio::runtime::Handle,
+/// Drive bounded async scans in input order; dropping the driver drops active scans.
+async fn scan_segments_concurrently(
     segments: Vec<Arc<dyn Segment>>,
     request: &AggregationRequest,
+    execution: &ScanExecutionContext,
 ) -> Vec<std::result::Result<RecordBatch, String>> {
-    if segments.is_empty() {
-        return Vec::new();
-    }
-    let request = request.clone();
-    tokio::task::block_in_place(|| {
-        handle.block_on(async move {
-            use futures::stream::StreamExt as _;
-            futures::stream::iter(segments.into_iter().map(|seg| {
+    use futures::{FutureExt as _, StreamExt as _};
+    let scans: Vec<futures::future::BoxFuture<'static, std::result::Result<RecordBatch, String>>> =
+        segments
+            .into_iter()
+            .map(|segment| {
                 let request = request.clone();
-                // Spawn so the scan runs on a worker thread (true parallelism);
-                // `seg` and `request` are moved in, making the task `'static`.
+                let execution = execution.clone();
                 async move {
-                    tokio::spawn(async move { seg.query_async(&request).await })
+                    segment
+                        .query_owned_with_execution(request, execution)
                         .await
-                        .map_err(|e| format!("segment scan task panicked: {e}"))?
-                        .map_err(|e| format!("segment query failed: {e}"))
+                        .map_err(|error| format!("segment query failed: {error}"))
                 }
-            }))
-            .buffer_unordered(max_concurrent_segment_scans())
-            .collect::<Vec<_>>()
-            .await
-        })
-    })
+                .boxed()
+            })
+            .collect();
+    futures::stream::iter(scans)
+        .buffered(max_concurrent_segment_scans())
+        .collect()
+        .await
 }
 
 // ─── QueryStats ───────────────────────────────────────────────────────
@@ -231,29 +222,38 @@ impl UserDefinedLogicalNodeCore for SegmentQueryNode {
 
 // ─── SegmentQueryExec (physical execution plan) ────────────────────────
 
+type AdmittedScans = Vec<(Arc<dyn Segment>, Arc<SnapshotScanTable>)>;
+
 /// Physical execution plan that calls `segment.query()` on each segment
 /// and re-aggregates the results into a single output batch.
 ///
 /// This plan is segment-implementation-agnostic: each segment decides
 /// internally whether to use a star-tree index or scan raw Parquet data.
 /// The exec only cares about the `Segment` trait.
+#[derive(Clone)]
 pub(crate) struct SegmentQueryExec {
     table_name: String,
     segments: Vec<Arc<dyn Segment>>,
     request: AggregationRequest,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
-    /// Cached `SessionContext` with scan-path parquet files pre-registered.
-    /// Built once in `new()`, reused on every `execute()` call.
+    /// Worker context with common native providers registered as a union.
+    /// Configuration and memory resources come from the invoking worker.
     scan_ctx: Option<Arc<ScanContext>>,
+    batched_scan_segments: Vec<Arc<dyn Segment>>,
+    admitted_scans: AdmittedScans,
+    metadata_count_snapshot: Option<usize>,
+    filtered_count_snapshot: Option<i64>,
     /// Cached `SessionContext` with cube index parquet files pre-registered.
     cube_ctx: Option<Arc<ScanContext>>,
+    cube_segments: Vec<Arc<dyn Segment>>,
 }
 
 /// Pre-built `DataFusion` context for batched parquet scanning.
 struct ScanContext {
     ctx: datafusion::prelude::SessionContext,
     view_name: String,
+    _leases: Vec<Arc<crate::file_lifetime::FileLease>>,
 }
 
 impl fmt::Debug for SegmentQueryExec {
@@ -270,17 +270,17 @@ impl fmt::Debug for SegmentQueryExec {
 impl SegmentQueryExec {
     /// Create a new `SegmentQueryExec`.
     ///
-    /// Pre-registers scan-path parquet files into a cached
-    /// `SessionContext` so `execute()` doesn't pay setup cost per query.
+    /// Registers native providers with explicit execution resources; covered
+    /// index paths retain their specialized local execution.
     #[cfg(test)]
-    pub(crate) fn new(
+    pub(crate) async fn new(
         table_name: String,
         segments: Vec<Arc<dyn Segment>>,
         request: AggregationRequest,
         schema: SchemaRef,
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     ) -> Self {
-        Self::new_with_runtime(
+        Self::new_with_execution(
             table_name,
             segments,
             request,
@@ -288,16 +288,18 @@ impl SegmentQueryExec {
             object_store_config,
             None,
         )
+        .await
+        .expect("test segment execution context")
     }
 
-    fn new_with_runtime(
+    async fn new_with_execution(
         table_name: String,
         segments: Vec<Arc<dyn Segment>>,
         request: AggregationRequest,
         schema: SchemaRef,
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-        runtime: Option<&Arc<RuntimeEnv>>,
-    ) -> Self {
+        execution: Option<&ScanExecutionContext>,
+    ) -> Result<Self> {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(1),
@@ -309,11 +311,572 @@ impl SegmentQueryExec {
         // prove no rows can match. Uses `can_prune()` which avoids the
         // expensive validity bitmap intersection — O(1)/O(index) instead
         // of O(dead-rows) on upsert tables during compaction.
+        let segments = Self::prune_segments(&table_name, segments, &request).await?;
+
+        let admitted_scans =
+            Self::admit_scan_providers(&segments, &request, object_store_config, execution)
+                .await
+                .map_err(|error| DataFusionError::External(error.into()))?;
+        let metadata_count_snapshot = Self::snapshot_row_count(&segments, &admitted_scans);
+
+        // Collect cube index paths from segments that have cube indexes
+        // covering this query (but NOT star-tree — star-tree is faster
+        // and handled via rayon).
+        let mut cube_paths: Vec<String> = Vec::new();
+        let mut cube_segments = Vec::new();
+        let mut cube_dimensions: Option<Vec<String>> = None;
+        // Collect scan paths from segments that need full parquet scanning.
+        let mut scan_providers: Vec<Arc<dyn datafusion::catalog::TableProvider>> = Vec::new();
+        let mut batched_scan_segments = Vec::new();
+
+        for seg in &segments {
+            if seg.can_use_index(&request) {
+                // Check if it's cube-only (no star-tree). If can_use_index
+                // is true due to cube, and we can get cube_index_info,
+                // batch it. Otherwise it's star-tree → rayon.
+                if let Some(info) = seg.cube_index_info(&request)
+                    && let Some(s) = info.path.to_str()
+                {
+                    cube_paths.push(s.to_owned());
+                    cube_segments.push(Arc::clone(seg));
+                    if cube_dimensions.is_none() {
+                        cube_dimensions = Some(info.dimensions);
+                    }
+                }
+                // Star-tree indexed — handled via rayon in execute(), no setup needed.
+            } else if let Some((_, provider)) = admitted_scans
+                .iter()
+                .find(|(admitted, _)| Arc::ptr_eq(admitted, seg))
+            {
+                scan_providers
+                    .push(Arc::clone(provider) as Arc<dyn datafusion::catalog::TableProvider>);
+                batched_scan_segments.push(Arc::clone(seg));
+            }
+        }
+
+        let scan_ctx = if scan_providers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(
+                Self::build_scan_context(&scan_providers, &request, object_store_config, execution)
+                    .await
+                    .map_err(|error| DataFusionError::External(error.into()))?,
+            ))
+        };
+
+        let cube_ctx = if cube_paths.is_empty() {
+            None
+        } else {
+            match Self::build_cube_context(
+                &cube_paths,
+                &request,
+                cube_dimensions.as_deref().unwrap_or(&[]),
+                object_store_config,
+                execution,
+            )
+            .await
+            {
+                Ok(sc) => Some(Arc::new(sc)),
+                Err(e) => {
+                    tracing::warn!("failed to build cube context: {e}");
+                    None
+                }
+            }
+        };
+
+        let filtered_count_snapshot = Self::snapshot_filtered_count(&segments, &request).await?;
+        Ok(Self {
+            table_name,
+            segments,
+            request,
+            schema,
+            properties,
+            scan_ctx,
+            batched_scan_segments,
+            admitted_scans,
+            metadata_count_snapshot,
+            filtered_count_snapshot,
+            cube_ctx,
+            cube_segments,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_async(
+        &self,
+        _partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let query_start = std::time::Instant::now();
+
+        // Metadata-only COUNT(*): sum row counts from segment metadata without
+        // touching star-tree or Parquet.
+        if crate::segment_query::is_metadata_count_star(&self.request) {
+            let total = self
+                .metadata_count_snapshot
+                .and_then(|count| i64::try_from(count).ok());
+            if let Some(count) = total {
+                let count_col: datafusion::arrow::array::ArrayRef =
+                    Arc::new(datafusion::arrow::array::Int64Array::from(vec![count]));
+                let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![count_col])
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!("metadata count batch: {e}"))
+                    })?;
+
+                let elapsed = query_start.elapsed();
+                tracing::info!(
+                    "METADATA  | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
+                    table = self.table_name,
+                    seg_count = self.segments.len(),
+                );
+
+                let _ = QUERY_STATS.try_with(|slot| {
+                    *slot.borrow_mut() = Some(QueryStats {
+                        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                        path: "METADATA".to_owned(),
+                        segments_total: self.segments.len(),
+                        segments_indexed: 0,
+                        rows_scanned: 0,
+                    });
+                });
+
+                let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
+                return Ok(Box::pin(stream));
+            }
+            // If any segment returned None, fall through to normal path
+        }
+
+        // Index-filtered COUNT(*): use build_filter() to count matching rows
+        // without scanning Parquet data.
+        //
+        // FLA-119: when the equality column is a star-tree split dimension (and
+        // COUNT is a star-tree metric), the star-tree/cube fan-out below answers
+        // the filtered count from the in-memory index with no inverted-index
+        // load. Only take this inverted INDEX_COUNT fast-path when NO segment can
+        // serve the request via the star-tree/cube index (genuine inverted-only
+        // columns, e.g. a high-cardinality id, or tables with no star-tree) —
+        // otherwise fall through to the star-tree fan-out below, which is the
+        // exact path a non-inverted split dimension already takes. Same family
+        // as #97 (gate the inverted load on star-tree serviceability).
+        if let Some(count) = self.filtered_count_snapshot {
+            let count_col: datafusion::arrow::array::ArrayRef =
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![count]));
+            let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![count_col])
+                .map_err(|e| DataFusionError::Execution(format!("inverted count batch: {e}")))?;
+
+            let elapsed = query_start.elapsed();
+            tracing::info!(
+                "IDX_COUNT | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
+                table = self.table_name,
+                seg_count = self.segments.len(),
+            );
+
+            let _ = QUERY_STATS.try_with(|slot| {
+                *slot.borrow_mut() = Some(QueryStats {
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    path: "INDEX_COUNT".to_owned(),
+                    segments_total: self.segments.len(),
+                    segments_indexed: self.segments.len(),
+                    rows_scanned: 0,
+                });
+            });
+
+            let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
+            return Ok(Box::pin(stream));
+        }
+
+        // All segments pruned — return an empty batch with the exec's output
+        // schema. This avoids a schema mismatch between reaggregate's default
+        // schema (Float64 for Sum) and the optimizer's expected schema (Int64).
+        if self.segments.is_empty() {
+            let elapsed = query_start.elapsed();
+            tracing::info!(
+                "PRUNED    | {table:<16} | {elapsed:>5.0?} | all segments pruned by index",
+                table = self.table_name,
+            );
+            let _ = QUERY_STATS.try_with(|slot| {
+                *slot.borrow_mut() = Some(QueryStats {
+                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    path: "PRUNED".to_owned(),
+                    segments_total: 0,
+                    segments_indexed: 0,
+                    rows_scanned: 0,
+                });
+            });
+            let empty = RecordBatch::new_empty(Arc::clone(&self.schema));
+            let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
+            return Ok(Box::pin(stream));
+        }
+
+        // Split segments into three groups:
+        // 1. Star-tree indexed → query via rayon (sub-ms each)
+        // 2. Cube indexed → batched into one DataFusion plan (if cube_ctx exists)
+        // 3. Scan → batched into one DataFusion plan (if scan_ctx exists)
+        // 4. Fallback → individual query via rayon
+        let t_classify = std::time::Instant::now();
+        // The prepared cube union owns every admitted cube. If any member can
+        // no longer use its index, route the whole union through admitted raw
+        // providers rather than also reading that member from the cube union.
+        let plan = self.clone();
+        let (star_tree_segments, cube_count, batched_scan_count, individual_segments) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let cube_batch_available = {
+                    plan.cube_segments.iter().all(|segment| {
+                        segment.cube_index_info(&plan.request).is_some()
+                            && segment.index_storage_available(&plan.request)
+                    })
+                };
+                let mut star_tree_segments: Vec<Arc<dyn Segment>> = Vec::new();
+                let mut cube_count: usize = 0;
+                let mut batched_scan_count = 0usize;
+                let mut individual_segments: Vec<Arc<dyn Segment>> = Vec::new();
+
+                for seg in &plan.segments {
+                    if plan
+                        .batched_scan_segments
+                        .iter()
+                        .any(|batched| Arc::ptr_eq(batched, seg))
+                    {
+                        batched_scan_count += 1;
+                    } else if seg.cube_index_info(&plan.request).is_some()
+                        && plan.cube_ctx.is_some()
+                        && cube_batch_available
+                    {
+                        cube_count += 1;
+                    } else if seg.can_use_index(&plan.request)
+                        && !plan.cube_segments.iter().any(|cube| Arc::ptr_eq(cube, seg))
+                        && seg.index_storage_available(&plan.request)
+                    {
+                        star_tree_segments.push(Arc::clone(seg));
+                    } else if seg.parquet_path().is_some() {
+                        if plan
+                            .batched_scan_segments
+                            .iter()
+                            .any(|batched| Arc::ptr_eq(batched, seg))
+                        {
+                            batched_scan_count += 1;
+                        } else {
+                            individual_segments.push(Arc::clone(seg));
+                        }
+                    } else {
+                        individual_segments.push(Arc::clone(seg));
+                    }
+                }
+                Ok((
+                    star_tree_segments,
+                    cube_count,
+                    batched_scan_count,
+                    individual_segments,
+                ))
+            })
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))??;
+        let classify_us = t_classify.elapsed().as_micros();
+
+        let mut index_segments = star_tree_segments.len() + cube_count;
+        let mut scan_segments = batched_scan_count + individual_segments.len();
+        let mut prepared_fallbacks = Vec::new();
+        let individual_count = individual_segments.len();
+
+        let handle = tokio::runtime::Handle::current();
+        let request = &self.request;
+
+        // Profiling: total wall-clock of the fan-out (NOT the sum of per-segment
+        // times). Emitted under the `query_profile` tracing target; enable with
+        // `RUST_LOG=query_profile=debug`.
+        let t_fanout = std::time::Instant::now();
+        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
+
+        // Star-tree segments answer from an in-memory index — CPU-bound, no I/O.
+        // Run them on the rayon pool for parallel CPU.
+        if !star_tree_segments.is_empty() {
+            let index_request = request.clone();
+            let star_results = tokio::task::spawn_blocking(move || {
+                let request = &index_request;
+                let star_results: Vec<_> = star_tree_segments
+                    .par_iter()
+                    .map(|segment| {
+                        let _guard = handle.enter();
+                        (Arc::clone(segment), segment.query_prepared_index(request))
+                    })
+                    .collect();
+                star_results
+            })
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            for (segment, result) in star_results {
+                match result {
+                    Ok(batch) => per_segment_batches.push(batch),
+                    Err(error) => {
+                        if error
+                            .downcast_ref::<crate::segment_query::IndexSnapshotUnavailable>()
+                            .is_none()
+                        {
+                            return Err(DataFusionError::Execution(format!(
+                                "segment query failed: {error}"
+                            )));
+                        }
+                        let provider = self
+                            .admitted_scans
+                            .iter()
+                            .find(|(admitted, _)| Arc::ptr_eq(admitted, &segment))
+                            .map(|(_, provider)| Arc::clone(provider))
+                            .ok_or_else(|| DataFusionError::Execution(error.to_string()))?;
+                        tracing::debug!(
+                            %error,
+                            "index no longer available; use admitted immutable raw scan"
+                        );
+                        prepared_fallbacks
+                            .push(provider as Arc<dyn datafusion::catalog::TableProvider>);
+                        index_segments -= 1;
+                        scan_segments += 1;
+                    }
+                }
+            }
+        }
+
+        // Individual scan segments (validity-bitmap / HLL / no-batch-context
+        // fallback) read Parquet from object storage — I/O-bound. Run them as
+        // bounded-concurrency async tasks so the runtime overlaps S3 read
+        // latency across segments, instead of a thread blocking on each scan
+        // (the cause of the analytics wedge under concurrent load: blocking
+        // scans saturated the bounded pool and starved the catalog-lock holder).
+        if !individual_segments.is_empty() {
+            let mut owned = Vec::new();
+            for segment in individual_segments {
+                if let Some((_, provider)) = self
+                    .admitted_scans
+                    .iter()
+                    .find(|(admitted, _)| Arc::ptr_eq(admitted, &segment))
+                {
+                    prepared_fallbacks
+                        .push(Arc::clone(provider) as Arc<dyn datafusion::catalog::TableProvider>);
+                } else {
+                    owned.push(Arc::clone(&segment));
+                }
+            }
+            let scan_results = scan_segments_concurrently(
+                owned,
+                &self.request,
+                &ScanExecutionContext::from_task(&context),
+            )
+            .await;
+            for result in scan_results {
+                per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
+            }
+        }
+
+        if !prepared_fallbacks.is_empty() {
+            let execution = ScanExecutionContext::from_task(&context);
+            let scan =
+                Self::build_scan_context(&prepared_fallbacks, request, None, Some(&execution))
+                    .await
+                    .map_err(|error| DataFusionError::External(error.into()))?;
+            let batch = execute_scan_query(&scan.ctx, &scan.view_name, request)
+                .await
+                .map_err(|error| DataFusionError::External(error.into()))?;
+            per_segment_batches.push(batch);
+        }
+
+        tracing::debug!(
+            target: "query_profile",
+            fanout_wall_us = t_fanout.elapsed().as_micros(),
+            star_tree_segments = index_segments - cube_count,
+            scan_segments = individual_count,
+            rayon_threads = rayon::current_num_threads(),
+            "segment fan-out (parallel wall-clock)",
+        );
+
+        // Use the cached scan context for batched parquet scanning.
+        if batched_scan_count > 0 {
+            let scan_batch = if let Some(ref sc) = self.scan_ctx {
+                execute_scan_query(&sc.ctx, &sc.view_name, request)
+                    .await
+                    .map_err(|e| DataFusionError::Execution(format!("batched scan failed: {e}")))?
+            } else {
+                // Fallback: no cached context — scan each segment concurrently
+                // (same bounded-async pattern, S3 latency overlaps).
+                let fallback_segments: Vec<Arc<dyn Segment>> = self
+                    .segments
+                    .iter()
+                    .filter(|s| !s.can_use_index(request))
+                    .filter(|s| s.parquet_path().is_some())
+                    .map(Arc::clone)
+                    .collect();
+                let results = scan_segments_concurrently(
+                    fallback_segments,
+                    request,
+                    &ScanExecutionContext::from_task(&context),
+                )
+                .await;
+                let mut batches = Vec::new();
+                for r in results {
+                    batches.push(r.map_err(DataFusionError::Execution)?);
+                }
+
+                crate::segment_query::reaggregate(&batches, request)
+                    .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?
+            };
+            per_segment_batches.push(scan_batch);
+        }
+
+        // Use the cached cube context for batched cube index querying.
+        // The cube view supplies filtered aggregate states; common final
+        // reaggregation merges numeric values and HLL sketches.
+        if cube_count > 0
+            && let Some(ref cc) = self.cube_ctx
+        {
+            let cube_batch = async {
+                let batches = cc
+                    .ctx
+                    .sql(&format!("SELECT * FROM {}", cc.view_name))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("cube query failed: {e}"))?
+                    .collect()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("cube collect failed: {e}"))?;
+                if batches.is_empty() {
+                    let schema = crate::segment_query::build_reaggregate_schema(request);
+                    Ok(RecordBatch::new_empty(schema))
+                } else if batches.len() == 1 {
+                    Ok(batches.into_iter().next().unwrap())
+                } else {
+                    let schema = batches[0].schema();
+                    datafusion::arrow::compute::concat_batches(&schema, &batches)
+                        .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
+                }
+            }
+            .await
+            .map_err(|e| DataFusionError::Execution(format!("batched cube query failed: {e}")))?;
+            per_segment_batches.push(cube_batch);
+        }
+
+        let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();
+
+        // Normalize schemas: star-tree and scan paths produce identical
+        // columns in the same order but with different field names
+        // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
+        // string types (Utf8 vs Utf8View). Align all batches to the first
+        // non-empty schema so concat_batches in reaggregate succeeds.
+        let batch_count = per_segment_batches.len();
+        let cpu_request = self.request.clone();
+        let (final_batch, normalize_us, reagg_us, hll_us) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let t_normalize = std::time::Instant::now();
+                if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
+                    let canonical_schema = canonical.schema();
+                    for batch in &mut per_segment_batches {
+                        if batch.schema() != canonical_schema
+                            && batch.num_columns() == canonical_schema.fields().len()
+                        {
+                            let columns: Vec<_> = batch
+                                .columns()
+                                .iter()
+                                .enumerate()
+                                .map(|(i, col)| {
+                                    let target_type = canonical_schema.field(i).data_type();
+                                    if col.data_type() == target_type {
+                                        Arc::clone(col)
+                                    } else {
+                                        datafusion::arrow::compute::cast(col.as_ref(), target_type)
+                                            .unwrap_or_else(|_| Arc::clone(col))
+                                    }
+                                })
+                                .collect();
+                            *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns)
+                                .map_err(|e| {
+                                DataFusionError::Execution(format!(
+                                    "schema normalization failed: {e}"
+                                ))
+                            })?;
+                        }
+                    }
+                }
+                let normalize_us = t_normalize.elapsed().as_micros();
+
+                let t_reagg = std::time::Instant::now();
+                let merged_batch =
+                    crate::segment_query::reaggregate(&per_segment_batches, &cpu_request).map_err(
+                        |e| DataFusionError::Execution(format!("re-aggregation failed: {e}")),
+                    )?;
+                let reagg_us = t_reagg.elapsed().as_micros();
+
+                let t_hll = std::time::Instant::now();
+                let final_batch =
+                    crate::segment_query::finalize_hll_columns(&merged_batch, &cpu_request)
+                        .map_err(|e| {
+                            DataFusionError::Execution(format!("HLL finalization failed: {e}"))
+                        })?;
+                let hll_us = t_hll.elapsed().as_micros();
+
+                Ok((final_batch, normalize_us, reagg_us, hll_us))
+            })
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))??;
+        let elapsed = query_start.elapsed();
+
+        let path_label = if scan_segments == 0 {
+            "STAR_TREE"
+        } else if index_segments == 0 {
+            "FULL_SCAN"
+        } else {
+            "PARTIAL"
+        };
+
+        tracing::info!(
+            "{path} | {table:<16} | {elapsed:>5.0?} | segments {idx}/{total} indexed | rows {rows}",
+            path = path_label,
+            table = self.table_name,
+            elapsed = elapsed,
+            idx = index_segments,
+            total = self.segments.len(),
+            rows = final_batch.num_rows(),
+        );
+
+        tracing::debug!(
+            target: "query_profile",
+            classify_us,
+            normalize_us,
+            reagg_us,
+            hll_us,
+            total_us = elapsed.as_micros(),
+            batches = batch_count,
+            rows_scanned,
+            "execute phases",
+        );
+
+        // Store stats in the task-local if one is set by the HTTP handler.
+        // The `try_with` silently succeeds if no task-local scope is active
+        // (e.g. REPL queries), so this is zero-cost when stats are not requested.
+        let _ = QUERY_STATS.try_with(|slot| {
+            *slot.borrow_mut() = Some(QueryStats {
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                path: path_label.to_owned(),
+                segments_total: self.segments.len(),
+                segments_indexed: index_segments,
+                rows_scanned,
+            });
+        });
+
+        let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
+        Ok(Box::pin(stream))
+    }
+
+    async fn prune_segments(
+        table_name: &str,
+        segments: Vec<Arc<dyn Segment>>,
+        request: &AggregationRequest,
+    ) -> Result<Vec<Arc<dyn Segment>>> {
         let pre_prune = segments.len();
-        let segments: Vec<Arc<dyn Segment>> = segments
-            .into_iter()
-            .filter(|seg| !seg.can_prune(&request))
-            .collect();
+        let prune_request = request.clone();
+        let segments = tokio::task::spawn_blocking(move || {
+            segments
+                .into_iter()
+                .filter(|segment| !segment.can_prune(&prune_request))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let pruned_count = pre_prune - segments.len();
         if pruned_count > 0 {
             tracing::debug!(
@@ -325,219 +888,173 @@ impl SegmentQueryExec {
             );
         }
 
-        // Collect cube index paths from segments that have cube indexes
-        // covering this query (but NOT star-tree — star-tree is faster
-        // and handled via rayon).
-        let mut cube_paths: Vec<String> = Vec::new();
-        let mut cube_dimensions: Option<Vec<String>> = None;
-        // Collect scan paths from segments that need full parquet scanning.
-        let mut scan_paths: Vec<String> = Vec::new();
-
-        for seg in &segments {
-            if seg.can_use_index(&request) {
-                // Check if it's cube-only (no star-tree). If can_use_index
-                // is true due to cube, and we can get cube_index_info,
-                // batch it. Otherwise it's star-tree → rayon.
-                if let Some(info) = seg.cube_index_info(&request)
-                    && let Some(s) = info.path.to_str()
-                {
-                    cube_paths.push(s.to_owned());
-                    if cube_dimensions.is_none() {
-                        cube_dimensions = Some(info.dimensions);
-                    }
-                }
-                // Star-tree indexed — handled via rayon in execute(), no setup needed.
-            } else if let Some(url) = seg.parquet_path()
-                && !seg.has_validity_bitmap()
-            {
-                scan_paths.push(url);
-            }
-        }
-
-        let scan_ctx = if scan_paths.is_empty() {
-            None
-        } else {
-            match Self::build_scan_context(&scan_paths, &request, object_store_config, runtime) {
-                Ok(sc) => Some(Arc::new(sc)),
-                Err(e) => {
-                    tracing::warn!("failed to build scan context: {e}");
-                    None
-                }
-            }
-        };
-
-        let cube_ctx = if cube_paths.is_empty() {
-            None
-        } else {
-            match Self::build_cube_context(
-                &cube_paths,
-                &request,
-                cube_dimensions.as_deref().unwrap_or(&[]),
-                object_store_config,
-                runtime,
-            ) {
-                Ok(sc) => Some(Arc::new(sc)),
-                Err(e) => {
-                    tracing::warn!("failed to build cube context: {e}");
-                    None
-                }
-            }
-        };
-
-        Self {
-            table_name,
-            segments,
-            request,
-            schema,
-            properties,
-            scan_ctx,
-            cube_ctx,
-        }
+        Ok(segments)
     }
 
-    fn build_scan_context(
-        scan_paths: &[String],
+    async fn snapshot_filtered_count(
+        segments: &[Arc<dyn Segment>],
         request: &AggregationRequest,
-        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-        runtime: Option<&Arc<RuntimeEnv>>,
-    ) -> anyhow::Result<ScanContext> {
-        let handle = tokio::runtime::Handle::current();
-        tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                let ctx = Self::local_context(runtime);
-                if let Some(s3_config) = object_store_config {
-                    crate::register_s3_object_store(&ctx, s3_config)
-                        .map_err(|e| anyhow::anyhow!("register S3 object store: {e}"))?;
-                }
-                for (i, path) in scan_paths.iter().enumerate() {
-                    ctx.register_parquet(
-                        &format!("_seg{i}"),
-                        path,
-                        datafusion::prelude::ParquetReadOptions::default(),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("register parquet {path}: {e}"))?;
-                }
-
-                let needed = crate::parquet_segment::needed_columns(request);
-                let col_list = needed.join(", ");
-                let union_parts: Vec<String> = (0..scan_paths.len())
-                    .map(|i| format!("SELECT {col_list} FROM _seg{i}"))
-                    .collect();
-                let view_sql = format!(
-                    "CREATE VIEW _batched_scan AS {}",
-                    union_parts.join(" UNION ALL ")
-                );
-                ctx.sql(&view_sql)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("create view: {e}"))?
-                    .collect()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("execute view creation: {e}"))?;
-
-                Ok(ScanContext {
-                    ctx,
-                    view_name: "_batched_scan".to_owned(),
+    ) -> Result<Option<i64>> {
+        let count_segments = segments.to_vec();
+        let count_request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            if crate::segment_query::is_filtered_count_star(&count_request)
+                && !count_segments
+                    .iter()
+                    .any(|segment| segment.can_use_index(&count_request))
+            {
+                count_segments.iter().try_fold(0i64, |total, segment| {
+                    let filter = segment.build_filter(&count_request)?;
+                    if !filter.can_optimize_count() {
+                        return None;
+                    }
+                    total.checked_add(i64::try_from(filter.count()?).ok()?)
                 })
-            })
+            } else {
+                None
+            }
+        })
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))
+    }
+
+    fn snapshot_row_count(
+        segments: &[Arc<dyn Segment>],
+        admitted_scans: &AdmittedScans,
+    ) -> Option<usize> {
+        segments.iter().try_fold(0usize, |total, segment| {
+            let rows = match admitted_scans
+                .iter()
+                .find(|(admitted, _)| Arc::ptr_eq(admitted, segment))
+            {
+                Some((_, provider)) => {
+                    match StatisticsContext::new()
+                        .compute(provider.plan.as_ref(), &StatisticsArgs::new())
+                        .ok()?
+                        .num_rows
+                    {
+                        datafusion::common::stats::Precision::Exact(rows) => Some(rows),
+                        _ => None,
+                    }
+                }
+                None => segment.row_count(),
+            }?;
+            total.checked_add(rows)
         })
     }
 
-    /// Worker-local scan and cube operators share the calling query's runtime
-    /// so they reserve memory from the same pool as its other operators.
-    fn local_context(runtime: Option<&Arc<RuntimeEnv>>) -> datafusion::prelude::SessionContext {
-        runtime.map_or_else(
-            || {
-                datafusion::prelude::SessionContext::new_with_config(crate::default_session_config())
-            },
-            |runtime| {
-                datafusion::prelude::SessionContext::new_with_config_rt(
-                    crate::default_session_config(),
-                    Arc::clone(runtime),
-                )
-            },
-        )
+    async fn admit_scan_providers(
+        segments: &[Arc<dyn Segment>],
+        request: &AggregationRequest,
+        store: Option<&crate::object_storage::ObjectStorageConfig>,
+        execution: Option<&ScanExecutionContext>,
+    ) -> anyhow::Result<AdmittedScans> {
+        let ctx = local_scan_context(execution, None)?;
+        if let Some(store) = store {
+            crate::register_s3_object_store(&ctx, store)?;
+        }
+        let needed = crate::parquet_segment::needed_columns(request);
+        let mut admitted = Vec::new();
+        for (index, segment) in segments.iter().enumerate() {
+            let Some(provider) = Arc::clone(segment).prepare_scan_provider(request).await? else {
+                continue;
+            };
+            let name = format!("_admit{index}");
+            ctx.register_table(&name, provider)?;
+            let df = filter_scan_dataframe(ctx.table(&name).await?, request)?
+                .select(needed.iter().map(crate::segment_query::storage_column))?;
+            let provider = Arc::new(SnapshotScanTable {
+                plan: df.create_physical_plan().await?,
+            });
+            admitted.push((Arc::clone(segment), provider));
+        }
+        Ok(admitted)
     }
 
-    fn build_cube_context(
+    async fn build_scan_context(
+        providers: &[Arc<dyn datafusion::catalog::TableProvider>],
+        request: &AggregationRequest,
+        object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+        execution: Option<&ScanExecutionContext>,
+    ) -> anyhow::Result<ScanContext> {
+        let ctx = local_scan_context(execution, None)?;
+        if let Some(config) = object_store_config {
+            crate::register_s3_object_store(&ctx, config)?;
+        }
+        let needed = crate::parquet_segment::needed_columns(request);
+        let projection: Vec<Expr> = needed
+            .iter()
+            .map(crate::segment_query::storage_column)
+            .collect();
+        let mut union: Option<datafusion::dataframe::DataFrame> = None;
+        for (i, provider) in providers.iter().enumerate() {
+            let name = format!("_seg{i}");
+            ctx.register_table(&name, Arc::clone(provider))?;
+            let df = ctx.table(&name).await?.select(projection.clone())?;
+            union = Some(match union {
+                None => df,
+                Some(previous) => previous.union(df)?,
+            });
+        }
+        let df = union.context("batched native scan requires at least one provider")?;
+        ctx.register_table("_batched_scan", df.into_view())?;
+        Ok(ScanContext {
+            ctx,
+            view_name: "_batched_scan".to_owned(),
+            _leases: Vec::new(),
+        })
+    }
+
+    async fn build_cube_context(
         cube_paths: &[String],
         request: &AggregationRequest,
         dimensions: &[String],
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-        runtime: Option<&Arc<RuntimeEnv>>,
+        execution: Option<&ScanExecutionContext>,
     ) -> anyhow::Result<ScanContext> {
-        let handle = tokio::runtime::Handle::current();
-        tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                let ctx = Self::local_context(runtime);
-                if let Some(s3_config) = object_store_config {
-                    crate::register_s3_object_store(&ctx, s3_config)
-                        .map_err(|e| anyhow::anyhow!("register S3 object store for cube: {e}"))?;
-                }
-                for (i, path) in cube_paths.iter().enumerate() {
-                    ctx.register_parquet(
-                        &format!("_cube{i}"),
-                        path,
-                        datafusion::prelude::ParquetReadOptions::default(),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("register cube parquet {path}: {e}"))?;
-                }
-
-                // Compute the agg_mask for this query.
-                let mask = compute_agg_mask(request, dimensions);
-
-                // Build column list: group-by dims + re-aggregated metrics.
-                let mut select_parts: Vec<String> = Vec::new();
-                let mut group_parts: Vec<String> = Vec::new();
-
-                for gb in &request.group_by {
-                    select_parts.push(format!("\"{gb}\""));
-                    group_parts.push(format!("\"{gb}\""));
-                }
-
-                for agg in &request.aggregates {
-                    let cube_col = cube_metric_name(&agg.column, agg.function);
-                    if agg.function == crate::segment_query::AggFunction::DistinctCountHll {
-                        select_parts.push(format!("\"{cube_col}\""));
-                    } else {
-                        let reagg = reagg_sql(agg.function);
-                        select_parts.push(format!("{reagg}(\"{cube_col}\")"));
-                    }
-                }
-
-                let select_clause = select_parts.join(", ");
-
-                // UNION ALL over all cube files, pre-filtered by mask.
-                let union_parts: Vec<String> = (0..cube_paths.len())
-                    .map(|i| {
-                        format!("SELECT {select_clause} FROM _cube{i} WHERE _agg_mask = {mask}")
-                    })
-                    .collect();
-
-                let view_body = if group_parts.is_empty() {
-                    union_parts.join(" UNION ALL ")
-                } else {
-                    let group_clause = group_parts.join(", ");
-                    format!(
-                        "SELECT {select_clause} FROM ({}) GROUP BY {group_clause}",
-                        union_parts.join(" UNION ALL ")
-                    )
-                };
-
-                let view_sql = format!("CREATE VIEW _batched_cube AS {view_body}");
-                ctx.sql(&view_sql)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("create cube view: {e}"))?
-                    .collect()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("execute cube view creation: {e}"))?;
-
-                Ok(ScanContext {
-                    ctx,
-                    view_name: "_batched_cube".to_owned(),
-                })
+        let owned_paths = cube_paths.to_vec();
+        let leases = tokio::task::spawn_blocking(move || {
+            owned_paths
+                .iter()
+                .map(|path| crate::file_lifetime::acquire_local(std::path::Path::new(path)))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .await??;
+        let paths: Vec<_> = leases
+            .iter()
+            .map(|lease| {
+                lease
+                    .path()
+                    .context("cube admission missing immutable path")
+                    .map(|path| path.to_string_lossy().into_owned())
             })
+            .collect::<anyhow::Result<_>>()?;
+        let ctx = local_scan_context(execution, None)?;
+        if let Some(s3_config) = object_store_config {
+            crate::register_s3_object_store(&ctx, s3_config)
+                .map_err(|e| anyhow::anyhow!("register S3 object store for cube: {e}"))?;
+        }
+        for (i, path) in paths.iter().enumerate() {
+            ctx.register_parquet(
+                &format!("_cube{i}"),
+                path,
+                datafusion::prelude::ParquetReadOptions::default(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("register cube parquet {path}: {e}"))?;
+        }
+
+        let tables = (0..paths.len())
+            .map(|index| format!("_cube{index}"))
+            .collect::<Vec<_>>();
+        let df =
+            crate::cube_index::query::scan_cube_states(&ctx, &tables, request, dimensions).await?;
+        ctx.register_table("_batched_cube", df.into_view())?;
+
+        Ok(ScanContext {
+            ctx,
+            view_name: "_batched_cube".to_owned(),
+            _leases: leases,
         })
     }
 
@@ -547,20 +1064,7 @@ impl SegmentQueryExec {
     /// introspection.
     pub(crate) fn is_metadata_only(&self) -> bool {
         crate::segment_query::is_metadata_count_star(&self.request)
-            && self.segments.iter().all(|s| s.row_count().is_some())
-    }
-
-    /// Whether any segment can serve this request via the star-tree/cube index.
-    ///
-    /// When `true`, [`SegmentQueryExec::execute`] routes the request to the
-    /// star-tree fan-out rather than the inverted `INDEX_COUNT` short-circuit,
-    /// so the inverted index is never loaded. Shared by the runtime gate in
-    /// `execute()` and the plan-time mirror [`Self::is_inverted_count`] so the
-    /// two stay in lock-step.
-    pub(crate) fn star_tree_servable(&self) -> bool {
-        self.segments
-            .iter()
-            .any(|seg| seg.can_use_index(&self.request))
+            && self.metadata_count_snapshot.is_some()
     }
 
     /// Whether this exec will take the inverted-index `COUNT(*)` short-circuit.
@@ -573,18 +1077,8 @@ impl SegmentQueryExec {
     /// fast-path, so it must NOT be classified as `InvertedCount`.
     /// Used by [`crate::query_path::extract_query_path`] for plan
     /// introspection.
-    pub(crate) fn is_inverted_count(&self) -> bool {
-        // FLA-119: if any segment is star-tree-servable, execute() routes to the
-        // star-tree fan-out, not the inverted INDEX_COUNT short-circuit. Check
-        // the cheap in-memory predicate FIRST so the expensive per-segment
-        // build_filter() (which deserialises the inverted index) is skipped for
-        // star-tree-servable shapes — mirrors the runtime gate in execute().
-        !self.star_tree_servable()
-            && crate::segment_query::is_filtered_count_star(&self.request)
-            && self.segments.iter().all(|s| {
-                s.build_filter(&self.request)
-                    .is_some_and(|f| f.can_optimize_count())
-            })
+    pub(crate) const fn is_inverted_count(&self) -> bool {
+        self.filtered_count_snapshot.is_some()
     }
 
     /// Count how many segments will use an index vs scan for this request.
@@ -645,414 +1139,69 @@ impl ExecutionPlan for SegmentQueryExec {
         Ok(self)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn execute(
         &self,
-        _partition: usize,
-        _context: Arc<TaskContext>,
+        partition: usize,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let query_start = std::time::Instant::now();
-
-        // Metadata-only COUNT(*): sum row counts from segment metadata without
-        // touching star-tree or Parquet.
-        if crate::segment_query::is_metadata_count_star(&self.request) {
-            let total: Option<i64> = self.segments.iter().try_fold(0i64, |acc, seg| {
-                seg.row_count()
-                    .and_then(|n| i64::try_from(n).ok())
-                    .and_then(|n| acc.checked_add(n))
-            });
-            if let Some(count) = total {
-                let count_col: datafusion::arrow::array::ArrayRef =
-                    Arc::new(datafusion::arrow::array::Int64Array::from(vec![count]));
-                let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![count_col])
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!("metadata count batch: {e}"))
-                    })?;
-
-                let elapsed = query_start.elapsed();
-                tracing::info!(
-                    "METADATA  | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
-                    table = self.table_name,
-                    seg_count = self.segments.len(),
-                );
-
-                let _ = QUERY_STATS.try_with(|slot| {
-                    *slot.borrow_mut() = Some(QueryStats {
-                        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                        path: "METADATA".to_owned(),
-                        segments_total: self.segments.len(),
-                        segments_indexed: 0,
-                        rows_scanned: 0,
-                    });
-                });
-
-                let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
-                return Ok(Box::pin(stream));
-            }
-            // If any segment returned None, fall through to normal path
-        }
-
-        // Index-filtered COUNT(*): use build_filter() to count matching rows
-        // without scanning Parquet data.
-        //
-        // FLA-119: when the equality column is a star-tree split dimension (and
-        // COUNT is a star-tree metric), the star-tree/cube fan-out below answers
-        // the filtered count from the in-memory index with no inverted-index
-        // load. Only take this inverted INDEX_COUNT fast-path when NO segment can
-        // serve the request via the star-tree/cube index (genuine inverted-only
-        // columns, e.g. a high-cardinality id, or tables with no star-tree) —
-        // otherwise fall through to the star-tree fan-out below, which is the
-        // exact path a non-inverted split dimension already takes. Same family
-        // as #97 (gate the inverted load on star-tree serviceability).
-        if crate::segment_query::is_filtered_count_star(&self.request) && !self.star_tree_servable()
-        {
-            let total: Option<i64> = self.segments.iter().try_fold(0i64, |acc, seg| {
-                let filter = seg.build_filter(&self.request)?;
-                if !filter.can_optimize_count() {
-                    return None;
-                }
-                filter
-                    .count()
-                    .and_then(|n| i64::try_from(n).ok())
-                    .and_then(|n| acc.checked_add(n))
-            });
-            if let Some(count) = total {
-                let count_col: datafusion::arrow::array::ArrayRef =
-                    Arc::new(datafusion::arrow::array::Int64Array::from(vec![count]));
-                let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![count_col])
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!("inverted count batch: {e}"))
-                    })?;
-
-                let elapsed = query_start.elapsed();
-                tracing::info!(
-                    "IDX_COUNT | {table:<16} | {elapsed:>5.0?} | segments {seg_count} | count {count}",
-                    table = self.table_name,
-                    seg_count = self.segments.len(),
-                );
-
-                let _ = QUERY_STATS.try_with(|slot| {
-                    *slot.borrow_mut() = Some(QueryStats {
-                        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                        path: "INDEX_COUNT".to_owned(),
-                        segments_total: self.segments.len(),
-                        segments_indexed: self.segments.len(),
-                        rows_scanned: 0,
-                    });
-                });
-
-                let stream = MemoryStream::try_new(vec![batch], Arc::clone(&self.schema), None)?;
-                return Ok(Box::pin(stream));
-            }
-            // If any segment returned None or can't optimize count, fall through
-        }
-
-        // All segments pruned — return an empty batch with the exec's output
-        // schema. This avoids a schema mismatch between reaggregate's default
-        // schema (Float64 for Sum) and the optimizer's expected schema (Int64).
-        if self.segments.is_empty() {
-            let elapsed = query_start.elapsed();
-            tracing::info!(
-                "PRUNED    | {table:<16} | {elapsed:>5.0?} | all segments pruned by index",
-                table = self.table_name,
-            );
-            let _ = QUERY_STATS.try_with(|slot| {
-                *slot.borrow_mut() = Some(QueryStats {
-                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                    path: "PRUNED".to_owned(),
-                    segments_total: 0,
-                    segments_indexed: 0,
-                    rows_scanned: 0,
-                });
-            });
-            let empty = RecordBatch::new_empty(Arc::clone(&self.schema));
-            let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
-            return Ok(Box::pin(stream));
-        }
-
-        // Split segments into three groups:
-        // 1. Star-tree indexed → query via rayon (sub-ms each)
-        // 2. Cube indexed → batched into one DataFusion plan (if cube_ctx exists)
-        // 3. Scan → batched into one DataFusion plan (if scan_ctx exists)
-        // 4. Fallback → individual query via rayon
-        let t_classify = std::time::Instant::now();
-        let mut star_tree_segments: Vec<&Arc<dyn Segment>> = Vec::new();
-        let mut cube_count: usize = 0;
-        let mut scan_parquet_paths: Vec<String> = Vec::new();
-        let mut individual_segments: Vec<&Arc<dyn Segment>> = Vec::new();
-
-        for seg in &self.segments {
-            if seg.cube_index_info(&self.request).is_some() && self.cube_ctx.is_some() {
-                cube_count += 1;
-            } else if seg.can_use_index(&self.request) {
-                star_tree_segments.push(seg);
-            } else if let Some(url) = seg.parquet_path() {
-                let has_hll = self
-                    .request
-                    .aggregates
-                    .iter()
-                    .any(|a| a.function == crate::segment_query::AggFunction::DistinctCountHll);
-                if self.scan_ctx.is_some() && !has_hll && !seg.has_validity_bitmap() {
-                    scan_parquet_paths.push(url);
-                } else {
-                    individual_segments.push(seg);
-                }
-            } else {
-                individual_segments.push(seg);
-            }
-        }
-        let classify_us = t_classify.elapsed().as_micros();
-
-        let index_segments = star_tree_segments.len() + cube_count;
-        let scan_segments = scan_parquet_paths.len() + individual_segments.len();
-
-        let handle = tokio::runtime::Handle::current();
-        let request = &self.request;
-
-        // Profiling: total wall-clock of the fan-out (NOT the sum of per-segment
-        // times). Emitted under the `query_profile` tracing target; enable with
-        // `RUST_LOG=query_profile=debug`.
-        let t_fanout = std::time::Instant::now();
-        let mut per_segment_batches = Vec::with_capacity(self.segments.len());
-
-        // Star-tree segments answer from an in-memory index — CPU-bound, no I/O.
-        // Run them on the rayon pool for parallel CPU.
-        if !star_tree_segments.is_empty() {
-            let star_results: Vec<std::result::Result<RecordBatch, String>> = star_tree_segments
-                .par_iter()
-                .map(|segment| {
-                    let _guard = handle.enter();
-                    segment
-                        .query(request)
-                        .map_err(|e| format!("segment query failed: {e}"))
-                })
-                .collect();
-            for result in star_results {
-                per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
-            }
-        }
-
-        // Individual scan segments (validity-bitmap / HLL / no-batch-context
-        // fallback) read Parquet from object storage — I/O-bound. Run them as
-        // bounded-concurrency async tasks so the runtime overlaps S3 read
-        // latency across segments, instead of a thread blocking on each scan
-        // (the cause of the analytics wedge under concurrent load: blocking
-        // scans saturated the bounded pool and starved the catalog-lock holder).
-        if !individual_segments.is_empty() {
-            let owned: Vec<Arc<dyn Segment>> =
-                individual_segments.iter().map(|s| Arc::clone(s)).collect();
-            let scan_results = scan_segments_concurrently(&handle, owned, &self.request);
-            for result in scan_results {
-                per_segment_batches.push(result.map_err(DataFusionError::Execution)?);
-            }
-        }
-
-        tracing::debug!(
-            target: "query_profile",
-            fanout_wall_us = t_fanout.elapsed().as_micros(),
-            star_tree_segments = star_tree_segments.len(),
-            scan_segments = individual_segments.len(),
-            rayon_threads = rayon::current_num_threads(),
-            "segment fan-out (parallel wall-clock)",
-        );
-
-        // Use the cached scan context for batched parquet scanning.
-        if !scan_parquet_paths.is_empty() {
-            let scan_batch = if let Some(ref sc) = self.scan_ctx {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(execute_scan_query(&sc.ctx, &sc.view_name, request))
-                })
-                .map_err(|e| DataFusionError::Execution(format!("batched scan failed: {e}")))?
-            } else {
-                // Fallback: no cached context — scan each segment concurrently
-                // (same bounded-async pattern, S3 latency overlaps).
-                let fallback_segments: Vec<Arc<dyn Segment>> = self
-                    .segments
-                    .iter()
-                    .filter(|s| !s.can_use_index(request))
-                    .filter(|s| s.parquet_path().is_some())
-                    .map(Arc::clone)
-                    .collect();
-                let results = scan_segments_concurrently(&handle, fallback_segments, request);
-                let mut batches = Vec::new();
-                for r in results {
-                    batches.push(r.map_err(DataFusionError::Execution)?);
-                }
-
-                crate::segment_query::reaggregate(&batches, request)
-                    .map_err(|e| DataFusionError::Execution(format!("reaggregate failed: {e}")))?
-            };
-            per_segment_batches.push(scan_batch);
-        }
-
-        // Use the cached cube context for batched cube index querying.
-        // The cube view already includes _agg_mask filtering and
-        // re-aggregation — just select from it directly.
-        if cube_count > 0
-            && let Some(ref cc) = self.cube_ctx
-        {
-            let cube_batch = tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let batches = cc
-                        .ctx
-                        .sql(&format!("SELECT * FROM {}", cc.view_name))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("cube query failed: {e}"))?
-                        .collect()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("cube collect failed: {e}"))?;
-                    if batches.is_empty() {
-                        let schema = crate::segment_query::build_reaggregate_schema(request);
-                        Ok(RecordBatch::new_empty(schema))
-                    } else if batches.len() == 1 {
-                        Ok(batches.into_iter().next().unwrap())
-                    } else {
-                        let schema = batches[0].schema();
-                        datafusion::arrow::compute::concat_batches(&schema, &batches)
-                            .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
-                    }
-                })
-            })
-            .map_err(|e| DataFusionError::Execution(format!("batched cube query failed: {e}")))?;
-            per_segment_batches.push(cube_batch);
-        }
-
-        let rows_scanned: usize = per_segment_batches.iter().map(RecordBatch::num_rows).sum();
-
-        // Normalize schemas: star-tree and scan paths produce identical
-        // columns in the same order but with different field names
-        // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
-        // string types (Utf8 vs Utf8View). Align all batches to the first
-        // non-empty schema so concat_batches in reaggregate succeeds.
-        let t_normalize = std::time::Instant::now();
-        if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
-            let canonical_schema = canonical.schema();
-            for batch in &mut per_segment_batches {
-                if batch.schema() != canonical_schema
-                    && batch.num_columns() == canonical_schema.fields().len()
-                {
-                    let columns: Vec<_> = batch
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(i, col)| {
-                            let target_type = canonical_schema.field(i).data_type();
-                            if col.data_type() == target_type {
-                                Arc::clone(col)
-                            } else {
-                                datafusion::arrow::compute::cast(col.as_ref(), target_type)
-                                    .unwrap_or_else(|_| Arc::clone(col))
-                            }
-                        })
-                        .collect();
-                    *batch = RecordBatch::try_new(Arc::clone(&canonical_schema), columns).map_err(
-                        |e| DataFusionError::Execution(format!("schema normalization failed: {e}")),
-                    )?;
-                }
-            }
-        }
-        let normalize_us = t_normalize.elapsed().as_micros();
-
-        let t_reagg = std::time::Instant::now();
-        let merged_batch =
-            crate::segment_query::reaggregate(&per_segment_batches, &self.request)
-                .map_err(|e| DataFusionError::Execution(format!("re-aggregation failed: {e}")))?;
-        let reagg_us = t_reagg.elapsed().as_micros();
-
-        let t_hll = std::time::Instant::now();
-        let final_batch = crate::segment_query::finalize_hll_columns(&merged_batch, &self.request)
-            .map_err(|e| DataFusionError::Execution(format!("HLL finalization failed: {e}")))?;
-        let hll_us = t_hll.elapsed().as_micros();
-
-        let elapsed = query_start.elapsed();
-
-        let path_label = if scan_segments == 0 {
-            "STAR_TREE"
-        } else if index_segments == 0 {
-            "FULL_SCAN"
-        } else {
-            "PARTIAL"
-        };
-
-        tracing::info!(
-            "{path} | {table:<16} | {elapsed:>5.0?} | segments {idx}/{total} indexed | rows {rows}",
-            path = path_label,
-            table = self.table_name,
-            elapsed = elapsed,
-            idx = index_segments,
-            total = self.segments.len(),
-            rows = final_batch.num_rows(),
-        );
-
-        tracing::debug!(
-            target: "query_profile",
-            classify_us,
-            normalize_us,
-            reagg_us,
-            hll_us,
-            total_us = elapsed.as_micros(),
-            batches = per_segment_batches.len(),
-            rows_scanned,
-            "execute phases",
-        );
-
-        // Store stats in the task-local if one is set by the HTTP handler.
-        // The `try_with` silently succeeds if no task-local scope is active
-        // (e.g. REPL queries), so this is zero-cost when stats are not requested.
-        let _ = QUERY_STATS.try_with(|slot| {
-            *slot.borrow_mut() = Some(QueryStats {
-                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                path: path_label.to_owned(),
-                segments_total: self.segments.len(),
-                segments_indexed: index_segments,
-                rows_scanned,
-            });
-        });
-
-        let stream = MemoryStream::try_new(vec![final_batch], Arc::clone(&self.schema), None)?;
-        Ok(Box::pin(stream))
+        use futures::TryStreamExt as _;
+        let plan = self.clone();
+        let schema = Arc::clone(&self.schema);
+        let future = async move { plan.execute_async(partition, context).await };
+        Ok(Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::once(future).try_flatten(),
+            ),
+        ))
     }
 }
 
 // ─── Cube index helpers ─────────────────────────────────────────────────
 
-fn compute_agg_mask(request: &AggregationRequest, dimensions: &[String]) -> i32 {
-    let num_dims = dimensions.len();
-    #[allow(clippy::cast_possible_truncation)]
-    let mut mask: i32 = (1i32 << num_dims) - 1;
-
-    for gb in &request.group_by {
-        if let Some(pos) = dimensions.iter().position(|d| d == gb) {
-            mask &= !(1i32 << pos);
-        }
-    }
-    for pred in &request.predicates {
-        if let Some(pos) = dimensions.iter().position(|d| d == &pred.column) {
-            mask &= !(1i32 << pos);
-        }
-    }
-    mask
+/// Explicit worker-local configuration supplied to storage adapters' consumers.
+#[derive(Clone, Debug)]
+pub struct ScanExecutionContext {
+    pub config: datafusion::execution::context::SessionConfig,
+    pub runtime: Arc<RuntimeEnv>,
 }
 
-fn cube_metric_name(column: &str, function: crate::segment_query::AggFunction) -> String {
-    let func_name = match function {
-        crate::segment_query::AggFunction::Sum => "SUM",
-        crate::segment_query::AggFunction::Count => "COUNT",
-        crate::segment_query::AggFunction::Min => "MIN",
-        crate::segment_query::AggFunction::Max => "MAX",
-        crate::segment_query::AggFunction::DistinctCountHll => "DISTINCTCOUNTHLL",
+impl ScanExecutionContext {
+    fn from_task(context: &TaskContext) -> Self {
+        Self {
+            config: context.session_config().clone(),
+            runtime: context.runtime_env(),
+        }
+    }
+}
+
+/// Worker-local execution configuration shared by native and adapted scans.
+/// Storage caches supply their memory pool; they never plan or run operators.
+pub(crate) fn local_scan_context(
+    execution: Option<&ScanExecutionContext>,
+    cache: Option<&Arc<DecodedColumnCache>>,
+) -> anyhow::Result<datafusion::prelude::SessionContext> {
+    let mut config = execution.map_or_else(crate::default_session_config, |execution| {
+        execution.config.clone()
+    });
+    if let Some(cache) = cache {
+        config = config.with_extension(Arc::clone(cache));
+    }
+    let runtime = match execution {
+        Some(execution) => Some(Arc::clone(&execution.runtime)),
+        None => match cache.and_then(|cache| cache.memory_pool()) {
+            Some(pool) => Some(
+                datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build_arc()?,
+            ),
+            None => None,
+        },
     };
-    format!("{column}_{func_name}")
-}
-
-const fn reagg_sql(function: crate::segment_query::AggFunction) -> &'static str {
-    match function {
-        crate::segment_query::AggFunction::Sum
-        | crate::segment_query::AggFunction::Count
-        | crate::segment_query::AggFunction::DistinctCountHll => "SUM",
-        crate::segment_query::AggFunction::Min => "MIN",
-        crate::segment_query::AggFunction::Max => "MAX",
-    }
+    Ok(runtime.map_or_else(
+        || datafusion::prelude::SessionContext::new_with_config(config.clone()),
+        |runtime| datafusion::prelude::SessionContext::new_with_config_rt(config.clone(), runtime),
+    ))
 }
 
 // ─── Batched scan execution ─────────────────────────────────────────────
@@ -1072,74 +1221,277 @@ async fn execute_scan_query(
     view_name: &str,
     request: &AggregationRequest,
 ) -> anyhow::Result<RecordBatch> {
+    use crate::segment_query::{
+        AggFunction, AggregateExpr, ScanHllAccumulator, build_datafusion_agg_expr,
+        build_empty_result_schema, hll_column_names,
+    };
     use datafusion::prelude::*;
 
     let mut df = ctx
         .table(view_name)
         .await
-        .map_err(|e| anyhow::anyhow!("failed to read scan view: {e}"))?;
-
-    for pred in &request.predicates {
-        df = df
-            .filter(col(&pred.column).eq(lit(&pred.value)))
-            .map_err(|e| anyhow::anyhow!("filter failed: {e}"))?;
-    }
-
-    // Range bound literals are typed to the column's schema type (raw
-    // timestamp bounds arrive as epoch-millisecond strings). Collect the
-    // exprs first: `df.schema()` borrows `df`, which the filter loop moves.
-    let mut range_filters: Vec<Expr> = Vec::new();
-    for rp in &request.range_predicates {
-        let field = df
-            .schema()
-            .field_with_unqualified_name(&rp.column)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "range predicate column '{}' not in scan view: {e}",
-                    rp.column
-                )
-            })?;
-        range_filters.extend(rp.filter_exprs(field.data_type())?);
-    }
-    for bound_expr in range_filters {
-        df = df
-            .filter(bound_expr)
-            .map_err(|e| anyhow::anyhow!("range filter failed: {e}"))?;
-    }
-
-    let non_hll_aggs: Vec<&crate::segment_query::AggregateExpr> = request
+        .context("failed to read scan provider")?;
+    let input_schema = Arc::new(df.schema().as_arrow().clone());
+    let has_hll = request
         .aggregates
         .iter()
-        .filter(|a| a.function != crate::segment_query::AggFunction::DistinctCountHll)
-        .collect();
+        .any(|a| a.function == AggFunction::DistinctCountHll);
+    df = filter_scan_dataframe(df, request)?;
 
-    let group_exprs: Vec<Expr> = request.group_by.iter().map(col).collect();
-    let agg_exprs: Vec<Expr> = non_hll_aggs
+    // Both branches execute this one lease/visibility-backed storage plan.
+    if has_hll {
+        let mut columns = request.group_by.clone();
+        for aggregate in &request.aggregates {
+            if aggregate.column != "*" && !columns.contains(&aggregate.column) {
+                columns.push(aggregate.column.clone());
+            }
+        }
+        df = freeze_scan_dataframe(
+            df.select(columns.iter().map(crate::segment_query::storage_column))?,
+        )
+        .await?;
+    }
+
+    // HLL consumes this same filtered provider stream batch by batch. Only
+    // sketches/group keys remain resident, not the entire raw input.
+    let raw_for_hll = if has_hll {
+        let select_exprs: Vec<Expr> = hll_column_names(request)
+            .iter()
+            .map(|column| crate::segment_query::storage_column(*column))
+            .collect();
+        Some(df.clone().select(select_exprs)?.execute_stream().await?)
+    } else {
+        None
+    };
+
+    let non_hll_aggs: Vec<&AggregateExpr> = request
+        .aggregates
         .iter()
-        .map(|a| crate::segment_query::build_datafusion_agg_expr(a))
+        .filter(|a| a.function != AggFunction::DistinctCountHll)
         .collect();
 
-    let df = df
-        .aggregate(group_exprs, agg_exprs)
-        .map_err(|e| anyhow::anyhow!("aggregate failed: {e}"))?;
+    let base_batch = if non_hll_aggs.is_empty() {
+        // All aggregates are HLL — no DataFusion aggregate needed.
+        // Build a base batch with just the distinct GROUP BY keys
+        // (or a single empty row if no GROUP BY).
+        build_group_keys_only(&df, &request.group_by).await?
+    } else {
+        let group_exprs: Vec<Expr> = request
+            .group_by
+            .iter()
+            .map(crate::segment_query::storage_column)
+            .collect();
+        let agg_exprs: Vec<Expr> = non_hll_aggs
+            .iter()
+            .map(|a| build_datafusion_agg_expr(a))
+            .collect();
 
-    let batches = df
-        .collect()
-        .await
-        .map_err(|e| anyhow::anyhow!("collect failed: {e}"))?;
+        let df = df
+            .aggregate(group_exprs, agg_exprs)
+            .context("failed to run DataFrame aggregate")?;
 
-    if batches.is_empty() {
-        let schema = crate::segment_query::build_reaggregate_schema(request);
+        let batches = df
+            .collect()
+            .await
+            .context("failed to collect aggregation results")?;
+
+        if batches.is_empty() {
+            let schema = build_empty_result_schema(request, &input_schema)?;
+            RecordBatch::new_empty(schema)
+        } else if batches.len() == 1 {
+            batches
+                .into_iter()
+                .next()
+                .context("internal error: batch count was 1 but iterator was empty")?
+        } else {
+            let result_schema = batches[0].schema();
+            datafusion::arrow::compute::concat_batches(&result_schema, &batches)
+                .context("failed to concatenate result batches")?
+        }
+    };
+
+    if let Some(mut stream) = raw_for_hll {
+        use futures::TryStreamExt as _;
+        let hll_aggs: Vec<_> = request
+            .aggregates
+            .iter()
+            .enumerate()
+            .filter(|(_, aggregate)| aggregate.function == AggFunction::DistinctCountHll)
+            .collect();
+        let mut accumulator = ScanHllAccumulator::new(hll_aggs.len());
+        while let Some(batch) = stream.try_next().await? {
+            accumulator.update(&batch, request, &hll_aggs)?;
+        }
+        accumulator.finish(&base_batch, request)
+    } else {
+        Ok(base_batch)
+    }
+}
+
+pub(crate) fn filter_scan_dataframe(
+    mut df: datafusion::dataframe::DataFrame,
+    request: &AggregationRequest,
+) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    use datafusion::prelude::lit;
+    let schema = Arc::new(df.schema().as_arrow().clone());
+    // Apply equality predicates as filters.
+    for predicate in &request.predicates {
+        df = df
+            .filter(
+                crate::segment_query::storage_column(&predicate.column).eq(lit(&predicate.value)),
+            )
+            .with_context(|| {
+                format!(
+                    "failed to apply filter: {} = '{}'",
+                    predicate.column, predicate.value
+                )
+            })?;
+    }
+
+    // Apply range predicates as filters, typed to the column's schema
+    // type (raw timestamp bounds arrive as epoch-millisecond strings).
+    for rp in &request.range_predicates {
+        let field = schema.field_with_name(&rp.column).with_context(|| {
+            format!(
+                "range predicate column '{}' not in segment schema",
+                rp.column
+            )
+        })?;
+        for bound_expr in rp.filter_exprs(field.data_type())? {
+            df = df
+                .filter(bound_expr)
+                .with_context(|| format!("failed to apply range filter on '{}'", rp.column))?;
+        }
+    }
+
+    // Apply exclusion predicates as filters.
+    for ep in &request.exclusion_predicates {
+        for value in &ep.values {
+            df = df
+                .filter(
+                    crate::segment_query::storage_column(&ep.column).not_eq(lit(value.as_str())),
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to apply exclusion filter: {} != '{}'",
+                        ep.column, value
+                    )
+                })?;
+        }
+    }
+
+    Ok(df)
+}
+
+#[derive(Debug)]
+struct SnapshotScanTable {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl datafusion::catalog::TableProvider for SnapshotScanTable {
+    fn schema(&self) -> SchemaRef {
+        self.plan.schema()
+    }
+
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Repartition and other local operators own execution state. Each
+        // branch gets fresh operators over the same captured storage snapshot;
+        // sharing their stream receivers would divide rows between aggregates.
+        let plan =
+            datafusion::physical_plan::execution_plan::reset_plan_states(Arc::clone(&self.plan))?;
+        // Keep the captured storage tree visible: opaque PartitionStream wrappers
+        // would hide inner Repartition state from a later HLL branch reset.
+        let mut plan = plan;
+        if let Some(indices) = projection {
+            let schema = plan.schema();
+            let expressions: Vec<_> = indices
+                .iter()
+                .map(|&index| {
+                    (
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            schema.field(index).name(),
+                            index,
+                        ))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        schema.field(index).name().clone(),
+                    )
+                })
+                .collect();
+            plan = Arc::new(
+                datafusion::physical_plan::projection::ProjectionExec::try_new(expressions, plan)?,
+            );
+        }
+        if let Some(limit) = limit {
+            plan = Arc::new(datafusion::physical_plan::limit::GlobalLimitExec::new(
+                plan,
+                0,
+                Some(limit),
+            ));
+        }
+        let _ = (state, filters); // Unsupported filters remain enforced by the caller.
+        Ok(plan)
+    }
+}
+
+async fn freeze_scan_dataframe(
+    df: datafusion::dataframe::DataFrame,
+) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let provider = SnapshotScanTable {
+        plan: df.create_physical_plan().await?,
+    };
+    let (state, _) = df.into_parts();
+    datafusion::prelude::SessionContext::new_with_state(state)
+        .read_table(Arc::new(provider))
+        .context("failed to expose frozen provider snapshot to HLL operators")
+}
+
+async fn build_group_keys_only(
+    df: &datafusion::dataframe::DataFrame,
+    group_by: &[String],
+) -> anyhow::Result<RecordBatch> {
+    use datafusion::arrow::datatypes::{DataType as DT, Field as F, Schema as S};
+
+    if group_by.is_empty() {
+        let schema = Arc::new(S::empty());
         return Ok(RecordBatch::new_empty(schema));
     }
 
+    let group_exprs: Vec<Expr> = group_by
+        .iter()
+        .map(crate::segment_query::storage_column)
+        .collect();
+    let df = df.clone().select(group_exprs)?.distinct()?;
+    let batches = df
+        .collect()
+        .await
+        .context("failed to collect distinct group keys")?;
+
+    if batches.is_empty() {
+        let fields: Vec<F> = group_by.iter().map(|n| F::new(n, DT::Utf8, true)).collect();
+        return Ok(RecordBatch::new_empty(Arc::new(S::new(fields))));
+    }
+
     if batches.len() == 1 {
-        return Ok(batches.into_iter().next().unwrap());
+        return batches
+            .into_iter()
+            .next()
+            .context("expected one group-key batch");
     }
 
     let schema = batches[0].schema();
     datafusion::arrow::compute::concat_batches(&schema, &batches)
-        .map_err(|e| anyhow::anyhow!("concat failed: {e}"))
+        .context("failed to concatenate group key batches")
 }
 
 // ─── SegmentQueryPlanner (ExtensionPlanner) ────────────────────────────
@@ -1152,7 +1504,7 @@ async fn execute_scan_query(
 /// (via [`Self::with_mutable_segments`]), the planner includes them alongside
 /// Parquet segments so real-time ingested data participates in optimized
 /// aggregation queries.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
@@ -1164,7 +1516,7 @@ pub struct SegmentQueryPlanner {
     /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
     /// every query. Entries are evicted when a segment disappears from the
     /// catalog (e.g., after compaction replaces it).
-    segment_cache: RwLock<HashMap<String, Arc<ParquetSegment>>>,
+    segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,
     /// Shared LRU cache for star-tree indexes. Segments created via this
     /// planner use lazy loading: indexes are loaded on first query and
     /// evicted under memory pressure.
@@ -1182,6 +1534,7 @@ pub struct SegmentQueryPlanner {
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
     /// Storage cache shared with native scans and fallback segment readers.
     column_cache: Option<Arc<DecodedColumnCache>>,
+    metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     /// SEAM 2: resolves foreign Iceberg tables to index-only star-tree segments.
     /// `None` until an Iceberg catalog is attached. When set, a qualified
     /// `SegmentQueryNode` naming a foreign catalog routes here instead of the
@@ -1226,13 +1579,16 @@ impl SegmentQueryPlanner {
             data_dir,
             mutable_segments: None,
             bitmap_registry: None,
-            segment_cache: RwLock::new(HashMap::new()),
+            segment_cache: Arc::new(RwLock::new(HashMap::new())),
             index_cache,
             inverted_cache,
             bloom_cache,
             range_cache,
             object_store_config: None,
             column_cache: None,
+            metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
+                1024,
+            )),
             iceberg_segment_source: None,
             iceberg_sink: None,
         }
@@ -1242,6 +1598,16 @@ impl SegmentQueryPlanner {
     #[must_use]
     pub fn with_column_cache(mut self, cache: Arc<DecodedColumnCache>) -> Self {
         self.column_cache = Some(cache);
+        self
+    }
+
+    /// Share the worker footer cache with SQL and fallback providers.
+    #[must_use]
+    pub fn with_metadata_cache(
+        mut self,
+        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    ) -> Self {
+        self.metadata_cache = cache;
         self
     }
 
@@ -1499,12 +1865,30 @@ impl SegmentQueryPlanner {
         table_schema: &SchemaRef,
         index_inputs: &TableIndexInputs<'_>,
     ) -> Result<Vec<Arc<dyn Segment>>> {
-        let TableIndexInputs {
-            star_tree_config,
-            inverted_columns,
-            bloom_columns,
-            index_catalog,
-        } = *index_inputs;
+        // Compaction publishes catalog identity and bitmap under its write
+        // lock. Keep the matching read guard through generation construction;
+        // a metadata clone from an earlier async planning phase must retry if
+        // publication changed instead of combining old visibility with new data.
+        let catalog = self.catalog.read().map_err(|error| {
+            DataFusionError::Internal(format!("catalog lock poisoned: {error}"))
+        })?;
+        let table = catalog.get_table(table_name).ok_or_else(|| {
+            DataFusionError::Plan(format!("table '{table_name}' retired during planning"))
+        })?;
+        for expected in segment_metas {
+            let unchanged = table.segments().iter().any(|current| {
+                current.id == expected.id
+                    && current.row_count == expected.row_count
+                    && current.size_bytes == expected.size_bytes
+                    && current.parquet_location == expected.parquet_location
+            });
+            if !unchanged {
+                return Err(DataFusionError::Plan(format!(
+                    "segment '{}' storage snapshot changed during planning; retry query",
+                    expected.id
+                )));
+            }
+        }
         let current_keys: HashSet<String> = segment_metas
             .iter()
             .map(|s| format!("{table_name}/{}", s.id))
@@ -1515,7 +1899,17 @@ impl SegmentQueryPlanner {
             let cache = self.segment_cache.read().map_err(|e| {
                 DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
             })?;
-            current_keys.iter().all(|k| cache.contains_key(k))
+            segment_metas.iter().all(|segment| {
+                cache
+                    .get(&format!("{table_name}/{}", segment.id))
+                    .is_some_and(|cached| {
+                        cached.matches_catalog_file(
+                            segment.row_count,
+                            segment.size_bytes,
+                            segment.parquet_location.as_deref(),
+                        )
+                    })
+            })
         };
 
         if all_cached {
@@ -1555,57 +1949,22 @@ impl SegmentQueryPlanner {
         // parquet_location but no S3 config is available.
         for seg in segment_metas {
             let key = format!("{table_name}/{}", seg.id);
-            if cache.contains_key(&key) {
+            if cache.get(&key).is_some_and(|cached| {
+                cached.matches_catalog_file(
+                    seg.row_count,
+                    seg.size_bytes,
+                    seg.parquet_location.as_deref(),
+                )
+            }) {
                 continue;
             }
+            cache.remove(&key);
             tracing::debug!(
                 table = %table_name,
                 segment_id = %seg.id,
                 "segment cache miss — creating lazy-loaded segment"
             );
-            let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
-            let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
-            let ps = ParquetSegment::with_index_cache_and_location(
-                seg_dir,
-                Arc::clone(table_schema),
-                star_tree_config.cloned(),
-                None,
-                bitmap,
-                seg.row_count,
-                Arc::clone(&self.index_cache),
-                self.inverted_cache.as_ref().map(Arc::clone),
-                self.bloom_cache.as_ref().map(Arc::clone),
-                self.range_cache.as_ref().map(Arc::clone),
-                seg.parquet_location.clone(),
-                seg.size_bytes,
-            );
-            let ps = match &self.column_cache {
-                Some(cache) => ps.with_column_cache(Arc::clone(cache)),
-                None => ps,
-            };
-            // Wire in the S3 config for segments with remote Parquet locations
-            // so query_via_scan_async can register the object store on its
-            // ephemeral SessionContext. Fail early if the config is missing —
-            // a late failure at query time produces a confusing error message.
-            let ps = if seg.parquet_location.is_some() {
-                let osc = self.object_store_config.as_ref().ok_or_else(|| {
-                    DataFusionError::Plan(format!(
-                        "segment '{}' in table '{table_name}' has a remote parquet_location \
-                         but no S3 config is available — restart FlareDB with \
-                         --s3-endpoint and --s3-bucket",
-                        seg.id
-                    ))
-                })?;
-                ps.with_object_store_config(Arc::clone(osc))
-            } else {
-                ps
-            };
-            // Carry the catalog's indexed-column sets so can_prune() can gate
-            // inverted/bloom index-file loads on column membership (FLA-119).
-            let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
-            // Route index artifact resolution through the shared index catalog
-            // seam (FLA Phase 1).
-            let ps = ps.with_index_catalog(Arc::clone(index_catalog), table_name);
+            let ps = self.create_cached_segment(table_name, seg, table_schema, index_inputs)?;
             cache.insert(key, Arc::new(ps));
         }
 
@@ -1619,8 +1978,68 @@ impl SegmentQueryPlanner {
 
         // Drop the write lock before returning to minimize hold time.
         drop(cache);
+        drop(catalog);
 
         Ok(segments)
+    }
+    fn create_cached_segment(
+        &self,
+        table_name: &str,
+        seg: &crate::catalog::SegmentMetadata,
+        table_schema: &SchemaRef,
+        index_inputs: &TableIndexInputs<'_>,
+    ) -> Result<ParquetSegment> {
+        let TableIndexInputs {
+            star_tree_config,
+            inverted_columns,
+            bloom_columns,
+            index_catalog,
+        } = *index_inputs;
+        let seg_dir = self.data_dir.join("tables").join(table_name).join(&seg.id);
+        let bitmap = self.bitmap_from_registry_or_disk(table_name, &seg.id, &seg_dir);
+        let ps = ParquetSegment::with_index_cache_and_location(
+            seg_dir,
+            Arc::clone(table_schema),
+            star_tree_config.cloned(),
+            None,
+            bitmap,
+            seg.row_count,
+            Arc::clone(&self.index_cache),
+            self.inverted_cache.as_ref().map(Arc::clone),
+            self.bloom_cache.as_ref().map(Arc::clone),
+            self.range_cache.as_ref().map(Arc::clone),
+            seg.parquet_location.clone(),
+            seg.size_bytes,
+        );
+        let ps = ps.with_metadata_cache(Arc::clone(&self.metadata_cache));
+        let ps = match &self.column_cache {
+            Some(cache) => ps.with_column_cache(Arc::clone(cache)),
+            None => ps,
+        };
+        // Wire in the S3 config for segments with remote Parquet locations
+        // so query_via_scan_async can register the object store on its
+        // ephemeral SessionContext. Fail early if the config is missing —
+        // a late failure at query time produces a confusing error message.
+        let ps = if seg.parquet_location.is_some() {
+            let osc = self.object_store_config.as_ref().ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "segment '{}' in table '{table_name}' has a remote parquet_location \
+                         but no S3 config is available — restart FlareDB with \
+                         --s3-endpoint and --s3-bucket",
+                    seg.id
+                ))
+            })?;
+            ps.with_object_store_config(Arc::clone(osc))
+        } else {
+            ps
+        };
+        // Carry the catalog's indexed-column sets so can_prune() can gate
+        // inverted/bloom index-file loads on column membership (FLA-119).
+        let ps = ps.with_index_columns(inverted_columns.cloned(), bloom_columns.cloned());
+        // Route index artifact resolution through the shared index catalog
+        // seam (FLA Phase 1).
+        let ps = ps.with_index_catalog(Arc::clone(index_catalog), table_name);
+        Ok(ps)
     }
 }
 
@@ -1672,14 +2091,18 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                     foreign.qualified()
                 ))
             })?;
-            let exec = SegmentQueryExec::new_with_runtime(
+            let exec = build_local_segment_exec(
                 foreign.qualified(),
                 segments,
                 query_node.request().clone(),
                 query_node.output_arrow_schema(),
-                self.object_store_config.as_deref(),
-                Some(session.runtime_env()),
-            );
+                self.object_store_config.clone(),
+                ScanExecutionContext {
+                    config: session.config().clone(),
+                    runtime: Arc::clone(session.runtime_env()),
+                },
+            )
+            .await?;
             return Ok(Some(Arc::new(exec)));
         }
 
@@ -1721,17 +2144,25 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             .owned_hybrid_split(query_node.table_name(), segment_metas)
             .await;
 
-        let mut segments: Vec<Arc<dyn Segment>> = self.build_cached_segments(
-            query_node.table_name(),
-            &local_metas,
-            &table_schema,
-            &TableIndexInputs {
-                star_tree_config: star_tree_config.as_ref(),
-                inverted_columns: inverted_columns.as_ref(),
-                bloom_columns: bloom_columns.as_ref(),
-                index_catalog: &index_catalog,
-            },
-        )?;
+        let planner = self.clone();
+        let table_name = query_node.table_name().to_owned();
+        let mut segments: Vec<Arc<dyn Segment>> = tokio::task::spawn_blocking(move || {
+            planner.build_cached_segments(
+                &table_name,
+                &local_metas,
+                &table_schema,
+                &TableIndexInputs {
+                    star_tree_config: star_tree_config.as_ref(),
+                    inverted_columns: inverted_columns.as_ref(),
+                    bloom_columns: bloom_columns.as_ref(),
+                    index_catalog: &index_catalog,
+                },
+            )
+        })
+        .await
+        .map_err(|error| {
+            DataFusionError::Execution(format!("native provider construction failed: {error}"))
+        })??;
         // Cold tier: the owned Iceberg star-tree segment(s) for committed data.
         segments.extend(cold_iceberg);
 
@@ -1746,16 +2177,41 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             }
         }
 
-        let exec = SegmentQueryExec::new_with_runtime(
+        let exec = build_local_segment_exec(
             query_node.table_name().to_owned(),
             segments,
             query_node.request().clone(),
             query_node.output_arrow_schema(),
-            self.object_store_config.as_deref(),
-            Some(session.runtime_env()),
-        );
+            self.object_store_config.clone(),
+            ScanExecutionContext {
+                config: session.config().clone(),
+                runtime: Arc::clone(session.runtime_env()),
+            },
+        )
+        .await?;
         Ok(Some(Arc::new(exec)))
     }
+}
+
+// Index/footer probing may perform local filesystem work. Keep it off the
+// async planning worker while preserving its explicit execution resources.
+async fn build_local_segment_exec(
+    table: String,
+    segments: Vec<Arc<dyn Segment>>,
+    request: AggregationRequest,
+    schema: SchemaRef,
+    store: Option<Arc<crate::object_storage::ObjectStorageConfig>>,
+    execution: ScanExecutionContext,
+) -> Result<SegmentQueryExec> {
+    SegmentQueryExec::new_with_execution(
+        table,
+        segments,
+        request,
+        schema,
+        store.as_deref(),
+        Some(&execution),
+    )
+    .await
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────
@@ -1889,15 +2345,16 @@ mod tests {
         .expect("should create test batch")
     }
 
-    #[test]
-    fn segment_query_exec_debug_output() {
+    #[tokio::test]
+    async fn segment_query_exec_debug_output() {
         let exec = SegmentQueryExec::new(
             "test".to_owned(),
             vec![],
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
         let debug_str = format!("{exec:?}");
         assert!(
             debug_str.contains("SegmentQueryExec"),
@@ -1909,23 +2366,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn segment_query_exec_is_leaf() {
+    #[tokio::test]
+    async fn segment_query_exec_is_leaf() {
         let exec = SegmentQueryExec::new(
             "test".to_owned(),
             vec![],
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
         assert!(
             exec.children().is_empty(),
             "exec should be a leaf node with no children"
         );
     }
 
-    // execute() bridges to async via block_in_place for I/O-bound segment
-    // scans, which requires a multi-threaded runtime (as production uses).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn segment_query_exec_executes_and_reaggregates() {
         // Two segments, each with partial data.
@@ -1942,7 +2398,8 @@ mod tests {
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -1999,7 +2456,8 @@ mod tests {
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -2067,7 +2525,8 @@ mod tests {
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(Arc::new(exec), ctx)
@@ -2120,13 +2579,16 @@ mod tests {
             batch: make_test_batch(&["US"], &[100]),
         }) as Arc<dyn Segment>;
 
-        let exec = Arc::new(SegmentQueryExec::new(
-            "test".to_owned(),
-            vec![seg],
-            test_request(),
-            test_schema(),
-            None,
-        ));
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![seg],
+                test_request(),
+                test_schema(),
+                None,
+            )
+            .await,
+        );
 
         let stats = QUERY_STATS
             .scope(std::cell::RefCell::new(None), async {
@@ -2161,13 +2623,16 @@ mod tests {
             batch: make_test_batch(&["US"], &[100]),
         }) as Arc<dyn Segment>;
 
-        let exec = Arc::new(SegmentQueryExec::new(
-            "test".to_owned(),
-            vec![seg],
-            test_request(),
-            test_schema(),
-            None,
-        ));
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![seg],
+                test_request(),
+                test_schema(),
+                None,
+            )
+            .await,
+        );
 
         let ctx = Arc::new(TaskContext::default());
         let batches = datafusion::physical_plan::collect(exec, ctx)
@@ -2443,13 +2908,16 @@ mod tests {
         let seg1 = Arc::new(MetadataOnlySegment { rows: 100 }) as Arc<dyn Segment>;
         let seg2 = Arc::new(MetadataOnlySegment { rows: 250 }) as Arc<dyn Segment>;
 
-        let exec = Arc::new(SegmentQueryExec::new(
-            "test".to_owned(),
-            vec![seg1, seg2],
-            count_star_request(),
-            count_star_schema(),
-            None,
-        ));
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![seg1, seg2],
+                count_star_request(),
+                count_star_schema(),
+                None,
+            )
+            .await,
+        );
 
         let stats = QUERY_STATS
             .scope(std::cell::RefCell::new(None), async {
@@ -2504,13 +2972,16 @@ mod tests {
     async fn metadata_count_star_falls_through_when_row_count_unavailable() {
         let seg = Arc::new(NoMetadataSegment) as Arc<dyn Segment>;
 
-        let exec = Arc::new(SegmentQueryExec::new(
-            "test".to_owned(),
-            vec![seg],
-            count_star_request(),
-            count_star_schema(),
-            None,
-        ));
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![seg],
+                count_star_request(),
+                count_star_schema(),
+                None,
+            )
+            .await,
+        );
 
         let stats = QUERY_STATS
             .scope(std::cell::RefCell::new(None), async {
@@ -2558,13 +3029,16 @@ mod tests {
         let stub = Arc::new(MetadataOnlySegment { rows: 50 }) as Arc<dyn Segment>;
         let mutable = ms as Arc<dyn Segment>;
 
-        let exec = Arc::new(SegmentQueryExec::new(
-            "test".to_owned(),
-            vec![stub, mutable],
-            count_star_request(),
-            count_star_schema(),
-            None,
-        ));
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![stub, mutable],
+                count_star_request(),
+                count_star_schema(),
+                None,
+            )
+            .await,
+        );
 
         let stats = QUERY_STATS
             .scope(std::cell::RefCell::new(None), async {
@@ -2611,13 +3085,16 @@ mod tests {
 
         let mutable = ms as Arc<dyn Segment>;
 
-        let exec = Arc::new(SegmentQueryExec::new(
-            "test".to_owned(),
-            vec![mutable],
-            count_star_request(),
-            count_star_schema(),
-            None,
-        ));
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "test".to_owned(),
+                vec![mutable],
+                count_star_request(),
+                count_star_schema(),
+                None,
+            )
+            .await,
+        );
 
         let stats = QUERY_STATS
             .scope(std::cell::RefCell::new(None), async {
@@ -2644,5 +3121,886 @@ mod tests {
             "upsert mutable should use METADATA path"
         );
         assert_eq!(qs.rows_scanned, 0, "metadata path scans zero rows");
+    }
+    fn write_inverted_count_fixture(dir: &std::path::Path, schema: SchemaRef, ids: Vec<&str>) {
+        use parquet::arrow::ArrowWriter;
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(ids))])
+                .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(dir.join("data.parquet")).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        crate::inverted_index::build_and_write(dir, &[batch], &["id".to_owned()]).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inverted_count_captures_generation_before_same_path_replacement() {
+        use crate::segment_query::EqualityPredicate;
+        use datafusion::arrow::array::Int64Array;
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join("segment");
+        std::fs::create_dir(&directory).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["b", "a", "b", "a"]);
+        let inverted = Arc::new(crate::index_cache::InvertedIndexCache::new(1 << 20));
+        let make = |rows, validity| {
+            Arc::new(ParquetSegment::with_index_cache(
+                directory.clone(),
+                Arc::clone(&schema),
+                None,
+                None,
+                Some(Arc::new(RwLock::new(validity))),
+                rows,
+                Arc::new(StarTreeIndexCache::new(1 << 20)),
+                Some(Arc::clone(&inverted)),
+                None,
+                None,
+            ))
+        };
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![crate::segment_query::AggregateExpr {
+                column: "*".to_owned(),
+                function: crate::segment_query::AggFunction::Count,
+            }],
+            predicates: vec![EqualityPredicate {
+                column: "id".to_owned(),
+                value: "a".to_owned(),
+            }],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let old = Arc::new(
+            SegmentQueryExec::new(
+                "events".to_owned(),
+                vec![make(4, [1, 3].into_iter().collect())],
+                request.clone(),
+                Arc::clone(&output),
+                None,
+            )
+            .await,
+        );
+        assert!(
+            old.is_inverted_count(),
+            "actual inverted filter captured during planning"
+        );
+        let warm_misses = inverted.miss_count();
+        assert_eq!(warm_misses, 1);
+        crate::file_lifetime::with_local_mutation(|| {
+            std::fs::rename(&directory, tmp.path().join("old"))?;
+            std::fs::create_dir(&directory)?;
+            write_inverted_count_fixture(&directory, Arc::clone(&schema), vec!["a", "a", "a"]);
+            Ok(())
+        })
+        .unwrap();
+        let current = Arc::new(
+            SegmentQueryExec::new(
+                "events".to_owned(),
+                vec![make(3, [0, 1, 2].into_iter().collect())],
+                request,
+                output,
+                None,
+            )
+            .await,
+        );
+        assert!(current.is_inverted_count());
+        assert!(
+            inverted.miss_count() > warm_misses,
+            "new generation reloads same-path index"
+        );
+        for (plan, expected) in [(old, 2), (current, 3)] {
+            let result = datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            assert_eq!(
+                result[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                expected
+            );
+        }
+    }
+
+    fn two_cube_segment(
+        root: &std::path::Path,
+        name: &str,
+        values: &[i64],
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+    ) -> (
+        Arc<crate::parquet_segment::ParquetSegment>,
+        Arc<RwLock<roaring::RoaringBitmap>>,
+    ) {
+        two_cube_segment_rows(root, name, &["US", "US"], values, cache)
+    }
+
+    fn two_cube_segment_rows(
+        root: &std::path::Path,
+        name: &str,
+        countries: &[&str],
+        values: &[i64],
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+    ) -> (
+        Arc<crate::parquet_segment::ParquetSegment>,
+        Arc<RwLock<roaring::RoaringBitmap>>,
+    ) {
+        use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+        use parquet::arrow::ArrowWriter;
+
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        let raw = make_raw_batch(countries, values);
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "population".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::DistinctCountHll,
+                ],
+            }],
+            max_leaf_records: 1,
+        };
+        let cube = crate::cube_index::CubeIndexBuilder::build(std::slice::from_ref(&raw), &config)
+            .unwrap();
+        for (filename, batch) in [
+            ("data.parquet", raw),
+            (crate::cube_index::CUBE_INDEX_FILENAME, cube),
+        ] {
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(directory.join(filename)).unwrap(),
+                batch.schema(),
+                None,
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let bitmap = Arc::new(RwLock::new((0u32..2).collect()));
+        let segment = crate::parquet_segment::ParquetSegment::with_index_cache(
+            directory,
+            raw_table_schema(),
+            None,
+            Some(config),
+            Some(Arc::clone(&bitmap)),
+            2,
+            Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+        )
+        .with_column_cache(Arc::clone(cache));
+        (Arc::new(segment), bitmap)
+    }
+
+    async fn verify_grouped_cube_context(
+        first: &crate::parquet_segment::ParquetSegment,
+        second: &crate::parquet_segment::ParquetSegment,
+    ) {
+        let paths = [first, second]
+            .into_iter()
+            .map(|segment| {
+                segment
+                    .cube_index_info(&test_request())
+                    .unwrap()
+                    .path
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        let context = SegmentQueryExec::build_cube_context(
+            &paths,
+            &test_request(),
+            &["country".to_owned()],
+            None,
+            None,
+        )
+        .await
+        .expect("genuine grouped cube artifacts must build the cached union");
+        drop(context);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mixed_cube_batch_admits_all_original_members_after_one_late_invalidation() {
+        for invalidate in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+                4 * 1024 * 1024,
+            ));
+            let (first, bitmap) = two_cube_segment(temporary.path(), "first", &[10, 20], &cache);
+            let (second, _) = two_cube_segment(temporary.path(), "second", &[30, 40], &cache);
+            verify_grouped_cube_context(&first, &second).await;
+            let segments = vec![first as Arc<dyn Segment>, second as Arc<dyn Segment>];
+            let old = Arc::new(
+                SegmentQueryExec::new(
+                    "events".to_owned(),
+                    segments.clone(),
+                    test_request(),
+                    test_schema(),
+                    None,
+                )
+                .await,
+            );
+            assert!(old.cube_ctx.is_some(), "actual cached two-cube union");
+            assert_eq!(old.cube_segments.len(), 2);
+            assert_eq!(cache.stats().decoded_rows, 0);
+            if invalidate {
+                bitmap.write().unwrap().remove(1);
+            }
+            let rows = datafusion::physical_plan::collect(old, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            assert_eq!(
+                rows[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                100
+            );
+            assert_eq!(
+                cache.stats().decoded_rows,
+                if invalidate { 4 } else { 0 },
+                "late invalidation uses both admitted raw members; unchanged union remains indexed"
+            );
+            let fresh = Arc::new(
+                SegmentQueryExec::new(
+                    "events".to_owned(),
+                    segments,
+                    test_request(),
+                    test_schema(),
+                    None,
+                )
+                .await,
+            );
+            let rows = datafusion::physical_plan::collect(fresh, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            assert_eq!(
+                rows[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                if invalidate { 80 } else { 100 },
+                "fresh admission captures current visibility"
+            );
+        }
+    }
+
+    async fn verify_single_blocking_thread_native_planning_and_warm_mixed_execution() {
+        use datafusion::prelude::SessionContext;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        two_cube_segment(temporary.path(), "sealed", &[10, 20], &cache);
+        let sealed = Arc::new(
+            crate::parquet_segment::ParquetSegment::new(
+                temporary.path().join("sealed"),
+                raw_table_schema(),
+                None,
+                None,
+                2,
+            )
+            .with_column_cache(Arc::clone(&cache)),
+        );
+        let config = crate::default_session_config()
+            .with_batch_size(1)
+            .with_target_partitions(1)
+            .with_extension(Arc::clone(&cache));
+        let ctx = SessionContext::new_with_config(config);
+        let execution = ScanExecutionContext {
+            config: ctx.copied_config(),
+            runtime: ctx.runtime_env(),
+        };
+        for (pass, include_mutable) in [false, false, true].into_iter().enumerate() {
+            let before = cache.stats().hits;
+            let mut segments = vec![Arc::clone(&sealed) as Arc<dyn Segment>];
+            if include_mutable {
+                let mutable = Arc::new(MutableSegment::new(raw_table_schema(), 0, 0));
+                mutable.append(make_raw_batch(&["US"], &[5]), 1).unwrap();
+                segments.push(mutable);
+            }
+            let exec = build_local_segment_exec(
+                "events".to_owned(),
+                segments,
+                test_request(),
+                test_schema(),
+                None,
+                execution.clone(),
+            )
+            .await
+            .unwrap();
+            let scan = exec
+                .scan_ctx
+                .as_ref()
+                .expect("actual admitted raw scan context");
+            assert!(Arc::ptr_eq(&scan.ctx.runtime_env(), &ctx.runtime_env()));
+            assert_eq!(scan.ctx.copied_config().batch_size(), 1);
+            assert!(Arc::ptr_eq(
+                &scan
+                    .ctx
+                    .copied_config()
+                    .get_extension::<crate::column_cache::DecodedColumnCache>()
+                    .unwrap(),
+                &cache,
+            ));
+            let rows = datafusion::physical_plan::collect(Arc::new(exec), ctx.task_ctx())
+                .await
+                .unwrap();
+            assert_eq!(
+                rows[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                if include_mutable { 35 } else { 30 }
+            );
+            if pass > 0 {
+                assert!(cache.stats().hits > before);
+            }
+        }
+        assert_eq!(
+            cache.stats().decoded_rows,
+            2,
+            "warm sealed columns decode only once"
+        );
+        assert!(cache.stats().hits > 0);
+        assert!(
+            sealed.native_scan_count() >= 3,
+            "production planning reaches the native provider"
+        );
+    }
+
+    async fn verify_missing_cube_context_uses_all_admitted_raw_members() {
+        use datafusion::prelude::SessionContext;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        let (first, _) = two_cube_segment(temporary.path(), "first", &[10, 20], &cache);
+        let (second, _) = two_cube_segment(temporary.path(), "second", &[30, 40], &cache);
+        std::fs::remove_file(
+            temporary
+                .path()
+                .join("second")
+                .join(crate::cube_index::CUBE_INDEX_FILENAME),
+        )
+        .unwrap();
+        let ctx = SessionContext::new_with_config(
+            crate::default_session_config()
+                .with_target_partitions(1)
+                .with_extension(Arc::clone(&cache)),
+        );
+        let exec = build_local_segment_exec(
+            "events".to_owned(),
+            vec![first as Arc<dyn Segment>, second as Arc<dyn Segment>],
+            test_request(),
+            test_schema(),
+            None,
+            ScanExecutionContext {
+                config: ctx.copied_config(),
+                runtime: ctx.runtime_env(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            exec.cube_ctx.is_none(),
+            "missing real artifact declines the cached cube union"
+        );
+        assert_eq!(exec.admitted_scans.len(), 2);
+        let rows = datafusion::physical_plan::collect(Arc::new(exec), ctx.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            100
+        );
+        assert_eq!(
+            cache.stats().decoded_rows,
+            4,
+            "surviving cube also routes through admitted raw data"
+        );
+    }
+
+    #[test]
+    fn production_native_planning_and_execution_finish_with_one_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                verify_single_blocking_thread_native_planning_and_warm_mixed_execution().await;
+                verify_missing_cube_context_uses_all_admitted_raw_members().await;
+            })
+            .await
+        });
+        // A failed timeout must report instead of hanging while joining blocked workers.
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        result.expect("production planning/execution must not deadlock a single blocking worker");
+    }
+
+    fn distinct_cube_pair(
+        root: &std::path::Path,
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+    ) -> Vec<Arc<dyn Segment>> {
+        let (first, _) = two_cube_segment_rows(root, "first", &["US", "DE"], &[10, 20], cache);
+        let (second, _) = two_cube_segment_rows(root, "second", &["US", "JP"], &[30, 40], cache);
+        vec![first as Arc<dyn Segment>, second as Arc<dyn Segment>]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn genuine_two_cube_context_applies_equality_predicate_for_grouped_and_total_sum() {
+        for grouped in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+                4 * 1024 * 1024,
+            ));
+            let mut request = test_request();
+            if !grouped {
+                request.group_by.clear();
+            }
+            request
+                .predicates
+                .push(crate::segment_query::EqualityPredicate {
+                    column: "country".to_owned(),
+                    value: "US".to_owned(),
+                });
+            let schema =
+                crate::segment_query::build_empty_result_schema(&request, &raw_table_schema())
+                    .unwrap();
+            let exec = Arc::new(
+                SegmentQueryExec::new(
+                    "events".to_owned(),
+                    distinct_cube_pair(temporary.path(), &cache),
+                    request,
+                    schema,
+                    None,
+                )
+                .await,
+            );
+            assert!(
+                exec.cube_ctx.is_some(),
+                "real filtered cube union is available"
+            );
+            assert_eq!(exec.cube_segments.len(), 2);
+            assert_eq!(exec.segment_index_counts(), (2, 2));
+            let rows = datafusion::physical_plan::collect(exec, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            assert_eq!(rows[0].num_rows(), 1);
+            let metric = usize::from(grouped);
+            assert_eq!(
+                rows[0]
+                    .column(metric)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                40,
+                "only matching US cube states may enter reaggregation"
+            );
+            if grouped {
+                assert_eq!(
+                    rows[0]
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(0),
+                    "US"
+                );
+            }
+            assert_eq!(
+                cache.stats().decoded_rows,
+                0,
+                "both genuine cubes remain on the specialized path"
+            );
+        }
+    }
+
+    fn assert_grouped_cube_hll_sketches(batch: &RecordBatch) {
+        use datafusion::arrow::array::BinaryArray;
+
+        let countries = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sketches = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        for row in 0..batch.num_rows() {
+            let (expected_sum, values) = match countries.value(row) {
+                "US" => (40, vec!["10", "30"]),
+                "DE" => (20, vec!["20"]),
+                "JP" => (40, vec!["40"]),
+                other => panic!("unexpected group {other}"),
+            };
+            let mut oracle = crate::hll::HyperLogLog::new(crate::hll::DEFAULT_LOG2M);
+            for value in values {
+                oracle.insert_value(value);
+            }
+            assert_eq!(sums.value(row), expected_sum);
+            assert_eq!(sketches.value(row), oracle.serialize());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn genuine_grouped_two_cube_context_keeps_mixed_sum_and_hll_states_mergeable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        let mut request = test_request();
+        request.aggregates.push(AggregateExpr {
+            column: "population".to_owned(),
+            function: AggFunction::DistinctCountHll,
+        });
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "events".to_owned(),
+                distinct_cube_pair(temporary.path(), &cache),
+                request.clone(),
+                crate::segment_query::build_empty_result_schema(&request, &raw_table_schema())
+                    .unwrap(),
+                None,
+            )
+            .await,
+        );
+        assert!(
+            exec.cube_ctx.is_some(),
+            "mixed Binary/numeric cube states form a valid context"
+        );
+        assert_eq!(exec.cube_segments.len(), 2);
+        assert_eq!(exec.segment_index_counts(), (2, 2));
+        let cube = exec.cube_ctx.as_ref().unwrap();
+        let physical = cube
+            .ctx
+            .table(&cube.view_name)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let merged = crate::segment_query::reaggregate(&physical, &request).unwrap();
+        assert_grouped_cube_hll_sketches(&merged);
+        let expected = crate::segment_query::finalize_hll_columns(&merged, &request).unwrap();
+        let rows = datafusion::physical_plan::collect(exec, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let sort_rows = |batch: &RecordBatch| {
+            let countries = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let sums = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let counts = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let mut values = (0..batch.num_rows())
+                .map(|row| {
+                    (
+                        countries.value(row).to_owned(),
+                        sums.value(row),
+                        counts.value(row),
+                    )
+                })
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            values
+        };
+        assert_eq!(sort_rows(&rows[0]), sort_rows(&expected));
+        assert_eq!(
+            sort_rows(&rows[0]),
+            vec![
+                ("DE".to_owned(), 20, 1),
+                ("JP".to_owned(), 40, 1),
+                ("US".to_owned(), 40, 2)
+            ]
+        );
+        assert_eq!(
+            cache.stats().decoded_rows,
+            0,
+            "mixed aggregate states never fall back to raw data"
+        );
+    }
+
+    fn batched_float_cube_segment(
+        root: &std::path::Path,
+        name: &str,
+        values: &[f64],
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+    ) -> Arc<dyn Segment> {
+        use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+        use datafusion::arrow::array::Float64Array;
+        use parquet::arrow::ArrowWriter;
+
+        let directory = root.join(name);
+        std::fs::create_dir(&directory).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Country", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let raw = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(
+                    (0..values.len())
+                        .map(|index| if index == 2 { "Other" } else { "O'Reilly" })
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Float64Array::from(values.to_vec())),
+            ],
+        )
+        .unwrap();
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["Country".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                    AggregationFunction::DistinctCountHll,
+                ],
+            }],
+            max_leaf_records: 1,
+        };
+        let cube = crate::cube_index::CubeIndexBuilder::build(std::slice::from_ref(&raw), &config)
+            .unwrap();
+        for (filename, batch) in [
+            ("data.parquet", raw),
+            (crate::cube_index::CUBE_INDEX_FILENAME, cube),
+        ] {
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(directory.join(filename)).unwrap(),
+                batch.schema(),
+                None,
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        Arc::new(
+            crate::parquet_segment::ParquetSegment::with_cube_config(
+                directory,
+                schema,
+                None,
+                Some(config),
+                None,
+                values.len(),
+            )
+            .with_column_cache(Arc::clone(cache)),
+        )
+    }
+
+    async fn assert_filtered_mixed_case_batched_float_cube(
+        segments: Vec<Arc<dyn Segment>>,
+        cache: &Arc<crate::column_cache::DecodedColumnCache>,
+        request: &AggregationRequest,
+        schema: &SchemaRef,
+    ) {
+        use datafusion::arrow::array::Float64Array;
+
+        let mut filtered = request.clone();
+        filtered.group_by = vec!["Country".to_owned()];
+        filtered
+            .predicates
+            .push(crate::segment_query::EqualityPredicate {
+                column: "Country".to_owned(),
+                value: "O'Reilly".to_owned(),
+            });
+        let selected = Arc::new(
+            SegmentQueryExec::new(
+                "events".to_owned(),
+                segments,
+                filtered.clone(),
+                crate::segment_query::build_empty_result_schema(&filtered, schema).unwrap(),
+                None,
+            )
+            .await,
+        );
+        assert!(selected.cube_ctx.is_some());
+        assert_eq!(selected.segment_index_counts(), (2, 2));
+        let selected =
+            datafusion::physical_plan::collect(selected, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        assert_eq!(selected[0].num_rows(), 1);
+        assert_eq!(
+            selected[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "O'Reilly"
+        );
+        assert_eq!(
+            selected[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0)
+                .to_bits(),
+            5.0_f64.to_bits()
+        );
+        assert_eq!(
+            selected[0]
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+        assert_eq!(cache.stats().decoded_rows, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn genuine_batched_float_cubes_preserve_fractional_numeric_states_and_distinct_sketches()
+    {
+        use datafusion::arrow::array::{BinaryArray, Float64Array};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
+            4 * 1024 * 1024,
+        ));
+        let request = AggregationRequest {
+            group_by: vec![],
+            aggregates: [
+                AggFunction::Sum,
+                AggFunction::Min,
+                AggFunction::Max,
+                AggFunction::DistinctCountHll,
+            ]
+            .into_iter()
+            .map(|function| AggregateExpr {
+                column: "value".to_owned(),
+                function,
+            })
+            .collect(),
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Country", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let segments = vec![
+            batched_float_cube_segment(temporary.path(), "first", &[1.25, 2.5, -0.5], &cache),
+            batched_float_cube_segment(temporary.path(), "second", &[1.25], &cache),
+        ];
+        let exec = Arc::new(
+            SegmentQueryExec::new(
+                "events".to_owned(),
+                segments.clone(),
+                request.clone(),
+                crate::segment_query::build_empty_result_schema(&request, &schema).unwrap(),
+                None,
+            )
+            .await,
+        );
+        assert!(exec.cube_ctx.is_some());
+        assert_eq!(exec.cube_segments.len(), 2);
+        assert_eq!(exec.segment_index_counts(), (2, 2));
+        let cube = exec.cube_ctx.as_ref().unwrap();
+        let physical = cube
+            .ctx
+            .table(&cube.view_name)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let merged = crate::segment_query::reaggregate(&physical, &request).unwrap();
+        let mut oracle = crate::hll::HyperLogLog::new(crate::hll::DEFAULT_LOG2M);
+        for value in ["1.25", "2.5", "-0.5"] {
+            oracle.insert_value(value);
+        }
+        assert_eq!(
+            merged
+                .column(3)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(0),
+            oracle.serialize()
+        );
+        let result = datafusion::physical_plan::collect(exec, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        for (column, expected) in [(0, 4.5_f64), (1, -0.5), (2, 2.5)] {
+            assert_eq!(result[0].column(column).data_type(), &DataType::Float64);
+            assert_eq!(
+                result[0]
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .value(0)
+                    .to_bits(),
+                expected.to_bits()
+            );
+        }
+        assert_eq!(
+            result[0]
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            3
+        );
+        assert_eq!(
+            cache.stats().decoded_rows,
+            0,
+            "both fractional cubes stay on the specialized path"
+        );
+        assert_filtered_mixed_case_batched_float_cube(segments, &cache, &request, &schema).await;
     }
 }

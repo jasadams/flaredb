@@ -193,78 +193,23 @@ impl SchemaProvider for OlapSchema {
             return Ok(Some(Arc::clone(provider)));
         }
 
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|e| DataFusionError::Internal(format!("catalog lock poisoned: {e}")))?;
-
-        let Some(table_meta) = catalog.get_table(name) else {
-            return Ok(None);
+        let storage = Self {
+            catalog: Arc::clone(&self.catalog),
+            overrides: RwLock::new(HashMap::new()),
+            inverted_cache: Arc::clone(&self.inverted_cache),
+            bloom_cache: Arc::clone(&self.bloom_cache),
+            range_cache: self.range_cache.as_ref().map(Arc::clone),
+            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
+            object_store_config: self.object_store_config.as_ref().map(Arc::clone),
+            recovery_registry: None,
+            bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
         };
-
-        let data_dir = catalog.data_dir().to_path_buf();
-        let segments_meta = table_meta.segments().to_vec();
-        let schema = Arc::clone(table_meta.schema());
-        // Capture the indexed-column sets so can_prune() can gate inverted/bloom
-        // index-file loads on column membership (FLA-119).
-        let inverted_columns = table_meta
-            .inverted_index_columns()
-            .map(Arc::<[String]>::from);
-        let bloom_columns = Arc::<[String]>::from(table_meta.bloom_filter_column_names());
-        // Build the per-table index overlay from catalog ground truth so segment
-        // index resolution routes through the shared catalog seam (FLA Phase 1).
-        let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
-            crate::index_catalog::ManifestIndexCatalog::from_table(name, table_meta),
-        );
-        drop(catalog);
-
-        // Build ParquetSegments with shared inverted and bloom caches.
-        // Star-tree is not used via the SegmentTable path (the star-tree
-        // optimizer handles that), so pass a zero-budget dummy cache.
-        let segments: Vec<Arc<ParquetSegment>> = segments_meta
-            .iter()
-            .map(|seg| {
-                let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
-                // Upsert validity bitmap (single-copy step 4.4): so the native
-                // scan excludes dead rows even for a bare `SELECT *`.
-                let valid_doc_ids = self.validity_bitmap(name, &seg.id, &seg_dir);
-                let ps = ParquetSegment::with_index_cache_and_location(
-                    seg_dir,
-                    Arc::clone(&schema),
-                    None,
-                    None,
-                    valid_doc_ids,
-                    seg.row_count,
-                    Arc::new(StarTreeIndexCache::new(0)),
-                    Some(Arc::clone(&self.inverted_cache)),
-                    Some(Arc::clone(&self.bloom_cache)),
-                    self.range_cache.as_ref().map(Arc::clone),
-                    seg.parquet_location.clone(),
-                    seg.size_bytes,
-                );
-                // S3-backed segments need the store config so the scan path can
-                // fetch the Parquet into the read-through cache.
-                let ps = if seg.parquet_location.is_some() {
-                    if let Some(ref osc) = self.object_store_config {
-                        ps.with_object_store_config(Arc::clone(osc))
-                    } else {
-                        ps
-                    }
-                } else {
-                    ps
-                };
-                let ps = ps
-                    .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
-                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), name);
-                Arc::new(ps)
-            })
-            .collect();
-
-        Ok(Some(Arc::new(SegmentTable::new(
-            schema,
-            segments,
-            Arc::clone(&self.parquet_metadata_cache),
-        ))))
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || storage.build_native_table(&name))
+            .await
+            .map_err(|error| {
+                DataFusionError::Execution(format!("native provider construction failed: {error}"))
+            })?
     }
 
     fn register_table(
@@ -311,6 +256,87 @@ impl SchemaProvider for OlapSchema {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+impl OlapSchema {
+    fn build_native_table(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|e| DataFusionError::Internal(format!("catalog lock poisoned: {e}")))?;
+
+        let Some(table_meta) = catalog.get_table(name) else {
+            return Ok(None);
+        };
+
+        let data_dir = catalog.data_dir().to_path_buf();
+        let segments_meta = table_meta.segments().to_vec();
+        let schema = Arc::clone(table_meta.schema());
+        // Capture the indexed-column sets so can_prune() can gate inverted/bloom
+        // index-file loads on column membership (FLA-119).
+        let inverted_columns = table_meta
+            .inverted_index_columns()
+            .map(Arc::<[String]>::from);
+        let bloom_columns = Arc::<[String]>::from(table_meta.bloom_filter_column_names());
+        // Build the per-table index overlay from catalog ground truth so segment
+        // index resolution routes through the shared catalog seam (FLA Phase 1).
+        let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> = Arc::new(
+            crate::index_catalog::ManifestIndexCatalog::from_table(name, table_meta),
+        );
+
+        // Build ParquetSegments with shared inverted and bloom caches.
+        // Star-tree is not used via the SegmentTable path (the star-tree
+        // optimizer handles that), so pass a zero-budget dummy cache.
+        let segments: Vec<Arc<ParquetSegment>> = segments_meta
+            .iter()
+            .map(|seg| {
+                let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
+                // Upsert validity bitmap (single-copy step 4.4): so the native
+                // scan excludes dead rows even for a bare `SELECT *`.
+                let valid_doc_ids = self.validity_bitmap(name, &seg.id, &seg_dir);
+                let ps = ParquetSegment::with_index_cache_and_location(
+                    seg_dir,
+                    Arc::clone(&schema),
+                    None,
+                    None,
+                    valid_doc_ids,
+                    seg.row_count,
+                    Arc::new(StarTreeIndexCache::new(0)),
+                    Some(Arc::clone(&self.inverted_cache)),
+                    Some(Arc::clone(&self.bloom_cache)),
+                    self.range_cache.as_ref().map(Arc::clone),
+                    seg.parquet_location.clone(),
+                    seg.size_bytes,
+                );
+                // S3-backed segments need the store config so the scan path can
+                // fetch the Parquet into the read-through cache.
+                let ps = if seg.parquet_location.is_some() {
+                    if let Some(ref osc) = self.object_store_config {
+                        ps.with_object_store_config(Arc::clone(osc))
+                    } else {
+                        ps
+                    }
+                } else {
+                    ps
+                };
+                let ps = ps.with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
+                let ps = ps
+                    .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
+                let ps = ps.with_index_catalog(Arc::clone(&index_catalog), name);
+                Arc::new(ps)
+            })
+            .collect();
+        drop(catalog);
+
+        Ok(Some(Arc::new(SegmentTable::new(
+            schema,
+            segments,
+            Arc::clone(&self.parquet_metadata_cache),
+        ))))
+    }
+}
 
 #[cfg(test)]
 mod tests {
