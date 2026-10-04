@@ -29,6 +29,10 @@ use rust_olap::segment_query::{
 };
 use rust_olap::table_provider::SegmentTable;
 
+#[path = "../src/repl/commands/table.rs"]
+#[allow(dead_code, clippy::redundant_pub_crate)]
+mod production_table_commands;
+
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -261,10 +265,23 @@ async fn legacy_selective_aggregation_uses_shared_query_memory_pool() {
         batch_rows(&[segment.query_async(&request).await.unwrap()]),
         vec![vec!["a".to_owned(), "10".to_owned()]],
     );
+    assert!(
+        cache.stats().misses > 0,
+        "aggregation attempts complete physical-column caching"
+    );
     assert_eq!(
-        cache.stats().misses,
+        cache.stats().entries,
         0,
-        "selective legacy scans must bypass full-column caching"
+        "grouped operator reclaims idle cache workspace"
+    );
+    assert!(
+        cache.stats().evictions > 0,
+        "shared query pool must reclaim cached columns"
+    );
+    assert_eq!(
+        cache.stats().decoded_rows,
+        3,
+        "predicate must not truncate cached rows"
     );
     assert_eq!(pool.reserved(), 0);
 
@@ -1083,4 +1100,639 @@ async fn same_remote_key_replacement_refreshes_decoded_data_and_footer_together(
         reads,
         "replacement is warm after its first new-version read"
     );
+}
+
+#[tokio::test]
+async fn sql_and_raw_aggregation_plan_the_same_native_segment_and_share_decoded_columns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("tables/events/segment");
+    write_file(&directory, 1);
+    let cache = Arc::new(DecodedColumnCache::new(1 << 20));
+    let segment = Arc::new(
+        ParquetSegment::new(directory, schema(), None, None, 3)
+            .with_column_cache(Arc::clone(&cache)),
+    );
+    let ctx = context(vec![Arc::clone(&segment)], &cache);
+    assert_eq!(segment.native_scan_count(), 0);
+    assert_eq!(
+        rows(&ctx, "SELECT value FROM events").await,
+        vec![
+            vec!["10".to_owned()],
+            vec!["11".to_owned()],
+            vec!["12".to_owned()]
+        ]
+    );
+    assert_eq!(
+        segment.native_scan_count(),
+        1,
+        "row SQL uses shared native provider"
+    );
+    let before = cache.stats();
+    assert_eq!(
+        batch_rows(&[segment.query_async(&sum_request()).await.unwrap()]),
+        vec![vec!["33".to_owned()]]
+    );
+    assert_eq!(
+        segment.native_scan_count(),
+        2,
+        "raw aggregation uses the same provider handle"
+    );
+    assert!(
+        cache.stats().hits > before.hits,
+        "SQL-populated decoded columns reach aggregation"
+    );
+    assert_eq!(cache.stats().misses, before.misses);
+}
+
+fn retirement_catalog(
+    data_dir: &Path,
+    directory: &Path,
+    rows: usize,
+) -> rust_olap::catalog::Catalog {
+    use rust_olap::catalog::{Catalog, SegmentMetadata};
+    let mut catalog = Catalog::load(data_dir).unwrap();
+    catalog.create_table("events", schema()).unwrap();
+    catalog
+        .add_segment(
+            "events",
+            SegmentMetadata {
+                id: "segment".to_owned(),
+                row_count: rows,
+                size_bytes: std::fs::metadata(directory.join("data.parquet"))
+                    .unwrap()
+                    .len(),
+                created_at: chrono::Utc::now() - chrono::Duration::hours(2),
+                index_config_hash: None,
+                index_size_bytes: None,
+                indexed_at: None,
+                invalid_row_count: None,
+                inverted_index_hash: None,
+                bloom_filter_hash: None,
+                range_index_hash: None,
+                parquet_location: None,
+            },
+        )
+        .unwrap();
+    catalog
+}
+
+async fn apply_production_retirement(
+    data_dir: &Path,
+    directory: &Path,
+    mutation: &str,
+    rows: usize,
+    cache: Arc<DecodedColumnCache>,
+) {
+    let mut catalog = retirement_catalog(data_dir, directory, rows);
+    if mutation == "retention" {
+        catalog
+            .set_retention_period("events", chrono::Duration::seconds(1))
+            .unwrap();
+    } else if mutation == "compaction" {
+        catalog
+            .set_upsert_config(
+                "events",
+                rust_olap::upsert::UpsertConfig {
+                    mode: rust_olap::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".to_owned()],
+                    comparison_column: None,
+                    max_entries: None,
+                },
+            )
+            .unwrap();
+    }
+    catalog.save().unwrap();
+    let catalog = Arc::new(RwLock::new(catalog));
+    let metadata = Arc::new(ParquetMetadataCache::new(16));
+    match mutation {
+        "drop" => {
+            production_table_commands::handle_drop(&catalog, data_dir, "events", Some(&cache))
+                .unwrap();
+            assert!(catalog.read().unwrap().get_table("events").is_none());
+            assert!(!directory.exists());
+        }
+        "retention" => {
+            let mut task = rust_olap::retention::BackgroundRetentionTask::new(
+                Arc::clone(&catalog),
+                data_dir.to_owned(),
+                metadata,
+            );
+            task.set_decoded_column_cache(cache);
+            task.start();
+            wait_for_retirement(&catalog, || !directory.exists()).await;
+            task.shutdown().await;
+            assert!(
+                catalog
+                    .read()
+                    .unwrap()
+                    .get_table("events")
+                    .unwrap()
+                    .segments()
+                    .is_empty()
+            );
+        }
+        "compaction" => {
+            let registry = rust_olap::bitmap_registry::new_bitmap_registry();
+            let live: RoaringBitmap = (0..u32::try_from(rows - 1).unwrap()).collect();
+            rust_olap::bitmap_registry::register_bitmap(&registry, "events", "segment", live)
+                .unwrap();
+            let mut task = rust_olap::compaction::BackgroundCompactionTask::new(
+                Arc::clone(&catalog),
+                data_dir.to_owned(),
+                registry,
+                rust_olap::upsert::new_pk_index_registry(),
+                rust_olap::ingestion::mutable_table_provider::new_table_provider_registry(),
+                metadata,
+            )
+            .with_policy(rust_olap::compaction::CompactionPolicy {
+                min_segment_age: std::time::Duration::ZERO,
+                min_invalid_rows: 1,
+                min_invalid_ratio: 0.0,
+                scan_interval: std::time::Duration::from_secs(3600),
+            });
+            task.set_decoded_column_cache(cache);
+            task.start();
+            wait_for_retirement(&catalog, || {
+                catalog
+                    .read()
+                    .unwrap()
+                    .get_table("events")
+                    .unwrap()
+                    .segments()[0]
+                    .row_count
+                    == rows - 1
+            })
+            .await;
+            task.shutdown().await;
+            assert!(directory.join("data.parquet").exists());
+        }
+        _ => panic!("unknown retirement"),
+    }
+}
+
+async fn wait_for_retirement(
+    catalog: &Arc<RwLock<rust_olap::catalog::Catalog>>,
+    done: impl Fn() -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "production retirement must finish: {:?}",
+            catalog.read().unwrap().list_tables()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
+    use datafusion::catalog::TableProvider;
+    use futures::StreamExt as _;
+
+    const ROWS: usize = 5 * 8192;
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("tables/events/segment");
+    std::fs::create_dir_all(&directory).unwrap();
+    write_pressure_file(&directory, ROWS, ROWS);
+    let (cache, pool) = shared_cache(2 * 1024 * 1024);
+    let segment = local_segment_with_rows(&directory, None, ROWS);
+    let ctx = context_with_partitions(vec![Arc::clone(&segment)], &cache, 1);
+    let warm = rows(&ctx, "SELECT value FROM events").await;
+    assert_eq!(warm.len(), ROWS);
+    let provider = SegmentTable::new(
+        schema(),
+        vec![segment],
+        Arc::new(ParquetMetadataCache::new(16)),
+    );
+    let plan = provider
+        .scan(&ctx.state(), Some(&vec![1]), &[], None)
+        .await
+        .unwrap();
+    let before = cache.stats();
+    let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    let emitted = first.num_rows();
+    assert!(emitted < ROWS, "warm scan must yield more than one batch");
+    assert!(
+        cache.stats().hits > before.hits,
+        "first batch actually uses warm decoded data"
+    );
+    drop(first);
+    let operator_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let pressure = MemoryConsumer::new("lease-resumption-test").register(&operator_pool);
+    pressure.try_grow(pool.limit_bytes()).unwrap();
+    assert_eq!(
+        cache.stats().entries,
+        0,
+        "all future decoded columns must be reclaimable"
+    );
+    pressure.free();
+    apply_production_retirement(tmp.path(), &directory, mutation, ROWS, Arc::clone(&cache)).await;
+    let mut next_value = i64::try_from(emitted).unwrap();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for value in values.values() {
+            assert_eq!(
+                *value, next_value,
+                "resumed immutable generation must preserve original rows after {mutation}"
+            );
+            next_value += 1;
+        }
+    }
+    assert_eq!(
+        usize::try_from(next_value).unwrap(),
+        ROWS,
+        "no rows lost after {mutation}"
+    );
+    drop(stream);
+    drop(plan);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let aliases = std::fs::read_dir(tmp.path().join(".flaredb-scan-leases"))
+            .unwrap()
+            .flat_map(|entry| std::fs::read_dir(entry.unwrap().path()).unwrap())
+            .count();
+        if aliases == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "completion must retire query-scoped leased files"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn warm_evicted_scan_resumes_after_retention_unlinks_source() {
+    resumed_warm_scan_survives_file_mutation("retention").await;
+}
+
+#[tokio::test]
+async fn warm_evicted_scan_resumes_after_drop_removes_table_directory() {
+    resumed_warm_scan_survives_file_mutation("drop").await;
+}
+
+#[tokio::test]
+async fn warm_evicted_scan_resumes_after_compaction_replaces_source() {
+    resumed_warm_scan_survives_file_mutation("compaction").await;
+}
+
+fn assert_interleaved_hll_oracle(merged: &RecordBatch, request: &AggregationRequest) {
+    let mut expected_sketch = rust_olap::hll::HyperLogLog::new(rust_olap::hll::DEFAULT_LOG2M);
+    for id in 0..9 {
+        expected_sketch.insert_value(&id.to_string());
+    }
+    let actual_sketch = merged
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+        .unwrap();
+    assert_eq!(
+        actual_sketch.value(0),
+        expected_sketch.serialize(),
+        "merging file sketches must retain every input hash"
+    );
+    let result = rust_olap::segment_query::finalize_hll_columns(merged, request).unwrap();
+    assert_eq!(
+        batch_rows(&[result]),
+        vec![vec![expected_sketch.count().to_string()]],
+        "HLL finalization must match the directly constructed oracle"
+    );
+}
+
+#[tokio::test]
+async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_hll_fallback() {
+    const FILES: usize = 3;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = Arc::new(DecodedColumnCache::new(1 << 20));
+    let mut segments = Vec::new();
+    for file in 0..FILES {
+        let directory = tmp.path().join(format!("tables/events/segment-{file}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let values: Vec<i64> = (0..3)
+            .map(|row| i64::try_from(file + row * FILES).unwrap())
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int64Array::from(values.clone())),
+                Arc::new(Int64Array::from(values)),
+                Arc::new(StringArray::from(vec!["a", "b", "a"])),
+            ],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(directory.join("data.parquet")).unwrap(),
+            schema(),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        segments.push(Arc::new(
+            ParquetSegment::new(directory, schema(), None, None, 3)
+                .with_column_cache(Arc::clone(&cache)),
+        ));
+    }
+    let ctx = context(segments.clone(), &cache);
+    let sql = "SELECT value FROM events WHERE id >= 2 ORDER BY value DESC LIMIT 4";
+    let output = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    let values: Vec<i64> = output
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(
+        values,
+        vec![8, 7, 6, 5],
+        "global ordering and LIMIT must merge interleaved files"
+    );
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.native_scan_count() == 1)
+    );
+    assert_eq!(
+        rows(&ctx, "SELECT COUNT(DISTINCT id) FROM events").await,
+        vec![vec!["9".to_owned()]]
+    );
+    let request = AggregationRequest {
+        aggregates: vec![AggregateExpr {
+            column: "id".to_owned(),
+            function: AggFunction::DistinctCountHll,
+        }],
+        ..sum_request()
+    };
+    let before: Vec<u64> = segments
+        .iter()
+        .map(|segment| segment.native_scan_count())
+        .collect();
+    let mut outputs = Vec::new();
+    for segment in &segments {
+        outputs.push(segment.query_async(&request).await.unwrap());
+    }
+    let merged = rust_olap::segment_query::reaggregate(&outputs, &request).unwrap();
+    assert_eq!(
+        merged.column(0).data_type(),
+        &DataType::Binary,
+        "fallback returns mergeable sketches"
+    );
+    assert_interleaved_hll_oracle(&merged, &request);
+    for (segment, previous) in segments.iter().zip(before) {
+        assert_eq!(
+            segment.native_scan_count(),
+            previous + 1,
+            "HLL raw fallback uses common native provider"
+        );
+    }
+}
+
+fn optimized_retirement_context(
+    data_dir: &Path,
+    directory: &Path,
+    row_count: usize,
+    cache: &Arc<DecodedColumnCache>,
+    base: &SessionContext,
+) -> (SessionContext, Arc<RwLock<RoaringBitmap>>) {
+    use datafusion::execution::SessionStateBuilder;
+    use rust_olap::query_exec::SegmentQueryPlanner;
+    use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+
+    let catalog = Arc::new(RwLock::new(retirement_catalog(
+        data_dir, directory, row_count,
+    )));
+    catalog
+        .write()
+        .unwrap()
+        .set_star_tree_config("events", retirement_index_config())
+        .unwrap();
+    let registry = rust_olap::bitmap_registry::new_bitmap_registry();
+    rust_olap::bitmap_registry::register_bitmap(
+        &registry,
+        "events",
+        "segment",
+        (0..u32::try_from(row_count).unwrap()).collect(),
+    )
+    .unwrap();
+    let bitmap = rust_olap::bitmap_registry::get_bitmap(&registry, "events", "segment").unwrap();
+    let planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog),
+        data_dir.to_owned(),
+        Arc::new(StarTreeIndexCache::new(0)),
+        None,
+        None,
+        None,
+    )
+    .with_column_cache(Arc::clone(cache))
+    .with_bitmap_registry(registry);
+    let state = SessionStateBuilder::new()
+        .with_config(base.copied_config())
+        .with_runtime_env(base.runtime_env())
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(catalog)))
+        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        }))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_table(
+        "events",
+        Arc::new(SegmentTable::new(
+            schema(),
+            vec![local_segment_with_rows(directory, None, row_count)],
+            Arc::new(ParquetMetadataCache::new(16)),
+        )),
+    )
+    .unwrap();
+    (ctx, bitmap)
+}
+
+async fn wait_for_scan_alias_cleanup(root: &Path) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let aliases = std::fs::read_dir(root.join(".flaredb-scan-leases"))
+            .unwrap()
+            .flat_map(|entry| std::fs::read_dir(entry.unwrap().path()).unwrap())
+            .count();
+        if aliases == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "admitted plan aliases must retire"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn admitted_segment_query_survives_production_mutation(
+    mutation: &str,
+    cancel: bool,
+    indexed: bool,
+) {
+    use futures::TryStreamExt as _;
+    use rust_olap::query_path::{QueryPath, extract_query_path};
+
+    const ROWS: usize = 5 * 8192;
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("tables/events/segment");
+    std::fs::create_dir_all(&directory).unwrap();
+    write_retirement_pressure_file(&directory, ROWS);
+    let (cache, pool) = shared_cache(2 * 1024 * 1024);
+    let base = context_with_partitions(
+        vec![local_segment_with_rows(&directory, None, ROWS)],
+        &cache,
+        1,
+    );
+    assert_eq!(rows(&base, "SELECT value FROM events").await.len(), ROWS);
+    if indexed {
+        rust_olap::segment::build_star_tree_for_segment(
+            &directory,
+            &retirement_index_config(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let (ctx, bitmap) =
+        optimized_retirement_context(temporary.path(), &directory, ROWS, &cache, &base);
+    let plan = ctx
+        .sql("SELECT SUM(value) FROM events")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    assert_eq!(extract_query_path(&plan).path, QueryPath::SegmentQuery);
+    assert_eq!(
+        extract_query_path(&plan).indexed_segments,
+        usize::from(indexed)
+    );
+    if indexed {
+        bitmap
+            .write()
+            .unwrap()
+            .remove(u32::try_from(ROWS - 1).unwrap());
+    }
+    let operator_pool: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let pressure = MemoryConsumer::new("paused-segment-query-eviction").register(&operator_pool);
+    pressure.try_grow(pool.limit_bytes()).unwrap();
+    assert_eq!(
+        cache.stats().entries,
+        0,
+        "warm columns evicted before optimized execution"
+    );
+    pressure.free();
+    apply_production_retirement(
+        temporary.path(),
+        &directory,
+        mutation,
+        ROWS,
+        Arc::clone(&cache),
+    )
+    .await;
+    let mut stream =
+        datafusion::physical_plan::execute_stream(Arc::clone(&plan), ctx.task_ctx()).unwrap();
+    drop(plan);
+    if cancel {
+        drop(stream);
+        drop(ctx);
+        wait_for_scan_alias_cleanup(temporary.path()).await;
+        return;
+    }
+    let result = stream.try_next().await.unwrap().unwrap();
+    let sum = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    let row_count = i64::try_from(ROWS).unwrap();
+    assert_eq!(
+        sum,
+        row_count * (row_count - 1) / 2,
+        "admitted original rows survive {mutation}"
+    );
+    assert!(stream.try_next().await.unwrap().is_none());
+    // An exhausted stream must release leases without requiring its destruction.
+    drop(ctx);
+    wait_for_scan_alias_cleanup(temporary.path()).await;
+    assert!(stream.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_segment_query_admission_survives_retention_and_cache_eviction() {
+    admitted_segment_query_survives_production_mutation("retention", false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_segment_query_admission_survives_drop_and_cache_eviction() {
+    admitted_segment_query_survives_production_mutation("drop", false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_segment_query_admission_survives_compaction_and_cache_eviction() {
+    admitted_segment_query_survives_production_mutation("compaction", false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpolled_segment_query_cancellation_releases_admitted_dropped_files() {
+    admitted_segment_query_survives_production_mutation("drop", true, false).await;
+}
+
+fn write_retirement_pressure_file(directory: &Path, row_count: usize) {
+    let positions = (0..row_count)
+        .map(|row| i64::try_from(row).unwrap())
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(positions.clone())),
+            Arc::new(Int64Array::from(positions)),
+            Arc::new(StringArray::from(vec!["sealed"; row_count])),
+        ],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(directory.join("data.parquet")).unwrap(),
+        schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn retirement_index_config() -> rust_olap::star_tree::config::StarTreeConfig {
+    use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+    StarTreeConfig {
+        dimensions_split_order: vec!["label".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "value".to_owned(),
+            functions: vec![AggregationFunction::Sum],
+        }],
+        max_leaf_records: 1024,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initially_indexed_plan_falls_back_to_admission_after_invalidation_and_production_mutation()
+{
+    for mutation in ["retention", "drop", "compaction"] {
+        admitted_segment_query_survives_production_mutation(mutation, false, true).await;
+    }
 }

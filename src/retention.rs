@@ -190,7 +190,10 @@ fn scan_and_delete_expired(
             None
         };
         if segment_dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(&segment_dir)
+            && let Err(e) = crate::file_lifetime::with_local_mutation(|| {
+                std::fs::remove_dir_all(&segment_dir)?;
+                Ok(())
+            })
         {
             // Directory exists but could not be deleted (e.g. permissions).
             // Skip this segment — catalog still references it, so the next

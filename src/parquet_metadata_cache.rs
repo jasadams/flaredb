@@ -61,6 +61,8 @@ struct CacheInner {
 enum CacheKey {
     Local(PathBuf),
     Immutable(String),
+    /// Configured-reader key, including immutable generation and load policy.
+    Configured(String),
 }
 
 struct CacheEntry {
@@ -68,6 +70,8 @@ struct CacheEntry {
     /// `Some((size, mtime))` for local entries (validated on lookup); `None`
     /// for object-store entries (keyed per-URL, not re-validated on lookup).
     validation: Option<(u64, SystemTime)>,
+    /// Original segment path, retained only with this bounded LRU entry.
+    original_source: Option<PathBuf>,
 }
 
 impl fmt::Debug for ParquetMetadataCache {
@@ -128,6 +132,15 @@ impl ParquetMetadataCache {
         key: &CacheKey,
         validation: Option<(u64, SystemTime)>,
     ) -> Option<Arc<ParquetMetaData>> {
+        self.get_if_valid_key_for_source(key, validation, None)
+    }
+
+    fn get_if_valid_key_for_source(
+        &self,
+        key: &CacheKey,
+        validation: Option<(u64, SystemTime)>,
+        original_source: Option<&Path>,
+    ) -> Option<Arc<ParquetMetaData>> {
         let mut inner = self
             .inner
             .lock()
@@ -136,12 +149,15 @@ impl ParquetMetadataCache {
             })
             .ok()?;
 
-        let entry = inner.entries.get(key)?;
+        let entry = inner.entries.get_mut(key)?;
         if let Some((current_size, current_mtime)) = validation {
             match entry.validation {
                 Some((size, mtime)) if size == current_size && mtime == current_mtime => {}
                 _ => return None,
             }
+        }
+        if let Some(original) = original_source {
+            entry.original_source = Some(original.to_path_buf());
         }
         let arc = Arc::clone(&entry.metadata);
         touch_access_order(&mut inner.access_order, key);
@@ -156,6 +172,7 @@ impl ParquetMetadataCache {
             CacheKey::Local(path.to_path_buf()),
             metadata,
             Some((file_size, mtime)),
+            None,
         );
     }
 
@@ -168,6 +185,7 @@ impl ParquetMetadataCache {
         key: CacheKey,
         metadata: Arc<ParquetMetaData>,
         validation: Option<(u64, SystemTime)>,
+        original_source: Option<PathBuf>,
     ) {
         let Ok(mut inner) = self.inner.lock().map_err(|e| {
             tracing::warn!("parquet metadata cache lock poisoned on put: {e}");
@@ -203,8 +221,106 @@ impl ParquetMetadataCache {
             CacheEntry {
                 metadata,
                 validation,
+                original_source,
             },
         );
+    }
+
+    /// Load metadata through a caller's already configured reader.
+    ///
+    /// `key` must identify an immutable generation, storage authority and all
+    /// metadata decoding/index policies. The closure receives no substitute
+    /// reader or options: callers preserve their original `get_metadata` call.
+    /// This uses the same bounded LRU and miss counter as native scans.
+    ///
+    /// # Errors
+    /// Propagates the configured reader's metadata error without caching it.
+    pub async fn get_or_load_reader<F, Fut>(
+        &self,
+        key: &str,
+        load: F,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = parquet::errors::Result<Arc<ParquetMetaData>>>,
+    {
+        let cache_key = CacheKey::Configured(key.to_owned());
+        if let Some(cached) = self.get_if_valid_key(&cache_key, None) {
+            return Ok(cached);
+        }
+        self.miss_count.fetch_add(1, Ordering::Relaxed);
+        let metadata = load().await?;
+        self.put_key(cache_key, Arc::clone(&metadata), None, None);
+        Ok(metadata)
+    }
+
+    /// Capture current object identity before looking up native metadata.
+    pub(crate) async fn get_or_load_native(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        path: &object_store::path::Path,
+        authority: &str,
+        options: Option<&ArrowReaderOptions>,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        let metadata = store.head(path).await.map_err(ParquetError::from)?;
+        self.get_or_load_versioned(store, &metadata, authority, options)
+            .await
+    }
+
+    /// Load native metadata for an already validated physical object generation.
+    /// Footer-only requests never fetch page indexes. Index coverage is upgraded
+    /// from that footer under a separate policy-qualified entry, without another
+    /// footer read. Encryption stays on the original configured reader path.
+    pub(crate) async fn get_or_load_versioned(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        metadata: &object_store::ObjectMeta,
+        authority: &str,
+        options: Option<&ArrowReaderOptions>,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        use sha2::{Digest as _, Sha256};
+
+        let options = options.cloned().unwrap_or_default();
+        let mut reader =
+            ObjectStoreParquetReader::new(Arc::clone(store), metadata.location.clone())
+                .with_file_size(metadata.size);
+        if options.file_decryption_properties().is_some() {
+            return reader.get_metadata(Some(&options)).await;
+        }
+        let decoding = format!("{:?}", options.metadata_options());
+        let decoding = format!("{:x}", Sha256::digest(decoding.as_bytes()));
+        let footer_key = format!(
+            "native|{authority}|{}|{}|{}|{:?}|{:?}|{decoding}",
+            metadata.location,
+            metadata.size,
+            metadata.last_modified,
+            metadata.e_tag,
+            metadata.version,
+        );
+        let columns = options.column_index_policy();
+        let offsets = options.offset_index_policy();
+        let key = format!("{footer_key}|columns:{columns:?}|offsets:{offsets:?}");
+        if let Some(cached) = self.get_if_valid_key(&CacheKey::Configured(key.clone()), None) {
+            return Ok(cached);
+        }
+        let footer_options = options
+            .clone()
+            .with_page_index_policy(PageIndexPolicy::Skip);
+        let footer = self
+            .get_or_load_reader(&footer_key, || async {
+                reader.get_metadata(Some(&footer_options)).await
+            })
+            .await?;
+        if columns == PageIndexPolicy::Skip && offsets == PageIndexPolicy::Skip {
+            return Ok(footer);
+        }
+        self.get_or_load_reader(&key, || async {
+            let mut indexes = ParquetMetaDataReader::new_with_metadata((*footer).clone())
+                .with_arrow_reader_options(Some(&options));
+            indexes.load_page_index(&mut reader).await?;
+            Ok(Arc::new(indexes.finish()?))
+        })
+        .await
     }
 
     /// Load [`ParquetMetaData`] for `path`, serving from the cache when the
@@ -223,14 +339,59 @@ impl ParquetMetadataCache {
         store: &Arc<dyn ObjectStore>,
         path: &Path,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
-        let fs_meta = std::fs::metadata(path)
-            .map_err(|e| ParquetError::General(format!("stat {}: {e}", path.display())))?;
-        let current_size = fs_meta.len();
-        let mtime = fs_meta.modified().map_err(|e| {
-            ParquetError::General(format!("mtime unavailable for {}: {e}", path.display()))
-        })?;
+        self.get_or_load_local(store, path, None).await
+    }
 
-        if let Some(cached) = self.get_if_valid(path, current_size, mtime) {
+    /// Load a leased local generation tagged with its original segment path.
+    ///
+    /// Reads/cache identity use `path`; invalidating `original_source` also removes
+    /// this generation. The tag is inserted atomically with the bounded entry.
+    ///
+    /// # Errors
+    /// Propagates filesystem and footer read failures.
+    pub async fn get_or_load_for_source(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        original_source: &Path,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        self.get_or_load_local(store, path, Some(original_source))
+            .await
+    }
+
+    async fn get_or_load_local(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        original_source: Option<&Path>,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        let stat_path = path.to_path_buf();
+        let (current_size, mtime) = tokio::task::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&stat_path).map_err(|error| {
+                ParquetError::General(format!("stat {}: {error}", stat_path.display()))
+            })?;
+            let mtime = metadata.modified().map_err(|error| {
+                ParquetError::General(format!(
+                    "mtime unavailable for {}: {error}",
+                    stat_path.display()
+                ))
+            })?;
+            Ok::<_, ParquetError>((metadata.len(), mtime))
+        })
+        .await
+        .map_err(|error| ParquetError::General(format!("local footer stat worker: {error}")))??;
+
+        let cached = original_source.map_or_else(
+            || self.get_if_valid(path, current_size, mtime),
+            |original| {
+                self.get_if_valid_key_for_source(
+                    &CacheKey::Local(path.to_path_buf()),
+                    Some((current_size, mtime)),
+                    Some(original),
+                )
+            },
+        );
+        if let Some(cached) = cached {
             return Ok(cached);
         }
 
@@ -252,7 +413,15 @@ impl ParquetMetadataCache {
             })?;
         let arc = Arc::new(metadata);
 
-        self.put(path, Arc::clone(&arc), current_size, mtime);
+        match original_source {
+            Some(original) => self.put_key(
+                CacheKey::Local(path.to_path_buf()),
+                Arc::clone(&arc),
+                Some((current_size, mtime)),
+                Some(original.to_path_buf()),
+            ),
+            None => self.put(path, Arc::clone(&arc), current_size, mtime),
+        }
 
         Ok(arc)
     }
@@ -314,7 +483,7 @@ impl ParquetMetadataCache {
             })?;
         let arc = Arc::new(metadata);
 
-        self.put_key(cache_key, Arc::clone(&arc), None);
+        self.put_key(cache_key, Arc::clone(&arc), None, None);
 
         Ok(arc)
     }
@@ -327,11 +496,15 @@ impl ParquetMetadataCache {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.entries.remove(&key).is_some()
-            && let Some(pos) = inner.access_order.iter().position(|k| k == &key)
-        {
-            inner.access_order.remove(pos);
-        }
+        inner.entries.retain(|entry_key, entry| {
+            entry_key != &key && entry.original_source.as_deref() != Some(path)
+        });
+        let CacheInner {
+            entries,
+            access_order,
+            ..
+        } = &mut *inner;
+        access_order.retain(|entry_key| entries.contains_key(entry_key));
     }
 
     /// Number of entries currently held in the cache.
@@ -379,6 +552,12 @@ pub struct CachedParquetFileReaderFactory {
     /// Empty for [`ReaderMode::Local`] (the local path keys by absolute path,
     /// which is already globally unique); set for [`ReaderMode::Immutable`].
     store_authority: String,
+    /// Query-owned alias mapping; never retained outside the provider factory.
+    local_sources: HashMap<PathBuf, PathBuf>,
+    /// Set only after an actual storage HEAD, never from catalog metadata.
+    verified_metadata: Option<object_store::ObjectMeta>,
+    /// Native selective readers cache index coverage before `DataFusion`'s deferred loader.
+    page_index_prefetch: bool,
 }
 
 /// How a [`CachedParquetFileReaderFactory`] keys and validates the metadata it
@@ -393,6 +572,7 @@ pub struct CachedParquetFileReaderFactory {
 enum ReaderMode {
     Local,
     Immutable,
+    Versioned,
 }
 
 impl CachedParquetFileReaderFactory {
@@ -404,7 +584,17 @@ impl CachedParquetFileReaderFactory {
             store,
             mode: ReaderMode::Local,
             store_authority: String::new(),
+            local_sources: HashMap::new(),
+            verified_metadata: None,
+            page_index_prefetch: false,
         }
+    }
+
+    /// Bind local immutable aliases to their original segment invalidation path.
+    #[must_use]
+    pub fn with_local_sources(mut self, sources: HashMap<PathBuf, PathBuf>) -> Self {
+        self.local_sources = sources;
+        self
     }
 
     /// Immutable object-store mode (S3/GCS/Azure): footer reads are keyed by
@@ -424,7 +614,34 @@ impl CachedParquetFileReaderFactory {
             store,
             mode: ReaderMode::Immutable,
             store_authority,
+            local_sources: HashMap::new(),
+            verified_metadata: None,
+            page_index_prefetch: false,
         }
+    }
+    /// Native remote mode, with generation- and reader-policy-qualified metadata.
+    pub(crate) fn new_versioned(
+        cache: Arc<ParquetMetadataCache>,
+        store: Arc<dyn ObjectStore>,
+        authority: String,
+    ) -> Self {
+        let mut factory = Self::new_immutable(cache, store, authority);
+        factory.mode = ReaderMode::Versioned;
+        factory
+    }
+
+    /// `DataFusion` requests a footer with Skip before its deferred page-index
+    /// loader. Selective native scans may explicitly retain Optional coverage
+    /// here so that later scans reuse the same generation-qualified indexes.
+    pub(crate) const fn with_page_index_prefetch(mut self, enabled: bool) -> Self {
+        self.page_index_prefetch = enabled;
+        self
+    }
+
+    /// Reuse the physical generation validated by the decoded scan's HEAD.
+    pub(crate) fn with_verified_metadata(mut self, metadata: object_store::ObjectMeta) -> Self {
+        self.verified_metadata = Some(metadata);
+        self
     }
 }
 
@@ -450,10 +667,17 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             // Reconstruct the absolute local-filesystem path.  The
             // LocalFileSystem ObjectStore normalises paths by stripping the
             // leading `/`, so we prepend it back for stat() and cache keying.
-            ReaderMode::Local => ReaderKey::Local(PathBuf::from(format!(
-                "/{}",
-                partitioned_file.object_meta.location.as_ref()
-            ))),
+            ReaderMode::Local => {
+                let path = PathBuf::from(format!(
+                    "/{}",
+                    partitioned_file.object_meta.location.as_ref()
+                ));
+                let original_source = self.local_sources.get(&path).cloned();
+                ReaderKey::Local {
+                    path,
+                    original_source,
+                }
+            }
             // Immutable object-store: read from the bucket-relative object
             // path, but key the cache by the store authority composed with
             // that path so footers never collide across buckets that share a
@@ -461,6 +685,16 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             ReaderMode::Immutable => ReaderKey::Immutable {
                 path: obj_location.clone(),
                 location_key: format!("{}|{}", self.store_authority, obj_location.as_ref()),
+            },
+            ReaderMode::Versioned => ReaderKey::Versioned {
+                path: obj_location.clone(),
+                authority: self.store_authority.clone(),
+                page_index_prefetch: self.page_index_prefetch,
+                metadata: self
+                    .verified_metadata
+                    .as_ref()
+                    .filter(|metadata| metadata.location == obj_location)
+                    .cloned(),
             },
         };
 
@@ -487,12 +721,21 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
 /// created, so `get_metadata` dispatches to the matching cache path.
 enum ReaderKey {
     /// Local file: absolute path used for stat-validated cache lookup.
-    Local(PathBuf),
+    Local {
+        path: PathBuf,
+        original_source: Option<PathBuf>,
+    },
     /// Immutable object-store file: object-store path to read from plus the
     /// stable URL used as the (never-validated) cache key.
     Immutable {
         path: object_store::path::Path,
         location_key: String,
+    },
+    Versioned {
+        path: object_store::path::Path,
+        authority: String,
+        page_index_prefetch: bool,
+        metadata: Option<object_store::ObjectMeta>,
     },
 }
 
@@ -515,11 +758,16 @@ impl fmt::Debug for CachedParquetReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut dbg = f.debug_struct("CachedParquetReader");
         match &self.key {
-            ReaderKey::Local(path) => {
+            ReaderKey::Local { path, .. } => {
                 dbg.field("path", path);
             }
             ReaderKey::Immutable { location_key, .. } => {
                 dbg.field("location_key", location_key);
+            }
+            ReaderKey::Versioned {
+                path, authority, ..
+            } => {
+                dbg.field("path", path).field("authority", authority);
             }
         }
         dbg.field("file_size", &self.file_size)
@@ -550,16 +798,25 @@ impl AsyncFileReader for CachedParquetReader {
 
     fn get_metadata<'a>(
         &'a mut self,
-        _options: Option<&'a ArrowReaderOptions>,
+        options: Option<&'a ArrowReaderOptions>,
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
         // Clone the cheap handles so the async block owns its data and does
         // not borrow `self` across the await point.
         let cache = Arc::clone(&self.cache);
         let store = Arc::clone(&self.store);
         match &self.key {
-            ReaderKey::Local(path) => {
+            ReaderKey::Local {
+                path,
+                original_source,
+            } => {
                 let path = path.clone();
-                async move { cache.get_or_load(&store, &path).await }.boxed()
+                let original_source = original_source.clone();
+                async move {
+                    cache
+                        .get_or_load_local(&store, &path, original_source.as_deref())
+                        .await
+                }
+                .boxed()
             }
             ReaderKey::Immutable { path, location_key } => {
                 let path = path.clone();
@@ -567,6 +824,36 @@ impl AsyncFileReader for CachedParquetReader {
                 async move {
                     cache
                         .get_or_load_immutable(&store, &path, &location_key)
+                        .await
+                }
+                .boxed()
+            }
+            ReaderKey::Versioned {
+                path,
+                authority,
+                metadata,
+                page_index_prefetch,
+            } => {
+                let path = path.clone();
+                let authority = authority.clone();
+                let metadata = metadata.clone();
+                let mut options = options.cloned().unwrap_or_default();
+                // Preserve configured encryption semantics; encrypted readers
+                // retain their original options and bypass metadata retention.
+                if *page_index_prefetch
+                    && options.file_decryption_properties().is_none()
+                    && options.column_index_policy() == PageIndexPolicy::Skip
+                    && options.offset_index_policy() == PageIndexPolicy::Skip
+                {
+                    options = options.with_page_index_policy(PageIndexPolicy::Optional);
+                }
+                async move {
+                    let metadata = match metadata {
+                        Some(metadata) => metadata,
+                        None => store.head(&path).await.map_err(ParquetError::from)?,
+                    };
+                    cache
+                        .get_or_load_versioned(&store, &metadata, &authority, Some(&options))
                         .await
                 }
                 .boxed()
@@ -794,6 +1081,100 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &pq_meta),
             "cache must return the stored Arc"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagged_local_generations_share_footer_and_invalidate_without_source_lookup() {
+        let tmp = TempDir::new().expect("fixture");
+        let original = write_test_parquet(tmp.path(), "original.parquet");
+        let other = write_test_parquet(tmp.path(), "other.parquet");
+        let aliases: Vec<_> = ["alias-1.parquet", "alias-2.parquet"]
+            .into_iter()
+            .map(|name| tmp.path().join(name))
+            .collect();
+        for alias in &aliases {
+            std::fs::hard_link(&original, alias).expect("immutable alias");
+        }
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let cache = Arc::new(ParquetMetadataCache::new(2));
+        let untagged = cache
+            .get_or_load(&store, &aliases[0])
+            .await
+            .expect("pre-existing untagged footer");
+        let held = cache
+            .get_or_load_for_source(&store, &aliases[0], &original)
+            .await
+            .expect("cold tagged footer");
+        assert!(
+            Arc::ptr_eq(&untagged, &held),
+            "tagging a cache hit keeps the same footer Arc"
+        );
+        let factory = CachedParquetFileReaderFactory::new(cache.clone(), store.clone())
+            .with_local_sources(HashMap::from([(aliases[0].clone(), original.clone())]));
+        let file = PartitionedFile::new(
+            aliases[0].to_string_lossy().into_owned(),
+            std::fs::metadata(&aliases[0]).expect("alias size").len(),
+        );
+        let mut reader = factory
+            .create_reader(0, file, None, &ExecutionPlanMetricsSet::new())
+            .expect("configured factory reader");
+        let warm = reader
+            .get_metadata(None)
+            .await
+            .expect("execution reuses planning footer");
+        assert!(Arc::ptr_eq(&held, &warm));
+        assert_eq!(cache.miss_count(), 1);
+        cache
+            .get_or_load_for_source(&store, &aliases[1], &original)
+            .await
+            .expect("second leased generation");
+        cache
+            .get_or_load(&store, &other)
+            .await
+            .expect("unrelated segment causes LRU eviction");
+        assert_eq!(cache.entry_count(), 2);
+        std::fs::remove_file(&original).expect("source removed before invalidation");
+        cache.invalidate(&original);
+        assert_eq!(
+            cache.entry_count(),
+            1,
+            "only matching original-source tags removed"
+        );
+        assert_eq!(
+            held.file_metadata().num_rows(),
+            5,
+            "active footer Arc survives eviction/invalidation"
+        );
+        let misses = cache.miss_count();
+        cache
+            .get_or_load(&store, &other)
+            .await
+            .expect("unrelated footer retained");
+        assert_eq!(cache.miss_count(), misses);
+    }
+
+    #[tokio::test]
+    async fn tagged_source_retention_is_disabled_with_zero_entry_budget() {
+        let tmp = TempDir::new().expect("fixture");
+        let original = write_test_parquet(tmp.path(), "original.parquet");
+        let alias = tmp.path().join("alias.parquet");
+        std::fs::hard_link(&original, &alias).expect("immutable alias");
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let cache = ParquetMetadataCache::new(0);
+        for _ in 0..2 {
+            cache
+                .get_or_load_for_source(&store, &alias, &original)
+                .await
+                .expect("uncached tagged footer");
+        }
+        assert_eq!(cache.miss_count(), 2);
+        assert_eq!(cache.entry_count(), 0);
+        cache.invalidate(&original);
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "tags have no separate retained alias registry"
         );
     }
 
@@ -1417,5 +1798,854 @@ mod tests {
             2,
             "must reload after invalidation (miss count +1)"
         );
+    }
+}
+#[cfg(test)]
+mod versioned_footer_tests {
+    use super::*;
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use futures::stream::BoxStream;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use std::ops::Range;
+    #[derive(Debug, Default)]
+    struct RangeStore {
+        inner: object_store::memory::InMemory,
+        ranges: Mutex<Vec<Range<u64>>>,
+        heads: std::sync::atomic::AtomicUsize,
+    }
+    impl std::fmt::Display for RangeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FooterRangeStore")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for RangeStore {
+        async fn put_opts(
+            &self,
+            path: &ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(path, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn get_opts(
+            &self,
+            path: &ObjectPath,
+            opts: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if opts.head {
+                self.heads.fetch_add(1, Ordering::Relaxed);
+                return self.inner.get_opts(path, opts).await;
+            }
+            let Some(GetRange::Bounded(range)) = &opts.range else {
+                panic!("metadata GET must have a bounded range")
+            };
+            self.ranges.lock().unwrap().push(range.clone());
+            self.inner.get_opts(path, opts).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    fn indexed_bytes(rows: usize) -> (bytes::Bytes, Arc<ParquetMetaData>, Range<u64>) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let values = (0..rows)
+            .map(|row| i64::try_from(row).unwrap())
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(values))],
+        )
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .set_data_page_row_count_limit(1)
+            .set_write_batch_size(1)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut output = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut output, schema, Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let bytes = bytes::Bytes::from(output);
+        let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let metadata = Arc::new(reader.metadata().clone());
+        assert!(metadata.num_row_groups() >= 2);
+        let length =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+        let start = bytes.len() - 8 - usize::try_from(length).unwrap();
+        let footer = u64::try_from(start).unwrap()..u64::try_from(bytes.len()).unwrap();
+        (bytes, metadata, footer)
+    }
+
+    async fn published(bytes: bytes::Bytes) -> (Arc<RangeStore>, Arc<dyn ObjectStore>, ObjectMeta) {
+        let store = Arc::new(RangeStore::default());
+        let path = ObjectPath::from("actual.parquet");
+        store.put(&path, bytes.into()).await.unwrap();
+        let actual = store.head(&path).await.unwrap();
+        let erased: Arc<dyn ObjectStore> = store.clone();
+        (store, erased, actual)
+    }
+
+    fn take_reads(store: &RangeStore) -> Vec<Range<u64>> {
+        std::mem::take(&mut *store.ranges.lock().unwrap())
+    }
+
+    fn index_region(metadata: &ParquetMetaData) -> Range<u64> {
+        let mut ranges = Vec::new();
+        for group in metadata.row_groups() {
+            for column in group.columns() {
+                for (offset, length) in [
+                    (column.column_index_offset(), column.column_index_length()),
+                    (column.offset_index_offset(), column.offset_index_length()),
+                ] {
+                    let start = u64::try_from(offset.unwrap()).unwrap();
+                    ranges.push(start..start + u64::try_from(length.unwrap()).unwrap());
+                }
+            }
+        }
+        ranges.iter().map(|range| range.start).min().unwrap()
+            ..ranges.iter().map(|range| range.end).max().unwrap()
+    }
+
+    #[tokio::test]
+    async fn versioned_footer_only_load_and_native_factory_share_real_footer() {
+        let (bytes, _, footer) = indexed_bytes(4);
+        let (recording, store, actual) = published(bytes).await;
+        let cache = Arc::new(ParquetMetadataCache::new(16));
+        let loaded = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert_eq!(loaded.file_metadata().num_rows(), 4);
+        assert!(loaded.column_index().is_none());
+        assert!(loaded.offset_index().is_none());
+        let reads = take_reads(&recording);
+        assert!(!reads.is_empty());
+        assert!(
+            reads
+                .iter()
+                .all(|read| footer.start <= read.start && read.end <= footer.end),
+            "default metadata loading must read footer only: {reads:?}"
+        );
+        let reused = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert_eq!(reused.file_metadata().num_rows(), 4);
+        assert!(take_reads(&recording).is_empty());
+        let factory = CachedParquetFileReaderFactory::new_versioned(
+            Arc::clone(&cache),
+            store,
+            "authority".to_owned(),
+        )
+        .with_verified_metadata(actual.clone());
+        let mut reader = factory
+            .create_reader(0, actual.into(), None, &ExecutionPlanMetricsSet::new())
+            .unwrap();
+        let from_factory = reader.get_metadata(None).await.unwrap();
+        assert_eq!(
+            recording.heads.load(Ordering::Relaxed),
+            1,
+            "verified native factory must not repeat fresh HEAD"
+        );
+        assert_eq!(from_factory.file_metadata().num_rows(), 4);
+        assert!(
+            take_reads(&recording).is_empty(),
+            "native factory must reuse verified prepass footer"
+        );
+        assert_eq!(cache.miss_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn required_page_indexes_upgrade_cached_footer_without_rereading_it() {
+        let (bytes, physical, footer) = indexed_bytes(4);
+        let indexes = index_region(&physical);
+        assert!(indexes.end <= footer.start);
+        let (recording, store, actual) = published(bytes).await;
+        let cache = ParquetMetadataCache::new(16);
+        let skipped = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert!(skipped.column_index().is_none());
+        assert!(skipped.offset_index().is_none());
+        take_reads(&recording);
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let required = cache
+            .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+            .await
+            .unwrap();
+        assert!(required.column_index().is_some());
+        assert!(required.offset_index().is_some());
+        assert_eq!(required.column_index().unwrap().len(), 2);
+        assert_eq!(required.offset_index().unwrap().len(), 2);
+        let reads = take_reads(&recording);
+        assert!(!reads.is_empty());
+        assert!(
+            reads
+                .iter()
+                .all(|read| indexes.start <= read.start && read.end <= indexes.end),
+            "coverage upgrade must read indexes without footer or data: {reads:?}"
+        );
+        let again = cache
+            .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+            .await
+            .unwrap();
+        assert!(again.offset_index().is_some());
+        let skip_again = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert!(skip_again.column_index().is_none());
+        assert!(
+            take_reads(&recording).is_empty(),
+            "both same-generation option variants must stay cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_head_generation_and_authority_isolate_same_path_footers() {
+        let (bytes, _, _) = indexed_bytes(4);
+        let (recording, store, old_head) = published(bytes).await;
+        let cache = ParquetMetadataCache::new(16);
+        let old = cache
+            .get_or_load_versioned(&store, &old_head, "first", None)
+            .await
+            .unwrap();
+        assert_eq!(old.file_metadata().num_rows(), 4);
+        take_reads(&recording);
+        let other = cache
+            .get_or_load_versioned(&store, &old_head, "second", None)
+            .await
+            .unwrap();
+        assert_eq!(other.file_metadata().num_rows(), 4);
+        assert!(
+            !take_reads(&recording).is_empty(),
+            "different authority must load its own footer"
+        );
+        let (replacement, _, _) = indexed_bytes(6);
+        recording
+            .put(&old_head.location, replacement.into())
+            .await
+            .unwrap();
+        let new_head = recording.head(&old_head.location).await.unwrap();
+        let new = cache
+            .get_or_load_versioned(&store, &new_head, "first", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            new.file_metadata().num_rows(),
+            6,
+            "fresh actual HEAD must reject old same-path footer"
+        );
+        assert_eq!(
+            old.file_metadata().num_rows(),
+            4,
+            "held old footer remains immutable"
+        );
+        assert!(!take_reads(&recording).is_empty());
+        let again = cache
+            .get_or_load_versioned(&store, &new_head, "first", None)
+            .await
+            .unwrap();
+        assert_eq!(again.file_metadata().num_rows(), 6);
+        assert!(take_reads(&recording).is_empty());
+    }
+
+    fn missing_offset_index(bytes: &bytes::Bytes, metadata: &ParquetMetaData) -> bytes::Bytes {
+        use parquet::file::metadata::ParquetMetaDataWriter;
+        use parquet::file::writer::TrackedWrite;
+        use std::io::Write as _;
+        let mut groups = metadata.row_groups().to_vec();
+        let mut columns = groups[1].columns().to_vec();
+        columns[0] = columns[0]
+            .clone()
+            .into_builder()
+            .set_offset_index_offset(None)
+            .set_offset_index_length(None)
+            .build()
+            .unwrap();
+        groups[1] = groups[1]
+            .clone()
+            .into_builder()
+            .set_column_metadata(columns)
+            .build()
+            .unwrap();
+        let incomplete = metadata
+            .clone()
+            .into_builder()
+            .set_row_groups(groups)
+            .build();
+        let length =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+        let start = bytes.len() - 8 - usize::try_from(length).unwrap();
+        let mut result = Vec::new();
+        let mut output = TrackedWrite::new(&mut result);
+        output.write_all(&bytes[..start]).unwrap();
+        ParquetMetaDataWriter::new_with_tracked(output, &incomplete)
+            .finish()
+            .unwrap();
+        bytes::Bytes::from(result)
+    }
+
+    #[tokio::test]
+    async fn required_missing_row_group_index_errors_while_skip_footer_stays_reusable() {
+        let (bytes, physical, _) = indexed_bytes(4);
+        let bytes = missing_offset_index(&bytes, &physical);
+        let (recording, store, actual) = published(bytes).await;
+        let cache = ParquetMetadataCache::new(16);
+        let skipped = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert_eq!(skipped.file_metadata().num_rows(), 4);
+        take_reads(&recording);
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        assert!(
+            cache
+                .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+                .await
+                .is_err(),
+            "required incomplete index coverage must remain an error"
+        );
+        take_reads(&recording);
+        let again = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert_eq!(again.file_metadata().num_rows(), 4);
+        assert!(take_reads(&recording).is_empty());
+    }
+
+    #[tokio::test]
+    async fn required_index_variant_hits_with_one_entry_lru_after_footer_eviction() {
+        let (bytes, _, _) = indexed_bytes(4);
+        let (recording, store, actual) = published(bytes).await;
+        let cache = ParquetMetadataCache::new(1);
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let first = cache
+            .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+            .await
+            .unwrap();
+        assert_eq!(first.file_metadata().num_rows(), 4);
+        assert_eq!(first.column_index().unwrap().len(), 2);
+        assert_eq!(first.offset_index().unwrap().len(), 2);
+        assert_eq!(cache.entry_count(), 1);
+        assert!(!take_reads(&recording).is_empty());
+        let misses = cache.miss_count();
+        let repeated = cache
+            .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+            .await
+            .unwrap();
+        assert_eq!(repeated.column_index().unwrap().len(), 2);
+        assert_eq!(repeated.offset_index().unwrap().len(), 2);
+        assert_eq!(repeated.file_metadata().num_rows(), 4);
+        assert_eq!(cache.miss_count(), misses);
+        assert!(
+            take_reads(&recording).is_empty(),
+            "retained index variant must not reload its evicted footer variant"
+        );
+    }
+
+    #[tokio::test]
+    async fn column_statistics_decode_policy_has_independent_warm_footer_entries() {
+        use parquet::file::metadata::ParquetStatisticsPolicy;
+
+        let (bytes, _, footer) = indexed_bytes(4);
+        let (recording, store, actual) = published(bytes).await;
+        let cache = ParquetMetadataCache::new(8);
+        let default = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        assert!(
+            default
+                .row_groups()
+                .iter()
+                .all(|group| group.column(0).statistics().is_some())
+        );
+        assert_eq!(default.file_metadata().num_rows(), 4);
+        take_reads(&recording);
+        let options =
+            ArrowReaderOptions::new().with_column_stats_policy(ParquetStatisticsPolicy::SkipAll);
+        let skipped = cache
+            .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+            .await
+            .unwrap();
+        assert!(
+            skipped
+                .row_groups()
+                .iter()
+                .all(|group| group.column(0).statistics().is_none())
+        );
+        assert_eq!(skipped.file_metadata().num_rows(), 4);
+        assert_eq!(
+            skipped.file_metadata().schema_descr(),
+            default.file_metadata().schema_descr()
+        );
+        let reads = take_reads(&recording);
+        assert!(
+            !reads.is_empty(),
+            "different decoding policy must load a separately decoded footer"
+        );
+        assert!(
+            reads
+                .iter()
+                .all(|read| footer.start <= read.start && read.end <= footer.end)
+        );
+        let misses = cache.miss_count();
+        let warm_default = cache
+            .get_or_load_versioned(&store, &actual, "authority", None)
+            .await
+            .unwrap();
+        let warm_skipped = cache
+            .get_or_load_versioned(&store, &actual, "authority", Some(&options))
+            .await
+            .unwrap();
+        assert!(
+            warm_default
+                .row_groups()
+                .iter()
+                .all(|group| group.column(0).statistics().is_some())
+        );
+        assert!(
+            warm_skipped
+                .row_groups()
+                .iter()
+                .all(|group| group.column(0).statistics().is_none())
+        );
+        assert_eq!(cache.miss_count(), misses);
+        assert!(
+            take_reads(&recording).is_empty(),
+            "both same-generation statistics policies must hit retained entries"
+        );
+    }
+
+    fn selective_page_index_plan(
+        cache: &Arc<ParquetMetadataCache>,
+        store: &Arc<dyn ObjectStore>,
+        actual: &ObjectMeta,
+        budget: usize,
+        selective: bool,
+    ) -> (
+        datafusion::prelude::SessionContext,
+        Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) {
+        use datafusion::common::ScalarValue;
+        use datafusion::common::config::TableParquetOptions;
+        use datafusion::datasource::physical_plan::{
+            FileScanConfigBuilder, FileSource, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::filter::FilterExec;
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let store_url = ObjectStoreUrl::parse("s3://page-index-fixture").unwrap();
+        ctx.runtime_env()
+            .register_object_store(store_url.as_ref(), Arc::clone(store));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("value", 0)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+            ));
+        let mut options = TableParquetOptions::default();
+        options.global.enable_page_index = selective;
+        options.global.pushdown_filters = true;
+        options.global.bloom_filter_on_read = false;
+        let factory = CachedParquetFileReaderFactory::new_versioned(
+            Arc::clone(cache),
+            Arc::clone(store),
+            "authority".to_owned(),
+        )
+        .with_verified_metadata(actual.clone())
+        .with_page_index_prefetch(false);
+        let source = ParquetSource::new(schema)
+            .with_table_parquet_options(options)
+            .with_parquet_file_reader_factory(Arc::new(factory));
+        let source = crate::cached_parquet_source::CachedParquetSource::new(
+            Arc::new(source),
+            Arc::new(crate::column_cache::DecodedColumnCache::new(budget)),
+            "s3://page-index-fixture/".to_owned(),
+        )
+        .with_metadata_cache(Arc::clone(cache));
+        assert!(
+            source.filter().is_none(),
+            "factory is configured before late predicate pushdown"
+        );
+        let source: Arc<dyn FileSource> = if selective {
+            let pushed = source
+                .try_pushdown_filters(vec![Arc::clone(&predicate)], ctx.copied_config().options())
+                .unwrap();
+            let updated = pushed
+                .updated_node
+                .expect("actual Parquet source accepts late predicate");
+            assert!(updated.filter().is_some());
+            updated
+        } else {
+            Arc::new(source)
+        };
+        let scan = FileScanConfigBuilder::new(store_url, source)
+            .with_file(actual.clone().into())
+            .build();
+        let scan = DataSourceExec::from_data_source(scan);
+        let plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> = if selective {
+            Arc::new(FilterExec::try_new(predicate, scan).unwrap())
+        } else {
+            scan
+        };
+        (ctx, plan)
+    }
+
+    async fn assert_selective_page_result(
+        ctx: &datafusion::prelude::SessionContext,
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) {
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn native_selective_datafusion_scan_reuses_prefetched_page_indexes() {
+        for budget in [0, 1024 * 1024] {
+            let (bytes, physical, _) = indexed_bytes(4);
+            let indexes = index_region(&physical);
+            let (recording, store, actual) = published(bytes).await;
+            let cache = Arc::new(ParquetMetadataCache::new(16));
+            let mut cold_misses = 0;
+            for execution in 0..2 {
+                let (ctx, plan) = selective_page_index_plan(&cache, &store, &actual, budget, true);
+                assert_selective_page_result(&ctx, plan).await;
+                let reads = take_reads(&recording);
+                let index_reads = reads
+                    .iter()
+                    .filter(|read| read.start < indexes.end && indexes.start < read.end)
+                    .count();
+                if execution == 0 {
+                    assert!(
+                        index_reads > 0,
+                        "cold real selective scan must load page indexes: {reads:?}"
+                    );
+                    cold_misses = cache.miss_count();
+                } else {
+                    assert_eq!(
+                        index_reads, 0,
+                        "warm real selective scan must reuse indexes rather than bypass the metadata cache: {reads:?}"
+                    );
+                    assert_eq!(cache.miss_count(), cold_misses);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_factory_without_page_prefetch_keeps_skip_footer_only() {
+        let (bytes, _, footer) = indexed_bytes(4);
+        let (recording, store, actual) = published(bytes).await;
+        let factory = CachedParquetFileReaderFactory::new_versioned(
+            Arc::new(ParquetMetadataCache::new(16)),
+            store,
+            "authority".to_owned(),
+        )
+        .with_verified_metadata(actual.clone())
+        .with_page_index_prefetch(false);
+        let mut reader = factory
+            .create_reader(0, actual.into(), None, &ExecutionPlanMetricsSet::new())
+            .unwrap();
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Skip);
+        let metadata = reader.get_metadata(Some(&options)).await.unwrap();
+        assert_eq!(metadata.file_metadata().num_rows(), 4);
+        assert!(metadata.column_index().is_none());
+        assert!(metadata.offset_index().is_none());
+        let reads = take_reads(&recording);
+        assert!(!reads.is_empty());
+        assert!(
+            reads
+                .iter()
+                .all(|read| footer.start <= read.start && read.end <= footer.end),
+            "disabled prefetch must not fetch index, bloom or data bytes: {reads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unfiltered_cached_native_source_with_disabled_page_indexes_reads_no_index_bytes() {
+        let (bytes, physical, _) = indexed_bytes(4);
+        let indexes = index_region(&physical);
+        let (recording, store, actual) = published(bytes).await;
+        let cache = Arc::new(ParquetMetadataCache::new(16));
+        let (ctx, plan) = selective_page_index_plan(&cache, &store, &actual, 1024 * 1024, false);
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![0, 1, 2, 3]);
+        let reads = take_reads(&recording);
+        assert!(!reads.is_empty());
+        assert!(
+            reads
+                .iter()
+                .all(|read| read.end <= indexes.start || indexes.end <= read.start),
+            "unfiltered page-index-disabled source must not prefetch index bytes: {reads:?}"
+        );
+    }
+
+    fn segment_table_page_index_context(
+        store: &Arc<dyn ObjectStore>,
+        actual: &ObjectMeta,
+        cache: &Arc<ParquetMetadataCache>,
+        decoded: &Arc<crate::column_cache::DecodedColumnCache>,
+        page_indexes: bool,
+    ) -> (
+        tempfile::TempDir,
+        datafusion::prelude::SessionContext,
+        Arc<crate::parquet_segment::ParquetSegment>,
+    ) {
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let segment = Arc::new(
+            crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
+                temporary.path().to_owned(),
+                Arc::clone(&schema),
+                None,
+                None,
+                None,
+                4,
+                Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                None,
+                None,
+                None,
+                Some(format!("s3://page-index-fixture/{}", actual.location)),
+                actual.size,
+            )
+            .with_column_cache(Arc::clone(decoded))
+            .with_metadata_cache(Arc::clone(cache)),
+        );
+        let mut config = crate::default_session_config().with_extension(Arc::clone(decoded));
+        config.options_mut().execution.parquet.enable_page_index = page_indexes;
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        let ctx = datafusion::prelude::SessionContext::new_with_config(config);
+        let store_url = ObjectStoreUrl::parse("s3://page-index-fixture").unwrap();
+        ctx.runtime_env()
+            .register_object_store(store_url.as_ref(), Arc::clone(store));
+        ctx.register_table(
+            "events",
+            Arc::new(crate::table_provider::SegmentTable::new(
+                schema,
+                vec![Arc::clone(&segment)],
+                Arc::clone(cache),
+            )),
+        )
+        .unwrap();
+        (temporary, ctx, segment)
+    }
+
+    fn page_index_rows_pruned(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> usize {
+        use datafusion::physical_plan::metrics::MetricValue;
+
+        let own = plan
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("page_index_rows_pruned"))
+            .map_or(0, |metric| match metric {
+                MetricValue::PruningMetrics {
+                    pruning_metrics, ..
+                } => pruning_metrics.pruned(),
+                _ => 0,
+            });
+        own + plan
+            .children()
+            .iter()
+            .map(|child| page_index_rows_pruned(child.as_ref()))
+            .sum::<usize>()
+    }
+
+    async fn execute_segment_table_sql(
+        ctx: &datafusion::prelude::SessionContext,
+        sql: &str,
+    ) -> (Vec<i64>, usize) {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .unwrap();
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        (values, page_index_rows_pruned(plan.as_ref()))
+    }
+
+    #[tokio::test]
+    async fn actual_segment_table_selective_sql_reuses_page_indexes_with_zero_or_enabled_decoded_budget()
+     {
+        for budget in [0, 1024 * 1024] {
+            let (bytes, physical, _) = indexed_bytes(4);
+            let indexes = index_region(&physical);
+            let (recording, store, actual) = published(bytes).await;
+            let cache = Arc::new(ParquetMetadataCache::new(16));
+            let decoded = Arc::new(crate::column_cache::DecodedColumnCache::new(budget));
+            let (_temporary, ctx, segment) =
+                segment_table_page_index_context(&store, &actual, &cache, &decoded, true);
+            let mut cold_misses = 0;
+            for execution in 0..2 {
+                let (values, pruned) =
+                    execute_segment_table_sql(&ctx, "SELECT value FROM events WHERE value = 1")
+                        .await;
+                assert_eq!(values, vec![1]);
+                assert!(
+                    pruned > 0,
+                    "actual SegmentTable SQL must use page-index pruning"
+                );
+                let reads = take_reads(&recording);
+                let index_reads = reads
+                    .iter()
+                    .filter(|read| read.start < indexes.end && indexes.start < read.end)
+                    .count();
+                if execution == 0 {
+                    assert!(
+                        index_reads > 0,
+                        "cold SegmentTable SQL must load actual indexes: {reads:?}"
+                    );
+                    cold_misses = cache.miss_count();
+                } else {
+                    assert_eq!(
+                        index_reads, 0,
+                        "warm SegmentTable SQL must retain indexes: {reads:?}"
+                    );
+                    assert_eq!(cache.miss_count(), cold_misses);
+                }
+            }
+            assert!(segment.native_scan_count() >= 2);
+            assert_eq!(
+                decoded.stats().entries,
+                0,
+                "selective row SQL must not retain partial columns"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_segment_table_unfiltered_or_disabled_sql_reads_no_indexes() {
+        for (enabled, sql, expected) in [
+            (true, "SELECT value FROM events", vec![0, 1, 2, 3]),
+            (false, "SELECT value FROM events", vec![0, 1, 2, 3]),
+            (false, "SELECT value FROM events WHERE value = 1", vec![1]),
+        ] {
+            let (bytes, physical, _) = indexed_bytes(4);
+            let indexes = index_region(&physical);
+            let (recording, store, actual) = published(bytes).await;
+            let cache = Arc::new(ParquetMetadataCache::new(16));
+            let decoded = Arc::new(crate::column_cache::DecodedColumnCache::new(1024 * 1024));
+            let (_temporary, ctx, segment) =
+                segment_table_page_index_context(&store, &actual, &cache, &decoded, enabled);
+            let (values, pruned) = execute_segment_table_sql(&ctx, sql).await;
+            assert_eq!(values, expected);
+            assert_eq!(pruned, 0);
+            assert!(segment.native_scan_count() > 0);
+            let reads = take_reads(&recording);
+            assert!(!reads.is_empty());
+            assert!(
+                reads
+                    .iter()
+                    .all(|read| read.end <= indexes.start || indexes.end <= read.start),
+                "unfiltered or disabled actual SegmentTable SQL must not read page indexes: {reads:?}"
+            );
+        }
     }
 }

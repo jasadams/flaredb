@@ -90,6 +90,13 @@ fn drain_deferred_deletes(
     decoded_column_cache: Option<&DecodedColumnCache>,
 ) {
     let Some(config) = config else { return };
+    let authority = match crate::file_lifetime::remote_store_config_authority(config) {
+        Ok(authority) => authority,
+        Err(error) => {
+            tracing::warn!("compaction: invalid deferred-delete storage authority: {error:#}");
+            return;
+        }
+    };
 
     // Take only the eligible entries out under the lock; keep the rest. The
     // lock is released before any `store.delete().await` so scans never block.
@@ -128,7 +135,27 @@ fn drain_deferred_deletes(
             continue;
         };
         let obj_path = object_store::path::Path::from(key);
+        let lease_key = crate::file_lifetime::scoped_remote_key(&authority, &entry.s3_url);
+        match crate::file_lifetime::try_retire_remote(&lease_key) {
+            Ok(true) => {}
+            Ok(false) => {
+                match queue.lock() {
+                    Ok(mut pending) => pending.push(entry),
+                    Err(error) => tracing::error!(
+                        "compaction: cannot preserve leased deferred delete: {error}"
+                    ),
+                }
+                continue;
+            }
+            Err(error) => {
+                tracing::error!("compaction: cannot retire leased object: {error:#}");
+                continue;
+            }
+        }
         let deleted = handle.block_on(store.delete(&obj_path));
+        if let Err(error) = crate::file_lifetime::finish_remote_retirement(&lease_key) {
+            tracing::error!("compaction: cannot release completed remote retirement: {error:#}");
+        }
         // A query planned before logical retirement can fill during the grace
         // window. Physical deletion retires those late cache fills as well.
         if let Some(cache) = decoded_column_cache {
@@ -601,6 +628,16 @@ fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
         }
 
         if segment_path.exists() {
+            match recover_remote_publication(dir, base_id, &segment_path, &old_path) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        "compaction recovery: cannot resolve remote publication: {error:#}"
+                    );
+                    continue;
+                }
+            }
             // Case 3: segment + old exist → promotion completed, cleanup
             // interrupted → delete old.
             tracing::info!(
@@ -1223,6 +1260,15 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
         );
     };
 
+    // Upload immutable remote data before publishing its new row positions.
+    // Failure here cannot change the original sidecars, bitmap, or catalog.
+    let remote = original_parquet_location
+        .as_deref()
+        .map(|original| {
+            upload_staged_segment_to_s3(ctx, table_name, segment_id, original, &staging_dir)
+        })
+        .transpose()?;
+
     // ---- Phase 2: critical section ----
 
     let committed = commit_segment_rewrite(
@@ -1236,18 +1282,25 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
             bitmap_snapshot: &bitmap_snapshot,
             live_row_count,
             new_size,
+            remote: remote.as_ref(),
         },
-    )?;
+    );
+    if let Some(remote) = &remote {
+        retire_unreferenced_rewrite(ctx, table_name, segment_id, remote)?;
+    }
+    let committed = committed?;
 
     if !committed {
         return Ok(());
     }
 
-    // If the original segment was stored in S3, upload the newly compacted
-    // local Parquet file, delete the old S3 object, remove the local copy,
-    // and update the catalog entry's parquet_location.
-    if let Some(ref old_s3_url) = original_parquet_location {
-        upload_compacted_segment_to_s3(ctx, table_name, segment_id, old_s3_url, &segment_dir)?;
+    // Remote identity is already committed. The temporary local copy was
+    // retained through PK-index rebuild, and is no longer needed afterward.
+    if remote.is_some() {
+        crate::file_lifetime::with_local_mutation(|| {
+            std::fs::remove_file(segment_dir.join("data.parquet"))?;
+            Ok(())
+        })?;
     }
 
     // Refresh the live provider so queries stop using the stale snapshot
@@ -1357,144 +1410,78 @@ fn commit_segment_rewrite(
     Ok(true)
 }
 
-/// Upload the newly compacted local Parquet file to S3, delete the old S3
-/// object if its URL changed, remove the local copy, and update the catalog
-/// entry's `parquet_location` to the new S3 URL.
-///
-/// This is the post-compaction S3 half of [`compact_segment`].
-///
-/// # Errors
-///
-/// Returns an error when `object_store_config` is `None` (operator error —
-/// S3 credentials missing while the segment was remote) or when the upload,
-/// local-copy removal, or catalog update fail.
-fn upload_compacted_segment_to_s3(
+/// An uploaded immutable object that can be published with staged sidecars.
+struct PreparedRemoteRewrite {
+    original_location: String,
+    location: String,
+}
+
+/// Upload staged data without changing any live storage or catalog state.
+fn upload_staged_segment_to_s3(
     ctx: &CompactionContext<'_>,
     table_name: &str,
     segment_id: &str,
-    old_s3_url: &str,
-    segment_dir: &std::path::Path,
-) -> Result<()> {
-    let Some(config) = ctx.object_store_config else {
-        // Object store config not available but segment was remote — this
-        // is an operator error (FlareDB restarted without S3 config after
-        // segments were already uploaded). Return an error rather than
-        // leaving the catalog in an inconsistent state.
-        anyhow::bail!(
-            "compaction: segment '{segment_id}' in table '{table_name}' has a remote \
-             parquet_location ({old_s3_url}) but no object storage config is available; \
-             restart FlareDB with S3 credentials to compact this segment"
-        );
-    };
-
-    let local_parquet = segment_dir.join("data.parquet");
-
-    // Versioned key (FLA-117): upload the compacted Parquet to a FRESH unique
-    // key instead of overwriting the live object in place. In-flight readers
-    // that planned against `old_s3_url` keep reading the old object (lazily
-    // GETting its row-group byte ranges) until the deferred-delete grace
-    // elapses. An in-place overwrite truncated that object mid-scan → HTTP 500.
+    original_location: &str,
+    staging_dir: &std::path::Path,
+) -> Result<PreparedRemoteRewrite> {
+    let config = ctx.object_store_config.with_context(|| format!(
+        "compaction: segment '{segment_id}' in table '{table_name}' is remote ({original_location}) but object storage config is unavailable"
+    ))?;
     let version = uuid::Uuid::new_v4().simple().to_string();
-    let new_key = config.segment_key_versioned(table_name, segment_id, &version);
-    let new_s3_url = config.segment_url_versioned(table_name, segment_id, &version);
-
-    let handle = tokio::runtime::Handle::current();
-
+    let key = config.segment_key_versioned(table_name, segment_id, &version);
+    let location = config.segment_url_versioned(table_name, segment_id, &version);
     let store = crate::object_storage::build_object_store(config)
         .context("compaction: failed to build S3 object store")?;
-
-    // Upload the compacted Parquet file to the NEW versioned key. No fallback —
-    // upload error = error. The old object is left untouched here.
-    handle
+    tokio::runtime::Handle::current()
         .block_on(crate::object_storage::upload_to_object_store(
             &store,
-            &local_parquet,
-            &new_key,
+            &staging_dir.join("data.parquet"),
+            &key,
         ))
-        .with_context(|| {
-            format!("compaction: failed to upload compacted segment '{segment_id}' to S3")
-        })?;
-
-    // Capture the temporary local identity before removing that data copy.
-    let retired_local = if ctx.decoded_column_cache.is_some() {
-        Some(std::fs::canonicalize(&local_parquet).with_context(|| {
-            format!(
-                "resolve uploaded Parquet identity: {}",
-                local_parquet.display()
-            )
-        })?)
-    } else {
-        None
-    };
-
-    // Point the catalog at the new versioned object and remove the local copy.
-    finish_s3_upload(
-        ctx.catalog,
-        table_name,
-        segment_id,
-        &local_parquet,
-        &new_s3_url,
-    )?;
-
-    if let Some(cache) = ctx.decoded_column_cache {
-        cache.invalidate_location(old_s3_url);
-        if let Some(path) = retired_local {
-            cache.invalidate_location(&path.to_string_lossy());
-        }
+        .with_context(|| format!("compaction: failed to upload staged segment '{segment_id}'"))?;
+    if let Err(error) = std::fs::write(staging_dir.join("compaction.remote"), &location) {
+        enqueue_deferred_delete(ctx.deferred_deletes, Some(&location), ctx.orphan_grace);
+        return Err(error).context("write staged remote compaction recovery identity");
     }
-
-    // The old object is now unreferenced (the catalog points at the versioned
-    // URL). Enqueue it for deferred deletion rather than deleting in place — a
-    // still-running query may hold the old URL. With versioned keys old != new
-    // always, so we never enqueue (and later delete) the object we just wrote.
-    enqueue_deferred_delete(ctx.deferred_deletes, Some(old_s3_url), ctx.orphan_grace);
-
-    Ok(())
+    Ok(PreparedRemoteRewrite {
+        original_location: original_location.to_owned(),
+        location,
+    })
 }
 
-/// Remove the local Parquet copy and update the catalog's `parquet_location`
-/// after a successful S3 upload. Shared by the normal and warn-and-skip paths
-/// in [`upload_compacted_segment_to_s3`].
-fn finish_s3_upload(
-    catalog: &Arc<RwLock<Catalog>>,
+/// Retire only the object excluded by the final publication decision.
+/// This also handles a failure in post-commit PK rebuild or backup cleanup:
+/// the committed object remains live, and only its predecessor is retired.
+fn retire_unreferenced_rewrite(
+    ctx: &CompactionContext<'_>,
     table_name: &str,
     segment_id: &str,
-    local_parquet: &std::path::Path,
-    new_s3_url: &str,
+    remote: &PreparedRemoteRewrite,
 ) -> Result<()> {
-    // Remove the local copy — it now lives in S3.
-    std::fs::remove_file(local_parquet).with_context(|| {
-        format!(
-            "compaction: failed to remove local Parquet after S3 upload: {}",
-            local_parquet.display()
-        )
-    })?;
-
-    // Point the catalog entry at the new versioned S3 URL. The read path derives
-    // the object key from this URL verbatim, so the swap is picked up
-    // transparently by the next query that plans against the table.
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table = cat
-            .get_table(table_name)
-            .context("table disappeared during S3 parquet_location update")?;
-        let seg = table
-            .segments()
-            .iter()
-            .find(|s| s.id == segment_id)
-            .with_context(|| {
-                format!("segment '{segment_id}' not found during S3 parquet_location update")
-            })?;
-        let mut updated = seg.clone();
-        updated.parquet_location = Some(new_s3_url.to_owned());
-        cat.remove_segment(table_name, segment_id)?;
-        cat.add_segment(table_name, updated)?;
-        cat.save()?;
+    let published = {
+        let cat = ctx
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        cat.get_table(table_name)
+            .and_then(|table| {
+                table
+                    .segments()
+                    .iter()
+                    .find(|segment| segment.id == segment_id)
+            })
+            .and_then(|segment| segment.parquet_location.as_deref())
+            == Some(remote.location.as_str())
+    };
+    let retired = if published {
+        &remote.original_location
+    } else {
+        &remote.location
+    };
+    if let Some(cache) = ctx.decoded_column_cache {
+        cache.invalidate_location(retired);
     }
-
-    tracing::info!("compaction: uploaded compacted segment '{segment_id}' to {new_s3_url}");
+    enqueue_deferred_delete(ctx.deferred_deletes, Some(retired), ctx.orphan_grace);
     Ok(())
 }
 
@@ -1727,6 +1714,7 @@ struct StagedRewrite<'a> {
     bitmap_snapshot: &'a RoaringBitmap,
     live_row_count: usize,
     new_size: u64,
+    remote: Option<&'a PreparedRemoteRewrite>,
 }
 
 /// The atomic half of [`compact_segment`]: under the catalog write lock,
@@ -1763,60 +1751,141 @@ fn swap_segment_and_live_state(
         }
     }
 
-    // Backup old segment data, then promote the staging directory.
-    std::fs::rename(staged.segment_dir, staged.backup_dir).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            staged.segment_dir.display(),
-            staged.backup_dir.display()
-        )
-    })?;
-    std::fs::rename(staged.staging_dir, staged.segment_dir).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            staged.staging_dir.display(),
-            staged.segment_dir.display()
-        )
-    })?;
-
-    // Replace the registry bitmap with a fresh all-valid bitmap in the new
-    // doc_id space. A new entry (not in-place mutation) keeps in-flight
-    // queries that already hold the old bitmap Arc consistent with the old
-    // file they have open.
-    if registry_entry.is_some() {
-        let new_row_count =
-            u32::try_from(staged.live_row_count).context("compacted row count exceeds u32::MAX")?;
-        let fresh: RoaringBitmap = (0..new_row_count).collect();
-        crate::bitmap_registry::register_bitmap(bitmap_registry, table_name, segment_id, fresh)?;
-    }
-
-    // Update catalog metadata.
-    let table = cat
+    let original = cat
         .get_table(table_name)
-        .context("table disappeared during compaction")?;
-
-    let seg = table
+        .context("table disappeared during compaction")?
         .segments()
         .iter()
-        .find(|s| s.id == segment_id)
-        .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
+        .find(|segment| segment.id == segment_id)
+        .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?
+        .clone();
+    if let Some(remote) = staged.remote {
+        anyhow::ensure!(
+            original.parquet_location.as_deref() == Some(remote.original_location.as_str()),
+            "remote compaction snapshot changed before publication"
+        );
+    }
+    let mut updated = original.clone();
+    updated.row_count = staged.live_row_count;
+    updated.size_bytes = staged.new_size;
+    updated.invalid_row_count = Some(0);
+    updated.index_config_hash = None;
+    updated.index_size_bytes = None;
+    updated.indexed_at = None;
+    updated.inverted_index_hash = None;
+    updated.bloom_filter_hash = None;
+    updated.range_index_hash = None;
+    if let Some(remote) = staged.remote {
+        updated.parquet_location = Some(remote.location.clone());
+    }
+    let count =
+        u32::try_from(staged.live_row_count).context("compacted row count exceeds u32::MAX")?;
+    let fresh: RoaringBitmap = (0..count).collect();
 
-    // Remove and re-add with updated fields. Preserves original created_at
-    // so retention policies still work correctly.
-    let mut updated_seg = seg.clone();
-    updated_seg.row_count = staged.live_row_count;
-    updated_seg.size_bytes = staged.new_size;
-    updated_seg.invalid_row_count = Some(0);
-    // Clear index fields since the data has changed — indexes must be rebuilt.
-    updated_seg.index_config_hash = None;
-    updated_seg.index_size_bytes = None;
-    updated_seg.indexed_at = None;
-
-    cat.remove_segment(table_name, segment_id)?;
-    cat.add_segment(table_name, updated_seg)?;
-    cat.save()?;
+    crate::file_lifetime::with_local_mutation(|| {
+        // Resolve fallible locks before touching live files. Snapshot readers
+        // acquire this same storage barrier before examining registry/sidecars.
+        let mut bitmaps = bitmap_registry
+            .write()
+            .map_err(|error| anyhow::anyhow!("bitmap registry lock poisoned: {error}"))?;
+        promote_staged_directory(staged)?;
+        let publication = (|| {
+            cat.remove_segment(table_name, segment_id)?;
+            cat.add_segment(table_name, updated)?;
+            cat.save()
+        })();
+        if let Err(error) = publication {
+            cat.remove_segment(table_name, segment_id)?;
+            cat.add_segment(table_name, original)?;
+            std::fs::rename(staged.segment_dir, staged.staging_dir)
+                .context("rollback compacted directory after catalog publication failure")?;
+            std::fs::rename(staged.backup_dir, staged.segment_dir)
+                .context("restore original directory after catalog publication failure")?;
+            return Err(error).context("publish compacted storage generation");
+        }
+        if registry_entry.is_some() {
+            bitmaps
+                .entry(table_name.to_owned())
+                .or_default()
+                .insert(segment_id.to_owned(), Arc::new(RwLock::new(fresh)));
+        }
+        drop(bitmaps);
+        Ok(())
+    })?;
     drop(cat);
 
+    Ok(true)
+}
+
+/// Promote staged sidecars/data, restoring the original if promotion fails.
+fn promote_staged_directory(staged: &StagedRewrite<'_>) -> Result<()> {
+    std::fs::rename(staged.segment_dir, staged.backup_dir)
+        .context("backup original compaction directory")?;
+    if let Err(error) = std::fs::rename(staged.staging_dir, staged.segment_dir) {
+        std::fs::rename(staged.backup_dir, staged.segment_dir)
+            .context("restore original directory after failed compaction promotion")?;
+        return Err(error).context("promote compacted directory");
+    }
+    Ok(())
+}
+
+/// Restore the preceding remote generation when promotion preceded the durable
+/// catalog commit. Returns true when rollback handled the backup directory.
+fn recover_remote_publication(
+    table_dir: &std::path::Path,
+    segment_id: &str,
+    segment_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+) -> Result<bool> {
+    // Recovery also runs before periodic compaction scans. Use the same
+    // barrier as query storage snapshots, rather than relying on startup-only
+    // execution when repairing an interrupted directory promotion.
+    crate::file_lifetime::with_local_mutation(|| {
+        recover_remote_publication_locked(table_dir, segment_id, segment_dir, backup_dir)
+    })
+}
+
+fn recover_remote_publication_locked(
+    table_dir: &std::path::Path,
+    segment_id: &str,
+    segment_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+) -> Result<bool> {
+    let marker = segment_dir.join("compaction.remote");
+    if !marker.try_exists()? {
+        return Ok(false);
+    }
+    let proposed = std::fs::read_to_string(&marker)?;
+    let data_dir = table_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .context("compaction table directory has no data root")?;
+    let table_name = table_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("compaction table name is not UTF-8")?;
+    let catalog: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data_dir.join("catalog.json"))?)?;
+    let segments = catalog
+        .get("tables")
+        .and_then(|tables| tables.get(table_name))
+        .and_then(|table| table.get("segments"))
+        .and_then(serde_json::Value::as_array)
+        .context("compaction recovery cannot resolve persisted table segments")?;
+    let segment = segments
+        .iter()
+        .find(|segment| segment.get("id").and_then(serde_json::Value::as_str) == Some(segment_id))
+        .context("compaction recovery segment absent from persisted catalog")?;
+    if segment
+        .get("parquet_location")
+        .and_then(serde_json::Value::as_str)
+        == Some(proposed.as_str())
+    {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(segment_dir)?;
+    std::fs::rename(backup_dir, segment_dir)
+        .context("restore uncommitted remote compaction sidecars")?;
     Ok(true)
 }
 
@@ -2392,6 +2461,377 @@ mod tests {
             to_delete.is_empty(),
             "segments with no/zero invalid count should not be in delete list"
         );
+    }
+
+    struct RemoteRewriteFixture {
+        root: TempDir,
+        catalog: Arc<RwLock<Catalog>>,
+        config: ObjectStorageConfig,
+        bitmaps: BitmapRegistry,
+        pk: PkIndexRegistry,
+        providers: TableProviderRegistry,
+        cache: ParquetMetadataCache,
+        deferred: DeferredDeleteQueue,
+    }
+
+    struct RemoteStage {
+        segment: PathBuf,
+        staging: PathBuf,
+        backup: PathBuf,
+        bitmap: RoaringBitmap,
+        rows: usize,
+        size: u64,
+        remote: PreparedRemoteRewrite,
+    }
+
+    impl RemoteStage {
+        fn staged(&self) -> StagedRewrite<'_> {
+            StagedRewrite {
+                segment_dir: &self.segment,
+                staging_dir: &self.staging,
+                backup_dir: &self.backup,
+                bitmap_snapshot: &self.bitmap,
+                live_row_count: self.rows,
+                new_size: self.size,
+                remote: Some(&self.remote),
+            }
+        }
+    }
+
+    impl RemoteRewriteFixture {
+        fn new() -> Self {
+            let root = TempDir::new().expect("remote rewrite root");
+            let config = ObjectStorageConfig {
+                endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+                bucket: format!("rewrite-{}", uuid::Uuid::new_v4()),
+                access_key_id: String::new(),
+                secret_access_key: String::new(),
+                region: "us-east-1".to_owned(),
+                allow_http: true,
+            };
+            let segment_dir = write_test_segment(
+                root.path(),
+                "users",
+                "remote",
+                &[1, 2, 3, 4],
+                &["a", "b", "c", "d"],
+                &[1, 3],
+            );
+            let parquet = segment_dir.join("data.parquet");
+            let size = std::fs::metadata(&parquet)
+                .expect("original metadata")
+                .len();
+            let store = crate::object_storage::build_object_store(&config).expect("memory store");
+            tokio::runtime::Handle::current()
+                .block_on(crate::object_storage::upload_to_object_store(
+                    &store,
+                    &parquet,
+                    &config.segment_key("users", "remote"),
+                ))
+                .expect("upload original generation");
+            std::fs::remove_file(parquet).expect("remote storage only");
+            let mut catalog = Catalog::load(root.path()).expect("catalog");
+            catalog
+                .create_table_with_config("users", test_schema(), None, Some(test_upsert_config()))
+                .expect("table");
+            let mut metadata = segment_with_invalids("remote", Utc::now(), 4, Some(2));
+            metadata.size_bytes = size;
+            metadata.parquet_location = Some(config.segment_url("users", "remote"));
+            catalog
+                .add_segment("users", metadata)
+                .expect("original catalog entry");
+            catalog.save().expect("persist original catalog");
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(
+                &bitmaps,
+                "users",
+                "remote",
+                [1, 3].into_iter().collect(),
+            )
+            .expect("original bitmap");
+            Self {
+                root,
+                catalog: Arc::new(RwLock::new(catalog)),
+                config,
+                bitmaps,
+                pk: crate::upsert::new_pk_index_registry(),
+                providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+                cache: ParquetMetadataCache::new(0),
+                deferred: test_deferred_queue(),
+            }
+        }
+
+        fn prepare(&self) -> RemoteStage {
+            let segment = self.directory();
+            let staging = segment.with_extension("compacting");
+            let backup = segment.with_extension("old");
+            let (bitmap, rows, size) =
+                stage_live_rows(&self.context(), "users", "remote", &segment, &staging)
+                    .expect("stage live rows")
+                    .expect("live rows remain");
+            let remote = upload_staged_segment_to_s3(
+                &self.context(),
+                "users",
+                "remote",
+                &self.config.segment_url("users", "remote"),
+                &staging,
+            )
+            .expect("prepare immutable remote object");
+            RemoteStage {
+                segment,
+                staging,
+                backup,
+                bitmap,
+                rows,
+                size,
+                remote,
+            }
+        }
+
+        fn context(&self) -> CompactionContext<'_> {
+            CompactionContext {
+                catalog: &self.catalog,
+                data_dir: self.root.path(),
+                bitmap_registry: &self.bitmaps,
+                pk_index_registry: &self.pk,
+                provider_registry: &self.providers,
+                parquet_metadata_cache: &self.cache,
+                decoded_column_cache: None,
+                object_store_config: Some(&self.config),
+                deferred_deletes: &self.deferred,
+                orphan_grace: Duration::ZERO,
+            }
+        }
+
+        fn directory(&self) -> PathBuf {
+            self.root.path().join("tables/users/remote")
+        }
+
+        fn metadata(&self) -> SegmentMetadata {
+            self.catalog
+                .read()
+                .expect("catalog")
+                .get_table("users")
+                .expect("table")
+                .segments()[0]
+                .clone()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_rewrite_publishes_url_bitmap_and_rows_together_and_preserves_active_object() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let original = fixture.config.segment_url("users", "remote");
+            let authority = crate::file_lifetime::remote_store_config_authority(&fixture.config)
+                .expect("storage authority");
+            let lease_key = crate::file_lifetime::scoped_remote_key(&authority, &original);
+            let old_lease = crate::file_lifetime::acquire_remote(&lease_key).expect("active query");
+            let old_bitmap =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                    .expect("old bitmap");
+            compact_segment(&fixture.context(), "users", "remote").expect("remote rewrite");
+            let metadata = fixture.metadata();
+            let published = metadata.parquet_location.expect("published remote URL");
+            assert_ne!(published, original);
+            assert_eq!(metadata.row_count, 2);
+            let current = crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                .expect("new bitmap");
+            assert!(!Arc::ptr_eq(&old_bitmap, &current));
+            assert_eq!(
+                *current.read().expect("current visibility"),
+                [0, 1].into_iter().collect()
+            );
+            assert_eq!(
+                *old_bitmap.read().expect("old visibility"),
+                [1, 3].into_iter().collect()
+            );
+            assert!(!fixture.directory().join("data.parquet").exists());
+            let store = crate::object_storage::build_object_store(&fixture.config).expect("store");
+            let new_key =
+                crate::object_storage::key_from_s3_url(&published, &fixture.config.bucket)
+                    .expect("new key");
+            let downloaded = fixture.root.path().join("new.parquet");
+            tokio::runtime::Handle::current()
+                .block_on(crate::object_storage::download_from_object_store(
+                    &store,
+                    new_key,
+                    &downloaded,
+                ))
+                .expect("read committed object");
+            let (_, batches) = read_parquet_batches(&downloaded).expect("new generation rows");
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            assert_eq!(fixture.deferred.lock().expect("queue")[0].s3_url, original);
+            drain_deferred_deletes(&fixture.deferred, Some(&fixture.config), Utc::now(), None);
+            let old_key =
+                object_store::path::Path::from(fixture.config.segment_key("users", "remote"));
+            assert!(
+                tokio::runtime::Handle::current()
+                    .block_on(store.head(&old_key))
+                    .is_ok(),
+                "active old snapshot survives deferred deletion"
+            );
+            drop(old_lease);
+            drain_deferred_deletes(&fixture.deferred, Some(&fixture.config), Utc::now(), None);
+            assert!(
+                tokio::runtime::Handle::current()
+                    .block_on(store.head(&old_key))
+                    .is_err()
+            );
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_remote_rewrite_retires_only_unpublished_upload() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let prepared = fixture.prepare();
+            let bitmap = crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                .expect("live bitmap");
+            bitmap
+                .write()
+                .expect("invalidate while uploading")
+                .remove(1);
+            assert!(
+                !commit_segment_rewrite(&fixture.context(), "users", "remote", &prepared.staged())
+                    .expect("reject stale staging")
+            );
+            retire_unreferenced_rewrite(&fixture.context(), "users", "remote", &prepared.remote)
+                .expect("retire aborted upload");
+            assert_eq!(
+                fixture.metadata().parquet_location.as_deref(),
+                Some(prepared.remote.original_location.as_str())
+            );
+            assert_eq!(fixture.metadata().row_count, 4);
+            assert_eq!(
+                fixture.deferred.lock().expect("queue")[0].s3_url,
+                prepared.remote.location
+            );
+            assert!(!prepared.staging.exists());
+            let store = crate::object_storage::build_object_store(&fixture.config).expect("store");
+            drain_deferred_deletes(&fixture.deferred, Some(&fixture.config), Utc::now(), None);
+            let old_key =
+                object_store::path::Path::from(fixture.config.segment_key("users", "remote"));
+            assert!(
+                tokio::runtime::Handle::current()
+                    .block_on(store.head(&old_key))
+                    .is_ok(),
+                "uncommitted rewrite cannot delete original data"
+            );
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_crash_recovery_uses_persisted_object_publication() {
+        tokio::task::block_in_place(|| {
+            for committed in [false, true] {
+                let fixture = RemoteRewriteFixture::new();
+                let prepared = fixture.prepare();
+                if committed {
+                    assert!(
+                        swap_segment_and_live_state(
+                            &fixture.catalog,
+                            "users",
+                            "remote",
+                            &fixture.bitmaps,
+                            &prepared.staged()
+                        )
+                        .expect("atomic publication")
+                    );
+                } else {
+                    crate::file_lifetime::with_local_mutation(|| {
+                        promote_staged_directory(&prepared.staged())
+                    })
+                    .expect("crash after directory promotion before catalog commit");
+                }
+                assert!(prepared.backup.exists());
+                recover_incomplete_compactions(fixture.root.path());
+                assert!(!prepared.backup.exists());
+                let recovered = ParquetSegment::load_bitmap(&prepared.segment)
+                    .expect("recovered visibility")
+                    .expect("bitmap");
+                let expected = if committed { [0, 1] } else { [1, 3] };
+                assert_eq!(
+                    recovered,
+                    expected.into_iter().collect(),
+                    "recovered sidecars match persisted object generation"
+                );
+                let disk_catalog = Catalog::load(fixture.root.path()).expect("durable catalog");
+                let segment = &disk_catalog.get_table("users").expect("table").segments()[0];
+                assert_eq!(segment.row_count, if committed { 2 } else { 4 });
+                let expected_url = if committed {
+                    &prepared.remote.location
+                } else {
+                    &prepared.remote.original_location
+                };
+                assert_eq!(segment.parquet_location.as_ref(), Some(expected_url));
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_remote_upload_preserves_original_catalog_bitmap_and_sidecars() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let original = fixture.metadata();
+            let bitmap = std::fs::read(fixture.directory().join("valid_docs.bitmap"))
+                .expect("original sidecar");
+            let original_handle =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                    .expect("original handle");
+            let failure = upload_staged_segment_to_s3(
+                &fixture.context(),
+                "users",
+                "remote",
+                original.parquet_location.as_deref().expect("original URL"),
+                &fixture.root.path().join("missing-stage"),
+            );
+            assert!(failure.is_err(), "failed staged upload cannot publish");
+            let current = fixture.metadata();
+            assert_eq!(current.parquet_location, original.parquet_location);
+            assert_eq!(current.row_count, original.row_count);
+            assert_eq!(
+                std::fs::read(fixture.directory().join("valid_docs.bitmap"))
+                    .expect("sidecar after failure"),
+                bitmap
+            );
+            let current_handle =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                    .expect("current handle");
+            assert!(Arc::ptr_eq(&original_handle, &current_handle));
+            assert!(fixture.deferred.lock().expect("queue").is_empty());
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catalog_publication_failure_rolls_back_remote_sidecars_and_retires_aborted_upload() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let original = fixture.metadata();
+            let original_bitmap =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                    .expect("original bitmap");
+            std::fs::create_dir(fixture.root.path().join("catalog.json.tmp"))
+                .expect("make catalog write fail");
+            assert!(compact_segment(&fixture.context(), "users", "remote").is_err());
+            let current = fixture.metadata();
+            assert_eq!(current.parquet_location, original.parquet_location);
+            assert_eq!(current.row_count, original.row_count);
+            assert_eq!(
+                ParquetSegment::load_bitmap(&fixture.directory())
+                    .expect("restored sidecar")
+                    .expect("bitmap"),
+                [1, 3].into_iter().collect()
+            );
+            let current_bitmap =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                    .expect("unchanged registry");
+            assert!(Arc::ptr_eq(&original_bitmap, &current_bitmap));
+            assert!(!fixture.directory().with_extension("old").exists());
+            let queue = fixture.deferred.lock().expect("aborted-object queue");
+            assert_eq!(queue.len(), 1);
+            assert_ne!(queue[0].s3_url, original.parquet_location.expect("old URL"));
+        });
     }
 
     // -- compact_segment tests --

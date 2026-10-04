@@ -1,0 +1,1467 @@
+[
+  {
+    "path": "Cargo.lock",
+    "sha256": "f9330976089ce24dd3c4f703c8d9c6ac97b0920ff32696c9d5cbf7c6d88699dd",
+    "bytes": 221591
+  },
+  {
+    "path": "Cargo.toml",
+    "sha256": "1e345d41f29ae79598152ca51e94a6fb89c77e34cd668a6cfb33fbbcfe6dbd18",
+    "bytes": 4670
+  },
+  {
+    "path": "LICENSE",
+    "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "bytes": 11357
+  },
+  {
+    "path": "NOTICE",
+    "sha256": "35bc387f8d998b4aa2dfb824a97c9f9a6588c02fa973d83afc316c3ce5ae4734",
+    "bytes": 173
+  },
+  {
+    "path": "README.md",
+    "sha256": "f70da46a6ee6462694c0d2e82f2a9521c995e1e883bf7616f88b4d5c0b9c26d1",
+    "bytes": 10495
+  },
+  {
+    "path": "crates/iceberg/Cargo.toml",
+    "sha256": "b3213eecc047b420641f8b1c805435ab0d70f2806e5451ccfeca955960687b3a",
+    "bytes": 3483
+  },
+  {
+    "path": "crates/iceberg/DEPENDENCIES.rust.tsv",
+    "sha256": "a4835f1ec8036199271c16c60ff2725340045630f6f08fc11944f6f72ce3050e",
+    "bytes": 10469
+  },
+  {
+    "path": "crates/iceberg/LICENSE",
+    "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "bytes": 11357
+  },
+  {
+    "path": "crates/iceberg/NOTICE",
+    "sha256": "35bc387f8d998b4aa2dfb824a97c9f9a6588c02fa973d83afc316c3ce5ae4734",
+    "bytes": 173
+  },
+  {
+    "path": "crates/iceberg/README.md",
+    "sha256": "380b634e41361a6cadf33eab590ab1a6fcff1641592d52f277e40d96271a1515",
+    "bytes": 2620
+  },
+  {
+    "path": "crates/iceberg/public-api.txt",
+    "sha256": "daf573d04033c7c549e2186004fbfdd74891ba5d9f4bd6df8d8fc788913b027b",
+    "bytes": 408962
+  },
+  {
+    "path": "crates/iceberg/src/arrow/caching_delete_file_loader.rs",
+    "sha256": "9233840b999700b5aeefb016c8da303e096457ac8baf9a1eff4dc3a9523a63b1",
+    "bytes": 73886
+  },
+  {
+    "path": "crates/iceberg/src/arrow/delete_file_loader.rs",
+    "sha256": "0ed30882ad728b092fe72c667b17a8af1f7da64e8212bb356de9e3bb11e87dab",
+    "bytes": 11975
+  },
+  {
+    "path": "crates/iceberg/src/arrow/delete_filter.rs",
+    "sha256": "5f9e68484b5889350160290eaa1fb64641487de743ac09454d57d158469ed193",
+    "bytes": 21003
+  },
+  {
+    "path": "crates/iceberg/src/arrow/int96.rs",
+    "sha256": "da719535ddde071f836cc9fa40f88652208c5946227369ac516d92f4f4b94758",
+    "bytes": 20275
+  },
+  {
+    "path": "crates/iceberg/src/arrow/mod.rs",
+    "sha256": "8880677a58afcb19ae72beff558e66c6ea9a4ed5b9c6f43eeeb5fdb29994ab05",
+    "bytes": 1710
+  },
+  {
+    "path": "crates/iceberg/src/arrow/nan_val_cnt_visitor.rs",
+    "sha256": "e191077f9a5b39e827f84ed4b6e5a718de455c8843b4885ea61aefd5c04b32c3",
+    "bytes": 5620
+  },
+  {
+    "path": "crates/iceberg/src/arrow/partition_value_calculator.rs",
+    "sha256": "b60fb32ac4257639ed758904dbccab3994df70d6d771cc438200e19866d830b1",
+    "bytes": 8979
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/file_reader.rs",
+    "sha256": "d7a25f708013dcebb7898e5c4a7b1c4b77c1b66f8a535fa284649bc9e589ff8a",
+    "bytes": 13159
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/mod.rs",
+    "sha256": "2ac6ba745526a0b0337dbc9e10dc86098b0ece7bdce81966f631bb18c036c41f",
+    "bytes": 6163
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/options.rs",
+    "sha256": "1b8fde68263b869c1313760f7d9b7eeb1853786d3c01fe340f7910dc0dd72a67",
+    "bytes": 3384
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/pipeline.rs",
+    "sha256": "b3ab47cb7fe757f2712a3697c5f64afa44e0db896268861a5803ff4d159b28f8",
+    "bytes": 154417
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/positional_deletes.rs",
+    "sha256": "af92fda0cf3b697d4518a7375cac5a551df5fca003c3757eca781882b3e395e3",
+    "bytes": 47763
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/predicate_visitor.rs",
+    "sha256": "e87bd6793beddbeaa3812ec0886f5aa66c485616d18a7750c79f9702d2747ff3",
+    "bytes": 26545
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/projection.rs",
+    "sha256": "ff42bda4b6a23289cc6c58c035489cd9088fe619e67f83bed3097db2b5e0b334",
+    "bytes": 83060
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/row_filter.rs",
+    "sha256": "9dfa4a0ddc2eaebcb55aeedb54eb36e3542cadd4b6578cf3bbf4edf562a69a42",
+    "bytes": 48967
+  },
+  {
+    "path": "crates/iceberg/src/arrow/reader/row_lineage.rs",
+    "sha256": "4d2b560dd1b72be5711ab7958f48023707f8f75ff2a6a8460eeb599c461c0a1d",
+    "bytes": 10721
+  },
+  {
+    "path": "crates/iceberg/src/arrow/record_batch_partition_splitter.rs",
+    "sha256": "7239dad04be0eab7179507daa4651e9569de8897786b2bb9a5b52894b752b40e",
+    "bytes": 18700
+  },
+  {
+    "path": "crates/iceberg/src/arrow/record_batch_projector.rs",
+    "sha256": "dd2290778e8b691216f1e41bb8851295ec4bd0778f926ebfdb5bd6d0f69097e9",
+    "bytes": 13754
+  },
+  {
+    "path": "crates/iceberg/src/arrow/record_batch_transformer.rs",
+    "sha256": "0106bf59d0bab0e293ce88e1fee5fcbcdf8caafd8373708b220b2faa335059cf",
+    "bytes": 115691
+  },
+  {
+    "path": "crates/iceberg/src/arrow/scan_metrics.rs",
+    "sha256": "29ad7815fa500821f07c9d83a9065927b263d755f251bf75ebdaa4887879750f",
+    "bytes": 2924
+  },
+  {
+    "path": "crates/iceberg/src/arrow/schema.rs",
+    "sha256": "5e1332395b13f2ed2008ab6673dc5e842d463e9d3e2f3dbd5f2c3e69e10418ba",
+    "bytes": 98631
+  },
+  {
+    "path": "crates/iceberg/src/arrow/test_utils.rs",
+    "sha256": "837410aa06977f4a1404bfebe0f08a3d9a490a201e3138eedd60f5c09c80012d",
+    "bytes": 2743
+  },
+  {
+    "path": "crates/iceberg/src/arrow/value.rs",
+    "sha256": "fafc996f566a232c91623a21d689c17fddd8cd377e70a12f9aa4ce5138bc65b5",
+    "bytes": 83398
+  },
+  {
+    "path": "crates/iceberg/src/avro/mod.rs",
+    "sha256": "a78975674ffbe84af174c348e46646ef1b4c5e8d2b589f7aca9dfefb6ed8eba5",
+    "bytes": 864
+  },
+  {
+    "path": "crates/iceberg/src/avro/schema.rs",
+    "sha256": "f02963fe5f5333a4a868f01aa71846eb482910a78ba148ba2c339c3c8f8bd295",
+    "bytes": 41719
+  },
+  {
+    "path": "crates/iceberg/src/cache.rs",
+    "sha256": "c9375e89b9ea7c9d96d7c23a7c397fb33ab1e88246ed6cb6b686b9eec00f5335",
+    "bytes": 2476
+  },
+  {
+    "path": "crates/iceberg/src/catalog/memory/catalog.rs",
+    "sha256": "33fe0637719715c428df663b1df84a1dec0685dc2e0266c604dee1d0615cf754",
+    "bytes": 76847
+  },
+  {
+    "path": "crates/iceberg/src/catalog/memory/mod.rs",
+    "sha256": "04a38d61fd8b9e80fd31bd7035e22939c3734dcf88aaebb05e11a9fe347da65c",
+    "bytes": 893
+  },
+  {
+    "path": "crates/iceberg/src/catalog/memory/namespace_state.rs",
+    "sha256": "c1a7f2d96cbb8b8d9d94189ee6d7a66aa4df9b6991985a0033b0b61afa5b4f7d",
+    "bytes": 11135
+  },
+  {
+    "path": "crates/iceberg/src/catalog/metadata_location.rs",
+    "sha256": "744f6f615f404f85d00e74ddb168e86a0e752be99a9f77f4351fa61cb990d069",
+    "bytes": 17874
+  },
+  {
+    "path": "crates/iceberg/src/catalog/mod.rs",
+    "sha256": "f7ca33f5e5d554ad2fdf695c2eca8831150b65a9e7d313079e2b486d29a8a324",
+    "bytes": 78771
+  },
+  {
+    "path": "crates/iceberg/src/catalog/session.rs",
+    "sha256": "082e27370be02e9ec5ffe33d5e3fc625d0f6eae3f5c6ba949428b95805484558",
+    "bytes": 7936
+  },
+  {
+    "path": "crates/iceberg/src/catalog/utils.rs",
+    "sha256": "c2678c4a55aefff91c3552a0b59ba2872dfb6f34fe37c3f82fc5a708b90ff2a2",
+    "bytes": 4705
+  },
+  {
+    "path": "crates/iceberg/src/compression.rs",
+    "sha256": "fa50e3da3d8fc7e51744d99b23faf55ff0e0d1ec3726e0edfc8c9e21bb813411",
+    "bytes": 12952
+  },
+  {
+    "path": "crates/iceberg/src/delete_file_index.rs",
+    "sha256": "1794b217c66941afd23796c048e55e9c7b815c4f7e5c974dfebadbe8f4d9dc7a",
+    "bytes": 56637
+  },
+  {
+    "path": "crates/iceberg/src/delete_vector.rs",
+    "sha256": "337828236eaedf7726f1dbeea43d6dba3f25d3a5a62f47089888a6ac00bc7703",
+    "bytes": 19778
+  },
+  {
+    "path": "crates/iceberg/src/encryption/crypto.rs",
+    "sha256": "2daeeeee20f48dcc0d30bb9704753ae1bc17c93e8bed621ee4928873e2450e99",
+    "bytes": 16636
+  },
+  {
+    "path": "crates/iceberg/src/encryption/io.rs",
+    "sha256": "2e4472dc923338499eee6eb12e9d1110697e2def05ac99bf1433105fb2c1bd41",
+    "bytes": 7346
+  },
+  {
+    "path": "crates/iceberg/src/encryption/key_metadata.rs",
+    "sha256": "ef291a258690a1db3d1314d3dc154b35e92bb5f9cb0d9aa2a5cc60aff696d978",
+    "bytes": 12349
+  },
+  {
+    "path": "crates/iceberg/src/encryption/kms/client.rs",
+    "sha256": "647d192aa684af85d59d9691681ca44c49d8ee31f5ee739fa89a4665da928d96",
+    "bytes": 3585
+  },
+  {
+    "path": "crates/iceberg/src/encryption/kms/factory.rs",
+    "sha256": "5fa579310776f1a81863e23f50ad3a519234ba14092613be0c2d2a9e8ecfd71c",
+    "bytes": 2197
+  },
+  {
+    "path": "crates/iceberg/src/encryption/kms/memory.rs",
+    "sha256": "e60c70557dca27e3bfd609ddb55ca3658c09a65b154faf5266d451d06eec2b87",
+    "bytes": 13936
+  },
+  {
+    "path": "crates/iceberg/src/encryption/kms/mod.rs",
+    "sha256": "7b3e448a110a791de5a445819395735e49e27c4020d2b59672c4784a1b6dff9b",
+    "bytes": 1206
+  },
+  {
+    "path": "crates/iceberg/src/encryption/manager.rs",
+    "sha256": "f081328f6caf13cb4772ca62399b54368f568bb71304f7b9b1ab3408690c2cc2",
+    "bytes": 25637
+  },
+  {
+    "path": "crates/iceberg/src/encryption/mod.rs",
+    "sha256": "05806603fab841a013a54405f548eb0b7a4c030075f88cd73ed43cf6254dbd97",
+    "bytes": 1413
+  },
+  {
+    "path": "crates/iceberg/src/encryption/stream.rs",
+    "sha256": "635c9696bf5ef6a19a1898a23121364440fe3d0399470568d59e0c4a35a6a2d7",
+    "bytes": 44783
+  },
+  {
+    "path": "crates/iceberg/src/error.rs",
+    "sha256": "5116ed11cb79fdc0187d1914d2cfacc2a6ca3c2345e1b6049c64132a5ac1fcce",
+    "bytes": 15991
+  },
+  {
+    "path": "crates/iceberg/src/expr/accessor.rs",
+    "sha256": "2b11fb383820bbb06cdd09ad22f0136001a55df85129e82abb41454be8bbef34",
+    "bytes": 5087
+  },
+  {
+    "path": "crates/iceberg/src/expr/mod.rs",
+    "sha256": "d92b1cd0cbd75d671d44bd654261131ea03fe61d06c8a2a55d10a84af8d91d13",
+    "bytes": 7072
+  },
+  {
+    "path": "crates/iceberg/src/expr/predicate.rs",
+    "sha256": "f4aef5e5e7a7bf15215b30f04668882e773a1b54be0250ec52d8d6f913d012a9",
+    "bytes": 63157
+  },
+  {
+    "path": "crates/iceberg/src/expr/term.rs",
+    "sha256": "d35b0cce68e9e1785d7e2df221d28b1d5011d31797faa050346be2d52ad8d359",
+    "bytes": 13745
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/bound_predicate_visitor.rs",
+    "sha256": "70a3558af7bddaa5c17a3b794f2eb65a8ffe3845065f379868a92ec51a54d47e",
+    "bytes": 22717
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/expression_evaluator.rs",
+    "sha256": "0532d46a16d34f4b878d56a59c3ade05313440b09a360144e5ec7f69a7342d79",
+    "bytes": 25077
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/inclusive_metrics_evaluator.rs",
+    "sha256": "055c08568c403e60f661211885ad8b879baa702e8f67f5224bb85f5275ea2d16",
+    "bytes": 70276
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/inclusive_projection.rs",
+    "sha256": "388627330168520d7ee16bdbae459ec20c5ac0e8975df9d9230f9a251e50479b",
+    "bytes": 17038
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/manifest_evaluator.rs",
+    "sha256": "7ddba1af71cf170fc19ae77837f8dd003d18fad7d1fdc371349f0b645c5bf9de",
+    "bytes": 50567
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/mod.rs",
+    "sha256": "652a69df2f5972872d063fb6d0aa8c33cc693a92463f71f42388d9c6d05d522f",
+    "bytes": 1213
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/page_index_evaluator.rs",
+    "sha256": "6b778595f52dda1983584bc40bb2e1dae7c0162463a183bc7858707012c9daf0",
+    "bytes": 47601
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/predicate_visitor.rs",
+    "sha256": "d743ef0a4a18c84072debd514f048f00868ce018f0ce5114517ec2ca875e892b",
+    "bytes": 19195
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/rewrite_not.rs",
+    "sha256": "c78905d0a3b891ea4048c1dfe770aab822dd2436c3471dfc452050a21a106e54",
+    "bytes": 11148
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/row_group_metrics_evaluator.rs",
+    "sha256": "b6dd461e00a250f5f70f189648d41cafa7ca4ee1e5ba5b4b837804b4b607afbd",
+    "bytes": 57635
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/strict_metrics_evaluator.rs",
+    "sha256": "a06fc269de03f92944c50ffd1a568767c98f609f1e7b52b1d380e4d1c534aa99",
+    "bytes": 52457
+  },
+  {
+    "path": "crates/iceberg/src/expr/visitors/strict_projection.rs",
+    "sha256": "11684e4318d8c201f693e0c5541e9f8190bdaad5389285a359e504c506c1f48d",
+    "bytes": 140928
+  },
+  {
+    "path": "crates/iceberg/src/inspect/history.rs",
+    "sha256": "4cd684ba043c0dfa7fac507ee31748fc76df954d9be88e1c1132367cb8225fa1",
+    "bytes": 21340
+  },
+  {
+    "path": "crates/iceberg/src/inspect/manifests.rs",
+    "sha256": "e0c99dd58a44dd0b71d1bb75d63451aafb639d02374c6e13c89a07786ab1fe81",
+    "bytes": 17497
+  },
+  {
+    "path": "crates/iceberg/src/inspect/metadata_table.rs",
+    "sha256": "714b7a6f57688afa4c56f507a31a45573dccfe3db6d2ab43338516aa7bc5a510",
+    "bytes": 2975
+  },
+  {
+    "path": "crates/iceberg/src/inspect/mod.rs",
+    "sha256": "8f71015d57106d864f7e632a9fefd3f548d615cb5f1b81bc115fece0a208043d",
+    "bytes": 1020
+  },
+  {
+    "path": "crates/iceberg/src/inspect/snapshots.rs",
+    "sha256": "54da724c7b24ee2b0a7e082d09493331d122cf13f787cf1900c64679e9b174ab",
+    "bytes": 8185
+  },
+  {
+    "path": "crates/iceberg/src/io/file_io.rs",
+    "sha256": "c8fcc9f543366384c4d9c36761887f11d4e59d30e0a681178822e839647a64d3",
+    "bytes": 22408
+  },
+  {
+    "path": "crates/iceberg/src/io/mod.rs",
+    "sha256": "006fd34b567c7843e29a92ed7c606cdf27adfbe0951e9e68b501b0dc2e00a11e",
+    "bytes": 2083
+  },
+  {
+    "path": "crates/iceberg/src/io/object_cache.rs",
+    "sha256": "205296f2da3fd32a3dced9570b1071c4d2f213133c96e21125d077e51d7bc3f5",
+    "bytes": 18156
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/config/azdls.rs",
+    "sha256": "b526ecae0d7cf460bd78ac0ec4c85577207f78f9284f47f6448134b6b18a90b9",
+    "bytes": 6815
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/config/gcs.rs",
+    "sha256": "3b3888f40f55faf9a84bc009b6ecb2742b79560520180887e93dbab225e1778b",
+    "bytes": 7013
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/config/hf.rs",
+    "sha256": "99119bdfa06ce7abbdb8b139d8044d8705b5d0f532bc2af2613a078c0c2d6440",
+    "bytes": 3896
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/config/mod.rs",
+    "sha256": "38adb99babd69a6fc5c053137f465d4bd00f847fdcc401eb1f61d5bf78d112d5",
+    "bytes": 7364
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/config/oss.rs",
+    "sha256": "858969cffd6f421c8014ebca8e1e0aa684a78f8f319dee9f82351f1989a52bc9",
+    "bytes": 4315
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/config/s3.rs",
+    "sha256": "beda9032dadf769ebfe371876fe23234c013682eb39044b42c4f9448852e0bba",
+    "bytes": 13563
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/local_fs.rs",
+    "sha256": "025e3050f248cf17c18a14eb822a340575ae8e77b46b8c57bfcf6a5cfe472c40",
+    "bytes": 19204
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/memory.rs",
+    "sha256": "1fbe8f0f087b8941ca51e73692e8d924c54d6cf9b379943fbcf4e35c074cd324",
+    "bytes": 20503
+  },
+  {
+    "path": "crates/iceberg/src/io/storage/mod.rs",
+    "sha256": "ac398b08d5d888cf4b6beacaf219615acc6318e9b9dae31a6c002843921aad0d",
+    "bytes": 4645
+  },
+  {
+    "path": "crates/iceberg/src/lib.rs",
+    "sha256": "b152ad054e17ad878dd8523bd75bff3c54f960dc039b754df4e237cade265512",
+    "bytes": 2932
+  },
+  {
+    "path": "crates/iceberg/src/metadata_columns.rs",
+    "sha256": "cb38527b604887810d0f6d5ebc0aaf34ac5b2cb3c43c81241bb932f4fa677904",
+    "bytes": 28016
+  },
+  {
+    "path": "crates/iceberg/src/partitioning.rs",
+    "sha256": "b4a385375180cb0fbd9ca489a2a4d196479a4346a193b1e50bbb6d1d0e7251d1",
+    "bytes": 17120
+  },
+  {
+    "path": "crates/iceberg/src/puffin/blob.rs",
+    "sha256": "a52a9d8981d7d54a7bae5f76fac2a61348de2d6787a65d74666841a27e9026db",
+    "bytes": 2409
+  },
+  {
+    "path": "crates/iceberg/src/puffin/metadata.rs",
+    "sha256": "2d7ce0727243cb040a4db64f668de9b8f61ce989334643898632daca37354a52",
+    "bytes": 38767
+  },
+  {
+    "path": "crates/iceberg/src/puffin/mod.rs",
+    "sha256": "cc4847f916a80f7889d00cb98ade794964b00955f70c85fbd2b51b46731d6db5",
+    "bytes": 2531
+  },
+  {
+    "path": "crates/iceberg/src/puffin/reader.rs",
+    "sha256": "57fe038aa619e54088623908f85a0e7fdf092ef5670b0437245a327b7c885736",
+    "bytes": 6317
+  },
+  {
+    "path": "crates/iceberg/src/puffin/test_utils.rs",
+    "sha256": "175abb69405f486eeb817a659da0254f6b8c4f06b9cf1a81c9fb52baefd115ae",
+    "bytes": 7131
+  },
+  {
+    "path": "crates/iceberg/src/puffin/writer.rs",
+    "sha256": "d0e7ca78979a47a5b004096ed6667202ef4f8aad366b4fd4d209360e4f1c98c5",
+    "bytes": 15261
+  },
+  {
+    "path": "crates/iceberg/src/runtime/mod.rs",
+    "sha256": "6000d356587c07182a2064f7ecd39b58e93e7c8ab5fd5916bfbd1b043ca12333",
+    "bytes": 10626
+  },
+  {
+    "path": "crates/iceberg/src/scan/cache.rs",
+    "sha256": "cbc96cb4f39557d91d2ad6558d594ca1215e9fb5772b25db5247d63d6035c889",
+    "bytes": 12470
+  },
+  {
+    "path": "crates/iceberg/src/scan/context.rs",
+    "sha256": "49d61e5a4ee5646db08b0236aa1e0b7ac154783585dd7014801c0879d3774e3b",
+    "bytes": 12296
+  },
+  {
+    "path": "crates/iceberg/src/scan/mod.rs",
+    "sha256": "cd5ae29355edae00f568db9fa46582a31065bbef612f8c3ef3fc9eee7cc83f34",
+    "bytes": 144563
+  },
+  {
+    "path": "crates/iceberg/src/scan/task.rs",
+    "sha256": "56049402603e0925eb49b4257796ca2518a779eabda4fb3170bd72a99906d7fa",
+    "bytes": 21252
+  },
+  {
+    "path": "crates/iceberg/src/sensitive.rs",
+    "sha256": "71bb00bfbe0088adfa1686dc76216f9d94bff6e696b33c874971a0dbbd1f9a91",
+    "bytes": 5207
+  },
+  {
+    "path": "crates/iceberg/src/spec/datatypes.rs",
+    "sha256": "0ab867c64b6152f51a3eeb7bf9740ebd3816e1055585a5f549875ae79151c8ed",
+    "bytes": 48268
+  },
+  {
+    "path": "crates/iceberg/src/spec/encrypted_key.rs",
+    "sha256": "e89380636e1b440a84cf380a40baa32d396784bc5f56ed814d306b7d30c73293",
+    "bytes": 7342
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/_serde.rs",
+    "sha256": "8680f33c8ca99b9dbbde8f78c028af874f8a4fae18967b195cd24b6da3bc00fc",
+    "bytes": 22061
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/data_file.rs",
+    "sha256": "6e4818567c769ddee5732bad524cc9327a1b2acb08f224f0aa415763e5883506",
+    "bytes": 16313
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/entry.rs",
+    "sha256": "9b66cc76b6a91c1beeb27bfe49c3eb1c57b173095ac650b3f461c4b48bf94931",
+    "bytes": 18294
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/metadata.rs",
+    "sha256": "479cf041791c38d8ae28cfbc6188320f205e4e8d73e39af0140aa30af34b62df",
+    "bytes": 5750
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/mod.rs",
+    "sha256": "5c4e7a511572fbb65d441c88614d9236b48380104f88bc17bd01953edf4f8bbc",
+    "bytes": 56109
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/reader.rs",
+    "sha256": "456b806b08dee2209aa7e2c5c3aa0d9e0ff8cd494d5db8478766147b45953bf4",
+    "bytes": 16301
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest/writer.rs",
+    "sha256": "7c234bac8a5d326cc6ba2cf232b229150088979813d386df53f2a3263069391d",
+    "bytes": 32148
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest_list/_const_schema.rs",
+    "sha256": "938e814a57ee9741aaec21e0d80c92f78634a0033e179647ef612ba23a840743",
+    "bytes": 9732
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest_list/_serde.rs",
+    "sha256": "753e87018424fa6296a92e7432ef664776129d7d14b627a72d2699f389113d2a",
+    "bytes": 28178
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest_list/manifest_file.rs",
+    "sha256": "5ae9fb94b0b6dacf1826da7288e1dd76d58ef78b1ba9f09f9716b61890bfadf2",
+    "bytes": 15149
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest_list/mod.rs",
+    "sha256": "b399dc6ba32a6e48ab0345033d4affe282e691ddb363879b5e437365e9bed578",
+    "bytes": 14336
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest_list/reader.rs",
+    "sha256": "7943a77ec4afced1ee72d630987b3f2fe7ada243e8b75cc9630a1a38523c97e8",
+    "bytes": 5882
+  },
+  {
+    "path": "crates/iceberg/src/spec/manifest_list/writer.rs",
+    "sha256": "09ed581cee7153fd573b894965e42aa683f4656ba7e64dffb2d34675559c0e2e",
+    "bytes": 28436
+  },
+  {
+    "path": "crates/iceberg/src/spec/mod.rs",
+    "sha256": "d784bf74d772e2725d59bba99c2da4d473f0804c81a426e69cd7799b175deb30",
+    "bytes": 1661
+  },
+  {
+    "path": "crates/iceberg/src/spec/name_mapping/mod.rs",
+    "sha256": "4f5188e5c65cce1a97fa35c06e8baf850c2edc8b21aee22c50bb6195a44fe253",
+    "bytes": 12934
+  },
+  {
+    "path": "crates/iceberg/src/spec/partition.rs",
+    "sha256": "a70de1c0ab4e28373ed6e53db402f2d3b42c7a3ab85a34cd11c4df53c072bc48",
+    "bytes": 62333
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/_serde.rs",
+    "sha256": "035ec126528f3798bf50e49a52805c60b0b8f7f7ec4574d85b62ffb6c58645a3",
+    "bytes": 7099
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/id_reassigner.rs",
+    "sha256": "f2cc397028c34a86c46cf7a6c59b6ba1584b1c17e35ddc621a70b330df726c06",
+    "bytes": 13656
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/index.rs",
+    "sha256": "c04ae2c856bc67e5f9776946319e469890dc719687a5cccbdd57f575adbfb44b",
+    "bytes": 11942
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/mod.rs",
+    "sha256": "b503c7b124e2ece2ad5f0c970b10eeaf5bfea34b649ab497180643e0248cdceb",
+    "bytes": 52281
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/prune_columns.rs",
+    "sha256": "b7b7b5db6db2918781cadb8dffc5e74a5c68f33e0ec4dde03f4bf972e21e3912",
+    "bytes": 29358
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/utils.rs",
+    "sha256": "ee522bd12b3f39e696b7e0597c4c77cd913e5daee131a26d3c7e3577d1b79922",
+    "bytes": 1242
+  },
+  {
+    "path": "crates/iceberg/src/spec/schema/visitor.rs",
+    "sha256": "c90901e939bac46b677304b330b015db4917d1faf3abe2afb89bd4d1074d56ca",
+    "bytes": 11128
+  },
+  {
+    "path": "crates/iceberg/src/spec/snapshot.rs",
+    "sha256": "1b8d82228d05edf6c069b15e6e340eb8b2259bb7bbbc2a92387725fb1465b866",
+    "bytes": 26604
+  },
+  {
+    "path": "crates/iceberg/src/spec/snapshot_summary.rs",
+    "sha256": "4c308b9b79aeb10aa72530deecc30fecd92f2a633a09092a054b7c521c18cff4",
+    "bytes": 45504
+  },
+  {
+    "path": "crates/iceberg/src/spec/sort.rs",
+    "sha256": "0362f4925216c8e49cc3b76e4f06a1e8a5b8340df3120b6fcb449c24ad6bcb12",
+    "bytes": 17979
+  },
+  {
+    "path": "crates/iceberg/src/spec/statistic_file.rs",
+    "sha256": "7bcb9e25cd6a01834c0914210a0057b5579a80641e8e3cea3bfe85ad052be991",
+    "bytes": 6438
+  },
+  {
+    "path": "crates/iceberg/src/spec/table_metadata.rs",
+    "sha256": "c3c5a24dfd48aac4f8496dcb3b9f49082a8a0ccae1f094ef46b7e344ed20c109",
+    "bytes": 169064
+  },
+  {
+    "path": "crates/iceberg/src/spec/table_metadata_builder.rs",
+    "sha256": "188a3e482385b0534ad002ba5301a2e1539732fe30ed1e17ea992804e1b242ba",
+    "bytes": 133320
+  },
+  {
+    "path": "crates/iceberg/src/spec/table_properties.rs",
+    "sha256": "5dcc5e70b5600b76a7cfcd43cb9d517255b282f29f71e733188dac093943b95b",
+    "bytes": 49994
+  },
+  {
+    "path": "crates/iceberg/src/spec/transform.rs",
+    "sha256": "ceed5f708b7631ca28b9316f29e8c28ce95f3d61d4d3ba97d93618dcd806d613",
+    "bytes": 56173
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/datum.rs",
+    "sha256": "83422e43579a675660785883a48bc0bf3050805052950b055ed00c0100826ec7",
+    "bytes": 45932
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/decimal_utils.rs",
+    "sha256": "f35bed6c7331ff0bb5f4c1e8913aa56a021c4b74537d618af55749443c3329e3",
+    "bytes": 12105
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/literal.rs",
+    "sha256": "dd3bdfef51b6dcfeb2898cc9999fd88c901b2f1e8322e36269f723b751b36ade",
+    "bytes": 34736
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/map.rs",
+    "sha256": "176351dc314757f301001c2d09284866d86f7c80049d966f1451968bb75211fe",
+    "bytes": 4533
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/mod.rs",
+    "sha256": "fb0a79d48a7d42630973f448290da433c77c89de3c7e75ab524336d0482fb20b",
+    "bytes": 1265
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/primitive.rs",
+    "sha256": "5327e12f1e7018ed3eb8635d9f44db7412f06473e3a17ca5a5d8c96e43389284",
+    "bytes": 2011
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/serde.rs",
+    "sha256": "f88f5c7a8969ec01c6b84ec121c2a5c15e5364de6e5c63ef7c535b042fec47f9",
+    "bytes": 33677
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/struct_value.rs",
+    "sha256": "671d75b442636a00514bb8d88f60991f29731c65b60cfe7d488108a11885e3f5",
+    "bytes": 2467
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/temporal.rs",
+    "sha256": "be72d3a58cd88a09df7866ff571c2dece2c67c6af4b03220996e1f04442dc78b",
+    "bytes": 4033
+  },
+  {
+    "path": "crates/iceberg/src/spec/values/tests.rs",
+    "sha256": "72b167b38ee819f74671452dec4b794da117328d0c55cfdc59bd5370f1f62722",
+    "bytes": 50421
+  },
+  {
+    "path": "crates/iceberg/src/spec/view_metadata.rs",
+    "sha256": "56a102429dddc2976aae7db380f367053cfc190daf886cfb1c94dee51e82c52c",
+    "bytes": 25021
+  },
+  {
+    "path": "crates/iceberg/src/spec/view_metadata_builder.rs",
+    "sha256": "fb1e47defb3832076d147eb945d6509b7b72d6ce873abe0956bd5b40ebd8d147",
+    "bytes": 58196
+  },
+  {
+    "path": "crates/iceberg/src/spec/view_version.rs",
+    "sha256": "6dd627371f38d5578573b4584b376ea4d1cc86b706c4b175fd1c9e9042dab218",
+    "bytes": 13819
+  },
+  {
+    "path": "crates/iceberg/src/table.rs",
+    "sha256": "185f79d06d73d3193267faffb188bd5421c0b8ce3c945818a9441e3545904c47",
+    "bytes": 20435
+  },
+  {
+    "path": "crates/iceberg/src/test_utils.rs",
+    "sha256": "68a67458bbd19e0066aca6aa31664d9a7f6d63e78c6249963416b3d91f3b5f83",
+    "bytes": 7205
+  },
+  {
+    "path": "crates/iceberg/src/transaction/action.rs",
+    "sha256": "e65e892726bb8bc1b25145a7b40f0173ad85334bf45afec4638d410229685545",
+    "bytes": 6630
+  },
+  {
+    "path": "crates/iceberg/src/transaction/append.rs",
+    "sha256": "1e4fadafc3d480ab4d6e9bccb6031de9a92a071bf13788cce46979b05a69eb16",
+    "bytes": 35481
+  },
+  {
+    "path": "crates/iceberg/src/transaction/expire_snapshots.rs",
+    "sha256": "d0a8c73386feceb860ee68de3c18aeb3526904cf72a216b61a0f5afe966b73f7",
+    "bytes": 46642
+  },
+  {
+    "path": "crates/iceberg/src/transaction/mod.rs",
+    "sha256": "25e30ec5656612ece1db2253f5fd02392a4154b0b3bbc57041949ef1b0e98b88",
+    "bytes": 24959
+  },
+  {
+    "path": "crates/iceberg/src/transaction/snapshot.rs",
+    "sha256": "8b08e2584134bf381b2b8d971b4b5351f48449d264e885df2f0cb1ea758b51e2",
+    "bytes": 21999
+  },
+  {
+    "path": "crates/iceberg/src/transaction/sort_order.rs",
+    "sha256": "806cc97bc0507e447f9d752c7f718add00c24485864055bd50b1b656622a9754",
+    "bytes": 5429
+  },
+  {
+    "path": "crates/iceberg/src/transaction/update_location.rs",
+    "sha256": "7ab348db9376d0dd5ffb3509f4d24592bb2ad14f0b5021e1383fccfbcf229bd6",
+    "bytes": 3371
+  },
+  {
+    "path": "crates/iceberg/src/transaction/update_properties.rs",
+    "sha256": "e32da832d94abb4a997c6c9174f67638e04489ce9489e23f1233b7bc27f43f8f",
+    "bytes": 4441
+  },
+  {
+    "path": "crates/iceberg/src/transaction/update_schema.rs",
+    "sha256": "ce88b429729eb938fc882c72d44d93511ddfd57c7cc11cb75ace20fb2dd0c239",
+    "bytes": 43264
+  },
+  {
+    "path": "crates/iceberg/src/transaction/update_statistics.rs",
+    "sha256": "73903e633f2f7adaa184857a59a2ea3f71614cb17d43d59ca7782fd0cbefc8da",
+    "bytes": 7152
+  },
+  {
+    "path": "crates/iceberg/src/transaction/upgrade_format_version.rs",
+    "sha256": "6ffe09960273740034ac3ba8aa97ccb7a6e1fd0bccc8f3c8263c03ee0ef59039",
+    "bytes": 3464
+  },
+  {
+    "path": "crates/iceberg/src/transform/bucket.rs",
+    "sha256": "0c8317fcc2accb1f84c0657ae5bbd5fb654ed2ea4eabd581470a5d543dd3925d",
+    "bytes": 33743
+  },
+  {
+    "path": "crates/iceberg/src/transform/identity.rs",
+    "sha256": "d95de44743977afe7031350e8205ce08c79b6a211a4a57844afe1957c21ae228",
+    "bytes": 3593
+  },
+  {
+    "path": "crates/iceberg/src/transform/mod.rs",
+    "sha256": "de8cfe96d57fdd158d88255e72c66b7d712502d730481ed69d7597a4ec8bf53a",
+    "bytes": 7000
+  },
+  {
+    "path": "crates/iceberg/src/transform/temporal.rs",
+    "sha256": "1e0bb379bd14a2354813a090d2aedb84a1faabc7419ca7468330787e52589d67",
+    "bytes": 92215
+  },
+  {
+    "path": "crates/iceberg/src/transform/truncate.rs",
+    "sha256": "d2c5d4dfa05ad9eb5044265db25abe592ad3cca3be4dc4ca8a9a17cc32a263dd",
+    "bytes": 27803
+  },
+  {
+    "path": "crates/iceberg/src/transform/void.rs",
+    "sha256": "d62c16fdffc331130bc87ad9319e7a8170ac7975fd2042a4c2cde8518cf2281d",
+    "bytes": 5643
+  },
+  {
+    "path": "crates/iceberg/src/util/location.rs",
+    "sha256": "641e3ae924b3f141cdd6de10594715d7a97d49f5a977320c969864d27a6add0e",
+    "bytes": 1600
+  },
+  {
+    "path": "crates/iceberg/src/util/mod.rs",
+    "sha256": "477539ac94328c9cfe6c7fa697622c5ddeb86047911633bd0151bba6858ce082",
+    "bytes": 2040
+  },
+  {
+    "path": "crates/iceberg/src/util/snapshot.rs",
+    "sha256": "877a03cafae228c9134f86442702cc5103d7fba31383d605cdd48628e632a418",
+    "bytes": 6904
+  },
+  {
+    "path": "crates/iceberg/src/writer/base_writer/data_file_writer.rs",
+    "sha256": "437b8d93a665049072a8d5c2b073213c6b18cd91798f9cbc2a591b9443b3cb07",
+    "bytes": 11774
+  },
+  {
+    "path": "crates/iceberg/src/writer/base_writer/equality_delete_writer.rs",
+    "sha256": "446b7a265651cc9aa5fa590780bc987503089c0adabe5e89d524867da91ad2ed",
+    "bytes": 35434
+  },
+  {
+    "path": "crates/iceberg/src/writer/base_writer/mod.rs",
+    "sha256": "709a2f917875bd03f0bfd5f7fbe7b29e64a8ec9f33ff96469c7616c3adb66a07",
+    "bytes": 1004
+  },
+  {
+    "path": "crates/iceberg/src/writer/file_writer/location_generator.rs",
+    "sha256": "aaff68c104f16f53db8cbe1586e6239b3d6f4d6181e8ef0b7a83cd3bcbc798da",
+    "bytes": 26596
+  },
+  {
+    "path": "crates/iceberg/src/writer/file_writer/mod.rs",
+    "sha256": "3a6b24fd60125fc4ec7da8ff7e77bc27a5841ba46294f28d69ebec89609e8fc7",
+    "bytes": 2042
+  },
+  {
+    "path": "crates/iceberg/src/writer/file_writer/parquet_writer.rs",
+    "sha256": "639b2671ed85e5cd7b7f6ac8bbfdd238a2807c15459639333c52d75110e80132",
+    "bytes": 101929
+  },
+  {
+    "path": "crates/iceberg/src/writer/file_writer/rolling_writer.rs",
+    "sha256": "69f4cf871226c8ce07e1c57a3e8403c6f6485df98e586e93fef72f93e6e8c170",
+    "bytes": 19008
+  },
+  {
+    "path": "crates/iceberg/src/writer/mod.rs",
+    "sha256": "ec3ad85842ef25c20adebcee8d1ef15c38bd6d09fd2b1badf30af0136fa3c893",
+    "bytes": 19936
+  },
+  {
+    "path": "crates/iceberg/src/writer/partitioning/clustered_writer.rs",
+    "sha256": "755097709f8a784f0ffa106a5b13a9f933475cadadb149a11b6e8895174fca1a",
+    "bytes": 19686
+  },
+  {
+    "path": "crates/iceberg/src/writer/partitioning/fanout_writer.rs",
+    "sha256": "80b172c274c71f88e0bf678253145e221ecd71833012f87efdfe96a24b9d4bbf",
+    "bytes": 14748
+  },
+  {
+    "path": "crates/iceberg/src/writer/partitioning/mod.rs",
+    "sha256": "0f21767ae95321ddd308f109f8eab2885e1d641a3a057ff423936608630c7ef2",
+    "bytes": 2229
+  },
+  {
+    "path": "crates/iceberg/src/writer/partitioning/unpartitioned_writer.rs",
+    "sha256": "a35d3f131add3478708130df86684b62cc1a6424cfa173fb72bd4b2e8b48d208",
+    "bytes": 6993
+  },
+  {
+    "path": "crates/iceberg/testdata/avro_schema_manifest_entry.json",
+    "sha256": "d77eaada5806bfd6b1de0de2c2fcd3c5267ee1f0b0d72c10b2a1bde9a215774f",
+    "bytes": 7562
+  },
+  {
+    "path": "crates/iceberg/testdata/avro_schema_manifest_file_v1.json",
+    "sha256": "a0e991bf968b3aa8866aa8b1fad43e9494f1623b431ba9488bf7b05e97edc9f0",
+    "bytes": 3010
+  },
+  {
+    "path": "crates/iceberg/testdata/avro_schema_manifest_file_v2.json",
+    "sha256": "a06d11a305c88d00fda07bacf6afc910691b1daedbcdd08487cb309c86925751",
+    "bytes": 3241
+  },
+  {
+    "path": "crates/iceberg/testdata/example_empty_table_metadata_v2.json",
+    "sha256": "161501a17fe7f2c74f4b27aaaeda83b0b6b48932efe9771ff54d493a8160df81",
+    "bytes": 1826
+  },
+  {
+    "path": "crates/iceberg/testdata/example_table_metadata_v2.json",
+    "sha256": "8a78e0a9dcfe0cc7a4188c196fef03e193a9f6d47fd04b7941895989958c82cc",
+    "bytes": 2615
+  },
+  {
+    "path": "crates/iceberg/testdata/example_table_metadata_v2_deep_history.json",
+    "sha256": "a931bb3c7216885e881a25040b55704d53109fe9f943a22c176ab35d178eaf00",
+    "bytes": 3331
+  },
+  {
+    "path": "crates/iceberg/testdata/example_table_metadata_v2_partition_evolution.json",
+    "sha256": "c01b71620ca9de7c6cfac709160754812808441fd1dac41babb478caacf4557b",
+    "bytes": 3787
+  },
+  {
+    "path": "crates/iceberg/testdata/manifests_lists/README.md",
+    "sha256": "bf95654900a7a34afc8ae23cebd06e6bbf64d4efc58e0df65ac03747c63f09a2",
+    "bytes": 1794
+  },
+  {
+    "path": "crates/iceberg/testdata/manifests_lists/manifest-list-v2-1.avro",
+    "sha256": "efa8557a8ce4a8f46fb380f047243befafc15bdcd0708274c64a990f81b7a16a",
+    "bytes": 4247
+  },
+  {
+    "path": "crates/iceberg/testdata/manifests_lists/manifest-list-v2-2.avro",
+    "sha256": "e47535fa0b0645a26df31d4712ad210d41dbdc626ea01e8a1281a41436fc30a0",
+    "bytes": 4218
+  },
+  {
+    "path": "crates/iceberg/testdata/manifests_lists/manifest-list-v3-encrypted.avro",
+    "sha256": "205f828941c342eff962548139ee7a53309d710f527fad2a6efde27483205bd3",
+    "bytes": 1568
+  },
+  {
+    "path": "crates/iceberg/testdata/puffin/java-generated/empty-puffin-uncompressed.bin",
+    "sha256": "e11725030fcc6bd11a2d7249d87fd1717c9b8c7df55d070418b4cc00a4da953e",
+    "bytes": 32
+  },
+  {
+    "path": "crates/iceberg/testdata/puffin/java-generated/sample-metric-data-compressed-zstd.bin",
+    "sha256": "5854d108cb01169e3951b14463e5ec0fb7cd2845d17bf2a4b338308ccceb26a3",
+    "bytes": 417
+  },
+  {
+    "path": "crates/iceberg/testdata/puffin/java-generated/sample-metric-data-uncompressed.bin",
+    "sha256": "23bd3eab427835f39c769867952699bbde99a6589081c52c670704801af0bea9",
+    "bytes": 355
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataUnsupportedVersion.json",
+    "sha256": "672e2d36253fb5d87a1a24bc289954d2ac7f9618099553814ad53a46c0a17e01",
+    "bytes": 704
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV1Compat.json",
+    "sha256": "65e2b531e9ee897a03424e0f9cd68a680ad2680a6761d9a23eda46cee14749f0",
+    "bytes": 2841
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV1NoValidSchema.json",
+    "sha256": "ddde6d661ab9882d2ad3329dc1a8a7bed6f12021f89c1dfa29b631ac632b70bc",
+    "bytes": 864
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV1PartitionSpecsWithoutDefaultId.json",
+    "sha256": "dd15fd09a85bab2226eab9fab23a9ff2eb59e1ea13fccddcde50f058115c7faa",
+    "bytes": 1058
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV1SchemasWithoutCurrentId.json",
+    "sha256": "8d377e7ae2ea0a121a6220c2e32c7f451370e4de42362afe55ec0d7225642b00",
+    "bytes": 1264
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV1Valid.json",
+    "sha256": "3cf9ab3d20da58b63a2336c3d3e47555bfe8b087c6c1eeda86fe365126b93558",
+    "bytes": 785
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2CurrentSchemaNotFound.json",
+    "sha256": "f8662240e81a9bb57cd5b404a0ca418ac2e6025ac68bc3e3f5f83b4c04abf141",
+    "bytes": 1713
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2MissingLastPartitionId.json",
+    "sha256": "5bb08f44ecb63e1c54ceda1286f74835db57d54260a25afe1d5e4015e5ba48e6",
+    "bytes": 1428
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2MissingPartitionSpecs.json",
+    "sha256": "254b6622536e1cabda8389fbdad7863ab4a1fa3e388060884c5c16e988a51784",
+    "bytes": 1321
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2MissingSchemas.json",
+    "sha256": "f9ff49480553c0d41f4446a1fd2e8cfbb26ad99fbc85db27cb23352a9cba0d2d",
+    "bytes": 1379
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2MissingSortOrder.json",
+    "sha256": "18eb09b3b806bd1173b9eba63ccd4e494a09cb5cd87ab6a8fa3442e5e39fdcb9",
+    "bytes": 1044
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2Valid.json",
+    "sha256": "5218e13f623ce46ebf5bace0f2278b2ee812f1c629b384c39df07c5828056bd8",
+    "bytes": 2487
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV2ValidMinimal.json",
+    "sha256": "13f80ed2c3bb8b38b29dd33c9aa6aa4fbc2a01545851990edff3996dccc080a3",
+    "bytes": 1401
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV3ValidEncryption.json",
+    "sha256": "a31cb1e8244f52a68fe3d2794ca185a4118b3d1ea865517f80959fce6d1f35bb",
+    "bytes": 1861
+  },
+  {
+    "path": "crates/iceberg/testdata/table_metadata/TableMetadataV3ValidMinimal.json",
+    "sha256": "39fd66b7d75faeb9ba75eda907a10f8b8b224ccfed37d312a88254eb898811d7",
+    "bytes": 1483
+  },
+  {
+    "path": "crates/iceberg/testdata/view_metadata/ViewMetadataUnsupportedVersion.json",
+    "sha256": "19bac0a5dba44b2941dac23bad866e7cf9111692d0b142349112e08e350df400",
+    "bytes": 1208
+  },
+  {
+    "path": "crates/iceberg/testdata/view_metadata/ViewMetadataV1CurrentVersionNotFound.json",
+    "sha256": "caeb99230b49a6209a3ed7a3c74ff307bb5a63ba5c4cc5f559e834ba7833a862",
+    "bytes": 1208
+  },
+  {
+    "path": "crates/iceberg/testdata/view_metadata/ViewMetadataV1MissingCurrentVersion.json",
+    "sha256": "a712a3439c92ea9a50bf07099cec40dbf144aefa6caea8f3b53ad6db76d69caf",
+    "bytes": 1181
+  },
+  {
+    "path": "crates/iceberg/testdata/view_metadata/ViewMetadataV1MissingSchema.json",
+    "sha256": "2191ef99e3f80a526695d373435eee7f1755019395507fb388011d39b2aacdac",
+    "bytes": 1159
+  },
+  {
+    "path": "crates/iceberg/testdata/view_metadata/ViewMetadataV1SchemaNotFound.json",
+    "sha256": "4df1205fec40c90009af761d9713d13b468d86352699f142510f08e191769352",
+    "bytes": 1208
+  },
+  {
+    "path": "crates/iceberg/testdata/view_metadata/ViewMetadataV1Valid.json",
+    "sha256": "ef1d6f4a2936c536d3d7b7c79cc41849c85f382eb1382b9bbc89b54a0038e490",
+    "bytes": 1208
+  },
+  {
+    "path": "crates/integrations/datafusion/Cargo.toml",
+    "sha256": "d3b33f67ffe50fb3e4edec56371da8bb285e19ab76eef931a777e5ade949ff15",
+    "bytes": 1608
+  },
+  {
+    "path": "crates/integrations/datafusion/DEPENDENCIES.rust.tsv",
+    "sha256": "10cbe024f4be2795702a5bb341c1d93588e1b7baecaefb45b8483b6dfe0b76e7",
+    "bytes": 15028
+  },
+  {
+    "path": "crates/integrations/datafusion/LICENSE",
+    "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "bytes": 11357
+  },
+  {
+    "path": "crates/integrations/datafusion/NOTICE",
+    "sha256": "35bc387f8d998b4aa2dfb824a97c9f9a6588c02fa973d83afc316c3ce5ae4734",
+    "bytes": 173
+  },
+  {
+    "path": "crates/integrations/datafusion/README.md",
+    "sha256": "cc88e8f64729a38ebcbd81b7bbe7343cd9b5558956b2d46fd2162d2cdac910a5",
+    "bytes": 945
+  },
+  {
+    "path": "crates/integrations/datafusion/public-api.txt",
+    "sha256": "1304206bffab70138089376b51264d011d2b390713d02b4932e7847218523a31",
+    "bytes": 23134
+  },
+  {
+    "path": "crates/integrations/datafusion/src/catalog.rs",
+    "sha256": "970534e40f594d6175aa1084ce1b8527afe44424fb3beae8a181edd15322b197",
+    "bytes": 3386
+  },
+  {
+    "path": "crates/integrations/datafusion/src/error.rs",
+    "sha256": "a326c21b59af1108cc7cc96e404cc24d8ccdc6a227719e411f4ce23456cb0889",
+    "bytes": 1376
+  },
+  {
+    "path": "crates/integrations/datafusion/src/lib.rs",
+    "sha256": "8374331cebd407ea5cdd6f8a10ea3c6f73153c894a561831e43dddc09ad1823a",
+    "bytes": 1031
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/commit.rs",
+    "sha256": "31c2f666998b3086c2c95cabd659b14d968d491a6c38a6cd5dbdcb3806b1a7c3",
+    "bytes": 25999
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/expr_to_predicate.rs",
+    "sha256": "18ac99f1fa1373be174f7b42180cb9e6e733974e854e294e43dd7b9974e1862f",
+    "bytes": 37988
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/metadata_scan.rs",
+    "sha256": "cb512a040654533271f1b431699736a5faef1d559744a521596e59a6cd417e51",
+    "bytes": 3239
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/mod.rs",
+    "sha256": "c6e548483b24607d2efb22d37f724063e5836e0c987ebc66ad4ce1af25866e40",
+    "bytes": 1196
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/project.rs",
+    "sha256": "a75880b84b3c16145675abf6ce82916b7886497602d824c29d59cca6fd99d5bc",
+    "bytes": 21789
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/repartition.rs",
+    "sha256": "117266f16c27d39500497b41658c9dd8e085099b4117df6cae7080d207efcf96",
+    "bytes": 32486
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/scan.rs",
+    "sha256": "c8abe282d70ed793d67713da9903825b5fae438c8a4ece0d40d019e72269497d",
+    "bytes": 8117
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/sort.rs",
+    "sha256": "e1b7362b6f8fc3114a3ee5d6cc55a206999562b17b87c82dbe562975ed27757e",
+    "bytes": 9212
+  },
+  {
+    "path": "crates/integrations/datafusion/src/physical_plan/write.rs",
+    "sha256": "a36c881abb4a26e015b75b07a8d69647e3597bfb7d5b8f788ac189f7c1db8a57",
+    "bytes": 23581
+  },
+  {
+    "path": "crates/integrations/datafusion/src/schema.rs",
+    "sha256": "09f5e8191cd8d895c2e0e7d8d6b44023cd8d0057e39f7d09797040121637c8a3",
+    "bytes": 16733
+  },
+  {
+    "path": "crates/integrations/datafusion/src/table/metadata_table.rs",
+    "sha256": "004990b7cc0e27f8aa5a4187d3e4ef14e6f1c75489d5880eab6f91a235856459",
+    "bytes": 3189
+  },
+  {
+    "path": "crates/integrations/datafusion/src/table/mod.rs",
+    "sha256": "01eba7efe4f6595ed319ea2f1b9191135a1631cffae15f855724c37e5e5891bd",
+    "bytes": 31360
+  },
+  {
+    "path": "crates/integrations/datafusion/src/table/table_provider_factory.rs",
+    "sha256": "99716ece8187cff0814a9be65cb6637194d9cf277e5692f6247ca28bff7635e9",
+    "bytes": 11597
+  },
+  {
+    "path": "crates/integrations/datafusion/src/task_writer.rs",
+    "sha256": "37bfc298a9ee0d38d6302ae3171a0eeff0d8d19a5115312062f49eaddbaf4d2b",
+    "bytes": 19902
+  },
+  {
+    "path": "crates/integrations/datafusion/testdata/table_metadata/TableMetadataV2.json",
+    "sha256": "f4b5cd6e166e73ab49d4b54750408a360e06d0fcb16ae0491eb2e97a4cc91b5b",
+    "bytes": 2459
+  },
+  {
+    "path": "crates/integrations/datafusion/tests/integration_datafusion_test.rs",
+    "sha256": "297386bd8262fabd764023adf3b8f87a8b6de3a4cfc3cefb29e077aea2107597",
+    "bytes": 32735
+  },
+  {
+    "path": "crates/integrations/datafusion/tests/test_data/TableMetadataV2Valid.json",
+    "sha256": "5218e13f623ce46ebf5bace0f2278b2ee812f1c629b384c39df07c5828056bd8",
+    "bytes": 2487
+  },
+  {
+    "path": "crates/property-macro/Cargo.toml",
+    "sha256": "2ff7b6da7d572b50b9a2512586c0e8d16123b3ba9284efed90207612ea0a2887",
+    "bytes": 1520
+  },
+  {
+    "path": "crates/property-macro/LICENSE",
+    "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "bytes": 11357
+  },
+  {
+    "path": "crates/property-macro/NOTICE",
+    "sha256": "35bc387f8d998b4aa2dfb824a97c9f9a6588c02fa973d83afc316c3ce5ae4734",
+    "bytes": 173
+  },
+  {
+    "path": "crates/property-macro/README.md",
+    "sha256": "c6d394b9a913a0dd60b57afa4d81bf3cfbc1465179e29c4b3ebb6639691ec577",
+    "bytes": 13224
+  },
+  {
+    "path": "crates/property-macro/public-api.txt",
+    "sha256": "f598f2bfc0b5e6e7f63c325f93cf5e89a6b8867103394d9f6049e2a0648ff617",
+    "bytes": 150
+  },
+  {
+    "path": "crates/property-macro/src/lib.rs",
+    "sha256": "459ab936869c64d5514a45599ddfd6291b912fef49ede96dd9aacdaa814e7914",
+    "bytes": 1756
+  },
+  {
+    "path": "crates/property-macro/src/properties.rs",
+    "sha256": "0508b3e330be817b8c8a7c5a7af399ed9b54afe9917569a25524070425969459",
+    "bytes": 21247
+  },
+  {
+    "path": "crates/property-macro/src/properties_view.rs",
+    "sha256": "1321889347b24b8e99143252f9ce4689d10ae314eb97ee9014b0460bbe5dbc22",
+    "bytes": 6843
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/additional_keys_without_parse_properties.rs",
+    "sha256": "7444817af50226528b10a776e157d68b0778e9981ff16c01757456ef2d4625e3",
+    "bytes": 1008
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/additional_keys_without_parse_properties.stderr",
+    "sha256": "30f6d6f05cffb557a56a40f5ff602dced65d5f5bf1e55d4634d1f4b8d707ed5a",
+    "bytes": 296
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/missing_property.rs",
+    "sha256": "ef8e9825af4e0684445f5be9f9a58854144d169907e1d151ecc45f5d032a40a8",
+    "bytes": 923
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/missing_property.stderr",
+    "sha256": "4dbeec6d6973757a53941492eac02f42d18793be8929045eafdb6ad7b4b27ed1",
+    "bytes": 169
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/multiple_sources.rs",
+    "sha256": "7f7aa957399fcc05d407da3e80111091ddcb368337abe6a4e1f507a1ee5cf9df",
+    "bytes": 1049
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/multiple_sources.stderr",
+    "sha256": "e59ad264efcc8bb9a9e2ecd6bfa0ffc1f3bdb6897f22a1ac048930771604fc2d",
+    "bytes": 332
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/nested_default.rs",
+    "sha256": "44b691099ba9df2b644db5267b9cf84018d11eb62846c79913ef07144ef1fef5",
+    "bytes": 1073
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/nested_default.stderr",
+    "sha256": "83ed8d85dca75083f6a900e86ee53ed562bdc65a2afd3a1397016c15976b6fd6",
+    "bytes": 297
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/parse_properties_without_additional_keys.rs",
+    "sha256": "d7d21664afea043a9414b1cb68d8b406a4608c983067bd18da68c775c5c8b017",
+    "bytes": 1224
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/parse_properties_without_additional_keys.stderr",
+    "sha256": "a05107a733d65d2b66f269e9e69b72f67be44ed08c591ccc9c6773d0b1f940b4",
+    "bytes": 302
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/prefix_default.rs",
+    "sha256": "3bcc0990bb0ff4fce0aed34251085fc2615afd8600ebba6b1f94777948773cc5",
+    "bytes": 1033
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/prefix_default.stderr",
+    "sha256": "9ba6706b042dfbf62ac99e9fbd8423ed20b08c15d12f2468ba937fa2864901cf",
+    "bytes": 317
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/prefix_non_map.rs",
+    "sha256": "3950ae89b69b66bdf5e92a20539162ca5aff597c2ed5dd6fad28478c29c43e4b",
+    "bytes": 956
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/derive-properties/prefix_non_map.stderr",
+    "sha256": "e3404a979c9725804b89f0a14dd441a999bdd4901b62b27296a65a5b189d1d0b",
+    "bytes": 177
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_additional_keys_without_parse_properties.rs",
+    "sha256": "21db52e1db2e95717f61628da6e299da40ee1e02ad8a75afb2a3648ba2f2b284",
+    "bytes": 1027
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_additional_keys_without_parse_properties.stderr",
+    "sha256": "d6ba206abe73a87778f4a39684a9dacf8ca5fa130319b27916de81b67ea40621",
+    "bytes": 311
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_generic_declaration.rs",
+    "sha256": "49eaa889310b3cc22de7463b9f7a6f96e2a8d27fddd171bfaecc0781a885863d",
+    "bytes": 994
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_generic_declaration.stderr",
+    "sha256": "e4392b9772681cc363f288064c0cc4699b79d2694f88658cffd93435d34fbbb9",
+    "bytes": 206
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_missing_property.rs",
+    "sha256": "f055d007d47bb740d52c443c1fbf123fe94ba82b980a000dfd53b76decaf8686",
+    "bytes": 938
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_missing_property.stderr",
+    "sha256": "5b9f1dd2ab3cdec429cab05a6649db4fd4a3c223789986eb8b02957c9f11be19",
+    "bytes": 180
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_multiple_sources.rs",
+    "sha256": "69bf79a24e720814d77d60f2c568412d73bc982d09eccecc27f98329031ecca1",
+    "bytes": 1068
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_multiple_sources.stderr",
+    "sha256": "9372581b8ea53f7174675b289a1fb96c544b5314f493237d45b28edb81f59a28",
+    "bytes": 631
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_nested_default.rs",
+    "sha256": "880960557c5a13063a5e1b0f7aa30d883cece47fa3b91dff93b0a767994fd180",
+    "bytes": 1111
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_nested_default.stderr",
+    "sha256": "ab8352f77f61c9cbc0be5bce14fd87cd466c16523e8ec129bd70351c6ab5ffbd",
+    "bytes": 320
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_parse_properties_without_additional_keys.rs",
+    "sha256": "a6a00c4055fbce9036c61205ca62877bf1d475c6fcab3e5039aa7803b096e2dc",
+    "bytes": 1243
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_parse_properties_without_additional_keys.stderr",
+    "sha256": "58f1d9c6ed7d3c7ca10cb7bd6660b055e4e46e344b50de0b316c55d2fadb5f8d",
+    "bytes": 317
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_prefix_default.rs",
+    "sha256": "513247b8c099404494a08a3e4d26cc8b4cec1ff8717b33e20fbb1e62e06be18c",
+    "bytes": 1052
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_prefix_default.stderr",
+    "sha256": "ce2ac2057eb49048e56d05e68516f4dd26210083ab155857fc760ca397f9085c",
+    "bytes": 614
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_prefix_non_map.rs",
+    "sha256": "a623df6ee775c9ae603698b1268c0bf087d004ed0ab7a7fb1c9e22e7d09d4850",
+    "bytes": 975
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_prefix_non_map.stderr",
+    "sha256": "05f42a82f57664bf9c60e96b7451d16c37e3d3800acd1ef342bef82952ae514a",
+    "bytes": 188
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_tuple_declaration.rs",
+    "sha256": "bb2cc108a0a4e4476646e7215a0417d6f708ec422ed45b1270690b66bb6e0da5",
+    "bytes": 950
+  },
+  {
+    "path": "crates/property-macro/tests/compile-fail/properties-view/view_tuple_declaration.stderr",
+    "sha256": "d4729aff9db55fa75c91330f2925b0c09b6c1827cb1e4e0e5b3c1ed7824cfad2",
+    "bytes": 255
+  },
+  {
+    "path": "crates/property-macro/tests/compile_fail.rs",
+    "sha256": "151361600792857e6d619508c52e37aed6d8e3f4b3f8d3c08a185a07ba983dd6",
+    "bytes": 1105
+  },
+  {
+    "path": "crates/property-macro/tests/properties_derive.rs",
+    "sha256": "3a88ed932697558f0b2459eca7ced448e5e86f58e9394c2d461706c033fd380f",
+    "bytes": 9902
+  },
+  {
+    "path": "crates/property-macro/tests/properties_view.rs",
+    "sha256": "bcfc5b6243623fbd1ee0058fc4e1e8d5fbe812aaee250a7152e08164a1105f74",
+    "bytes": 6495
+  },
+  {
+    "path": "crates/test_utils/Cargo.toml",
+    "sha256": "b5f8d2106440b0f69b0e0e3c489a822119484f2dff713024f5eadb4fe444fe07",
+    "bytes": 1174
+  },
+  {
+    "path": "crates/test_utils/DEPENDENCIES.rust.tsv",
+    "sha256": "a4835f1ec8036199271c16c60ff2725340045630f6f08fc11944f6f72ce3050e",
+    "bytes": 10469
+  },
+  {
+    "path": "crates/test_utils/src/lib.rs",
+    "sha256": "930940c7b70ce27ce1e717f6cb15fb118036c10d40bb04f4423a3fdd0d5ddef5",
+    "bytes": 4847
+  }
+]

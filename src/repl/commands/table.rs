@@ -92,7 +92,10 @@ pub fn handle_drop(
 
     let table_dir = data_dir.join("tables").join(table_name);
     let deletion = if table_dir.exists() {
-        std::fs::remove_dir_all(&table_dir)
+        rust_olap::file_lifetime::with_local_mutation(|| {
+            std::fs::remove_dir_all(&table_dir)?;
+            Ok(())
+        })
     } else {
         Ok(())
     };

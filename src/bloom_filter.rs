@@ -102,16 +102,49 @@ impl BloomFilterSet {
         url: &str,
         metadata: Arc<ParquetMetaData>,
     ) -> Result<Self> {
+        let requested = metadata
+            .row_groups()
+            .iter()
+            .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
+            .map(|column| column.column_descr().name().to_owned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        Self::load_columns_from_object_store(config, url, metadata, &requested).await
+    }
+
+    /// Load requested physical columns only, retaining conservative row-group
+    /// coverage. The caller may request other columns independently later.
+    pub(crate) async fn load_columns_from_object_store(
+        config: &ObjectStorageConfig,
+        url: &str,
+        metadata: Arc<ParquetMetaData>,
+        requested: &[String],
+    ) -> Result<Self> {
         let store = object_storage::build_object_store(config)?;
         let key = object_storage::key_from_s3_url(url, &config.bucket)
             .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-        let obj_path = object_store::path::Path::from(key);
+        Self::load_columns_from_store(
+            store,
+            object_store::path::Path::from(key),
+            metadata,
+            requested,
+        )
+        .await
+    }
 
+    async fn load_columns_from_store(
+        store: Arc<dyn object_store::ObjectStore>,
+        obj_path: object_store::path::Path,
+        metadata: Arc<ParquetMetaData>,
+        requested: &[String],
+    ) -> Result<Self> {
+        let requested = requested.iter().map(String::as_str).collect::<HashSet<_>>();
         // Reuse the cached footer so the builder issues NO footer read. The
         // reader only ever services the ranged bloom-region gets below.
         let reader = ObjectStoreParquetReader::new(store, obj_path);
         let arrow_meta = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())
-            .with_context(|| format!("failed to wrap Parquet metadata for {url}"))?;
+            .context("failed to wrap Parquet metadata for requested bloom columns")?;
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
 
         let num_row_groups = builder.metadata().num_row_groups();
@@ -134,6 +167,10 @@ impl BloomFilterSet {
                     .name()
                     .to_owned();
 
+                if !requested.contains(col_name.as_str()) {
+                    continue;
+                }
+
                 match builder
                     .get_row_group_column_bloom_filter(rg_idx, col_idx)
                     .await
@@ -143,11 +180,12 @@ impl BloomFilterSet {
                         columns.entry(col_name).or_default().push(sbbf);
                     }
                     Ok(None) => {
-                        // No bloom filter for this column in this row group.
+                        // Missing coverage in even one group cannot prove absence.
+                        poisoned_columns.insert(col_name);
                     }
                     Err(e) => {
                         tracing::debug!(
-                            "bloom filter: error reading remote filter for column '{col_name}' in {url} row group {rg_idx}: {e}"
+                            "bloom filter: error reading remote filter for column '{col_name}' row group {rg_idx}: {e}"
                         );
                         poisoned_columns.insert(col_name);
                     }
@@ -213,7 +251,7 @@ impl CacheableIndex for BloomFilterSet {
                         columns.entry(col_name).or_default().push(sbbf);
                     }
                     Ok(None) => {
-                        // No bloom filter for this column in this row group — skip.
+                        poisoned_columns.insert(col_name);
                     }
                     Err(e) => {
                         tracing::debug!(
@@ -449,5 +487,444 @@ mod tests {
             Arc::ptr_eq(&bfs, &bfs2),
             "second access should return the same Arc (cache hit)"
         );
+    }
+    mod requested_remote_blooms {
+        use super::*;
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use futures::stream::BoxStream;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{
+            CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload,
+            PutResult,
+        };
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use parquet::schema::types::ColumnPath;
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct RangeStore {
+            inner: object_store::memory::InMemory,
+            ranges: Mutex<Vec<Range<u64>>>,
+        }
+        impl std::fmt::Display for RangeStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("BloomRangeStore")
+            }
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for RangeStore {
+            async fn put_opts(
+                &self,
+                path: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(path, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                path: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(path, opts).await
+            }
+            async fn get_opts(
+                &self,
+                path: &ObjectPath,
+                opts: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                assert!(
+                    !opts.head,
+                    "cached-footer bloom loading must not issue HEAD"
+                );
+                let Some(GetRange::Bounded(range)) = &opts.range else {
+                    panic!("bloom GET must have a bounded range")
+                };
+                self.ranges.lock().unwrap().push(range.clone());
+                self.inner.get_opts(path, opts).await
+            }
+            fn delete_stream(
+                &self,
+                paths: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(paths)
+            }
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                opts: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, opts).await
+            }
+        }
+
+        fn bloom_bytes() -> (bytes::Bytes, Arc<ParquetMetaData>, Arc<Schema>) {
+            bloom_bytes_with_a(vec!["a", "z", "a", "z"])
+        }
+
+        fn bloom_bytes_with_a(
+            values: Vec<&str>,
+        ) -> (bytes::Bytes, Arc<ParquetMetaData>, Arc<Schema>) {
+            let schema = Arc::new(Schema::new(
+                ["A", "B", "unused"]
+                    .map(|name| Field::new(name, DataType::Utf8, false))
+                    .to_vec(),
+            ));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(values)),
+                    Arc::new(StringArray::from(vec!["a", "z", "a", "z"])),
+                    Arc::new(StringArray::from(vec![
+                        "unused-one",
+                        "unused-two",
+                        "unused-three",
+                        "unused-four",
+                    ])),
+                ],
+            )
+            .unwrap();
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .set_bloom_filter_enabled(true)
+                .set_column_bloom_filter_max_ndv(ColumnPath::from("A"), 4)
+                .set_column_bloom_filter_max_ndv(ColumnPath::from("B"), 4)
+                .set_column_bloom_filter_max_ndv(ColumnPath::from("unused"), 100_000)
+                .set_column_bloom_filter_fpp(ColumnPath::from("unused"), 1e-16)
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let bytes = bytes::Bytes::from(bytes);
+            let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+            let metadata = Arc::new(reader.metadata().clone());
+            assert_eq!(metadata.num_row_groups(), 2);
+            (bytes, metadata, schema)
+        }
+
+        fn bloom_ranges(metadata: &ParquetMetaData, index: usize) -> Vec<Range<u64>> {
+            metadata
+                .row_groups()
+                .iter()
+                .map(|group| {
+                    let column = group.column(index);
+                    let start = u64::try_from(column.bloom_filter_offset().unwrap()).unwrap();
+                    let length = u64::try_from(column.bloom_filter_length().unwrap()).unwrap();
+                    start..start + length
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn requested_bloom_io_reads_only_its_column_regions() {
+            let (bytes, metadata, _) = bloom_bytes();
+            let unused = bloom_ranges(&metadata, 2);
+            for (index, name) in [(1, "B"), (0, "A")] {
+                let store = Arc::new(RangeStore::default());
+                let path = ObjectPath::from("actual.parquet");
+                store.put(&path, bytes.clone().into()).await.unwrap();
+                let requested = bloom_ranges(&metadata, index);
+                assert!(
+                    unused.iter().all(
+                        |range| range.end - range.start > requested[0].end - requested[0].start
+                    )
+                );
+                let loaded = BloomFilterSet::load_columns_from_store(
+                    store.clone(),
+                    path,
+                    Arc::clone(&metadata),
+                    &[name.to_owned()],
+                )
+                .await
+                .unwrap();
+                assert!(loaded.is_absent(name, b"m"));
+                assert!(!loaded.is_absent(name, b"a"));
+                assert!(!loaded.is_absent(name, b"z"));
+                assert_eq!(loaded.columns.len(), 1);
+                let reads = store.ranges.lock().unwrap().clone();
+                assert!(!reads.is_empty());
+                assert!(
+                    reads.iter().all(|read| requested
+                        .iter()
+                        .any(|allowed| allowed.start <= read.start && read.end <= allowed.end)),
+                    "GETs must exclude footer, data and unused-column bloom bytes: {reads:?}"
+                );
+                assert!(
+                    requested
+                        .iter()
+                        .all(|allowed| reads.iter().any(|read| read.start == allowed.start))
+                );
+            }
+        }
+
+        fn without_second_group_coverage(
+            metadata: &ParquetMetaData,
+            malformed: bool,
+        ) -> Arc<ParquetMetaData> {
+            let mut groups = metadata.row_groups().to_vec();
+            let mut columns = groups[1].columns().to_vec();
+            columns[0] = columns[0]
+                .clone()
+                .into_builder()
+                .set_bloom_filter_offset(if malformed {
+                    columns[0].bloom_filter_offset()
+                } else {
+                    None
+                })
+                .set_bloom_filter_length(malformed.then_some(1))
+                .build()
+                .unwrap();
+            groups[1] = groups[1]
+                .clone()
+                .into_builder()
+                .set_column_metadata(columns)
+                .build()
+                .unwrap();
+            Arc::new(
+                metadata
+                    .clone()
+                    .into_builder()
+                    .set_row_groups(groups)
+                    .build(),
+            )
+        }
+
+        fn assert_local_incomplete_bloom_coverage(
+            bytes: &bytes::Bytes,
+            metadata: &ParquetMetaData,
+        ) {
+            use parquet::file::metadata::ParquetMetaDataWriter;
+            use parquet::file::writer::TrackedWrite;
+            use std::io::Write as _;
+
+            let footer_length =
+                u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+            let data_end = bytes.len() - 8 - usize::try_from(footer_length).unwrap();
+            let temporary = TempDir::new().unwrap();
+            let path = temporary.path().join("missing-rowgroup-bloom.parquet");
+            let mut output = TrackedWrite::new(std::fs::File::create(&path).unwrap());
+            output.write_all(&bytes[..data_end]).unwrap();
+            ParquetMetaDataWriter::new_with_tracked(output, metadata)
+                .finish()
+                .unwrap();
+            let rewritten = std::fs::read(&path).unwrap();
+            assert_eq!(
+                &rewritten[..data_end],
+                &bytes[..data_end],
+                "original data and bloom regions must remain unchanged"
+            );
+            let loaded = BloomFilterSet::load_from_path(&path).unwrap();
+            assert!(
+                !loaded.is_absent("A", b"m"),
+                "local incomplete row-group coverage cannot prove absence"
+            );
+            assert!(!loaded.is_absent("A", b"a"));
+            assert!(!loaded.is_absent("A", b"z"));
+            assert!(
+                loaded.is_absent("B", b"m"),
+                "local complete B coverage remains usable"
+            );
+        }
+
+        #[tokio::test]
+        async fn missing_or_unreadable_row_group_bloom_cannot_prove_absence() {
+            let (bytes, metadata, _) = bloom_bytes();
+            for malformed in [false, true] {
+                let store = Arc::new(RangeStore::default());
+                let path = ObjectPath::from("actual.parquet");
+                store.put(&path, bytes.clone().into()).await.unwrap();
+                let incomplete = without_second_group_coverage(&metadata, malformed);
+                if !malformed {
+                    assert_local_incomplete_bloom_coverage(&bytes, &incomplete);
+                }
+                let loaded = BloomFilterSet::load_columns_from_store(
+                    store,
+                    path,
+                    incomplete,
+                    &["A".to_owned(), "B".to_owned()],
+                )
+                .await
+                .unwrap();
+                assert!(
+                    !loaded.is_absent("A", b"m"),
+                    "partial A coverage cannot prune absent values"
+                );
+                assert!(
+                    !loaded.is_absent("A", b"z"),
+                    "present values must never be false-pruned"
+                );
+                assert!(
+                    loaded.is_absent("B", b"m"),
+                    "independent complete column remains usable"
+                );
+            }
+        }
+        fn absent_request(column: &str) -> crate::segment_query::AggregationRequest {
+            crate::segment_query::AggregationRequest {
+                group_by: vec![],
+                aggregates: vec![],
+                predicates: vec![crate::segment_query::EqualityPredicate {
+                    column: column.to_owned(),
+                    value: "m".to_owned(),
+                }],
+                range_predicates: vec![],
+                exclusion_predicates: vec![],
+            }
+        }
+
+        #[tokio::test]
+        async fn segment_remote_bloom_coverage_accumulates_a_then_b_then_a() {
+            use crate::segment_query::Segment;
+            let (bytes, _, schema) = bloom_bytes();
+            let temporary = TempDir::new().unwrap();
+            let config = Arc::new(ObjectStorageConfig {
+                endpoint: object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+                bucket: format!("incremental-bloom-{}", ulid::Ulid::new()),
+                access_key_id: "test".to_owned(),
+                secret_access_key: "test".to_owned(),
+                region: "us-east-1".to_owned(),
+                allow_http: true,
+            });
+            let size = u64::try_from(bytes.len()).unwrap();
+            object_storage::build_object_store(&config)
+                .unwrap()
+                .put(&ObjectPath::from("immutable.parquet"), bytes.into())
+                .await
+                .unwrap();
+            let location = format!("s3://{}/immutable.parquet", config.bucket);
+            let segment = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
+                temporary.path().to_owned(),
+                schema,
+                None,
+                None,
+                None,
+                4,
+                Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                None,
+                None,
+                None,
+                Some(location),
+                size,
+            )
+            .with_object_store_config(config);
+            assert!(!temporary.path().join("data.parquet").exists());
+            let a = absent_request("A");
+            let b = absent_request("B");
+            segment.ensure_bloom(&a.predicates).await.unwrap();
+            assert!(segment.can_prune(&a));
+            assert!(!segment.can_prune(&b), "loading A must not mark B covered");
+            segment.ensure_bloom(&b.predicates).await.unwrap();
+            assert!(segment.can_prune(&a));
+            assert!(segment.can_prune(&b));
+            segment.ensure_bloom(&a.predicates).await.unwrap();
+            assert!(segment.can_prune(&a));
+            assert!(segment.can_prune(&b));
+            let mut present = a;
+            present.predicates[0].value = "z".to_owned();
+            assert!(!segment.can_prune(&present));
+        }
+        async fn publish_bloom_version(
+            directory: &Path,
+            config: &Arc<ObjectStorageConfig>,
+            key: &str,
+            bytes: bytes::Bytes,
+            schema: Arc<Schema>,
+        ) -> crate::parquet_segment::ParquetSegment {
+            let size = u64::try_from(bytes.len()).unwrap();
+            object_storage::build_object_store(config)
+                .unwrap()
+                .put(&ObjectPath::from(key), bytes.into())
+                .await
+                .unwrap();
+            crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
+                directory.to_owned(),
+                schema,
+                None,
+                None,
+                None,
+                4,
+                Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
+                None,
+                None,
+                None,
+                Some(format!("s3://{}/{key}", config.bucket)),
+                size,
+            )
+            .with_object_store_config(Arc::clone(config))
+        }
+
+        #[tokio::test]
+        async fn late_old_remote_bloom_fill_does_not_pollute_new_immutable_handle() {
+            use crate::segment_query::Segment;
+            let (old_bytes, _, schema) = bloom_bytes();
+            let (new_bytes, _, new_schema) = bloom_bytes_with_a(vec!["a", "m", "a", "z"]);
+            assert_eq!(schema, new_schema);
+            let old_directory = TempDir::new().unwrap();
+            let new_directory = TempDir::new().unwrap();
+            let config = Arc::new(ObjectStorageConfig {
+                endpoint: object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+                bucket: format!("versioned-bloom-{}", ulid::Ulid::new()),
+                access_key_id: "test".to_owned(),
+                secret_access_key: "test".to_owned(),
+                region: "us-east-1".to_owned(),
+                allow_http: true,
+            });
+            let old = publish_bloom_version(
+                old_directory.path(),
+                &config,
+                "old.parquet",
+                old_bytes,
+                Arc::clone(&schema),
+            )
+            .await;
+            let new = publish_bloom_version(
+                new_directory.path(),
+                &config,
+                "new.parquet",
+                new_bytes,
+                schema,
+            )
+            .await;
+            let absent = absent_request("A");
+            new.ensure_bloom(&absent.predicates).await.unwrap();
+            assert!(
+                !new.can_prune(&absent),
+                "new immutable generation contains m"
+            );
+            old.ensure_bloom(&absent.predicates).await.unwrap();
+            assert!(
+                old.can_prune(&absent),
+                "late old generation still proves m absent"
+            );
+            assert!(
+                !new.can_prune(&absent),
+                "late old fill must not overwrite new generation coverage"
+            );
+            for value in ["a", "z"] {
+                let mut present = absent.clone();
+                present.predicates[0].value = value.to_owned();
+                assert!(!old.can_prune(&present));
+                assert!(!new.can_prune(&present));
+            }
+        }
     }
 }

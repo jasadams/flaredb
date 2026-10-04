@@ -286,6 +286,7 @@ struct StatsAccumulator {
 ///
 /// Cache references are `Option` so segments without a particular index type
 /// (or running without caches in tests) can express that statically.
+#[derive(Clone)]
 pub struct SegmentIndexes {
     segment_dir: PathBuf,
     /// The index catalog seam (FLA Phase 1). Resolves "which artifact of kind T

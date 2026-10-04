@@ -195,6 +195,7 @@ pub async fn build_engine(
         Some(Arc::clone(&range_cache)),
     )
     .with_column_cache(Arc::clone(&column_cache))
+    .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
     .with_object_store_config(Arc::clone(object_store_config))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source))
     .with_iceberg_sink(Arc::clone(sink))
@@ -207,19 +208,28 @@ pub async fn build_engine(
         .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
-    let mut builder = SessionStateBuilder::new()
+    let runtime_builder = RuntimeEnvBuilder::new();
+    let runtime_builder = if config.memory_limit_bytes > 0 {
+        runtime_builder.with_memory_pool(memory_pool)
+    } else {
+        runtime_builder
+    };
+    let runtime_env = runtime_builder
+        .build_arc()
+        .context("read-replica: build DataFusion RuntimeEnv")?;
+    let session_config = session_config.with_extension(
+        crate::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
+            Arc::clone(&parquet_metadata_cache),
+            Arc::clone(&column_cache),
+        ),
+    );
+    let builder = SessionStateBuilder::new()
         .with_config(session_config)
+        .with_runtime_env(runtime_env)
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
         .with_physical_optimizer_rule(Arc::new(TopKPushdown))
         .with_query_planner(Arc::new(query_planner));
-    if config.memory_limit_bytes > 0 {
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_memory_pool(memory_pool)
-            .build_arc()
-            .context("read-replica: build DataFusion RuntimeEnv with memory pool")?;
-        builder = builder.with_runtime_env(runtime_env);
-    }
     let state = builder.build();
 
     let ctx = SessionContext::new_with_state(state);

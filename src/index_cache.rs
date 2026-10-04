@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -120,6 +122,34 @@ struct LruCacheInner<T> {
 struct LruEntry<T> {
     value: Arc<T>,
     byte_size: usize,
+    generation: IndexFileGeneration,
+}
+
+/// Identity of the immutable file backing a decoded index. Path reuse after
+/// compaction or index rebuild must not reuse a previous row-position space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexFileGeneration {
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl IndexFileGeneration {
+    fn read(path: &Path) -> Result<Self> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("read immutable index generation: {}", path.display()))?;
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
 }
 
 impl<T: CacheableIndex> IndexLruCache<T> {
@@ -157,6 +187,11 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         // `RUST_LOG=query_profile=debug`.
         let t_lock = std::time::Instant::now();
 
+        // Bind hits and loads to the selected immutable file generation.
+        // Storage snapshot callers hold their replacement barrier across this
+        // lookup; cache callers outside that barrier still reject raced fills.
+        let generation = IndexFileGeneration::read(idx_path)?;
+
         // Phase 1: Check cache (fast path).
         {
             let mut inner = self
@@ -165,7 +200,9 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                 .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
             let lock_wait_us = t_lock.elapsed().as_micros();
 
-            if let Some(entry) = inner.entries.get(idx_path) {
+            if let Some(entry) = inner.entries.get(idx_path)
+                && entry.generation == generation
+            {
                 let arc = Arc::clone(&entry.value);
                 touch_access_order(&mut inner.access_order, idx_path);
                 drop(inner);
@@ -178,6 +215,14 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                     "index cache get_or_load",
                 );
                 return Ok(arc);
+            }
+            if inner.entries.contains_key(idx_path) {
+                anyhow::ensure!(
+                    IndexFileGeneration::read(idx_path)? == generation,
+                    "{cache_name} index generation changed during cache lookup: {}",
+                    idx_path.display()
+                );
+                remove_cached_entry(&mut inner, idx_path);
             }
         } // Lock dropped here.
 
@@ -201,18 +246,48 @@ impl<T: CacheableIndex> IndexLruCache<T> {
             "index cache get_or_load",
         );
 
+        self.insert_loaded(idx_path, generation, arc, byte_size)
+    }
+
+    fn insert_loaded(
+        &self,
+        idx_path: &Path,
+        generation: IndexFileGeneration,
+        arc: Arc<T>,
+        byte_size: usize,
+    ) -> Result<Arc<T>> {
+        let cache_name = T::cache_name();
+        // Revalidate before deduplication/admission. A slow old-generation
+        // fill must never substitute its row IDs for a newer resident index.
+        let current = IndexFileGeneration::read(idx_path)?;
+        anyhow::ensure!(
+            current == generation,
+            "{cache_name} index generation changed during load: {}",
+            idx_path.display()
+        );
         // Phase 3: Re-acquire lock and insert (check for concurrent load).
         let mut inner = self
             .inner
             .lock()
             .map_err(|e| anyhow::anyhow!("{cache_name} index cache lock poisoned: {e}"))?;
 
-        // Another thread may have loaded this while we were reading.
-        if let Some(entry) = inner.entries.get(idx_path) {
+        // Check again under the cache lock before replacing an entry. A new
+        // generation may have been admitted between our stat and this lock.
+        anyhow::ensure!(
+            IndexFileGeneration::read(idx_path)? == generation,
+            "{cache_name} index generation changed before cache admission: {}",
+            idx_path.display()
+        );
+        // Another thread may have loaded this exact generation while we read.
+        if let Some(entry) = inner.entries.get(idx_path)
+            && entry.generation == generation
+        {
             let existing = Arc::clone(&entry.value);
             touch_access_order(&mut inner.access_order, idx_path);
+            drop(inner);
             return Ok(existing);
         }
+        remove_cached_entry(&mut inner, idx_path);
 
         // Evict LRU entries until there is room for the new entry.
         while inner.current_bytes + byte_size > inner.max_bytes && !inner.access_order.is_empty() {
@@ -238,6 +313,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                 LruEntry {
                     value: Arc::clone(&arc),
                     byte_size,
+                    generation,
                 },
             );
         }
@@ -251,13 +327,8 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     /// Called by the background indexer after rebuilding an index file
     /// to ensure queries pick up the new version.
     pub fn invalidate(&self, idx_path: &Path) {
-        if let Ok(mut inner) = self.inner.lock()
-            && let Some(entry) = inner.entries.remove(idx_path)
-        {
-            inner.current_bytes -= entry.byte_size;
-            if let Some(pos) = inner.access_order.iter().position(|p| p == idx_path) {
-                inner.access_order.remove(pos);
-            }
+        if let Ok(mut inner) = self.inner.lock() {
+            remove_cached_entry(&mut inner, idx_path);
         }
     }
 
@@ -280,6 +351,16 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     /// query without new disk loads (no new misses).
     pub fn miss_count(&self) -> u64 {
         self.miss_count.load(Ordering::Relaxed)
+    }
+}
+
+/// Retire one generation while preserving resident-byte and LRU accounting.
+fn remove_cached_entry<T>(inner: &mut LruCacheInner<T>, path: &Path) {
+    if let Some(entry) = inner.entries.remove(path) {
+        inner.current_bytes -= entry.byte_size;
+        if let Some(position) = inner.access_order.iter().position(|key| key == path) {
+            inner.access_order.remove(position);
+        }
     }
 }
 
@@ -398,6 +479,167 @@ mod tests {
         assert!(idx_path.exists(), "star-tree index file should exist");
 
         (tmp, idx_path)
+    }
+
+    /// Exercise the identical generation checks used by every cache adapter,
+    /// including an old fill finishing after a newer generation was admitted.
+    fn replace_warm_generation<T: CacheableIndex>(
+        path: &Path,
+        replacement: &Path,
+    ) -> (Arc<T>, Arc<T>) {
+        let cache = IndexLruCache::<T>::new(usize::MAX);
+        let generation = IndexFileGeneration::read(path).expect("original generation");
+        let original = cache.get_or_load(path).expect("warm original");
+        let original_bytes = original.estimated_byte_size();
+        // Preserve mtime deliberately: Unix inode identity detects replacement
+        // even when a rebuilt sidecar retains its predecessor's timestamp.
+        std::fs::File::open(replacement)
+            .expect("replacement file")
+            .set_times(std::fs::FileTimes::new().set_modified(generation.modified))
+            .expect("preserve timestamp");
+        let retired = path.with_extension("retired");
+        std::fs::rename(path, &retired).expect("retire original filename");
+        std::fs::rename(replacement, path).expect("publish replacement at same path");
+        let current = cache
+            .get_or_load(path)
+            .expect("load replacement generation");
+        assert!(
+            !Arc::ptr_eq(&original, &current),
+            "same path cannot return old generation"
+        );
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.current_bytes(), current.estimated_byte_size());
+        assert_eq!(cache.miss_count(), 2);
+        assert!(
+            cache
+                .insert_loaded(path, generation, Arc::clone(&original), original_bytes)
+                .is_err(),
+            "late old fill cannot replace the new resident generation"
+        );
+        assert!(Arc::ptr_eq(
+            &current,
+            &cache.get_or_load(path).expect("new generation cache hit")
+        ));
+        assert_eq!(
+            cache.miss_count(),
+            2,
+            "rejected old fill leaves newer cache entry resident"
+        );
+        std::fs::remove_file(retired).expect("unlink original file");
+        (original, current)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn star_tree_same_path_rebuild_reloads_generation_and_keeps_old_lazy_arc_valid() {
+        let (_old_root, path) = setup_indexed_segment().await;
+        let (_new_root, replacement) = setup_indexed_segment_alt().await;
+        let (original, current) = replace_warm_generation::<StarTreeIndex>(&path, &replacement);
+        assert!(original.dictionaries[0].encode("US").is_some());
+        assert!(current.dictionaries[0].encode("US").is_none());
+        assert!(current.dictionaries[0].encode("FR").is_some());
+        assert!(
+            !original
+                .metric_store
+                .get_chunk(0, 0)
+                .expect("old lazy metrics survive unlink")
+                .is_empty()
+        );
+    }
+
+    fn string_batch(values: Vec<&str>) -> datafusion::arrow::record_batch::RecordBatch {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(values))],
+        )
+        .expect("index fixture batch")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inverted_same_path_rebuild_refreshes_row_ids_while_old_arc_remains_valid() {
+        let root = TempDir::new().expect("fixture root");
+        let path = root.path().join("inverted.idx");
+        let replacement = root.path().join("replacement.idx");
+        for (file, values) in [
+            (&path, vec!["old", "new", "old"]),
+            (&replacement, vec!["new", "old", "new"]),
+        ] {
+            let index = InvertedIndex::build(&[string_batch(values)], &["key".to_owned()])
+                .expect("build inverted index");
+            index
+                .write_to(&mut std::fs::File::create(file).expect("sidecar file"))
+                .expect("write inverted index");
+        }
+        let (original, current) = replace_warm_generation::<InvertedIndex>(&path, &replacement);
+        assert_eq!(
+            original
+                .lookup("key", "old")
+                .expect("old row IDs")
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert_eq!(
+            current
+                .lookup("key", "old")
+                .expect("new row IDs")
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn range_same_path_rebuild_refreshes_row_ids_while_old_arc_remains_valid() {
+        let root = TempDir::new().expect("fixture root");
+        let path = root.path().join("range.idx");
+        let replacement = root.path().join("replacement.idx");
+        for (file, values) in [(&path, [0, 1, 0]), (&replacement, [1, 0, 1])] {
+            let mut builder = crate::range_bitmap::RangeBitmapBuilder::new(1);
+            for value in values {
+                builder.add(value);
+            }
+            builder
+                .build()
+                .serialize(&mut std::fs::File::create(file).expect("sidecar file"))
+                .expect("write range index");
+        }
+        let (original, current) = replace_warm_generation::<RangeBitmap>(&path, &replacement);
+        assert_eq!(original.eq(0).iter().collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(current.eq(0).iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bloom_same_path_rebuild_refreshes_filters_while_old_arc_remains_valid() {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        let root = TempDir::new().expect("fixture root");
+        let path = root.path().join("data.parquet");
+        let replacement = root.path().join("replacement.parquet");
+        for (file, value) in [(&path, "old"), (&replacement, "new")] {
+            let batch = string_batch(vec![value; 3]);
+            let properties = WriterProperties::builder()
+                .set_bloom_filter_enabled(true)
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(file).expect("parquet file"),
+                batch.schema(),
+                Some(properties),
+            )
+            .expect("parquet writer");
+            writer.write(&batch).expect("write batch");
+            writer.close().expect("close parquet");
+        }
+        let (original, current) = replace_warm_generation::<BloomFilterSet>(&path, &replacement);
+        assert!(!original.is_absent("key", b"old"));
+        assert!(original.is_absent("key", b"new"));
+        assert!(!current.is_absent("key", b"new"));
+        assert!(current.is_absent("key", b"old"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

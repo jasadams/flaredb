@@ -34,51 +34,53 @@ impl CubeQuerier {
         })
     }
 
-    async fn query_async(
+    pub(crate) async fn query_async(
         cube_path: &Path,
         request: &AggregationRequest,
         dimensions: &[String],
     ) -> Result<RecordBatch> {
-        let mask = compute_agg_mask(request, dimensions);
+        Self::query_async_with_execution(cube_path, request, dimensions, None).await
+    }
 
+    pub(crate) async fn query_async_with_execution(
+        cube_path: &Path,
+        request: &AggregationRequest,
+        dimensions: &[String],
+        execution: Option<&crate::query_exec::ScanExecutionContext>,
+    ) -> Result<RecordBatch> {
         let cube_str = cube_path
             .to_str()
             .context("cube parquet path is not valid UTF-8")?;
 
-        let ctx = SessionContext::new();
+        let ctx = cube_scan_context(execution)?;
         ctx.register_parquet("cube", cube_str, ParquetReadOptions::default())
             .await
             .with_context(|| format!("failed to register cube parquet: {cube_str}"))?;
 
-        let has_hll = request
-            .aggregates
-            .iter()
-            .any(|a| a.function == AggFunction::DistinctCountHll);
-
-        let sql = build_cube_sql(request, dimensions, mask);
-
-        let batches = ctx
-            .sql(&sql)
-            .await
-            .with_context(|| format!("failed to execute cube SQL: {sql}"))?
+        let dataframe = scan_cube_states(&ctx, &["cube".to_owned()], request, dimensions).await?;
+        let state_schema = Arc::new(dataframe.schema().as_arrow().clone());
+        let batches = dataframe
             .collect()
             .await
-            .context("failed to collect cube query results")?;
+            .context("failed to collect cube aggregate states")?;
 
-        if batches.is_empty() {
-            return Ok(build_empty_result(request));
+        if batches.iter().all(|batch| batch.num_rows() == 0) {
+            return Ok(build_empty_result(request, &state_schema));
         }
 
-        let result = if batches.len() == 1 {
-            batches.into_iter().next().unwrap()
-        } else {
-            let schema = batches[0].schema();
-            datafusion::arrow::compute::concat_batches(&schema, &batches)
-                .context("failed to concatenate cube result batches")?
-        };
-
-        reshape_result(&result, request, has_hll)
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::segment_query::reaggregate(&batches, &request)?;
+            reshape_result(&result, &request, &state_schema)
+        })
+        .await?
     }
+}
+
+pub(crate) fn cube_scan_context(
+    execution: Option<&crate::query_exec::ScanExecutionContext>,
+) -> Result<SessionContext> {
+    crate::query_exec::local_scan_context(execution, None)
 }
 
 /// Compute the `_agg_mask` value for a query.
@@ -121,48 +123,46 @@ fn cube_metric_name(column: &str, function: AggFunction) -> String {
     format!("{column}_{func_name}")
 }
 
-/// Map a pre-aggregated metric function to its re-aggregation SQL function.
-const fn reagg_sql(function: AggFunction) -> &'static str {
-    match function {
-        AggFunction::Sum | AggFunction::Count | AggFunction::DistinctCountHll => "SUM",
-        AggFunction::Min => "MIN",
-        AggFunction::Max => "MAX",
-    }
-}
-
-fn build_cube_sql(request: &AggregationRequest, _dimensions: &[String], mask: i32) -> String {
-    let mut select_parts: Vec<String> = Vec::new();
-    let mut group_parts: Vec<String> = Vec::new();
-
-    for gb in &request.group_by {
-        select_parts.push(format!("\"{gb}\""));
-        group_parts.push(format!("\"{gb}\""));
-    }
-
-    for agg in &request.aggregates {
-        let cube_col = cube_metric_name(&agg.column, agg.function);
-        if agg.function == AggFunction::DistinctCountHll {
-            select_parts.push(format!("\"{cube_col}\""));
-        } else {
-            let reagg = reagg_sql(agg.function);
-            select_parts.push(format!("{reagg}(\"{cube_col}\")"));
+/// Project immutable cube states with shared mask/predicate semantics. Numeric
+/// states and Binary HLL sketches are merged by the existing final aggregator.
+pub(crate) async fn scan_cube_states(
+    ctx: &SessionContext,
+    tables: &[String],
+    request: &AggregationRequest,
+    dimensions: &[String],
+) -> Result<datafusion::dataframe::DataFrame> {
+    let mask = compute_agg_mask(request, dimensions);
+    let mut union: Option<datafusion::dataframe::DataFrame> = None;
+    for table in tables {
+        let df = ctx
+            .table(table)
+            .await?
+            .filter(col(AGG_MASK_COLUMN).eq(lit(mask)))?;
+        let mut projection: Vec<Expr> = request
+            .group_by
+            .iter()
+            .map(crate::segment_query::storage_column)
+            .collect();
+        for aggregate in &request.aggregates {
+            let name = cube_metric_name(&aggregate.column, aggregate.function);
+            let expression = crate::segment_query::storage_column(&name);
+            let expression = if aggregate.function == AggFunction::DistinctCountHll {
+                use datafusion::logical_expr::ExprSchemable as _;
+                expression
+                    .cast_to(&DataType::Binary, df.schema())?
+                    .alias(name)
+            } else {
+                expression
+            };
+            projection.push(expression);
         }
+        let df = crate::query_exec::filter_scan_dataframe(df, request)?.select(projection)?;
+        union = Some(match union {
+            None => df,
+            Some(previous) => previous.union(df)?,
+        });
     }
-
-    let select_clause = select_parts.join(", ");
-
-    let mut where_parts: Vec<String> = vec![format!("{AGG_MASK_COLUMN} = {mask}")];
-    for pred in &request.predicates {
-        where_parts.push(format!("\"{}\" = '{}'", pred.column, pred.value));
-    }
-    let where_clause = where_parts.join(" AND ");
-
-    if group_parts.is_empty() {
-        format!("SELECT {select_clause} FROM cube WHERE {where_clause}")
-    } else {
-        let group_clause = group_parts.join(", ");
-        format!("SELECT {select_clause} FROM cube WHERE {where_clause} GROUP BY {group_clause}")
-    }
+    union.context("cube state scan requires a provider")
 }
 
 /// Reshape the `DataFusion` result to match the expected output schema.
@@ -173,7 +173,7 @@ fn build_cube_sql(request: &AggregationRequest, _dimensions: &[String], mask: i3
 fn reshape_result(
     batch: &RecordBatch,
     request: &AggregationRequest,
-    _has_hll: bool,
+    state_schema: &Schema,
 ) -> Result<RecordBatch> {
     let num_gb = request.group_by.len();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(num_gb + request.aggregates.len());
@@ -213,7 +213,12 @@ fn reshape_result(
             let col_name = format!("distinctcounthll({})", agg.column);
             fields.push(Field::new(col_name, DataType::Binary, true));
         } else {
-            let (col_name, data_type) = output_column_spec(agg);
+            let (col_name, default_type) = output_column_spec(agg);
+            let data_type = if agg.function == AggFunction::Count {
+                default_type
+            } else {
+                state_schema.field(col_idx).data_type().clone()
+            };
             let cast_col = if col.data_type() == &data_type {
                 Arc::clone(col)
             } else {
@@ -266,16 +271,27 @@ fn ensure_utf8(col: &dyn Array) -> Result<ArrayRef> {
     }
 }
 
-fn build_empty_result(request: &AggregationRequest) -> RecordBatch {
+fn build_empty_result(request: &AggregationRequest, state_schema: &Schema) -> RecordBatch {
     let mut fields = Vec::with_capacity(request.group_by.len() + request.aggregates.len());
 
     for gb in &request.group_by {
         fields.push(Field::new(gb, DataType::Utf8, true));
     }
 
-    for agg in &request.aggregates {
-        let (name, dt) = output_column_spec(agg);
-        fields.push(Field::new(name, dt, true));
+    for (index, agg) in request.aggregates.iter().enumerate() {
+        let (name, default_type) = output_column_spec(agg);
+        let data_type = if matches!(
+            agg.function,
+            AggFunction::Count | AggFunction::DistinctCountHll
+        ) {
+            default_type
+        } else {
+            state_schema
+                .field(request.group_by.len() + index)
+                .data_type()
+                .clone()
+        };
+        fields.push(Field::new(name, data_type, true));
     }
 
     RecordBatch::new_empty(Arc::new(Schema::new(fields)))

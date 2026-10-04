@@ -186,8 +186,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extract_from_segment_query_exec_all_indexed() {
+    #[tokio::test]
+    async fn extract_from_segment_query_exec_all_indexed() {
         let segments: Vec<Arc<dyn Segment>> = vec![
             Arc::new(StubSegment { has_index: true }),
             Arc::new(StubSegment { has_index: true }),
@@ -198,7 +198,8 @@ mod tests {
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         let info = extract_query_path(&plan);
 
@@ -208,8 +209,8 @@ mod tests {
         assert_eq!(info.total_segments, 2);
     }
 
-    #[test]
-    fn extract_from_segment_query_exec_partial() {
+    #[tokio::test]
+    async fn extract_from_segment_query_exec_partial() {
         let segments: Vec<Arc<dyn Segment>> = vec![
             Arc::new(StubSegment { has_index: true }),
             Arc::new(StubSegment { has_index: false }),
@@ -220,7 +221,8 @@ mod tests {
             test_request(),
             test_schema(),
             None,
-        );
+        )
+        .await;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
         let info = extract_query_path(&plan);
 

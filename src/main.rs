@@ -284,6 +284,7 @@ async fn main() -> Result<()> {
         Some(Arc::clone(&range_cache)),
     )
     .with_column_cache(Arc::clone(&column_cache))
+    .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source));
@@ -303,34 +304,33 @@ async fn main() -> Result<()> {
         .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
-    let state = if memory_limit_bytes > 0 {
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_memory_pool(memory_pool)
-            .build_arc()
-            .context("failed to build DataFusion RuntimeEnv with memory pool")?;
-
+    let runtime_builder = RuntimeEnvBuilder::new();
+    let runtime_builder = if memory_limit_bytes > 0 {
         tracing::info!(
             memory_limit_mb = memory_limit_bytes / (1024 * 1024),
             "Shared query and decoded-column memory pool configured"
         );
-
-        SessionStateBuilder::new()
-            .with_config(config)
-            .with_runtime_env(runtime_env)
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_query_planner(Arc::new(query_planner))
-            .build()
+        runtime_builder.with_memory_pool(memory_pool)
     } else {
-        SessionStateBuilder::new()
-            .with_config(config)
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_physical_optimizer_rule(Arc::new(TopKPushdown))
-            .with_query_planner(Arc::new(query_planner))
-            .build()
+        runtime_builder
     };
+    let runtime_env = runtime_builder
+        .build_arc()
+        .context("failed to build DataFusion RuntimeEnv")?;
+    let config = config.with_extension(
+        rust_olap::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
+            Arc::clone(&parquet_metadata_cache),
+            Arc::clone(&column_cache),
+        ),
+    );
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_runtime_env(runtime_env)
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(TopKPushdown))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
     let ctx = SessionContext::new_with_state(state);
 
     ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
