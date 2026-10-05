@@ -35,6 +35,9 @@ EVENT_ROW=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: a
   -d '{"sql":"SELECT event_id, event_time FROM events WHERE tenant_id = '\''acme-corp'\'' ORDER BY event_time DESC LIMIT 1"}')
 EVENT_ID=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
 EVENT_TIME=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][1]' 2>/dev/null)
+# event_date = the day portion of event_time; the real event-detail page filters
+# on the coarse event_date derived from the ?t= URL param, NOT the exact event_time.
+EVENT_DATE=$(echo "$EVENT_TIME" | cut -d' ' -f1)
 
 T30M=$(date -u -d "30 minutes ago" +"%Y-%m-%d %H:%M:%S.000")
 T24H=$(date -u -d "24 hours ago" +"%Y-%m-%d %H:%M:%S.000")
@@ -317,6 +320,17 @@ run_query "Q42" "TenantAgg" "SELECT country as key, COUNT(*) as count FROM event
 run_query "Q43" "TenantAgg" "SELECT device_type as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND device_type != '' GROUP BY key ORDER BY count DESC LIMIT 100"
 run_query "Q44" "TenantAgg" "SELECT browser as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND browser != '' GROUP BY key ORDER BY count DESC LIMIT 100"
 run_query "Q45" "TenantAgg" "SELECT page_url as key, COUNT(*) as count FROM events WHERE tenant_id = 'acme-corp' AND page_url != '' GROUP BY key ORDER BY count DESC LIMIT 100"
+
+# Cat 15: Real dashboard page shapes (previously MISSING from the benchmark —
+# their absence let the FLA-126/131 events-list regression ship undetected).
+# These are the exact SQL the query-api resolvers send, not tenant-scoped proxies.
+#   Q46 = /events list page (mod.rs:208): global, NO WHERE, newest-first.
+#   Q47 = /events/:t/:c/:id detail page (mod.rs:240): event_id + coarse event_date,
+#         NO exact event_time (that is what Q38 has, which is why Q38 misleads).
+#   Q48 = same detail page when the ?t= date hint is absent (event_id only).
+run_query "Q46" "PageEvents" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events ORDER BY event_time DESC LIMIT 100"
+run_query "Q47" "PageDetail" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND event_id = '$EVENT_ID' AND event_date = '$EVENT_DATE' LIMIT 1"
+run_query "Q48" "PageDetail" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND event_id = '$EVENT_ID' LIMIT 1"
 
 # Summary
 echo "" >> "$OUTFILE"
