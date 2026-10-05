@@ -38,3 +38,6 @@ Thumbs.db
 # Local-only review tooling + scratch (kept on disk, not tracked)
 scripts/sign-review.sh
 examples/count_star_poc.rs
+
+# Per-process scheduled-task state
+/.claude/scheduled_tasks.lock
