@@ -1084,8 +1084,6 @@ mod tests {
     fn hll_sketches_compress_dramatically() {
         // Build an index with HLL sketches (the dominant size component in
         // the events table). 200 rows x 2 dims x COUNT(*) + HLL.
-        use crate::hll::HyperLogLog;
-
         let schema = Arc::new(Schema::new(vec![
             Field::new("country", DataType::Utf8, false),
             Field::new("city", DataType::Utf8, false),
@@ -1103,15 +1101,15 @@ mod tests {
             sessions.push(format!("sess{i}"));
         }
 
-        let c_refs: Vec<&str> = countries.iter().map(String::as_str).collect();
-        let ci_refs: Vec<&str> = cities.iter().map(String::as_str).collect();
+        let country_refs: Vec<&str> = countries.iter().map(String::as_str).collect();
+        let city_refs: Vec<&str> = cities.iter().map(String::as_str).collect();
         let s_refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
 
         let batch = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(StringArray::from(c_refs)),
-                Arc::new(StringArray::from(ci_refs)),
+                Arc::new(StringArray::from(country_refs)),
+                Arc::new(StringArray::from(city_refs)),
                 Arc::new(StringArray::from(s_refs)),
             ],
         )

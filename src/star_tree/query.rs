@@ -2500,8 +2500,6 @@ mod tests {
     /// 3 countries × 4 cities × many sessions. max_leaf_records=10 so
     /// the tree creates star nodes at the country level.
     fn build_hll_index() -> StarTreeIndex {
-        use crate::hll::HyperLogLog;
-
         // 120 rows: 3 countries × 4 cities × 10 sessions each.
         // Each session is unique to its (country, city) — no overlap.
         let mut countries = Vec::new();

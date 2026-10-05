@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
     // Spawn a task per send that awaits the delivery report and tallies the
     // outcome, so a broker/connection failure is counted (and surfaced) rather
     // than silently dropped.
-    let mut spawn_delivery = |fut: rdkafka::producer::DeliveryFuture| {
+    let spawn_delivery = |fut: rdkafka::producer::DeliveryFuture| {
         let delivered = Arc::clone(&delivered);
         let failed = Arc::clone(&failed);
         let first_err = Arc::clone(&first_err);

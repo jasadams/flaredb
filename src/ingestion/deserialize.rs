@@ -698,7 +698,7 @@ mod tests {
             br#"{"id": 1, "value": "ok"}"#,   // valid
             b"not json at all",               // parse failure
             br#"{"id": 3, "value": "good"}"#, // valid
-            br#"[1, 2, 3]"#,                  // JSON but not an object
+            br"[1, 2, 3]",                    // JSON but not an object
             br#"{"id": 5}"#,                  // missing non-nullable "value"
         ];
 
@@ -1272,7 +1272,7 @@ mod tests {
         let messages: Vec<&[u8]> = vec![
             b"not json",
             b"also not json",
-            br#"[1, 2, 3]"#,
+            br"[1, 2, 3]",
             br#"{"id": 1}"#, // missing non-nullable "name"
         ];
 
