@@ -1,6 +1,6 @@
 #!/bin/bash
 # Query Benchmark: Pinot vs FlareDB
-# Runs all 45 dashboard queries 30 times each against both backends.
+# Runs all 48 dashboard queries 30 times each against both backends.
 # Results logged to benchmarks/results/<timestamp>.md
 #
 # Usage:
