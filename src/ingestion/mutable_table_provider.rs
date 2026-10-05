@@ -121,6 +121,12 @@ pub struct MutableTableProvider {
     /// append-only deployments — a registry miss ⇒ all rows valid, exactly as
     /// before.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+    /// Shared zone-map registry for `ORDER BY … LIMIT` top-N segment pruning
+    /// (FLA-135). Threaded into the immutable `SegmentTable` rebuilt by
+    /// [`refresh_immutable_from_catalog`] so the streaming node's committed
+    /// segments feed the same [`crate::zonemap_topk::ZoneMapTopKPrune`] rule the
+    /// read replica uses. `None` disables top-N pruning (behavior unchanged).
+    zone_map_registry: Option<Arc<crate::zonemap_prune::ZoneMapRegistry>>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -154,7 +160,22 @@ impl MutableTableProvider {
             bloom_cache: None,
             range_cache: None,
             bitmap_registry: None,
+            zone_map_registry: None,
         }
+    }
+
+    /// Attach the shared zone-map registry so the immutable `SegmentTable`
+    /// rebuilt by [`refresh_immutable_from_catalog`] populates it and the
+    /// [`crate::zonemap_topk::ZoneMapTopKPrune`] rule can prune whole committed
+    /// segments for `ORDER BY … LIMIT` queries. Pass the SAME registry threaded
+    /// into the rule; `None` (the default) disables top-N pruning.
+    #[must_use]
+    pub fn with_zone_map_registry(
+        mut self,
+        registry: Option<Arc<crate::zonemap_prune::ZoneMapRegistry>>,
+    ) -> Self {
+        self.zone_map_registry = registry;
+        self
     }
 
     /// Attach an S3 object storage config so immutable segments rebuilt from the
@@ -334,11 +355,14 @@ impl MutableTableProvider {
                 Arc::new(ps)
             })
             .collect();
-        let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
-            Arc::clone(&self.schema),
-            segments,
-            Arc::clone(&self.parquet_metadata_cache),
-        ));
+        let new_immutable = Arc::new(
+            crate::table_provider::SegmentTable::new(
+                Arc::clone(&self.schema),
+                segments,
+                Arc::clone(&self.parquet_metadata_cache),
+            )
+            .with_zone_map_registry(self.zone_map_registry.clone()),
+        );
         self.swap_immutable(new_immutable);
         Ok(())
     }

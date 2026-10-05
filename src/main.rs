@@ -22,6 +22,7 @@ use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::topk_pushdown::TopKPushdown;
+use rust_olap::zonemap_topk::ZoneMapTopKPrune;
 
 use cli::{Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit};
 use recovery::{recover_indexes, recover_ingestions};
@@ -191,7 +192,11 @@ async fn main() -> Result<()> {
     // Single-copy step 4.4 (F2): share the validity-bitmap registry (populated by
     // recovery) with the native-scan provider so a bare `SELECT *` on an upsert
     // table excludes invalidated (dead) rows, not just predicated queries.
-    let olap_schema = olap_schema.with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry));
+    let olap_schema = olap_schema
+        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
+        // Single construction point for the shared zone-map registry (FLA-135):
+        // same Arc into the schema-served scan path and the ZoneMapTopKPrune rule.
+        .with_zone_map_registry(Some(Arc::clone(&repl_state.zone_map_registry)));
 
     // Phase 3: build the owned-table Iceberg sink if configured. When set, each
     // sealed segment is also committed as an Iceberg snapshot (best-effort, never
@@ -320,6 +325,9 @@ async fn main() -> Result<()> {
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
+            .with_physical_optimizer_rule(Arc::new(ZoneMapTopKPrune::new(Arc::clone(
+                &repl_state.zone_map_registry,
+            ))))
             .with_query_planner(Arc::new(query_planner))
             .build()
     } else {
@@ -328,6 +336,9 @@ async fn main() -> Result<()> {
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
             .with_physical_optimizer_rule(Arc::new(TopKPushdown))
+            .with_physical_optimizer_rule(Arc::new(ZoneMapTopKPrune::new(Arc::clone(
+                &repl_state.zone_map_registry,
+            ))))
             .with_query_planner(Arc::new(query_planner))
             .build()
     };

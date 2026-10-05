@@ -55,6 +55,11 @@ pub struct OlapSchema {
     /// deployments (no upsert table ever registers a bitmap). Looked up
     /// registry-first, with a local `valid_docs.bitmap` disk fallback.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+    /// Shared zone-map registry for `ORDER BY … LIMIT` top-N segment pruning
+    /// (FLA-135). Threaded into every `SegmentTable` this schema builds so the
+    /// scan path populates it and [`crate::zonemap_topk::ZoneMapTopKPrune`] can
+    /// read it. `None` disables top-N pruning (behavior unchanged).
+    zone_map_registry: Option<Arc<crate::zonemap_prune::ZoneMapRegistry>>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -85,7 +90,22 @@ impl OlapSchema {
             object_store_config: None,
             recovery_registry: None,
             bitmap_registry: None,
+            zone_map_registry: None,
         }
+    }
+
+    /// Attach the shared zone-map registry so every `SegmentTable` this schema
+    /// builds populates it (footer stats, no-predicate scans) and the
+    /// [`crate::zonemap_topk::ZoneMapTopKPrune`] rule can prune whole segments
+    /// for `ORDER BY … LIMIT` queries. Pass the SAME registry threaded into the
+    /// rule; `None` (the default) disables top-N pruning.
+    #[must_use]
+    pub fn with_zone_map_registry(
+        mut self,
+        registry: Option<Arc<crate::zonemap_prune::ZoneMapRegistry>>,
+    ) -> Self {
+        self.zone_map_registry = registry;
+        self
     }
 
     /// Attach the per-segment upsert validity-bitmap registry so the native scan
@@ -260,11 +280,10 @@ impl SchemaProvider for OlapSchema {
             })
             .collect();
 
-        Ok(Some(Arc::new(SegmentTable::new(
-            schema,
-            segments,
-            Arc::clone(&self.parquet_metadata_cache),
-        ))))
+        Ok(Some(Arc::new(
+            SegmentTable::new(schema, segments, Arc::clone(&self.parquet_metadata_cache))
+                .with_zone_map_registry(self.zone_map_registry.clone()),
+        )))
     }
 
     fn register_table(

@@ -132,6 +132,12 @@ pub struct ReplState {
     /// `None` (the default) preserves the pre-Phase-3 local-only seal behavior.
     /// Built from startup config in `main.rs` and set after construction.
     pub iceberg_sink: Option<Arc<rust_olap::iceberg_sink::IcebergSink>>,
+    /// Shared zone-map registry (FLA-135) for `ORDER BY … LIMIT` top-N segment
+    /// pruning. Threaded into `OlapSchema`, the live `MutableTableProvider`
+    /// (via recovery's `setup_live_provider`), and the `ZoneMapTopKPrune`
+    /// physical optimizer rule from this single construction point so the scan
+    /// path and the pruning rule share one cache.
+    pub zone_map_registry: Arc<rust_olap::zonemap_prune::ZoneMapRegistry>,
 }
 
 impl ReplState {
@@ -211,6 +217,7 @@ impl ReplState {
                 rust_olap::iceberg_startree::IcebergStarTreeRegistry::new(),
             ),
             iceberg_sink: None,
+            zone_map_registry: Arc::new(rust_olap::zonemap_prune::ZoneMapRegistry::new()),
         }
     }
 }

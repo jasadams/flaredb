@@ -510,7 +510,11 @@ pub fn start_ingestion_pipeline(
         // refresh_immutable_from_catalog carries each committed upsert segment's
         // valid_doc_ids and excludes invalidated rows (FLA-127). The refresh that
         // consumes this registry is deliberately ordered AFTER the hydration loop.
-        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry)),
+        .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
+        // Share the SAME zone-map registry OlapSchema and the ZoneMapTopKPrune
+        // rule use, so committed segments served through the live streaming
+        // provider feed `ORDER BY … LIMIT` top-N pruning too (FLA-135).
+        .with_zone_map_registry(Some(Arc::clone(&repl_state.zone_map_registry))),
     );
 
     // The shared index store (Phase 5c.2), if configured — the durable home of

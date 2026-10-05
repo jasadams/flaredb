@@ -43,6 +43,8 @@ pub mod table_provider;
 pub mod topk_pushdown;
 pub mod udaf;
 pub mod upsert;
+pub mod zonemap_prune;
+pub mod zonemap_topk;
 
 pub fn default_session_config() -> datafusion::prelude::SessionConfig {
     datafusion::prelude::SessionConfig::new()

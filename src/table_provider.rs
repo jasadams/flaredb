@@ -25,6 +25,7 @@ use parquet::file::metadata::ParquetMetaData;
 use crate::parquet_metadata_cache::{CachedParquetFileReaderFactory, ParquetMetadataCache};
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
+use crate::zonemap_prune::ZoneMapRegistry;
 
 /// A `DataFusion` [`TableProvider`] backed by one or more Parquet segment files.
 ///
@@ -40,6 +41,12 @@ pub struct SegmentTable {
     schema: SchemaRef,
     segments: Vec<Arc<ParquetSegment>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
+    /// Shared, path-keyed zone-map cache for `ORDER BY … LIMIT` top-N pruning
+    /// ([`crate::zonemap_topk::ZoneMapTopKPrune`]). When present, the scan path
+    /// lazily populates it from each segment's footer stats (no-predicate scans
+    /// only). `None` disables population — the pruning rule then sees no entries
+    /// and keeps every segment, so behavior is byte-for-byte unchanged.
+    zone_map_registry: Option<Arc<ZoneMapRegistry>>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -63,7 +70,19 @@ impl SegmentTable {
             schema,
             segments,
             parquet_metadata_cache,
+            zone_map_registry: None,
         }
+    }
+
+    /// Attach the shared zone-map registry so the scan path populates it (from
+    /// footer stats, on no-predicate scans) and the
+    /// [`crate::zonemap_topk::ZoneMapTopKPrune`] rule can prune whole segments
+    /// for `ORDER BY … LIMIT` queries. Pass the SAME registry threaded into the
+    /// rule; defaults to `None`, which disables top-N pruning entirely.
+    #[must_use]
+    pub fn with_zone_map_registry(mut self, registry: Option<Arc<ZoneMapRegistry>>) -> Self {
+        self.zone_map_registry = registry;
+        self
     }
 
     /// The immutable segments backing this table. Exposed so callers (and tests)
@@ -202,6 +221,70 @@ impl TableProvider for SegmentTable {
                             .into(),
                     )
                 })?;
+        }
+
+        // Zone-map top-N pruning support (FLA-135): when a shared registry is
+        // attached and this is a NO-PREDICATE scan (the only shape the
+        // `ZoneMapTopKPrune` rule can prune — a `WHERE` leaves a `FilterExec`
+        // that makes each segment's stored row count an upper bound, so the rule
+        // bails), lazily cache each segment's footer-derived min/max + valid
+        // count keyed by object-store path. Footer reads are cheap (KB, cached in
+        // the metadata cache) and only touch the DataFusion-native scan path —
+        // aggregation/star-tree queries never reach `SegmentTable::scan`, so this
+        // cannot regress them. The `registry.contains` guard makes it a one-time
+        // cost per segment across the process: once cached, later scans skip the
+        // load entirely and the pruning rule reads the cached entry.
+        if filter_request.predicates.is_empty()
+            && let Some(registry) = &self.zone_map_registry
+        {
+            use futures::stream::{StreamExt as _, TryStreamExt as _};
+
+            let need: Vec<&Arc<ParquetSegment>> = self
+                .segments
+                .iter()
+                .filter(|seg| {
+                    seg.parquet_path()
+                        .is_some_and(|url| !registry.contains(&zone_map_registry_key(&url)))
+                })
+                .collect();
+
+            if !need.is_empty() {
+                let loads: Vec<_> = need
+                    .iter()
+                    .map(|seg| async move { seg.ensure_column_stats().await })
+                    .collect();
+                futures::stream::iter(loads)
+                    .buffer_unordered(crate::query_exec::max_concurrent_segment_scans())
+                    .try_collect::<()>()
+                    .await
+                    .map_err(|e| {
+                        datafusion::error::DataFusionError::External(
+                            format!("failed to load footer stats for zone-map top-N pruning: {e}")
+                                .into(),
+                        )
+                    })?;
+
+                for seg in need {
+                    let Some(url) = seg.parquet_path() else {
+                        continue;
+                    };
+                    // Both a resolved stat map and a known valid count are
+                    // required; a segment missing either is simply not cached and
+                    // stays always-kept by the rule (sound partial coverage).
+                    let (Some(column_stats), Some(valid_count)) =
+                        (seg.resolved_column_stats(), seg.row_count())
+                    else {
+                        continue;
+                    };
+                    registry.insert(
+                        zone_map_registry_key(&url),
+                        crate::zonemap_prune::SegmentZoneMap {
+                            valid_count: valid_count as u64,
+                            columns: column_stats.clone(),
+                        },
+                    );
+                }
+            }
         }
 
         // Prune via build_filter(): stats, bloom, and inverted index checks
@@ -856,6 +939,16 @@ pub(crate) fn object_store_url_for_url(url: &str) -> datafusion::common::Result<
 ///
 /// The `object_store` crate's `Path::from` normalises separators, so we just
 /// do a string prefix strip.
+/// The [`ZoneMapRegistry`] key for a segment URL: the object-store path
+/// normalized exactly as `PartitionedFile::new` normalizes it, so the key the
+/// scan path writes equals the key the [`crate::zonemap_topk::ZoneMapTopKPrune`]
+/// rule derives from `PartitionedFile::object_meta.location` on the plan.
+pub(crate) fn zone_map_registry_key(url: &str) -> String {
+    object_store::path::Path::from(url_to_object_store_path(url).as_str())
+        .as_ref()
+        .to_string()
+}
+
 fn url_to_object_store_path(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("s3://") {
         // Strip "bucket/" prefix.

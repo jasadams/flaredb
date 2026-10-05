@@ -40,6 +40,7 @@ use crate::query_exec::SegmentQueryPlanner;
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use crate::topk_pushdown::TopKPushdown;
+use crate::zonemap_topk::ZoneMapTopKPrune;
 
 /// Tuning knobs for a read-replica engine. Cache sizes mirror the writer's CLI
 /// flags so a replica caches indexes the same way; `memory_limit_bytes == 0`
@@ -168,6 +169,11 @@ pub async fn build_engine(
         crate::parquet_metadata_cache::ParquetMetadataCache::new(1024),
     );
 
+    // Shared zone-map registry (FLA-135): populated by the native scan path and
+    // read by the ZoneMapTopKPrune rule below, so both the schema-served scan
+    // and the pruning rule agree on segment min/max.
+    let zone_map_registry = Arc::new(crate::zonemap_prune::ZoneMapRegistry::new());
+
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog),
         Arc::clone(&inverted_cache),
@@ -176,7 +182,8 @@ pub async fn build_engine(
         Arc::clone(&parquet_metadata_cache),
     )
     .with_object_store_config(Some(Arc::clone(object_store_config)))
-    .with_bitmap_registry(bitmap_registry.clone());
+    .with_bitmap_registry(bitmap_registry.clone())
+    .with_zone_map_registry(Some(Arc::clone(&zone_map_registry)));
 
     let iceberg_source = Arc::new(IcebergSegmentSource::new(
         Arc::clone(&registry),
@@ -207,11 +214,16 @@ pub async fn build_engine(
         .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
+    // Physical-rule order matters: TopKPushdown first shapes the final
+    // SortExec(fetch), then ZoneMapTopKPrune reads that shape to drop segments.
     let mut builder = SessionStateBuilder::new()
         .with_config(session_config)
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
         .with_physical_optimizer_rule(Arc::new(TopKPushdown))
+        .with_physical_optimizer_rule(Arc::new(ZoneMapTopKPrune::new(Arc::clone(
+            &zone_map_registry,
+        ))))
         .with_query_planner(Arc::new(query_planner));
     if config.memory_limit_bytes > 0 {
         let runtime_env = RuntimeEnvBuilder::new()

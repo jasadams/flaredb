@@ -1611,6 +1611,22 @@ impl ParquetSegment {
         stats.is_some_and(|stats| crate::segment_indexes::stats_prove_no_match(stats, request))
     }
 
+    /// The resolved per-column min/max statistics for this segment, if
+    /// available: the construction-time stats for a local segment, or the
+    /// footer-derived stats populated by [`Self::ensure_column_stats`] for an
+    /// S3-backed one. Pure in-memory read — no I/O. Returns `None` when neither
+    /// source has populated stats yet (an S3 segment before its footer is
+    /// fetched). Shared with [`Self::stats_prove_no_match`] so zone-map top-N
+    /// pruning sees exactly the same min/max the equality pre-filter does.
+    #[must_use]
+    pub fn resolved_column_stats(
+        &self,
+    ) -> Option<&std::collections::HashMap<String, crate::segment_indexes::ColumnStats>> {
+        self.indexes
+            .column_stats()
+            .or_else(|| self.lazy_column_stats.get().and_then(Option::as_ref))
+    }
+
     /// Populate footer-derived column statistics for an S3-backed segment so the
     /// in-memory `stats_prove_no_match` pre-filter can prune it at plan time
     /// (FLA-124).
