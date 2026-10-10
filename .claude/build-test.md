@@ -44,6 +44,35 @@ server for its entire lifetime. Do not stop an existing build to adopt this setu
 ## Pre-commit Check
 - `cargo fmt --check && scripts/dev-build cargo clippy --locked && scripts/dev-build cargo test --locked`
 
+## Pull request executable validation
+
+`.github/workflows/pr-validation.yml` runs on every pull request, including drafts
+and changes to source, tests, Cargo manifests/lockfiles, vendored dependencies,
+and other executable inputs. It checks out the exact PR head SHA and verifies it,
+uses stable Rust (which must satisfy `Cargo.toml`'s `rust-version`) with rustfmt and
+clippy, then runs these gates in order:
+
+```bash
+cargo fmt --check
+scripts/dev-build cargo check --locked --tests
+scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
+scripts/dev-build cargo test --locked
+```
+
+Tests use the default profile and features. Strict clippy covers production
+library/binary targets; the separate test/example lint backlog remains FLA-140.
+The regular suite leaves `#[ignore]` external-storage/backend cases unexecuted.
+Those require separate integration gates against real MinIO/Iceberg services,
+including the required container runtime and backend setup; green regular CI
+does not establish that these ignored cases passed. Honor each test's documented
+prerequisites and blockers when selecting cases for those gates.
+Cargo dependency caching is keyed by the Rust toolchain and dependency/config
+inputs; cache hits never skip validation commands.
+The workflow has only `contents: read`, persists no checkout credentials, and
+cancels obsolete runs for the same PR. It does not publish artifacts or deploy.
+Treat `Executable validation` as passing only after all steps finish successfully
+for the current PR head; an empty, skipped, cancelled, or older check is no pass.
+
 ## Efficient validation for backlog-fast
 
 `backlog-fast` reads this file before implementation. Use the following order
