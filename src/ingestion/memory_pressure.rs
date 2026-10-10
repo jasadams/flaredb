@@ -610,6 +610,7 @@ async fn get_process_rss() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::execution::memory_pool::MemoryPool as _;
 
     fn finite_gate(
         pool: &Arc<crate::cache_memory_pool::SharedCacheMemoryPool>,
@@ -631,6 +632,81 @@ mod tests {
         let erased: Arc<dyn crate::cache_memory_pool::WorkerAdmissionGate> = gate.clone();
         pool.configure_admission_gate(Arc::downgrade(&erased));
         gate
+    }
+
+    #[derive(Debug)]
+    struct ReservationCache {
+        owners: std::sync::Mutex<Vec<Arc<crate::cache_memory_pool::WorkerMemoryReservation>>>,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::cache_memory_pool::WorkerCacheReclaimer for ReservationCache {
+        fn reclaim_one(&self) -> bool {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            self.owners.lock().unwrap().pop().is_some()
+        }
+    }
+
+    #[test]
+    fn observed_admission_retries_actual_reclamation_with_unchanged_sample() {
+        use crate::cache_memory_pool::{
+            SharedCacheMemoryPool, WorkerCacheReclaimer, WorkerMemoryKind,
+        };
+        let pool = Arc::new(SharedCacheMemoryPool::new(2000));
+        let owner = Arc::new(
+            pool.try_reserve(WorkerMemoryKind::DecodedBuffers, 300)
+                .unwrap(),
+        );
+        let cache = Arc::new(ReservationCache {
+            owners: std::sync::Mutex::new(vec![owner]),
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let erased: Arc<dyn WorkerCacheReclaimer> = cache.clone();
+        pool.register_cache_reclaimer(Arc::downgrade(&erased));
+        let gate = finite_gate(&pool, 500, 1000);
+        let before = gate.snapshot();
+        let grant = pool
+            .try_reserve(WorkerMemoryKind::QueryScratch, 300)
+            .unwrap();
+        assert_eq!(gate.snapshot().sampled_at, before.sampled_at);
+        assert_eq!(gate.snapshot().observation.unwrap().current_bytes, 500);
+        assert_eq!(cache.attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.reserved(), 300);
+        drop(grant);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn observed_reclamation_preserves_pinned_and_insufficient_physical_denials() {
+        use crate::cache_memory_pool::{
+            SharedCacheMemoryPool, WorkerCacheReclaimer, WorkerMemoryKind,
+        };
+        for (current, pinned) in [(500, true), (800, false)] {
+            let pool = Arc::new(SharedCacheMemoryPool::new(2000));
+            let owner = Arc::new(
+                pool.try_reserve(WorkerMemoryKind::DecodedBuffers, 300)
+                    .unwrap(),
+            );
+            let pin = pinned.then(|| Arc::clone(&owner));
+            let cache = Arc::new(ReservationCache {
+                owners: std::sync::Mutex::new(vec![owner]),
+                attempts: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let erased: Arc<dyn WorkerCacheReclaimer> = cache.clone();
+            pool.register_cache_reclaimer(Arc::downgrade(&erased));
+            let gate = finite_gate(&pool, current, 1000);
+            let before = gate.snapshot().sampled_at;
+            assert!(
+                pool.try_reserve(WorkerMemoryKind::QueryScratch, 300)
+                    .is_err()
+            );
+            assert_eq!(gate.snapshot().sampled_at, before);
+            assert!(cache.owners.lock().unwrap().is_empty());
+            assert_eq!(pool.reserved(), if pinned { 300 } else { 0 });
+            assert!(cache.attempts.load(Ordering::Relaxed) <= 3);
+            drop(pin);
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     #[test]

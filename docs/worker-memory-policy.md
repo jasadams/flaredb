@@ -263,7 +263,7 @@ optimized reruns are required; these changes make no process-RSS cap claim.
 
 ### Fresh recovery-source validation
 
-On the recovered source based on fetched main d91ba4b, formatting,
+On recovery commit `5918c3d`, based on fetched main d91ba4b, formatting,
 `cargo check --locked --tests` and production
 `cargo clippy --locked --lib --bins -- -D warnings` completed with exit 0.
 Every compilation ran through this worktree's `scripts/dev-build`, with its own
@@ -297,3 +297,85 @@ suppression. Independent source reviews approved these repairs.
 These passes establish exercised admission/lifetime/durability/index behavior.
 They do not establish a process RSS/cgroup cap, an eligible before/after scaling
 comparison, CI success, release readiness, or production deployment.
+
+### October 10 frozen M3 matrix on `5918c3d`
+
+All four runs exited 1. The exact protocol, budgets, 30-second query timeout
+and 1,800-second catch-up timeout were unchanged. The baseline was clean
+`8cbc66a`; candidate source was `5918c3d`. Both default-feature release builds
+completed through `scripts/dev-build` and were captured before measurement.
+Baseline executable SHA-256 was
+`9d35bea905e535d13dc5ce09d3f2ce2e199577c3364349d602db9073c9337ea2`;
+candidate executable SHA-256 was
+`b52bd4af67165034b5b7eab6428e85ed53f6bf805b59e7c21a4a8786932cedf3`.
+
+| Run | Verified coverage | Failure | Cgroup lifetime peak, bytes | Engine HWM, bytes |
+| --- | --- | --- | ---: | ---: |
+| Baseline 1x | Exact 156-segment seed and restart | Durable catch-up timed out; approximately 19.5 rows/s per partition | 3,307,610,112 | 3,365,961,728 |
+| Candidate 1x | Exact 156-segment seed/restart; durable catch-up to 368,000 records per table | Six query errors, including admission rejection, timeouts and final verification failure | 4,741,414,912 | 4,650,512,384 |
+| Baseline 4x | Exact 624-segment seed and restart | File-descriptor exhaustion on manifest reads, ten query errors and durable catch-up timeout | 5,265,182,720 | 5,328,494,592 |
+| Candidate 4x | Exact 624-segment seed and committed watermarks | Seed payload verification for events timed out; no restart or live workload | 3,276,718,080 | 2,287,562,752 |
+
+The kernel peaks include the terminal Python hook; engine HWM is recorded
+separately before shutdown. All seven engine generations have matching
+PID/cgroup/invocation terminal evidence, with zero kernel `max`, `oom` and
+`oom_kill` events. These observations do not establish acceptance: the failed
+queries and missing final verification remain failures.
+
+The producer delivered 480,000 live records in each run reaching that phase.
+Actual submission rates were 3,999.69/s for baseline 1x, 4,000.91/s for candidate
+1x and 4,000.77/s for baseline 4x. Submission is separate from successful engine
+ingestion. Baseline 1x overlapped an unrelated build and is timing-ineligible;
+durable build-queue history confirms no overlapping build for the other runs.
+Host quietness alone does not make any failed run an accepted comparison.
+
+Raw evidence, terminal records, immutable binaries and provenance remain under
+`/home/jason/.cache/flaredb-task-tmp-20261010`. Run directories are
+`fla147-m3-{baseline,candidate}-{1x,4x}-20261010-5918c3d`; extraction results are
+in `fla147-recovery-analysis-5918c3d`. Failed artifacts are preserved unchanged.
+
+The measurements exposed an admission path that evicted cache owners but
+returned its original observed-headroom denial without rechecking actual
+released liability. The follow-up repair retries the unchanged guard after
+incremental reclamation; pinned buffers remain charged and reclamation does
+not imply physical memory release. Cold Parquet preparation also moves inside
+the existing per-file single-flight lock and shared fill limit, reusing its
+typed reader and plan while preserving full-projection eligibility. These
+changes preserve storage-reader ownership and local cache-fill coordination.
+Their source review does not establish the cause of all measured timeouts or
+a repaired benchmark result. Fresh executable validation and separately named
+optimized measurements remain required.
+
+### Validation after the measured failures
+
+The admission/preparation repair adds six regressions: unchanged-sample
+reclamation, pinned and insufficient-room rejection, real-reader preparation
+deduplication, full-projection eligibility, typed bypass/error handling and
+bounded cancellation cleanup. Focused pool, Parquet-source and column-cache
+modules passed 27, nine and 12 tests; the pressure module passed 14 in an
+unchanged single-thread retry. An earlier concurrent RSS-monitor fixture
+failure is preserved; its later monitor sample was not captured. The same
+fixture passed in the final default-thread full suite.
+
+The first full suite after those repairs exposed a separate planning conflict:
+compaction changed catalog identity between metadata capture and guarded
+provider construction. Planner coordination now retries only a typed snapshot
+conflict, recapturing schema, index inputs, metadata and hybrid selection with
+a 16-attempt bound and cancellable yields. The existing query deadline is not
+reset. Mutable attachment and local execution construction follow successful
+capture; execution, storage and closed-provider errors are not retried. The
+identity check remains mandatory. A deterministic real-compaction regression
+verifies fresh capture and one execution build; a second verifies terminal
+errors, the conflict bound and cancellation.
+
+After independent review, formatting, `cargo check --locked --tests` and
+strict production library/binary Clippy exited 0. Both new capture tests, the
+original strict concurrent-compaction regression and all 106 query-path tests
+passed. The final default-thread `cargo test --locked --no-fail-fast` exited 0:
+1,824 passed, zero failed and 19 ignored across 38 suite summaries. The ten real
+MinIO/Iceberg cases also passed again using a fresh fixture bucket; the same
+unsupported upstream deletion-vector case remains excluded. All compilation
+used `scripts/dev-build`, with no source changes during the final chain.
+
+These correctness passes do not replace a fresh optimized benchmark or the
+current-head CI gate. The measured `5918c3d` failures remain failures.

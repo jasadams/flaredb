@@ -668,48 +668,17 @@ impl CachedScan {
         let rows = if let Some(rows) = self.cache.cached_row_count(&key, &self.projection)? {
             rows
         } else {
-            if let Some(pool) = self.cache.worker_memory_pool() {
-                let source = self.raw_source(&self.projection, &file)?;
-                let mut config = self.config.clone();
-                config.file_source = Arc::clone(&source);
-                config.limit = None;
-                config.preserve_order = true;
-                let admitted = crate::parquet_admitted_decode::AdmittedMorselizer {
-                    schema: decode_schema(&source)?,
-                    source: crate::parquet_admitted_decode::DecodeSource {
-                        builtin_reader: source
-                            .downcast_ref::<ParquetSource>()
-                            .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
-                        source,
-                        config,
-                        partition: self.partition,
-                        admitted_original_metadata: self.admitted_original_metadata,
-                        preloaded_metadata: self.preloaded_metadata.clone(),
-                    },
-                    store: Arc::clone(&self.store),
-                    authority: self.store_authority.clone(),
-                    metadata_cache: self.metadata_cache.clone(),
-                    pool: Arc::clone(&pool),
-                };
-                let (prepared, plan) = admitted.prepare_file(file.clone()).await?;
-                drop(prepared);
-                if plan.retained_output > self.cache.budget_bytes()
-                    || plan
-                        .retained_output
-                        .checked_add(plan.workspace)
-                        .is_none_or(|bytes| bytes > pool.normal_limit_bytes())
-                {
-                    return Ok(None);
-                }
-            }
             let scan = Arc::clone(&self);
             let raw_file = file.clone();
-            let batches = self
+            let Some(batches) = self
                 .cache
-                .get_or_load_at(&location, &key, schema, &self.projection, |missing| {
+                .get_or_try_load_at(&location, &key, schema, &self.projection, |missing| {
                     scan.load_missing(raw_file, missing)
                 })
-                .await?;
+                .await?
+            else {
+                return Ok(None);
+            };
             let rows = batches.iter().map(RecordBatch::num_rows).sum();
             // The execution stream holds only the file identity and row count.
             // Future chunks remain cache-owned, never pinned by this Vec.
@@ -877,31 +846,78 @@ impl CachedScan {
         self: Arc<Self>,
         file: PartitionedFile,
         missing: Vec<usize>,
-    ) -> Result<Vec<RecordBatch>> {
-        let raw_source = self.raw_source(&missing, &file)?;
+    ) -> Result<Option<Vec<RecordBatch>>> {
+        // This runs only under the cache's file lock and shared fill permit.
+        // Prepare the full requested projection once: eligibility must not
+        // change merely because some requested columns are already cached.
+        let projection = if self.cache.worker_memory_pool().is_some() {
+            &self.projection
+        } else {
+            &missing
+        };
+        let raw_source = self.raw_source(projection, &file)?;
         let mut raw_config = self.config.clone();
         raw_config.file_source = Arc::clone(&raw_source);
         raw_config.limit = None;
-        // Separate fills must share physical row order.
         raw_config.preserve_order = true;
+        let source = crate::parquet_admitted_decode::DecodeSource {
+            source: Arc::clone(&raw_source),
+            config: raw_config,
+            partition: self.partition,
+            admitted_original_metadata: self.admitted_original_metadata,
+            preloaded_metadata: self.preloaded_metadata.clone(),
+            builtin_reader: raw_source
+                .downcast_ref::<ParquetSource>()
+                .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
+        };
+        if let Some(pool) = self.cache.worker_memory_pool() {
+            let admitted = crate::parquet_admitted_decode::AdmittedMorselizer {
+                schema: decode_schema(&raw_source)?,
+                source,
+                store: Arc::clone(&self.store),
+                authority: self.store_authority.clone(),
+                metadata_cache: self.metadata_cache.clone(),
+                pool: Arc::clone(&pool),
+            };
+            let (prepared, plan) = admitted.prepare_file(file).await?;
+            if plan.retained_output > self.cache.budget_bytes()
+                || plan
+                    .retained_output
+                    .checked_add(plan.workspace)
+                    .is_none_or(|bytes| bytes > pool.normal_limit_bytes())
+            {
+                return Ok(None);
+            }
+            let positions = missing
+                .iter()
+                .map(|index| {
+                    self.projection
+                        .iter()
+                        .position(|candidate| candidate == index)
+                        .ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "missing column absent from cache projection".into(),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Consume the exact planner/reader used for eligibility. Warm
+            // columns may be decoded again, but only missing columns are retained.
+            return collect_projected_morsels(prepared, Some(&self.cache), Some(&positions))
+                .await
+                .map(Some);
+        }
         let morselizer = admitted_morselizer(
-            crate::parquet_admitted_decode::DecodeSource {
-                source: Arc::clone(&raw_source),
-                config: raw_config.clone(),
-                partition: self.partition,
-                admitted_original_metadata: self.admitted_original_metadata,
-                preloaded_metadata: self.preloaded_metadata.clone(),
-                builtin_reader: raw_source
-                    .downcast_ref::<ParquetSource>()
-                    .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
-            },
+            source,
             Arc::clone(&self.store),
             decode_schema(&raw_source)?,
             self.store_authority.clone(),
             self.metadata_cache.clone(),
             &self.cache,
         )?;
-        collect_ordered_morsels(morselizer.plan_file(file)?, Some(&self.cache)).await
+        collect_ordered_morsels(morselizer.plan_file(file)?, Some(&self.cache))
+            .await
+            .map(Some)
     }
 }
 
@@ -963,6 +979,14 @@ async fn collect_ordered_morsels(
     planner: Box<dyn MorselPlanner>,
     cache: Option<&DecodedColumnCache>,
 ) -> Result<Vec<RecordBatch>> {
+    collect_projected_morsels(planner, cache, None).await
+}
+
+async fn collect_projected_morsels(
+    planner: Box<dyn MorselPlanner>,
+    cache: Option<&DecodedColumnCache>,
+    projection: Option<&[usize]>,
+) -> Result<Vec<RecordBatch>> {
     let mut work = vec![OrderedWork::Ready(planner)];
     let mut batches = Vec::new();
     while let Some(next) = work.pop() {
@@ -985,6 +1009,10 @@ async fn collect_ordered_morsels(
         for morsel in plan.take_morsels() {
             let mut stream = morsel.into_stream();
             while let Some(batch) = stream.try_next().await? {
+                let batch = match projection {
+                    Some(projection) => batch.project(projection)?,
+                    None => batch,
+                };
                 let batch = match cache {
                     Some(cache) => cache.claim_batch(batch)?,
                     None => batch,
@@ -1002,6 +1030,205 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::execution::object_store::ObjectStoreUrl;
+
+    #[derive(Debug)]
+    struct CountingReaderFactory {
+        inner: datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory,
+        preparations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl datafusion::datasource::physical_plan::ParquetFileReaderFactory for CountingReaderFactory {
+        fn create_reader(
+            &self,
+            partition: usize,
+            file: PartitionedFile,
+            hint: Option<usize>,
+            metrics: &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn parquet::arrow::async_reader::AsyncFileReader + Send>> {
+            self.preparations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            datafusion::datasource::physical_plan::ParquetFileReaderFactory::create_reader(
+                &self.inner,
+                partition,
+                file,
+                hint,
+                metrics,
+            )
+        }
+    }
+
+    fn cold_scan_fixture(
+        budget: usize,
+    ) -> (
+        tempfile::TempDir,
+        Arc<CachedScan>,
+        PartitionedFile,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use parquet::arrow::ArrowWriter;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("single-flight.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let payload = "payload".repeat(2048);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![payload.as_str(); 3])),
+            ],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = PartitionedFile::new(
+            path.to_str().unwrap(),
+            std::fs::metadata(&path).unwrap().len(),
+        );
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let preparations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory = CountingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            preparations: Arc::clone(&preparations),
+        };
+        let source: Arc<dyn FileSource> = Arc::new(
+            ParquetSource::new(schema).with_parquet_file_reader_factory(Arc::new(factory)),
+        );
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source))
+                .with_file(file.clone())
+                .build();
+        let pool = Arc::new(
+            crate::cache_memory_pool::SharedCacheMemoryPool::with_policy(16 << 20, 0, 0).unwrap(),
+        );
+        let cache = crate::column_cache::DecodedColumnCache::with_memory_pool(
+            budget,
+            pool,
+            std::num::NonZeroUsize::MIN,
+        );
+        let scan = Arc::new(CachedScan {
+            admitted_original_metadata: false,
+            preloaded_metadata: None,
+            source,
+            cache,
+            store,
+            config,
+            partition: 0,
+            projection: vec![0, 1],
+            store_authority: "file://".into(),
+            schema_fingerprint: "single-flight-test".into(),
+            metadata_cache: None,
+        });
+        (directory, scan, file, preparations)
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_file_prepares_once_and_reuses_original_reader() {
+        let (_directory, scan, file, preparations) = cold_scan_fixture(8 << 20);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let scan = Arc::clone(&scan);
+            let file = file.clone();
+            tasks.push(tokio::spawn(async move {
+                scan.load_file(file).await.unwrap().unwrap().rows
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), 3);
+        }
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(scan.cache.stats().entries, 2);
+        assert!(
+            scan.cache
+                .worker_memory_pool()
+                .unwrap()
+                .snapshot()
+                .peak_bytes
+                <= 16 << 20
+        );
+    }
+
+    #[tokio::test]
+    async fn partially_warm_fill_preserves_full_projection_eligibility_and_order() {
+        let (_directory, scan, file, preparations) = cold_scan_fixture(8 << 20);
+        let first = Arc::clone(&scan)
+            .load_missing(file.clone(), vec![0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first[0].schema().field(0).name(), "id");
+        let mut identity_file = file.clone();
+        let (key, location) = scan.file_identity(&mut identity_file).await.unwrap();
+        scan.cache
+            .get_or_load_at(
+                &location,
+                &key,
+                Arc::clone(scan.source.table_schema().table_schema()),
+                &[0],
+                |_| async move { Ok(first) },
+            )
+            .await
+            .unwrap();
+        let view = Arc::clone(&scan)
+            .load_file(file.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.rows, 3);
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let batches = scan
+            .cache
+            .get_cached(&key, scan.source.table_schema().table_schema(), &[1, 0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(batches[0].schema().field(0).name(), "payload");
+        assert_eq!(batches[0].schema().field(1).name(), "id");
+        let (_directory, narrow, file, preparations) = cold_scan_fixture(4096);
+        let source = narrow.raw_source(&[0], &file).unwrap();
+        let mut config = narrow.config.clone();
+        config.file_source = Arc::clone(&source);
+        config.preserve_order = true;
+        let admitted = crate::parquet_admitted_decode::AdmittedMorselizer {
+            schema: decode_schema(&source).unwrap(),
+            source: crate::parquet_admitted_decode::DecodeSource {
+                source,
+                config,
+                partition: 0,
+                builtin_reader: false,
+                admitted_original_metadata: false,
+                preloaded_metadata: None,
+            },
+            store: Arc::clone(&narrow.store),
+            authority: narrow.store_authority.clone(),
+            metadata_cache: None,
+            pool: narrow.cache.worker_memory_pool().unwrap(),
+        };
+        let (prepared, missing_plan) = admitted.prepare_file(file.clone()).await.unwrap();
+        assert!(
+            missing_plan.retained_output <= narrow.cache.budget_bytes(),
+            "the missing narrow column alone would be eligible"
+        );
+        drop(prepared);
+        assert!(
+            Arc::clone(&narrow)
+                .load_missing(file, vec![0])
+                .await
+                .unwrap()
+                .is_none(),
+            "full requested wide projection still controls eligibility"
+        );
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(narrow.cache.stats().entries, 0);
+    }
 
     #[test]
     fn decode_schema_includes_filter_and_computed_projection_columns_only() {

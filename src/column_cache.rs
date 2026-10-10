@@ -497,13 +497,41 @@ impl DecodedColumnCache {
         F: FnOnce(Vec<usize>) -> Fut,
         Fut: Future<Output = Result<Vec<RecordBatch>>>,
     {
+        self.get_or_try_load_at(
+            location,
+            file_key,
+            schema,
+            projection,
+            |missing| async move { loader(missing).await.map(Some) },
+        )
+        .await?
+        .ok_or_else(|| DataFusionError::Internal("unconditional cache loader bypassed".into()))
+    }
+
+    /// Fill under the file lock and shared permit, or explicitly bypass retention.
+    /// A bypass publishes no columns; loader errors remain errors.
+    ///
+    /// # Errors
+    /// Propagates loader errors and rejects mismatched schemas or row counts.
+    pub(crate) async fn get_or_try_load_at<F, Fut>(
+        &self,
+        location: &str,
+        file_key: &str,
+        schema: SchemaRef,
+        projection: &[usize],
+        loader: F,
+    ) -> Result<Option<Vec<RecordBatch>>>
+    where
+        F: FnOnce(Vec<usize>) -> Fut,
+        Fut: Future<Output = Result<Option<Vec<RecordBatch>>>>,
+    {
         let projected_schema = Arc::new(schema.project(projection)?);
         // Preserve zero-column row counts and avoid caching COUNT(*) scans.
         if self.budget == 0 || projection.is_empty() {
             return loader(projection.to_vec()).await;
         }
         if let Some(batches) = self.get_cached(file_key, &schema, projection)? {
-            return Ok(batches);
+            return Ok(Some(batches));
         }
         let lease = self.begin_load(location, file_key);
         let _guard = lease.lock.lock().await;
@@ -515,8 +543,10 @@ impl DecodedColumnCache {
             let permit = self.fills.acquire().await.map_err(|error| {
                 DataFusionError::Execution(format!("column cache fill semaphore closed: {error}"))
             })?;
-            let batches = loader(missing.clone())
-                .await?
+            let Some(batches) = loader(missing.clone()).await? else {
+                return Ok(None);
+            };
+            let batches = batches
                 .into_iter()
                 .map(|batch| self.claim_batch(batch))
                 .collect::<Result<Vec<_>>>()?;
@@ -528,7 +558,7 @@ impl DecodedColumnCache {
             .iter()
             .map(|index| Arc::clone(&columns[index]))
             .collect();
-        assemble(&projected_schema, &ordered)
+        assemble(&projected_schema, &ordered).map(Some)
     }
 
     fn begin_load<'a>(&'a self, location: &str, file_key: &str) -> FileLoadLease<'a> {
@@ -935,6 +965,96 @@ mod tests {
         assert!(result.is_err());
         assert!(!cache.contains_columns("file", &[1]));
         assert!(cache.contains_columns("file", &[0]));
+    }
+
+    #[tokio::test]
+    async fn typed_bypass_publishes_nothing_and_preserves_loader_errors() {
+        let cache = DecodedColumnCache::new(1 << 20);
+        let permits = cache.fills.available_permits();
+        let bypass = cache
+            .get_or_try_load_at("file", "file", schema(), &[0], |_| async { Ok(None) })
+            .await
+            .unwrap();
+        assert!(bypass.is_none());
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.fills.available_permits(), permits);
+        assert!(cache.inner.lock().unwrap().loads.is_empty());
+        let error = cache
+            .get_or_try_load_at("file", "file", schema(), &[0], |_| async {
+                Err(DataFusionError::Execution("immutable reader failed".into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("immutable reader failed"));
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.fills.available_permits(), permits);
+    }
+
+    #[tokio::test]
+    async fn preparation_is_fill_bounded_and_cancellation_releases_owned_grants() {
+        use crate::cache_memory_pool::WorkerMemoryKind;
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(1 << 20, 0, 0).unwrap());
+        let cache =
+            DecodedColumnCache::with_memory_pool(1 << 19, Arc::clone(&pool), NonZeroUsize::MIN);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let preparations = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let cache = Arc::clone(&cache);
+            let pool = Arc::clone(&pool);
+            let started = Arc::clone(&started);
+            let preparations = Arc::clone(&preparations);
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_load_at("first", "first", schema(), &[0], |_| async move {
+                        let _workspace = pool.try_reserve(WorkerMemoryKind::QueryScratch, 4096)?;
+                        preparations.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        futures::future::pending::<Result<Option<Vec<RecordBatch>>>>().await
+                    })
+                    .await
+            })
+        };
+        started.notified().await;
+        assert_eq!(pool.snapshot().query_bytes, 4096);
+        let second = {
+            let cache = Arc::clone(&cache);
+            let preparations = Arc::clone(&preparations);
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_load_at("second", "second", schema(), &[0], |missing| async move {
+                        preparations.fetch_add(1, Ordering::SeqCst);
+                        Ok(Some(data(&missing, 3)))
+                    })
+                    .await
+            })
+        };
+        // Observe that both leases exist, so the second has reached permit wait.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if cache.inner.lock().unwrap().loads.len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second fill reaches the occupied permit");
+        assert_eq!(preparations.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.fills.available_permits(), 0);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(second.await.unwrap().unwrap().is_some());
+        assert_eq!(pool.snapshot().query_bytes, 0);
+        assert_eq!(preparations.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.fills.available_permits(), 1);
+        assert!(cache.inner.lock().unwrap().loads.is_empty());
+        let retry = cache
+            .get_or_try_load_at("first", "first", schema(), &[0], |missing| async move {
+                Ok(Some(data(&missing, 3)))
+            })
+            .await
+            .unwrap();
+        assert!(retry.is_some());
     }
 
     #[tokio::test]

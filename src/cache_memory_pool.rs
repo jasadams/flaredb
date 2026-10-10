@@ -1128,8 +1128,26 @@ impl SharedCacheMemoryPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = self.check_observed_admission(kind, bytes, state.total) {
+                let outstanding = state.total;
                 drop(state);
-                self.reclaim_cached_owners();
+                // Retiring a pinned cache owner is not released liability. Try
+                // owners incrementally until one actually reduces accounting,
+                // then re-run the unchanged physical guard before charging.
+                let mut released = false;
+                while self.reclaim_one() {
+                    let remaining = self.reserved();
+                    if remaining < outstanding {
+                        metrics::counter!(
+                            "flaredb_worker_memory_pressure_reclaimed_managed_bytes_total"
+                        )
+                        .increment(u64::try_from(outstanding - remaining).unwrap_or(u64::MAX));
+                        released = true;
+                        break;
+                    }
+                }
+                if released {
+                    continue;
+                }
                 metrics::counter!("flaredb_worker_memory_observed_guard_denials_total")
                     .increment(1);
                 return Err(error);

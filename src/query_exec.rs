@@ -1598,6 +1598,50 @@ pub struct SegmentQueryPlanner {
     /// mutable segments are served locally (hot tier). `None` → today's all-local
     /// path.
     iceberg_sink: Option<Arc<crate::iceberg_sink::IcebergSink>>,
+    #[cfg(test)]
+    legacy_capture_test_hook: Option<Arc<LegacyCaptureTestHook>>,
+}
+
+/// Only a publication conflict may retry coordination capture. Storage and
+/// provider failures remain ordinary errors and never replay execution.
+enum LegacySegmentCapture {
+    Ready(Vec<Arc<dyn Segment>>),
+    SnapshotChanged,
+}
+
+const MAX_LEGACY_CAPTURE_ATTEMPTS: usize = 16;
+
+async fn retry_legacy_capture<F, Fut>(mut capture: F) -> Result<Vec<Arc<dyn Segment>>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<LegacySegmentCapture>>,
+{
+    for attempt in 0..MAX_LEGACY_CAPTURE_ATTEMPTS {
+        match capture().await? {
+            LegacySegmentCapture::Ready(segments) => return Ok(segments),
+            LegacySegmentCapture::SnapshotChanged => {
+                if attempt + 1 == MAX_LEGACY_CAPTURE_ATTEMPTS {
+                    return Err(DataFusionError::Plan(
+                        "storage snapshot kept changing during planning; capture retry budget exhausted".into(),
+                    ));
+                }
+                // Release this failed capture before a cancellable scheduling
+                // point. The caller's existing HTTP deadline remains unchanged.
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    unreachable!("finite capture loop always returns")
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct LegacyCaptureTestHook {
+    captured: tokio::sync::Notify,
+    resume: tokio::sync::Semaphore,
+    captures: std::sync::atomic::AtomicUsize,
+    conflicts: std::sync::atomic::AtomicUsize,
+    local_builds: std::sync::atomic::AtomicUsize,
 }
 
 /// Per-table index inputs threaded into [`SegmentQueryPlanner::build_cached_segments`].
@@ -1644,6 +1688,8 @@ impl SegmentQueryPlanner {
             )),
             iceberg_segment_source: None,
             iceberg_sink: None,
+            #[cfg(test)]
+            legacy_capture_test_hook: None,
         }
     }
 
@@ -2091,7 +2137,7 @@ impl SegmentQueryPlanner {
         segment_metas: &[crate::catalog::SegmentMetadata],
         table_schema: &SchemaRef,
         index_inputs: &TableIndexInputs<'_>,
-    ) -> Result<Vec<Arc<dyn Segment>>> {
+    ) -> Result<LegacySegmentCapture> {
         // Compaction publishes catalog identity and bitmap under its write
         // lock. Keep the matching read guard through generation construction;
         // a metadata clone from an earlier async planning phase must retry if
@@ -2110,10 +2156,7 @@ impl SegmentQueryPlanner {
                     && current.parquet_location == expected.parquet_location
             });
             if !unchanged {
-                return Err(DataFusionError::Plan(format!(
-                    "segment '{}' storage snapshot changed during planning; retry query",
-                    expected.id
-                )));
+                return Ok(LegacySegmentCapture::SnapshotChanged);
             }
         }
         let current_keys: HashSet<String> = segment_metas
@@ -2144,13 +2187,15 @@ impl SegmentQueryPlanner {
             let cache = self.segment_cache.read().map_err(|e| {
                 DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
             })?;
-            return Ok(segment_metas
-                .iter()
-                .map(|seg| {
-                    let key = format!("{table_name}/{}", seg.id);
-                    Arc::clone(&cache[&key]) as Arc<dyn Segment>
-                })
-                .collect());
+            return Ok(LegacySegmentCapture::Ready(
+                segment_metas
+                    .iter()
+                    .map(|seg| {
+                        let key = format!("{table_name}/{}", seg.id);
+                        Arc::clone(&cache[&key]) as Arc<dyn Segment>
+                    })
+                    .collect(),
+            ));
         }
 
         // Slow path: write lock to populate cache misses and evict stale entries.
@@ -2207,7 +2252,7 @@ impl SegmentQueryPlanner {
         drop(cache);
         drop(catalog);
 
-        Ok(segments)
+        Ok(LegacySegmentCapture::Ready(segments))
     }
     fn create_cached_segment(
         &self,
@@ -2297,6 +2342,42 @@ impl SegmentQueryPlanner {
         query_node: &SegmentQueryNode,
         session: &dyn datafusion::catalog::Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut segments = retry_legacy_capture(|| self.legacy_capture_once(query_node)).await?;
+
+        // Also add mutable segments if available for this table.
+        if let Some(ms_registry) = &self.mutable_segments
+            && let Ok(registry) = ms_registry.read()
+            && let Some(table_segments) = registry.get(query_node.table_name())
+            && let Ok(segs) = table_segments.read()
+        {
+            for seg in segs.iter() {
+                segments.push(Arc::clone(seg) as Arc<dyn Segment>);
+            }
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = &self.legacy_capture_test_hook {
+            hook.local_builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let exec = build_local_segment_exec(
+            query_node.table_name().to_owned(),
+            segments,
+            query_node.request().clone(),
+            query_node.output_arrow_schema(),
+            self.object_store_config.clone(),
+            ScanExecutionContext {
+                config: session.config().clone(),
+                runtime: Arc::clone(session.runtime_env()),
+            },
+        )
+        .await?;
+        Ok(Arc::new(exec))
+    }
+    async fn legacy_capture_once(
+        &self,
+        query_node: &SegmentQueryNode,
+    ) -> Result<LegacySegmentCapture> {
         let (
             table_schema,
             star_tree_config,
@@ -2331,6 +2412,18 @@ impl SegmentQueryPlanner {
             inputs
         };
 
+        #[cfg(test)]
+        if let Some(hook) = &self.legacy_capture_test_hook {
+            hook.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hook.captured.notify_one();
+            hook.resume
+                .acquire()
+                .await
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                .forget();
+        }
+
         // Phase 4 hybrid split: committed sealed segments → owned Iceberg
         // star-tree (cold); only the uncommitted tail stays local.
         let (cold_iceberg, local_metas) = self
@@ -2339,7 +2432,7 @@ impl SegmentQueryPlanner {
 
         let planner = self.clone();
         let table_name = query_node.table_name().to_owned();
-        let mut segments: Vec<Arc<dyn Segment>> = tokio::task::spawn_blocking(move || {
+        let captured = tokio::task::spawn_blocking(move || {
             planner.build_cached_segments(
                 &table_name,
                 &local_metas,
@@ -2356,33 +2449,18 @@ impl SegmentQueryPlanner {
         .map_err(|error| {
             DataFusionError::Execution(format!("native provider construction failed: {error}"))
         })??;
+        let LegacySegmentCapture::Ready(mut segments) = captured else {
+            #[cfg(test)]
+            if let Some(hook) = &self.legacy_capture_test_hook {
+                hook.conflicts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Ok(LegacySegmentCapture::SnapshotChanged);
+        };
         // Cold tier: the owned Iceberg star-tree segment(s) for committed data.
         segments.extend(cold_iceberg);
 
-        // Also add mutable segments if available for this table.
-        if let Some(ms_registry) = &self.mutable_segments
-            && let Ok(registry) = ms_registry.read()
-            && let Some(table_segments) = registry.get(query_node.table_name())
-            && let Ok(segs) = table_segments.read()
-        {
-            for seg in segs.iter() {
-                segments.push(Arc::clone(seg) as Arc<dyn Segment>);
-            }
-        }
-
-        let exec = build_local_segment_exec(
-            query_node.table_name().to_owned(),
-            segments,
-            query_node.request().clone(),
-            query_node.output_arrow_schema(),
-            self.object_store_config.clone(),
-            ScanExecutionContext {
-                config: session.config().clone(),
-                runtime: Arc::clone(session.runtime_env()),
-            },
-        )
-        .await?;
-        Ok(Arc::new(exec))
+        Ok(LegacySegmentCapture::Ready(segments))
     }
 }
 
@@ -2477,6 +2555,227 @@ mod tests {
     use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
 
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_capture_retry_is_typed_finite_and_cancellable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let errors = AtomicUsize::new(0);
+        let result = retry_legacy_capture(|| {
+            errors.fetch_add(1, Ordering::SeqCst);
+            async { Err(DataFusionError::Execution("reader failure".into())) }
+        })
+        .await;
+        assert!(matches!(result, Err(DataFusionError::Execution(_))));
+        assert_eq!(
+            errors.load(Ordering::SeqCst),
+            1,
+            "storage failures are never retried"
+        );
+
+        let conflicts = AtomicUsize::new(0);
+        let result = retry_legacy_capture(|| {
+            conflicts.fetch_add(1, Ordering::SeqCst);
+            async { Ok(LegacySegmentCapture::SnapshotChanged) }
+        })
+        .await;
+        assert!(matches!(result, Err(DataFusionError::Plan(_))));
+        assert_eq!(
+            conflicts.load(Ordering::SeqCst),
+            MAX_LEGACY_CAPTURE_ATTEMPTS
+        );
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let waiting = {
+            let attempts = Arc::clone(&attempts);
+            let entered = Arc::clone(&entered);
+            tokio::spawn(async move {
+                retry_legacy_capture(|| {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        if attempt == 0 {
+                            Ok(LegacySegmentCapture::SnapshotChanged)
+                        } else {
+                            entered.notify_one();
+                            futures::future::pending::<Result<LegacySegmentCapture>>().await
+                        }
+                    }
+                })
+                .await
+            })
+        };
+        entered.notified().await;
+        waiting.abort();
+        let Err(canceled) = waiting.await else {
+            panic!("capture must remain pending until canceled");
+        };
+        assert!(canceled.is_cancelled());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_capture_recaptures_real_compaction_publication_before_execution() {
+        use crate::catalog::SegmentMetadata;
+        use crate::upsert::{UpsertConfig, UpsertMode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().to_path_buf();
+        let segment_dir = data_dir.join("tables/events/seg-live");
+        std::fs::create_dir_all(&segment_dir).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        write_inverted_count_fixture(&segment_dir, Arc::clone(&schema), vec!["a", "b", "a", "b"]);
+        let bitmap: roaring::RoaringBitmap = [0, 3].into_iter().collect();
+        bitmap
+            .serialize_into(std::fs::File::create(segment_dir.join("valid_docs.bitmap")).unwrap())
+            .unwrap();
+        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        crate::bitmap_registry::register_bitmap(&bitmaps, "events", "seg-live", bitmap).unwrap();
+        let mut catalog = Catalog::load(&data_dir).unwrap();
+        catalog
+            .create_table_with_config(
+                "events",
+                Arc::clone(&schema),
+                None,
+                Some(UpsertConfig {
+                    mode: UpsertMode::Full,
+                    primary_key_columns: vec!["id".into()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+            )
+            .unwrap();
+        catalog
+            .add_segment(
+                "events",
+                SegmentMetadata {
+                    id: "seg-live".into(),
+                    row_count: 4,
+                    size_bytes: std::fs::metadata(segment_dir.join("data.parquet"))
+                        .unwrap()
+                        .len(),
+                    created_at: chrono::Utc::now() - chrono::Duration::hours(2),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: Some(2),
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                    range_index_hash: None,
+                    parquet_location: None,
+                },
+            )
+            .unwrap();
+        catalog.save().unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let hook = Arc::new(LegacyCaptureTestHook {
+            captured: tokio::sync::Notify::new(),
+            resume: tokio::sync::Semaphore::new(0),
+            captures: AtomicUsize::new(0),
+            conflicts: AtomicUsize::new(0),
+            local_builds: AtomicUsize::new(0),
+        });
+        let mut planner = SegmentQueryPlanner::new(
+            Arc::clone(&catalog),
+            data_dir.clone(),
+            Arc::new(StarTreeIndexCache::new(1 << 20)),
+            None,
+            None,
+            None,
+        )
+        .with_bitmap_registry(bitmaps.clone());
+        planner.legacy_capture_test_hook = Some(Arc::clone(&hook));
+        let request = AggregationRequest {
+            group_by: vec!["id".into()],
+            aggregates: vec![AggregateExpr {
+                column: "*".into(),
+                function: AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        };
+        let output = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("count", DataType::Int64, false),
+        ]));
+        let node = SegmentQueryNode::new(
+            datafusion::common::TableReference::bare("events"),
+            request,
+            Arc::new(DFSchema::try_from(output.as_ref().clone()).unwrap()),
+        );
+        let context = datafusion::prelude::SessionContext::new();
+        let state = context.state();
+        let planning =
+            tokio::spawn(async move { planner.legacy_generation_plan(&node, &state).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hook.captured.notified())
+            .await
+            .unwrap();
+        // Publish through the real compactor while capture is paused after its
+        // metadata/schema/index clone, not through a synthetic conflict result.
+        let mut compaction = crate::compaction::BackgroundCompactionTask::new(
+            Arc::clone(&catalog),
+            data_dir,
+            bitmaps,
+            crate::upsert::new_pk_index_registry(),
+            crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        )
+        .with_policy(crate::compaction::CompactionPolicy {
+            min_segment_age: std::time::Duration::from_millis(1),
+            min_invalid_rows: 1,
+            min_invalid_ratio: 0.01,
+            scan_interval: std::time::Duration::from_millis(10),
+        });
+        compaction.start();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if catalog
+                    .read()
+                    .unwrap()
+                    .get_table("events")
+                    .unwrap()
+                    .segments()[0]
+                    .row_count
+                    == 2
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("real compaction publishes the two live rows");
+        compaction.shutdown().await;
+        hook.resume.add_permits(MAX_LEGACY_CAPTURE_ATTEMPTS);
+        let exec = planning.await.unwrap().unwrap();
+        assert_eq!(hook.captures.load(Ordering::SeqCst), 2);
+        assert_eq!(hook.conflicts.load(Ordering::SeqCst), 1);
+        assert_eq!(hook.local_builds.load(Ordering::SeqCst), 1);
+        let batches = datafusion::physical_plan::collect(exec, context.task_ctx())
+            .await
+            .unwrap();
+        let mut groups = std::collections::BTreeMap::new();
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let counts = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                groups.insert(ids.value(row).to_owned(), counts.value(row));
+            }
+        }
+        assert_eq!(
+            groups,
+            [("a".into(), 1), ("b".into(), 1)].into_iter().collect()
+        );
+    }
 
     #[tokio::test]
     async fn live_owned_generation_coalesces_only_exact_append_only_snapshot() {
@@ -3626,6 +3925,9 @@ mod tests {
         let first_segments = planner
             .build_cached_segments("test_table", &segment_metas, &schema, &test_index_inputs)
             .expect("first build_cached_segments should succeed");
+        let LegacySegmentCapture::Ready(first_segments) = first_segments else {
+            panic!("unchanged catalog must capture successfully");
+        };
         assert_eq!(first_segments.len(), 1, "should return one segment");
 
         // Verify cache now has one entry.
@@ -3639,6 +3941,9 @@ mod tests {
         let second_segments = planner
             .build_cached_segments("test_table", &segment_metas, &schema, &test_index_inputs)
             .expect("second build_cached_segments should succeed");
+        let LegacySegmentCapture::Ready(second_segments) = second_segments else {
+            panic!("unchanged catalog must reuse its capture");
+        };
         assert_eq!(second_segments.len(), 1, "should return one segment");
 
         // Prove pointer equality — the second call reused the cached Arc.
