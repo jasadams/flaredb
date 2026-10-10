@@ -2,7 +2,7 @@
 
 - **Team key:** FLA
 - **Team name:** Flare
-- **GitHub repo:** yellowgorilla/flaredb
+- **GitHub repo:** jasadams/flaredb
 
 ## Versioning
 
