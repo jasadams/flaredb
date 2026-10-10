@@ -31,7 +31,8 @@ jobs:
           git log -1 --format='%H %s'
 
       - name: Install supported Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # Match the validated local toolchain; review compiler/lint upgrades explicitly.
+        uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
 

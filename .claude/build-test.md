@@ -49,8 +49,8 @@ server for its entire lifetime. Do not stop an existing build to adopt this setu
 `.github/workflows/pr-validation.yml` runs on every pull request, including drafts
 and changes to source, tests, Cargo manifests/lockfiles, vendored dependencies,
 and other executable inputs. It checks out the exact PR head SHA and verifies it,
-uses stable Rust (which must satisfy `Cargo.toml`'s `rust-version`) with rustfmt and
-clippy, then runs these gates in order:
+uses Rust 1.98.0 (above `Cargo.toml`'s minimum `rust-version` of 1.95) with rustfmt
+and clippy, then runs these gates in order:
 
 ```bash
 cargo fmt --check
@@ -58,6 +58,14 @@ scripts/dev-build cargo check --locked --tests
 scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
 scripts/dev-build cargo test --locked
 ```
+
+The CI toolchain matches the locally validated compiler. Rolling stable selected
+Rust 1.99.0 and introduced strict `double_must_use` failures in `async_trait`
+expansions plus an atomic `fetch_update` deprecation failure; compiler/lint
+upgrades require explicit review and validation.
+To reproduce CI locally, install Rust 1.98.0 with rustfmt and clippy and insert
+`+1.98.0` immediately after `cargo` in each command above. The pin preserves all
+strict lint and test gates; it does not establish compatibility with newer Rust.
 
 Tests use the default profile and features. Strict clippy covers production
 library/binary targets; the separate test/example lint backlog remains FLA-140.
