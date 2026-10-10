@@ -191,6 +191,19 @@ async fn main() -> Result<()> {
         .with_object_store_config(object_store_config.clone())
         .with_recovery_registry(Arc::clone(&recovery_registry));
 
+    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
+        format!(
+            "invalid --index-cache-size value: '{}'",
+            cli.index_cache_size
+        )
+    })?;
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        index_cache_bytes,
+    ));
+    if memory_limit_bytes > 0 {
+        index_cache.configure_memory(Arc::clone(&memory_pool))?;
+    }
+
     let mut repl_state = ReplState::new(
         &catalog_arc,
         &data_dir,
@@ -199,22 +212,14 @@ async fn main() -> Result<()> {
         Arc::clone(&parquet_metadata_cache),
         object_store_config.clone(),
         crate::repl::IndexCaches {
-            // Zero budget: the SegmentTable native-scan path threaded through
-            // ReplState does not consult star-tree indexes (the non-zero
-            // star-tree budget lives only on the SegmentQueryPlanner path),
-            // mirroring OlapSchema::table.
-            star_tree: Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
+            // Live aggregate descriptors and the planner share one managed cache.
+            star_tree: Arc::clone(&index_cache),
             inverted: Arc::clone(&inverted_cache),
             bloom: Arc::clone(&bloom_cache),
             range: Some(Arc::clone(&range_cache)),
         },
     );
 
-    if memory_limit_bytes > 0 {
-        repl_state
-            .star_tree_cache
-            .configure_memory(Arc::clone(&memory_pool))?;
-    }
     repl_state.worker_memory_pool = (memory_limit_bytes > 0).then(|| Arc::clone(&memory_pool));
     if memory_limit_bytes > 0 {
         rust_olap::bitmap_registry::configure_memory(
@@ -285,19 +290,6 @@ async fn main() -> Result<()> {
         // segment can no longer exist (the dual-write crash window is gone).
 
         repl_state.iceberg_sink = Some(sink);
-    }
-
-    let index_cache_bytes = parse_memory_size(&cli.index_cache_size).with_context(|| {
-        format!(
-            "invalid --index-cache-size value: '{}'",
-            cli.index_cache_size
-        )
-    })?;
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-        index_cache_bytes,
-    ));
-    if memory_limit_bytes > 0 {
-        index_cache.configure_memory(Arc::clone(&memory_pool))?;
     }
 
     tracing::info!(

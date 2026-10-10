@@ -583,9 +583,8 @@ impl MutableTableProvider {
     /// from the catalog (see [`refresh_immutable_from_catalog`]) share the same
     /// caches as `OlapSchema` and the `SegmentQuery` path (FLA-113).
     ///
-    /// Pass a zero-budget `star_tree_cache` (`StarTreeIndexCache::new(0)`) here:
-    /// the DataFusion-native scan path does not consult star-tree indexes, so a
-    /// non-zero budget would waste memory. Mirror `OlapSchema::table`.
+    /// Live aggregate generation captures also consume these descriptors; share
+    /// the configured managed star-tree cache with the query planner.
     #[must_use]
     pub fn with_index_caches(
         mut self,
@@ -773,6 +772,7 @@ impl MutableTableProvider {
             .inverted_index_columns()
             .map(Arc::<[String]>::from);
         let bloom_columns = Arc::<[String]>::from(table_meta.bloom_filter_column_names());
+        let star_tree_config = table_meta.star_tree_config().cloned();
         // Build the per-table index overlay from catalog ground truth so the
         // rebuilt immutable segments resolve index artifacts through the shared
         // catalog seam (FLA Phase 1).
@@ -796,7 +796,7 @@ impl MutableTableProvider {
                 let ps = crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                     seg_dir,
                     Arc::clone(&self.schema),
-                    None,
+                    star_tree_config.clone(),
                     None,
                     valid_doc_ids,
                     *row_count,
@@ -1526,6 +1526,40 @@ mod tests {
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         ));
 
+        let config = crate::star_tree::config::StarTreeConfig {
+            dimensions_split_order: vec!["country".to_owned()],
+            metric_aggregations: vec![crate::star_tree::config::MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![crate::star_tree::config::AggregationFunction::Count],
+            }],
+            max_leaf_records: 100,
+        };
+        catalog
+            .write()
+            .unwrap()
+            .set_star_tree_config(table_name, config.clone())
+            .unwrap();
+        crate::segment::build_star_tree_for_segment(
+            &data_dir.join("tables").join(table_name).join(&meta.id),
+            &config,
+            None,
+        )
+        .await
+        .unwrap();
+        provider
+            .refresh_immutable_from_catalog(&catalog, table_name)
+            .unwrap();
+        let captured = provider
+            .capture_aggregation_generation(&captured_count_request())
+            .unwrap();
+        assert!(
+            captured
+                .segments
+                .iter()
+                .any(|segment| segment.can_use_index(&captured_count_request()))
+        );
+        drop(captured);
+
         let pre_flush = count_via_scan(&provider, table_name).await;
         assert_eq!(pre_flush, 5, "pre-flush COUNT(*) should be N×S + F = 2 + 3");
 
@@ -1573,6 +1607,14 @@ mod tests {
             "COUNT(*) dipped after Parquet write (FLA-118): expected >= {pre_flush}, got {at_parquet}"
         );
 
+        crate::segment::build_star_tree_for_segment(
+            &data_dir.join("tables").join(table_name).join(&new_meta.id),
+            &config,
+            None,
+        )
+        .await
+        .unwrap();
+
         // 3. Commit to catalog.
         {
             let mut cat = catalog.write().expect("catalog lock");
@@ -1604,6 +1646,27 @@ mod tests {
         provider
             .publish_sealed_segment(&catalog, table_name, &new_meta.id, &mutable_seg)
             .expect("atomic sealed publication should succeed");
+        let captured = provider
+            .capture_aggregation_generation(&captured_count_request())
+            .unwrap();
+        let cold: Vec<_> = captured
+            .segments
+            .iter()
+            .filter(|segment| segment.parquet_path().is_some())
+            .collect();
+        assert_eq!(cold.len(), 2);
+        assert!(
+            cold.iter()
+                .all(|segment| segment.can_use_index(&captured_count_request()))
+        );
+        assert!(
+            captured
+                .segments
+                .iter()
+                .filter(|segment| segment.parquet_path().is_none())
+                .all(|segment| segment.row_count() == Some(0))
+        );
+        drop(captured);
         for reader in readers {
             reader.await.unwrap();
         }

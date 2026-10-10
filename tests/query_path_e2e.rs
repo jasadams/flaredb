@@ -37,6 +37,11 @@ struct OptimizationTestHarness {
     /// tests can assert how many inverted-index loads a query triggers
     /// (FLA-119: a non-inverted predicate column must trigger zero loads).
     inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    star_cache: Arc<rust_olap::index_cache::StarTreeIndexCache>,
+    worker_pool: Option<Arc<rust_olap::cache_memory_pool::SharedCacheMemoryPool>>,
+    live_provider: Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
+    catalog: Arc<RwLock<Catalog>>,
+    data_dir: std::path::PathBuf,
     _tmp: TempDir,
 }
 
@@ -52,6 +57,7 @@ impl OptimizationTestHarness {
             inverted_index_columns: None,
             range_index_columns: None,
             mutable_segment_csv: None,
+            live_generation: false,
         }
     }
 
@@ -219,9 +225,16 @@ struct HarnessBuilder {
     /// (base + derived), as the ingestion task applies transforms before
     /// appending.
     mutable_segment_csv: Option<String>,
+    live_generation: bool,
 }
 
 impl HarnessBuilder {
+    fn live_generation(mut self) -> Self {
+        self.live_generation = true;
+        self.mutable_segment_csv = Some(String::new());
+        self
+    }
+
     fn table(mut self, name: &str, csv: &str) -> Self {
         self.table_name = name.to_owned();
         self.csv_content = csv.to_owned();
@@ -382,16 +395,28 @@ impl HarnessBuilder {
             ))
         });
 
-        let (ctx, inverted_cache) = if let Some(ref rc) = range_cache {
-            create_session_with_range_cache(
-                &catalog,
-                &data_dir,
-                mutable_registry,
-                Some(Arc::clone(rc)),
-            )
-        } else {
-            create_session(&catalog, &data_dir, mutable_registry)
-        };
+        let providers = Arc::new(RwLock::new(std::collections::HashMap::new()));
+        let star_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        ));
+        let worker_pool = self.live_generation.then(|| {
+            Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
+                512 * 1024 * 1024,
+            ))
+        });
+        if let Some(pool) = &worker_pool {
+            star_cache
+                .configure_memory(Arc::clone(pool))
+                .expect("configure shared managed index cache");
+        }
+        let (ctx, inverted_cache) = create_session_with_range_cache(
+            &catalog,
+            &data_dir,
+            mutable_registry,
+            range_cache,
+            self.live_generation.then(|| Arc::clone(&providers)),
+            Arc::clone(&star_cache),
+        );
 
         // Mirror production (recovery.rs): register a MutableTableProvider
         // override for the table so optimizer-BYPASSED queries
@@ -415,15 +440,24 @@ impl HarnessBuilder {
             let empty_immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
                 SegmentTable::new(Arc::clone(&full_schema), Vec::new(), Arc::clone(&pq_cache)),
             );
-            let provider = Arc::new(MutableTableProvider::new(
-                full_schema,
-                empty_immutable,
-                list,
-                pq_cache,
-            ));
+            let provider = Arc::new(
+                MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache)
+                    .with_index_caches(
+                        Arc::clone(&star_cache),
+                        Some(Arc::clone(&inverted_cache)),
+                        None,
+                        None,
+                    ),
+            );
             provider
                 .refresh_immutable_from_catalog(&catalog, &self.table_name)
                 .expect("refresh immutable snapshot from catalog");
+            if self.live_generation {
+                providers
+                    .write()
+                    .unwrap()
+                    .insert(self.table_name.clone(), Arc::clone(&provider));
+            }
             ctx.register_table(
                 format!("public.{}", self.table_name),
                 provider as Arc<dyn datafusion::catalog::TableProvider>,
@@ -431,10 +465,16 @@ impl HarnessBuilder {
             .expect("register mutable table provider override");
         }
 
+        let live_provider = providers.read().unwrap().get(&self.table_name).cloned();
         OptimizationTestHarness {
             ctx,
             mutable_segment: mutable_segment_handle,
             inverted_cache,
+            star_cache,
+            worker_pool,
+            live_provider,
+            catalog,
+            data_dir,
             _tmp: tmp,
         }
     }
@@ -535,17 +575,6 @@ fn batch_from_csv(
         .expect("build mutable segment batch")
 }
 
-fn create_session(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    mutable_registry: Option<MutableSegmentsRegistry>,
-) -> (
-    SessionContext,
-    Arc<rust_olap::index_cache::InvertedIndexCache>,
-) {
-    create_session_with_range_cache(catalog, data_dir, mutable_registry, None)
-}
-
 /// Returns the session plus the shared inverted-index cache, so tests can
 /// assert how many inverted-index loads (misses) a query triggers on the
 /// `SegmentQuery` path (FLA-119).
@@ -554,6 +583,8 @@ fn create_session_with_range_cache(
     data_dir: &Path,
     mutable_registry: Option<MutableSegmentsRegistry>,
     range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    providers: Option<rust_olap::ingestion::mutable_table_provider::TableProviderRegistry>,
+    index_cache: Arc<rust_olap::index_cache::StarTreeIndexCache>,
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
@@ -572,9 +603,6 @@ fn create_session_with_range_cache(
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
-    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
-        256 * 1024 * 1024,
-    ));
     let mut segment_query_planner = SegmentQueryPlanner::new(
         Arc::clone(catalog),
         data_dir.to_path_buf(),
@@ -585,6 +613,9 @@ fn create_session_with_range_cache(
     );
     if let Some(registry) = mutable_registry {
         segment_query_planner = segment_query_planner.with_mutable_segments(registry);
+    }
+    if let Some(providers) = providers {
+        segment_query_planner = segment_query_planner.with_table_providers(providers);
     }
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
@@ -3549,4 +3580,109 @@ async fn fla106_misaligned_bound_inside_mutable_window_exact() {
     fla106_assert_exact(&h, "event_time > '2026-06-03 22:00:00'", 1, 10_240).await;
     // And at the exact mutable row timestamp, inclusive keeps it.
     fla106_assert_exact(&h, "event_time >= '2026-06-03 22:30:00.500'", 1, 10_240).await;
+}
+
+#[tokio::test]
+async fn live_generation_refresh_preserves_aggregate_index_path() {
+    let live = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .live_generation()
+        .build()
+        .await;
+    let legacy = build_indexed_harness().await;
+    let sql = "SELECT country, COUNT(*), SUM(duration_ms) FROM t GROUP BY country ORDER BY country";
+    live.assert_uses_index(sql).await;
+    let first = live.execute_sql(sql).await;
+    let misses = live.star_cache.miss_count();
+    assert!(misses > 0);
+    assert!(live.star_cache.current_bytes() > 0);
+    assert!(live.worker_pool.as_ref().unwrap().snapshot().metadata_bytes > 0);
+    assert_eq!(first, legacy.execute_sql(sql).await);
+    assert_eq!(live.execute_sql(sql).await, first);
+    live.assert_uses_index(sql).await;
+    assert_eq!(live.star_cache.miss_count(), misses);
+}
+
+#[tokio::test]
+async fn live_generation_missing_index_and_payload_preserve_scan_fallback() {
+    let live = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .skip_index_on_second_segment()
+        .star_tree_config(clickstream_star_tree_config())
+        .live_generation()
+        .build()
+        .await;
+    live.assert_partial_index("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
+        .await;
+    let payload_sql = "SELECT SUM(LENGTH(page_url)) FROM t";
+    live.assert_bypasses_optimizer(payload_sql).await;
+    let reference = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await;
+    assert_eq!(
+        live.execute_sql(payload_sql).await,
+        reference.execute_sql(payload_sql).await
+    );
+}
+
+#[tokio::test]
+async fn live_generation_invalidation_scans_current_and_preserves_captured_index_plan() {
+    let live = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .live_generation()
+        .build()
+        .await;
+    let sql = "SELECT country, COUNT(*), SUM(duration_ms) FROM t GROUP BY country ORDER BY country";
+    live.assert_uses_index(sql).await;
+    let expected = live.execute_sql(sql).await;
+    let captured = live
+        .ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let segment_id = live
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("t")
+        .unwrap()
+        .segments()[0]
+        .id
+        .clone();
+    let bitmap = (1..10).collect::<roaring::RoaringBitmap>();
+    let bitmap_path = live
+        .data_dir
+        .join("tables/t")
+        .join(segment_id)
+        .join("valid_docs.bitmap");
+    bitmap
+        .serialize_into(&mut std::fs::File::create(bitmap_path).unwrap())
+        .unwrap();
+    live.live_provider
+        .as_ref()
+        .unwrap()
+        .refresh_immutable_from_catalog(&live.catalog, "t")
+        .unwrap();
+    live.assert_scan_fallback(sql).await;
+    let current = live.execute_sql(sql).await;
+    let reference = OptimizationTestHarness::builder()
+        .table(
+            "t",
+            &CLICKSTREAM_CSV.replacen("US,mobile,Chrome,/home,100\n", "", 1),
+        )
+        .build()
+        .await;
+    assert_eq!(current, reference.execute_sql(sql).await);
+    let old = datafusion::physical_plan::collect(captured, live.ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(old, expected);
 }
