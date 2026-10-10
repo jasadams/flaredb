@@ -379,3 +379,57 @@ used `scripts/dev-build`, with no source changes during the final chain.
 
 These correctness passes do not replace a fresh optimized benchmark or the
 current-head CI gate. The measured `5918c3d` failures remain failures.
+
+### October 10 repaired measurements on `f219703`
+
+The repaired default-feature release build completed through `scripts/dev-build`
+with tracked source clean before and after compilation. Its immutable executable
+SHA-256 is `738cf0fb62d0c5d9519b7f98ad1309bc4161316ca90f0195226b42885086c63d`.
+The source commit is `f21970374da3d70782b7af04ed17c89d1c9336db`; the baseline
+binary remains the unchanged, provenance-captured `8cbc66a` binary above.
+Budgets, CPU, rates, layouts and deadlines were unchanged. Three fresh runs
+completed; the earlier quiet baseline 4x failure remains the baseline evidence
+at that history size, rather than claiming a new paired comparison.
+
+| Run | Outcome | Cgroup lifetime peak, bytes | Engine HWM, bytes |
+| --- | --- | ---: | ---: |
+| Baseline 1x repeat | Exact seed/restart; zero query failures, but durable catch-up timed out at roughly 20 records/s per partition | 3,163,308,032 | 3,225,292,800 |
+| Repaired candidate 1x | Rate met; 129 successful queries, zero failures; exact durable catch-up and final restart verified | 4,738,371,584 | 4,664,909,824 |
+| Repaired candidate 4x | Rate met; exact seed, durable catch-up and both restarts verified; 23 successful queries and 14 HTTP 408 query timeouts, so acceptance failed | 5,550,927,872 | 5,435,043,840 |
+
+The producers collectively delivered 480,000 live records in each run without
+producer failures. Actual
+submission rates were 4,000.81/s, 4,000.75/s and 4,000.70/s respectively; these
+are producer rates, not sustained engine throughput. Candidate 1x reached
+368,000 durable records per table and offset 367,999; candidate 4x reached
+992,000 and offset 991,999. Upsert-visible profile counts remained 208,000 and
+832,000 respectively. Exact seed file counts, final payload/count SQL and
+snapshot identities across both candidate restarts were independently audited.
+
+The baseline repeat overlapped three build jobs, with 534 contended host samples,
+and is timing-ineligible. Candidate 1x had no sampled or durable build overlap.
+Candidate 4x overlapped a brief build during final restart verification only
+(five samples, 11:59:00.461–11:59:05.962 UTC), making the overall run
+timing-ineligible. Its 14 timeouts occurred earlier, from 11:50:49.232 to
+11:52:29.301 UTC; the overlap cannot explain them. Eleven requests completed
+during live load and three crossed into catch-up. All failed at the unchanged
+30-second query deadline; none were admission or storage HTTP 500 errors.
+
+All eight engine generations across these fresh runs have matching terminal
+PID/cgroup/invocation evidence and zero kernel `max`, `oom` and `oom_kill`
+events. Transition HTTP metrics polling errors did not remove physical samples
+or terminal hooks. Raw candidate 1x `measurement_eligible=false` is preserved:
+manual review supports only the qualified observation that this frozen 1x
+workload stayed within 6 GiB. Managed reservations, engine HWM, cgroup peak and
+allocator retention remain distinct. These results establish neither a universal
+RSS cap nor a clean latency/scaling improvement; candidate 1x live-query p95 was
+approximately 19.85 seconds, and candidate 4x query acceptance failed.
+
+Fresh raw evidence lives under `/home/jason/.cache/flaredb-task-tmp-20261010` in
+`fla147-m3-{baseline-1x,candidate-1x,candidate-4x}-20261010-f219703` and adjacent
+host logs. The matrix summary is `fla147-recovery-matrix-f219703-summary.json`;
+the optimized binary and build provenance are in
+`fla147-recovery-candidate-f219703-artifact`. All earlier failed artifacts remain
+unchanged. FLA-147 remains incomplete: the 4x query latency failure is unresolved,
+and current-head executable PR CI is absent, tracked by FLA-152. An empty CI check
+list is not a passing gate. PR #113 remains draft and unmerged.
