@@ -358,6 +358,7 @@ fn merge_resume_offsets(checkpoint: &mut OffsetCheckpoint, watermark: Option<&Of
 /// The shared fetch runs on the multi-threaded runtime's main worker (the same
 /// context as the PK-index rebuild below), where `block_in_place` + `block_on`
 /// is valid.
+#[cfg(test)]
 fn load_validity_with_shared_fallback(
     shared: Option<&(Arc<ObjectStorageConfig>, Arc<str>)>,
     table_name: &str,
@@ -378,6 +379,224 @@ fn load_validity_with_shared_fallback(
     .with_context(|| format!("failed to load shared validity for segment '{segment_id}'"))
 }
 
+fn validate_local_shared_versions(
+    catalog: &Arc<RwLock<Catalog>>,
+    table_name: &str,
+    data_dir: &Path,
+    registry: &rust_olap::bitmap_registry::BitmapRegistry,
+    config: Option<&ObjectStorageConfig>,
+) -> Result<()> {
+    let count = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .context("shared validity table missing")?
+        .segments()
+        .len();
+    let allocator = rust_olap::bitmap_registry::allocator(registry)?;
+    for index in 0..count {
+        let reference = {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            let table = cat
+                .get_table(table_name)
+                .context("shared validity table missing")?;
+            let segment = table
+                .segments()
+                .get(index)
+                .context("startup segment generation changed")?;
+            let reference = table.committed_validity().get(&segment.id).cloned();
+            drop(cat);
+            reference
+        };
+        let Some(reference) = reference.filter(|reference| reference.shared.is_some()) else {
+            continue;
+        };
+        let bytes = std::fs::metadata(data_dir.join(&reference.bitmap_relative_path))?.len();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                rust_olap::shared_validity::validate_local_reference(
+                    config,
+                    &reference,
+                    bytes,
+                    allocator.as_deref(),
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Select only exact committed authority; legacy sidecars are provisional.
+fn authoritative_recovery_bitmap(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment: &str,
+    root: &Path,
+    snapshot: Option<&rust_olap::iceberg_sink::StartupSnapshot>,
+    allocator: &rust_olap::BitmapAllocationPolicy,
+) -> Result<Option<rust_olap::RecoveryBitmap>> {
+    let cat = catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog recovery lock poisoned: {error}"))?;
+    let metadata = cat.get_table(table).context("recovery table missing")?;
+    let selected = rust_olap::RecoverySegment::snapshot(
+        metadata
+            .segment(segment)
+            .context("recovery segment missing")?,
+        allocator,
+    )?;
+    let reference = metadata
+        .committed_validity()
+        .get(segment)
+        .map(|reference| rust_olap::RecoveryReference::snapshot(reference, allocator))
+        .transpose()?;
+    drop(cat);
+    if let Some(snapshot) = snapshot {
+        let bitmap = snapshot
+            .validity
+            .get(segment)
+            .context("pinned upsert snapshot validity missing")?;
+        return Ok(Some(rust_olap::RecoveryBitmap::build(
+            selected.row_count,
+            allocator,
+            || Ok(bitmap.clone()),
+        )?));
+    }
+    reference
+        .map(|reference| {
+            rust_olap::load_committed_validity(root, table, &selected, &reference, allocator)
+        })
+        .transpose()
+}
+
+/// Native legacy migration reuses the already rebuilt disk manager. Stage one
+/// mask at a time; one catalog checkpoint publishes the selected generation.
+fn migrate_native_masks(
+    catalog: &Arc<RwLock<Catalog>>,
+    root: &Path,
+    table: &str,
+    registry: &rust_olap::bitmap_registry::BitmapRegistry,
+    manager: &PartitionUpsertManager,
+    shared: Option<&(Arc<ObjectStorageConfig>, Arc<str>)>,
+    legacy: bool,
+) -> Result<()> {
+    let allocator = rust_olap::bitmap_registry::allocator(registry)?;
+    let count = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("migration catalog lock: {e}"))?
+        .get_table(table)
+        .context("migration table missing")?
+        .segments()
+        .len();
+    let mut staged = legacy
+        .then(|| rust_olap::StartupValidity::new(count, &allocator))
+        .transpose()?;
+    for index in 0..count {
+        let selected = {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("migration catalog lock: {e}"))?;
+            rust_olap::RecoverySegment::snapshot(
+                cat.get_table(table)
+                    .context("migration table missing")?
+                    .segments()
+                    .get(index)
+                    .context("migration selected generation changed")?,
+                &allocator,
+            )?
+        };
+        let bitmap = rust_olap::RecoveryBitmap::build(selected.row_count, &allocator, || {
+            manager.segment_valid_doc_ids(&selected.id)
+        })?;
+        if let Some(staged) = &mut staged {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(staged.stage(root, table, &selected, &bitmap, shared, &allocator))
+            })?;
+        }
+        let invalid = selected
+            .row_count
+            .checked_sub(usize::try_from(bitmap.len())?)
+            .context("recovery valid row count exceeds physical extent")?;
+        catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("migration catalog lock: {e}"))?
+            .update_segment_invalid_rows(table, &selected.id, invalid)?;
+        bitmap.install(registry, table, &selected.id)?;
+    }
+    if let Some(staged) = staged {
+        catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("migration catalog lock: {e}"))?
+            .publish_native_validity_migration(table, staged)?;
+        tracing::info!(
+            table,
+            segments = count,
+            protocol = 1,
+            "checkpointed legacy physical PK validity reconstruction"
+        );
+    }
+    Ok(())
+}
+
+/// Stream projected physical rows while applying an exact committed mask.
+fn rebuild_local_projected(
+    manager: &mut PartitionUpsertManager,
+    segment: &str,
+    directory: &Path,
+    bitmap: Option<&RoaringBitmap>,
+) -> Result<()> {
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let path = directory.join("data.parquet");
+    let builder = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path)?)?;
+    let columns = manager
+        .projected_columns()
+        .iter()
+        .map(|column| builder.schema().index_of(column).map_err(Into::into))
+        .collect::<Result<Vec<_>>>()?;
+    let projection =
+        datafusion::parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), columns);
+    let reader = builder
+        .with_projection(projection)
+        .with_batch_size(1024)
+        .build()?;
+    let mut next = 0;
+    for batch in reader {
+        next = manager.index_segment_batches_at(segment, &[batch?], bitmap, next)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+static MANUAL_RECOVERY_FAILURE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn fail_next_manual_recovery(catalog: &Arc<RwLock<Catalog>>) {
+    *MANUAL_RECOVERY_FAILURE.lock().unwrap() = Some(Arc::as_ptr(catalog).addr());
+}
+
+#[cfg(test)]
+type RecoverySelectionPause = (
+    usize,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+#[cfg(test)]
+static RECOVERY_SELECTION_PAUSE: std::sync::Mutex<Option<RecoverySelectionPause>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) fn pause_next_manual_recovery(
+    catalog: &Arc<RwLock<Catalog>>,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *RECOVERY_SELECTION_PAUSE.lock().unwrap() =
+        Some((Arc::as_ptr(catalog).addr(), started, release_rx));
+    (started_rx, release)
+}
+
 #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
 pub fn start_ingestion_pipeline(
     ctx: &SessionContext,
@@ -387,6 +606,110 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
+    let publication =
+        rust_olap::bitmap_registry::publication_lock(&repl_state.bitmap_registry, table_name)?;
+    let _publication = publication
+        .try_lock()
+        .context("table maintenance is publishing; retry INGEST")?;
+    // Command coordination closes only the old provider, without retaining its
+    // publication lock across object-store/PK recovery. Failure leaves it closed;
+    // the fully rebuilt new provider is registered below after masks are installed.
+    let old_provider = repl_state
+        .table_provider_registry
+        .read()
+        .map_err(|error| anyhow::anyhow!("recovery provider registry lock poisoned: {error}"))?
+        .get(table_name)
+        .cloned();
+    if let Some(old) = old_provider {
+        old.close_for_recovery()?;
+    }
+    #[cfg(test)]
+    {
+        let mut failure = MANUAL_RECOVERY_FAILURE.lock().unwrap();
+        if *failure == Some(Arc::as_ptr(catalog).addr()) {
+            failure.take();
+            anyhow::bail!("injected failure after old provider recovery close");
+        }
+    }
+
+    let startup = if let Some(sink) = repl_state.iceberg_sink.as_ref() {
+        let primary_keys = {
+            let cat = catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+            cat.get_table(table_name)
+                .and_then(|table| table.upsert_config())
+                .map_or_else(Vec::new, |config| config.primary_key_columns.clone())
+        };
+        let shared = repl_state.iceberg_startree_registry.shared_index_store();
+        let snapshot = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(sink.startup_snapshot(
+                table_name,
+                shared.as_ref().map(|(config, _)| config.as_ref()),
+                &primary_keys,
+                rust_olap::bitmap_registry::allocator(&repl_state.bitmap_registry)?,
+            ))
+        })?;
+        let mut cat = catalog
+            .write()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let table = cat
+            .get_table(table_name)
+            .context("owned adapter table missing")?;
+        for segment in table.segments() {
+            if segment.parquet_location.is_none()
+                && !snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.segment_id == segment.id)
+            {
+                anyhow::bail!(
+                    "owned snapshot does not contain native local segment '{}'; explicit local-to-Iceberg migration required",
+                    segment.id
+                );
+            }
+        }
+        let mut segments = Vec::with_capacity(snapshot.files.len());
+        for file in &snapshot.files {
+            let previous = table
+                .segment(&file.segment_id)
+                .filter(|segment| segment.parquet_location.as_deref() == Some(file.url.as_str()));
+            segments.push(
+                previous
+                    .cloned()
+                    .unwrap_or(rust_olap::catalog::SegmentMetadata {
+                        id: file.segment_id.clone(),
+                        row_count: usize::try_from(file.record_count)?,
+                        size_bytes: file.size_bytes,
+                        created_at: chrono::Utc::now(),
+                        index_config_hash: None,
+                        index_size_bytes: None,
+                        indexed_at: None,
+                        invalid_row_count: None,
+                        inverted_index_hash: None,
+                        bloom_filter_hash: None,
+                        range_index_hash: None,
+                        parquet_location: Some(file.url.clone()),
+                    }),
+            );
+        }
+        cat.replace_adapter_segments(table_name, segments)?;
+        Some(snapshot)
+    } else {
+        None
+    };
+
+    if repl_state.iceberg_sink.is_none() {
+        let shared = repl_state.iceberg_startree_registry.shared_index_store();
+        validate_local_shared_versions(
+            catalog,
+            table_name,
+            data_dir,
+            &repl_state.bitmap_registry,
+            shared.as_ref().map(|(config, _)| config.as_ref()),
+        )?;
+    }
+
     let (schema, transform_configs, upsert_config, segment_dirs, row_counts, segment_locations) = {
         let cat = catalog
             .read()
@@ -422,6 +745,25 @@ pub fn start_ingestion_pipeline(
         (schema, transforms, upsert, dirs, row_counts, locations)
     };
 
+    #[cfg(test)]
+    {
+        let pause = {
+            let mut pause = RECOVERY_SELECTION_PAUSE.lock().unwrap();
+            if pause
+                .as_ref()
+                .is_some_and(|(owner, _, _)| *owner == Arc::as_ptr(catalog).addr())
+            {
+                pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, started, release)) = pause {
+            started.send(()).unwrap();
+            release.recv().unwrap();
+        }
+    }
+
     let checkpoint_path = data_dir
         .join("tables")
         .join(table_name)
@@ -436,10 +778,34 @@ pub fn start_ingestion_pipeline(
     // runtime's main worker — the same context as the PK-index rebuild below —
     // where `block_in_place` + `block_on` is valid.
     if let Some(sink) = repl_state.iceberg_sink.as_ref() {
-        let watermark = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(sink.current_watermark(table_name))
-        });
-        merge_resume_offsets(&mut checkpoint, watermark.as_ref());
+        // An absent table starts empty; all other catalog errors must prevent
+        // recovery from silently accepting an incomplete committed-ID cache.
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(sink.warm_committed_segment_cache(table_name))
+        })?;
+        checkpoint = OffsetCheckpoint::new(config.topic.clone());
+        let watermark = startup
+            .as_ref()
+            .and_then(|snapshot| snapshot.watermark.as_ref());
+        if let Some(watermark) = watermark {
+            anyhow::ensure!(
+                watermark.topic == config.topic,
+                "owned snapshot Kafka topic changed"
+            );
+            merge_resume_offsets(&mut checkpoint, Some(watermark));
+        }
+    }
+
+    if repl_state.iceberg_sink.is_none() {
+        let cat = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        if let Some(table) = cat.get_table(table_name) {
+            for (&partition, &offset) in table.committed_offsets() {
+                checkpoint.update(partition, offset);
+            }
+        }
     }
 
     let partition_count =
@@ -454,12 +820,38 @@ pub fn start_ingestion_pipeline(
         usize::try_from(partition_count).context("partition count exceeds usize")?,
     );
     for p in 0..partition_count {
-        let start_offset = checkpoint.get(p).map_or(0, |o| o + 1);
-        let seg = Arc::new(if upsert_config.is_some() {
+        let start_offset = checkpoint
+            .get(p)
+            .map(|offset| {
+                offset
+                    .checked_add(1)
+                    .context("source checkpoint offset exceeds i64")
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let seg = if upsert_config.is_some() {
             MutableSegment::new_with_upsert(Arc::clone(&schema), p, start_offset)
         } else {
             MutableSegment::new(Arc::clone(&schema), p, start_offset)
-        });
+        };
+        let seg = if let Some(pool) = &repl_state.worker_memory_pool {
+            if pool.seal_headroom_bytes() == 0 {
+                anyhow::bail!("streaming ingestion requires nonzero --seal-headroom for progress");
+            }
+            let partitions = usize::try_from(partition_count).context("invalid partition count")?;
+            let default_limit = (pool.normal_limit_bytes() / partitions.max(1) / 2)
+                .min(pool.seal_headroom_bytes() / 8);
+            let byte_limit = config
+                .max_segment_bytes
+                .map(usize::try_from)
+                .transpose()
+                .context("segment byte limit exceeds usize")?
+                .unwrap_or(default_limit);
+            seg.with_worker_memory(Arc::clone(pool), byte_limit)?
+        } else {
+            seg
+        };
+        let seg = Arc::new(seg);
         partition_segments.push(seg);
     }
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(
@@ -517,37 +909,9 @@ pub fn start_ingestion_pipeline(
     // validity bitmaps for a fresh / failover node with no local copy.
     let validity_store = repl_state.iceberg_startree_registry.shared_index_store();
 
-    // Load existing validity bitmaps into the registry for upsert tables
-    // (local cache first, shared store fallback for a fresh/failover node).
-    if upsert_config.is_some() {
-        for (seg_id, seg_dir) in &segment_dirs {
-            match load_validity_with_shared_fallback(
-                validity_store.as_ref(),
-                table_name,
-                seg_id,
-                seg_dir,
-            ) {
-                Ok(Some(bitmap)) => {
-                    rust_olap::bitmap_registry::register_bitmap(
-                        &repl_state.bitmap_registry,
-                        table_name,
-                        seg_id,
-                        bitmap,
-                    )?;
-                }
-                Ok(None) => {} // No bitmap file — append-only segment or not flushed yet
-                Err(e) => {
-                    tracing::warn!(
-                        table = %table_name,
-                        segment_id = %seg_id,
-                        error = %e,
-                        "failed to load validity bitmap into registry"
-                    );
-                }
-            }
-        }
-    }
-
+    // Exact snapshot/descriptor masks are supplied during projected PK rebuild.
+    // Legacy independent sidecars can include an uncommitted mutable successor
+    // and must never be accepted as startup visibility authority.
     // Rebuild the immutable snapshot from the catalog NOW — after the validity
     // bitmaps are hydrated above — for two reasons:
     //   1. S3-backed segments carry their parquet_location + store config (the
@@ -562,6 +926,170 @@ pub fn start_ingestion_pipeline(
     mutable_provider
         .refresh_immutable_from_catalog(catalog, table_name)
         .context("failed to build immutable snapshot for live provider")?;
+
+    let topic = config.topic.clone();
+
+    // For upsert tables, create ONE shared PartitionUpsertManager outside the
+    // per-partition loop and register it once in the PK registry. This avoids
+    // the clobber bug where N partitions each insert() into the registry and
+    // only the last partition's manager survives.
+    let shared_upsert_manager = if let Some(ref uc) = upsert_config {
+        let cache_budget: Option<std::sync::Arc<dyn rust_olap::upsert::store::PkMemoryBudget>> =
+            repl_state
+                .worker_memory_pool
+                .as_ref()
+                .map(Arc::clone)
+                .map(|pool| {
+                    std::sync::Arc::new(rust_olap::upsert::store::SharedPkMemoryBudget::new(pool))
+                        as std::sync::Arc<dyn rust_olap::upsert::store::PkMemoryBudget>
+                });
+        let store_config = rust_olap::upsert::store::StoreConfig::from_env()?;
+        let existing = repl_state
+            .pk_index_registry
+            .read()
+            .map_err(|error| anyhow::anyhow!("pk registry lock: {error}"))?
+            .get(table_name)
+            .cloned();
+        let arc = match existing {
+            Some(existing) => existing,
+            None => Arc::new(std::sync::Mutex::new(PartitionUpsertManager::open(
+                uc.primary_key_columns.clone(),
+                uc.comparison_column.clone(),
+                &data_dir
+                    .join("tables")
+                    .join(table_name)
+                    .join("primary_keys.redb"),
+                store_config,
+                cache_budget.as_ref(),
+            )?)),
+        };
+        // Keep the same manager for STOP -> INGEST and existing compaction refs.
+        // Register before rebuilding so a failure retains a visible admission fence.
+        repl_state
+            .pk_index_registry
+            .write()
+            .map_err(|error| anyhow::anyhow!("pk registry lock: {error}"))?
+            .insert(table_name.to_owned(), Arc::clone(&arc));
+        let mut mgr = arc
+            .lock()
+            .map_err(|error| anyhow::anyhow!("pk manager recovery lock: {error}"))?;
+        anyhow::ensure!(
+            mgr.matches_configuration(
+                &uc.primary_key_columns,
+                uc.comparison_column.as_deref(),
+                store_config
+            ),
+            "primary-key configuration changed while its store is open; restart before rebuilding with the new configuration"
+        );
+        mgr.begin_rebuild()?;
+        mgr.reconcile_retirements(|id| segment_dirs.iter().any(|(active, _)| active == id))?;
+        let rebuilt_at = std::time::Instant::now();
+        let allocator = rust_olap::bitmap_registry::allocator(&repl_state.bitmap_registry)?;
+        let native_legacy = startup.is_none() && {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("legacy catalog lock: {e}"))?;
+            let table = cat.get_table(table_name).context("legacy table missing")?;
+            table
+                .segments()
+                .iter()
+                .any(|segment| !table.committed_validity().contains_key(&segment.id))
+        };
+        if !segment_dirs.is_empty() {
+            // Rebuild the PK index oldest-first (last-writer-wins). Local
+            // segments read their Parquet from disk; S3-backed segments stream
+            // their PK columns from object storage into memory — no local copy
+            // (compute/storage separation). The validity bitmap always lives
+            // locally alongside the segment dir. Streaming runs on the
+            // multi-threaded runtime's main worker, where block_in_place +
+            // block_on is valid.
+            let pk_cols = mgr.projected_columns();
+            for ((seg_id, seg_dir), location) in segment_dirs.iter().zip(&segment_locations) {
+                let bitmap = authoritative_recovery_bitmap(
+                    catalog,
+                    table_name,
+                    seg_id,
+                    data_dir,
+                    startup.as_ref(),
+                    &allocator,
+                )?;
+                if let Some(url) = location {
+                    let s3_config = repl_state.object_store_config.as_ref().with_context(|| {
+                        format!(
+                            "segment '{seg_id}' is stored in S3 ({url}) but no object storage \
+                             config is available for PK index rebuild"
+                        )
+                    })?;
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(async {
+                            use futures::StreamExt;
+                            let (_, mut stream) = rust_olap::object_storage::stream_record_batches(
+                                s3_config,
+                                url,
+                                Some(&pk_cols),
+                            )
+                            .await?;
+                            let mut next = 0;
+                            while let Some(batch) = stream.next().await {
+                                next = mgr.index_segment_batches_at(
+                                    seg_id,
+                                    &[batch?],
+                                    bitmap.as_deref(),
+                                    next,
+                                )?;
+                            }
+                            anyhow::Ok(())
+                        })
+                    })?;
+                } else {
+                    rebuild_local_projected(&mut mgr, seg_id, seg_dir, bitmap.as_deref())?;
+                }
+            }
+            println!(
+                "Rebuilt PK index for '{table_name}': {} entries from {} segments",
+                mgr.len()?,
+                segment_dirs.len(),
+            );
+        }
+        // Regenerate live validity from committed physical ground truth. An
+        // uncheckpointed producer's persisted invalidation cannot hide the
+        // previous durable row before Kafka replay reconstructs its successor.
+        migrate_native_masks(
+            catalog,
+            data_dir,
+            table_name,
+            &repl_state.bitmap_registry,
+            &mgr,
+            validity_store.as_ref(),
+            native_legacy,
+        )?;
+        mgr.flush()?;
+        mgr.publish_metrics(table_name)?;
+        for partition in 0..partition_count {
+            if let Some(offset) = mgr.covered_offset(partition)? {
+                if startup.is_some() {
+                    anyhow::ensure!(
+                        checkpoint
+                            .get(partition)
+                            .is_some_and(|committed| offset <= committed),
+                        "local PK coverage exceeds the pinned Iceberg snapshot watermark"
+                    );
+                } else {
+                    checkpoint.update(partition, offset);
+                }
+            }
+        }
+        mutable_provider
+            .refresh_immutable_from_catalog(catalog, table_name)
+            .context("install regenerated committed validity handles")?;
+        metrics::histogram!("flaredb_pk_rebuild_seconds", "table" => table_name.to_owned())
+            .record(rebuilt_at.elapsed().as_secs_f64());
+        mgr.finish_rebuild()?;
+        drop(mgr);
+        Some(arc)
+    } else {
+        None
+    };
 
     // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
     // its immutable snapshot has been refreshed above. The HTTP server serves
@@ -594,85 +1122,36 @@ pub fn start_ingestion_pipeline(
         Arc::clone(&mutable_provider),
     )?;
 
-    let topic = config.topic.clone();
-
-    // For upsert tables, create ONE shared PartitionUpsertManager outside the
-    // per-partition loop and register it once in the PK registry. This avoids
-    // the clobber bug where N partitions each insert() into the registry and
-    // only the last partition's manager survives.
-    let shared_upsert_manager = if let Some(ref uc) = upsert_config {
-        let mut mgr = PartitionUpsertManager::new(uc.primary_key_columns.clone());
-        if !segment_dirs.is_empty() {
-            // Rebuild the PK index oldest-first (last-writer-wins). Local
-            // segments read their Parquet from disk; S3-backed segments stream
-            // their PK columns from object storage into memory — no local copy
-            // (compute/storage separation). The validity bitmap always lives
-            // locally alongside the segment dir. Streaming runs on the
-            // multi-threaded runtime's main worker, where block_in_place +
-            // block_on is valid.
-            let pk_cols = uc.primary_key_columns.clone();
-            for ((seg_id, seg_dir), location) in segment_dirs.iter().zip(&segment_locations) {
-                if let Some(url) = location {
-                    let s3_config = repl_state.object_store_config.as_ref().with_context(|| {
-                        format!(
-                            "segment '{seg_id}' is stored in S3 ({url}) but no object storage \
-                             config is available for PK index rebuild"
-                        )
-                    })?;
-                    let (_, batches) = tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(
-                            rust_olap::object_storage::read_record_batches(
-                                s3_config,
-                                url,
-                                Some(&pk_cols),
-                            ),
-                        )
-                    })
-                    .with_context(|| {
-                        format!("failed to stream S3 segment '{seg_id}' for PK index rebuild")
-                    })?;
-                    let bitmap = load_validity_with_shared_fallback(
-                        validity_store.as_ref(),
-                        table_name,
-                        seg_id,
-                        seg_dir,
-                    )
-                    .with_context(|| {
-                        format!("failed to load validity bitmap for segment '{seg_id}'")
-                    })?;
-                    mgr.index_segment_batches(seg_id, &batches, bitmap.as_ref())
-                        .with_context(|| format!("failed to index S3 segment '{seg_id}'"))?;
-                } else {
-                    mgr.rebuild_from_segments(std::slice::from_ref(&(
-                        seg_id.clone(),
-                        seg_dir.clone(),
-                    )))
-                    .context("failed to rebuild PK index from existing segments")?;
-                }
-            }
-            println!(
-                "Rebuilt PK index for '{table_name}': {} entries from {} segments",
-                mgr.len(),
-                segment_dirs.len(),
-            );
-        }
-        let arc = Arc::new(std::sync::Mutex::new(mgr));
-        repl_state
-            .pk_index_registry
-            .write()
-            .map_err(|e| anyhow::anyhow!("pk registry lock: {e}"))?
-            .insert(table_name.to_owned(), Arc::clone(&arc));
-        Some(arc)
-    } else {
-        None
-    };
+    // Admit all permanent queues plus one raw ingress slot together before
+    // spawning any consumer. Otherwise individually feasible partitions could
+    // occupy the entire normal lane and permanently prevent their first record.
+    let native_per_partition = IngestionTask::native_quota(config)?;
+    let mut native_grant = repl_state.worker_memory_pool.as_ref().map(|pool| {
+        let all_native = native_per_partition.checked_mul(partition_segments.len()).context("partition native quota overflow")?;
+        let startup = all_native.checked_add(config.max_record_bytes).context("native/raw startup quota overflow")?;
+        let mut grant = pool.try_reserve(rust_olap::cache_memory_pool::WorkerMemoryKind::NativeIngress, startup).with_context(|| format!("all {} Kafka partitions plus one raw record slot cannot fit worker capacity; reduce FLAREDB_KAFKA_QUEUE_KIB or FLAREDB_MAX_RECORD_BYTES", partition_segments.len()))?;
+        grant.shrink(config.max_record_bytes);
+        Ok::<_, anyhow::Error>(grant)
+    }).transpose()?;
 
     let mut tasks = Vec::with_capacity(partition_segments.len());
+    let mutation_coordinator =
+        rust_olap::ingestion::mutation_coordination::TableMutationCoordinator::new(
+            partition_segments.len(),
+            repl_state.worker_memory_pool.as_ref(),
+        )?;
     for (idx, mutable_segment) in partition_segments.into_iter().enumerate() {
         let partition =
             i32::try_from(idx).context("partition index exceeds i32 in task spawn loop")?;
         let task = IngestionTask::start(
             config.clone(),
+            Arc::clone(&repl_state.seal_limiter),
+            repl_state.worker_memory_pool.clone(),
+            native_grant
+                .as_mut()
+                .map(|grant| grant.split_off(native_per_partition))
+                .transpose()?,
+            Arc::clone(&mutation_coordinator),
             Arc::clone(&schema),
             Arc::clone(&mutable_segment),
             Arc::clone(catalog),

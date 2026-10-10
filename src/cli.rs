@@ -30,6 +30,19 @@ pub struct Cli {
     #[arg(long, default_value = "30", env = "FLARE_QUERY_TIMEOUT_SECS")]
     pub query_timeout_secs: u64,
 
+    /// Bytes excluded from managed admissions for runtime/allocator headroom.
+    /// This quota does not cap unaccounted allocations or RSS.
+    #[arg(long, env = "FLAREDB_MEMORY_HEADROOM")]
+    pub memory_headroom: Option<String>,
+
+    /// Bytes within managed memory reserved for checked seal scratch admission.
+    #[arg(long, env = "FLAREDB_SEAL_HEADROOM")]
+    pub seal_headroom: Option<String>,
+
+    /// Maximum complete ingestion seals running concurrently across tables/partitions.
+    #[arg(long, default_value = "1", env = "FLAREDB_MAX_CONCURRENT_SEALS")]
+    pub max_concurrent_seals: usize,
+
     /// Shared memory limit for queries and decoded columns (e.g. 3G, 512M).
     /// Defaults to 75% of available system memory.
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]

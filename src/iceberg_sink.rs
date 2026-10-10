@@ -66,8 +66,12 @@ use crate::upsert::UpsertConfig;
 /// happens to be ours.
 pub const OWNED_CATALOG_NAME: &str = "flaredb-owned";
 
-/// Snapshot-summary property carrying the Kafka offset watermark of a sealed
-/// segment (`<topic>:<partition>=<offset>,…`). Drives Phase 4's hot/cold boundary.
+/// Snapshot-bound immutable validity manifest; protocol version travels with it.
+pub const PROP_VALIDITY_MANIFEST: &str = "flaredb.validity.manifest";
+/// Protocol version of the snapshot-bound row validity manifest.
+pub const PROP_VALIDITY_PROTOCOL: &str = "flaredb.validity.protocol";
+
+/// Snapshot-summary Kafka watermark (`<topic>:<partition>=<offset>,…`).
 pub const PROP_KAFKA_OFFSETS: &str = "flaredb.kafka.offsets";
 /// Snapshot-summary property carrying the sealed segment's deterministic id.
 /// The **idempotency key**: a seal is committed at most once.
@@ -115,6 +119,190 @@ pub struct CommittedDataFile {
     pub record_count: u64,
     /// Data file size in bytes.
     pub size_bytes: u64,
+}
+
+/// Exact append-only file membership from one pinned Iceberg snapshot.
+#[derive(Debug)]
+pub(crate) struct OwnedSnapshotSelection {
+    pub(crate) snapshot_id: i64,
+    pub(crate) files: Vec<CommittedDataFile>,
+    _allocation: crate::index_memory::IndexAllocation,
+}
+
+#[derive(Debug)]
+struct OwnedSelectionCache {
+    pool: Option<std::sync::Weak<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    nodes: std::sync::Mutex<Option<Box<SelectionNode>>>,
+    _allocation: crate::index_memory::IndexAllocation,
+}
+
+#[derive(Debug)]
+struct SelectionNode {
+    table: String,
+    slot: Arc<SelectionSlot>,
+    next: Option<Box<Self>>,
+    _allocation: crate::index_memory::IndexAllocation,
+}
+
+#[derive(Debug)]
+struct SelectionSlot {
+    value: tokio::sync::Mutex<Option<CachedSelection>>,
+    _allocation: crate::index_memory::IndexAllocation,
+}
+
+#[derive(Debug)]
+struct CachedSelection {
+    snapshot_id: i64,
+    selection: Option<Arc<OwnedSnapshotSelection>>,
+}
+
+impl OwnedSelectionCache {
+    fn matches_pool(
+        &self,
+        pool: Option<&Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> bool {
+        match (&self.pool, pool) {
+            (None, None) => true,
+            (Some(owner), Some(candidate)) => owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, candidate)),
+            _ => false,
+        }
+    }
+
+    fn slot(&self, table: &str) -> Result<Arc<SelectionSlot>> {
+        if let Some(slot) = self.find_slot(table)? {
+            return Ok(slot);
+        }
+        let pool = self
+            .pool
+            .as_ref()
+            .map(|pool| pool.upgrade().context("configured selection pool expired"))
+            .transpose()?;
+        let mut slot_memory = crate::index_memory::IndexAllocation::new(pool.clone())?;
+        slot_memory
+            .charge(std::mem::size_of::<SelectionSlot>() + 2 * std::mem::size_of::<usize>())?;
+        let slot = Arc::new(SelectionSlot {
+            value: tokio::sync::Mutex::new(None),
+            _allocation: slot_memory,
+        });
+        let mut node_memory = crate::index_memory::IndexAllocation::new(pool)?;
+        node_memory.charge(
+            std::mem::size_of::<SelectionNode>()
+                .checked_add(table.len())
+                .context("selection cache key extent overflow")?,
+        )?;
+        let mut candidate = Box::new(SelectionNode {
+            table: table.to_owned(),
+            slot: Arc::clone(&slot),
+            next: None,
+            _allocation: node_memory,
+        });
+        let mut nodes = self
+            .nodes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("selection cache poisoned: {error}"))?;
+        let mut cursor = nodes.as_deref();
+        while let Some(node) = cursor {
+            if node.table == table {
+                return Ok(Arc::clone(&node.slot));
+            }
+            cursor = node.next.as_deref();
+        }
+        candidate.next = nodes.take();
+        *nodes = Some(candidate);
+        drop(nodes);
+        Ok(slot)
+    }
+
+    fn find_slot(&self, table: &str) -> Result<Option<Arc<SelectionSlot>>> {
+        let nodes = self
+            .nodes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("selection cache poisoned: {error}"))?;
+        let mut cursor = nodes.as_deref();
+        let selected = loop {
+            let Some(node) = cursor else {
+                break None;
+            };
+            if node.table == table {
+                break Some(Arc::clone(&node.slot));
+            }
+            cursor = node.next.as_deref();
+        };
+        drop(nodes);
+        Ok(selected)
+    }
+}
+
+impl crate::cache_memory_pool::WorkerCacheReclaimer for OwnedSelectionCache {
+    fn reclaim_one(&self) -> bool {
+        let (released, removed) = {
+            let Ok(mut nodes) = self.nodes.try_lock() else {
+                return false;
+            };
+            let mut cursor = &mut *nodes;
+            loop {
+                let Some(node) = cursor.as_ref() else {
+                    return false;
+                };
+                let mut released = None;
+                let empty = node.slot.value.try_lock().is_ok_and(|mut value| {
+                    if value
+                        .as_ref()
+                        .and_then(|cached| cached.selection.as_ref())
+                        .is_some_and(|selection| Arc::strong_count(selection) == 1)
+                    {
+                        released = value.take();
+                    }
+                    value.is_none()
+                        || value
+                            .as_ref()
+                            .is_some_and(|cached| cached.selection.is_none())
+                });
+                if empty && Arc::strong_count(&node.slot) == 1 {
+                    let Some(mut removed) = cursor.take() else {
+                        return false;
+                    };
+                    *cursor = removed.next.take();
+                    break (released, Some(removed));
+                }
+                if released.is_some() {
+                    break (released, None);
+                }
+                let Some(node) = cursor.as_mut() else {
+                    return false;
+                };
+                cursor = &mut node.next;
+            }
+        };
+        let reclaimed = released.is_some() || removed.is_some();
+        drop((released, removed));
+        reclaimed
+    }
+}
+
+impl Drop for OwnedSelectionCache {
+    fn drop(&mut self) {
+        if let Ok(nodes) = self.nodes.get_mut() {
+            let mut cursor = nodes.take();
+            while let Some(mut node) = cursor {
+                cursor = node.next.take();
+            }
+        }
+    }
+}
+
+/// One exact pinned owned-table recovery generation selected by coordination.
+#[derive(Debug, Default)]
+pub struct StartupSnapshot {
+    pub files: Vec<CommittedDataFile>,
+    pub validity: HashMap<String, roaring::RoaringBitmap>,
+    pub watermark: Option<OffsetWatermark>,
+    // Decoded masks retain their admission while recovery borrows this snapshot.
+    _validity_memory: Vec<crate::bitmap_journal::Grant>,
+    _validity_memory_slots: crate::bitmap_journal::Grant,
+    _validity_index_memory: crate::bitmap_journal::Grant,
 }
 
 /// A table's Parquet write-tuning config (single-copy sealed storage, step 1).
@@ -261,6 +449,21 @@ pub struct IcebergSinkConfig {
 pub struct IcebergSink {
     catalog: Arc<dyn Catalog>,
     namespace: NamespaceIdent,
+    committed_ids: std::sync::Mutex<HashMap<String, HashSet<String>>>,
+    selection_cache: std::sync::Mutex<Option<Arc<OwnedSelectionCache>>>,
+    #[cfg(test)]
+    selection_builds: std::sync::atomic::AtomicUsize,
+    pending_validity_seals: std::sync::Mutex<
+        crate::bitmap_journal::ChargedMap<crate::bitmap_journal::ChargedKey, PendingValiditySeal>,
+    >,
+}
+
+#[derive(Debug)]
+struct PendingValiditySeal {
+    segment_id: crate::bitmap_journal::ChargedKey,
+    captured: Option<Arc<Vec<crate::bitmap_registry::ValiditySnapshot>>>,
+    attempted: bool,
+    confirmed: bool,
 }
 
 impl std::fmt::Debug for IcebergSink {
@@ -272,6 +475,20 @@ impl std::fmt::Debug for IcebergSink {
 }
 
 impl IcebergSink {
+    /// Rebuild one committed file without collecting physical rows or searching
+    /// the historical manifest. The caller owns segment selection and PK locking.
+    pub async fn projected_record_batches(
+        &self,
+        table_name: &str,
+        url: &str,
+        columns: &[String],
+    ) -> Result<crate::object_storage::ProjectedBatchStream> {
+        let table = self
+            .catalog
+            .load_table(&self.table_ident(table_name))
+            .await?;
+        projected_batches_via_file_io(&table, url, columns).await
+    }
     /// Connect to the owned Iceberg REST catalog.
     ///
     /// # Errors
@@ -300,6 +517,13 @@ impl IcebergSink {
         Ok(Self {
             catalog: Arc::new(catalog),
             namespace: NamespaceIdent::new(config.namespace.clone()),
+            committed_ids: std::sync::Mutex::new(HashMap::new()),
+            selection_cache: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            selection_builds: std::sync::atomic::AtomicUsize::new(0),
+            pending_validity_seals: std::sync::Mutex::new(
+                crate::bitmap_journal::ChargedMap::default(),
+            ),
         })
     }
 
@@ -310,7 +534,159 @@ impl IcebergSink {
         Self {
             catalog,
             namespace: NamespaceIdent::new(namespace.to_owned()),
+            committed_ids: std::sync::Mutex::new(HashMap::new()),
+            selection_cache: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            selection_builds: std::sync::atomic::AtomicUsize::new(0),
+            pending_validity_seals: std::sync::Mutex::new(
+                crate::bitmap_journal::ChargedMap::default(),
+            ),
         }
+    }
+
+    /// Fail closed while a prior snapshot-validity seal has not acknowledged
+    /// its committed baseline. The original deterministic seal may retry.
+    /// Callers must check before capturing validity, under their publication gate.
+    pub fn preflight_validity_seal(&self, table: &str, segment_id: &str) -> Result<()> {
+        let pending = self
+            .pending_validity_seals
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg validity fence poisoned: {e}"))?;
+        if let Some(prior) = pending.get(table) {
+            anyhow::ensure!(
+                prior.segment_id.as_str() == segment_id,
+                "table '{table}' has unresolved validity seal '{}'; retry it before '{segment_id}'",
+                prior.segment_id.as_str()
+            );
+        }
+        let retrying = pending
+            .get(table)
+            .is_some_and(|seal| seal.attempted && !seal.confirmed);
+        drop(pending);
+        if retrying {
+            // Cancellation may bypass the error handler. Recover its outcome
+            // from durable history before retrying the same seal.
+            self.committed_ids
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Iceberg commit cache poisoned: {e}"))?
+                .remove(table);
+        }
+        Ok(())
+    }
+
+    fn begin_validity_commit(&self, table: &str, segment_id: &str) -> Result<()> {
+        let mut pending = self
+            .pending_validity_seals
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg validity fence poisoned: {e}"))?;
+        if let Some(prior) = pending.get(table) {
+            anyhow::ensure!(
+                prior.segment_id.as_str() == segment_id,
+                "table '{table}' has unresolved validity seal '{}'",
+                prior.segment_id.as_str()
+            );
+        } else {
+            pending.admit_insert(&None)?;
+            pending.insert(
+                crate::bitmap_journal::ChargedKey::new(table, &None)?,
+                PendingValiditySeal {
+                    segment_id: crate::bitmap_journal::ChargedKey::new(segment_id, &None)?,
+                    captured: None,
+                    attempted: false,
+                    confirmed: false,
+                },
+            );
+        }
+        pending
+            .get_mut(table)
+            .context("validity seal disappeared")?
+            .attempted = true;
+        drop(pending);
+        Ok(())
+    }
+
+    fn confirm_validity_commit(&self, table: &str) -> Result<()> {
+        let mut pending = self
+            .pending_validity_seals
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg validity fence poisoned: {e}"))?;
+        if let Some(seal) = pending.get_mut(table) {
+            seal.confirmed = true;
+        }
+        drop(pending);
+        Ok(())
+    }
+
+    /// Retain the charged captured generation until compatibility publication
+    /// finishes. The fence prevents a later seal from making this mask stale.
+    pub(crate) fn retain_validity_capture(
+        &self,
+        table: &str,
+        segment_id: &str,
+        captured: Arc<Vec<crate::bitmap_registry::ValiditySnapshot>>,
+        policy: &crate::bitmap_journal::Allocator,
+    ) -> Result<()> {
+        let mut pending = self
+            .pending_validity_seals
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg validity fence poisoned: {e}"))?;
+        if let Some(prior) = pending.get_mut(table) {
+            anyhow::ensure!(
+                prior.segment_id.as_str() == segment_id,
+                "another validity seal is pending"
+            );
+            prior.captured = Some(captured);
+        } else {
+            pending.admit_insert(policy)?;
+            pending.insert(
+                crate::bitmap_journal::ChargedKey::new(table, policy)?,
+                PendingValiditySeal {
+                    segment_id: crate::bitmap_journal::ChargedKey::new(segment_id, policy)?,
+                    captured: Some(captured),
+                    attempted: false,
+                    confirmed: false,
+                },
+            );
+        }
+        drop(pending);
+        Ok(())
+    }
+
+    pub(crate) fn retained_validity_capture(
+        &self,
+        table: &str,
+        segment_id: &str,
+    ) -> Result<Option<Arc<Vec<crate::bitmap_registry::ValiditySnapshot>>>> {
+        self.preflight_validity_seal(table, segment_id)?;
+        let pending = self
+            .pending_validity_seals
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg validity fence poisoned: {e}"))?;
+        let captured = pending.get(table).and_then(|seal| seal.captured.clone());
+        drop(pending);
+        Ok(captured)
+    }
+
+    /// Release after committed-baseline acknowledgement and compatibility
+    /// publication. Compatibility cannot roll back the authoritative baseline.
+    pub fn acknowledge_validity_seal(&self, table: &str, segment_id: &str) -> Result<()> {
+        let mut pending = self
+            .pending_validity_seals
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg validity fence poisoned: {e}"))?;
+        if let Some(prior) = pending.get(table) {
+            anyhow::ensure!(
+                prior.segment_id.as_str() == segment_id,
+                "cannot acknowledge '{segment_id}' while '{}' owns the validity fence",
+                prior.segment_id.as_str()
+            );
+            pending.remove(table);
+        }
+        if pending.is_empty() {
+            *pending = crate::bitmap_journal::ChargedMap::default();
+        }
+        drop(pending);
+        Ok(())
     }
 
     fn table_ident(&self, table: &str) -> TableIdent {
@@ -380,6 +756,52 @@ impl IcebergSink {
         }
     }
 
+    /// Explicit startup migration of the durable segment-ID history into the
+    /// direct single-writer idempotency index. No data/validity bytes are read.
+    pub async fn warm_committed_segment_cache(&self, table: &str) -> Result<()> {
+        let tbl = match self.catalog.load_table(&self.table_ident(table)).await {
+            Ok(table) => table,
+            Err(error) if error.kind() == iceberg::ErrorKind::TableNotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let ids = committed_ids_in(&tbl);
+        self.committed_ids
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg commit cache poisoned: {e}"))?
+            .insert(table.to_owned(), ids);
+        Ok(())
+    }
+
+    fn segment_already_committed(
+        &self,
+        table: &str,
+        pinned: &Table,
+        segment: &str,
+    ) -> Result<bool> {
+        let mut cache = self
+            .committed_ids
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg commit cache poisoned: {e}"))?;
+        // New/test sinks lazily initialize. Production recovery warms legacy
+        // tables before starting ingestion tasks; normal seals inspect one key.
+        let ids = cache
+            .entry(table.to_owned())
+            .or_insert_with(|| committed_ids_in(pinned));
+        let committed = ids.contains(segment)
+            || pinned
+                .metadata()
+                .current_snapshot()
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .summary()
+                        .additional_properties
+                        .get(PROP_SEGMENT_ID)
+                        .is_some_and(|id| id == segment)
+                });
+        drop(cache);
+        Ok(committed)
+    }
+
     /// Commit a sealed segment: write its rows as an Iceberg data file and append
     /// a snapshot stamped with the watermark, segment id, and schema id.
     ///
@@ -394,6 +816,16 @@ impl IcebergSink {
         &self,
         commit: SegmentCommit<'_>,
     ) -> Result<Option<CommittedSegmentInfo>> {
+        self.commit_segment_with_validity(commit, None).await
+    }
+
+    /// Append data, Kafka watermark and immutable validity generation together.
+    /// Staging/manifest failure leaves the prior snapshot authoritative.
+    pub async fn commit_segment_with_validity(
+        &self,
+        commit: SegmentCommit<'_>,
+        validity: Option<&crate::shared_validity::StagedValidityDelta>,
+    ) -> Result<Option<CommittedSegmentInfo>> {
         let SegmentCommit {
             table,
             arrow_schema,
@@ -403,15 +835,20 @@ impl IcebergSink {
             schema_id,
             write_config,
         } = commit;
+        self.preflight_validity_seal(table, segment_id)?;
         let tbl = self.ensure_table(table, arrow_schema).await?;
 
-        if snapshot_id_for_segment(&tbl, segment_id).is_some() {
+        if self.segment_already_committed(table, &tbl, segment_id)? {
             // Already committed (re-seal / retry after a crash) — skip.
+            self.confirm_validity_commit(table)?;
             return Ok(None);
         }
 
         let props = build_segment_writer_properties(arrow_schema, write_config);
-        let data_files = write_batches_as_data_files(&tbl, batches, segment_id, props)
+        let ChargedDataFiles {
+            files: data_files,
+            _memory: _footer_memory,
+        } = write_batches_as_data_files(&tbl, batches, segment_id, props)
             .await
             .with_context(|| format!("failed to write Iceberg data file for '{table}'"))?;
 
@@ -432,6 +869,23 @@ impl IcebergSink {
         props.insert(PROP_KAFKA_OFFSETS.to_owned(), watermark.encode());
         props.insert(PROP_SEGMENT_ID.to_owned(), segment_id.to_owned());
         props.insert(PROP_SCHEMA_ID.to_owned(), schema_id.to_string());
+        if let Some(validity) = validity {
+            anyhow::ensure!(
+                committed_files.len() == 1,
+                "snapshot validity requires exactly one new data object"
+            );
+            let parent = snapshot_validity_manifest(&tbl)?.map(str::to_owned);
+            let legacy_base = if parent.is_none() {
+                tbl.metadata().current_snapshot_id()
+            } else {
+                None
+            };
+            let manifest = validity
+                .write_manifest(parent, legacy_base, segment_id, &committed_files[0].url)
+                .await?;
+            props.insert(PROP_VALIDITY_MANIFEST.to_owned(), manifest);
+            props.insert(PROP_VALIDITY_PROTOCOL.to_owned(), "1".to_owned());
+        }
 
         let tx = Transaction::new(&tbl);
         let applied = tx
@@ -440,11 +894,30 @@ impl IcebergSink {
             .set_snapshot_properties(props)
             .apply(tx.clone())
             .context("failed to build fast-append action")?;
-        applied
-            .commit(self.catalog.as_ref())
-            .await
-            .with_context(|| format!("failed to commit Iceberg snapshot for '{table}'"))?;
+        // Arm before the remote await: a cancelled future or a lost response
+        // can follow a successful append. Keep the fence through baseline ack.
+        if validity.is_some() {
+            self.begin_validity_commit(table, segment_id)?;
+        }
+        if let Err(error) = applied.commit(self.catalog.as_ref()).await {
+            // A lost remote response may follow a successful append. Rebuild
+            // from fresh durable metadata before any subsequent retry, even if
+            // another append moves the current snapshot past this segment.
+            self.committed_ids
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Iceberg commit cache poisoned: {e}"))?
+                .remove(table);
+            return Err(error)
+                .with_context(|| format!("failed to commit Iceberg snapshot for '{table}'"));
+        }
 
+        self.committed_ids
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Iceberg commit cache poisoned: {e}"))?
+            .entry(table.to_owned())
+            .or_default()
+            .insert(segment_id.to_owned());
+        self.confirm_validity_commit(table)?;
         // Reload to surface the committed snapshot id.
         let reloaded = self
             .catalog
@@ -527,6 +1000,109 @@ impl IcebergSink {
             .additional_properties
             .get(PROP_KAFKA_OFFSETS)?;
         OffsetWatermark::decode(encoded).ok()
+    }
+
+    /// Resolve validity references selected by the current pinned Iceberg
+    /// snapshot. Startup may inspect the manifest chain; seals never do.
+    pub async fn snapshot_validity_entries(
+        &self,
+        table: &str,
+        config: &crate::object_storage::ObjectStorageConfig,
+    ) -> Result<HashMap<String, crate::shared_validity::SnapshotValidityEntry>> {
+        let tbl = self.catalog.load_table(&self.table_ident(table)).await?;
+        let Some(manifest) = snapshot_validity_manifest(&tbl)? else {
+            return Ok(HashMap::new());
+        };
+        crate::shared_validity::resolve_snapshot_validity(config, manifest).await
+    }
+
+    /// Startup migration against one exact pinned snapshot. Batch reads are
+    /// streamed; normal seals never invoke this history reconstruction. Required
+    /// immutable references fail closed rather than falling back to ahead local
+    /// sidecars. Legacy/no-reference rows use the same PK reconstruction as replicas.
+    pub async fn startup_snapshot(
+        &self,
+        table: &str,
+        config: Option<&crate::object_storage::ObjectStorageConfig>,
+        pk_cols: &[String],
+        allocator: crate::bitmap_journal::Allocator,
+    ) -> Result<StartupSnapshot> {
+        let pinned = match self.catalog.load_table(&self.table_ident(table)).await {
+            Ok(table) => table,
+            Err(error) if error.kind() == iceberg::ErrorKind::TableNotFound => {
+                return Ok(StartupSnapshot::default());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let committed = Self::committed_data_files_in(&pinned, table).await?;
+        let entries = if let Some(manifest) = snapshot_validity_manifest(&pinned)? {
+            crate::shared_validity::resolve_snapshot_validity_with_allocator(
+                config.context("snapshot validity requires configured shared storage")?,
+                manifest,
+                allocator.clone(),
+            )
+            .await?
+        } else {
+            crate::shared_validity::SnapshotValidityReferences::default()
+        };
+        let validity_slots = crate::bitmap_journal::reserve(
+            &allocator,
+            committed
+                .len()
+                .checked_mul(std::mem::size_of::<crate::bitmap_journal::Grant>())
+                .context("startup validity owner extent overflow")?,
+        )?;
+        let mut validity_memory = Vec::with_capacity(committed.len());
+        let validity_index_memory =
+            crate::bitmap_journal::reserve(&allocator, startup_validity_index_bytes(&committed)?)?;
+        let needs_legacy = committed.iter().any(|file| {
+            entries
+                .get(&file.segment_id)
+                .is_none_or(|entry| entry.data_file.as_deref() != Some(file.url.as_str()))
+        });
+        let mut bitmaps = if needs_legacy && !pk_cols.is_empty() {
+            rebuild_snapshot_pk_validity(&pinned, &committed, pk_cols).await?
+        } else {
+            HashMap::with_capacity(committed.len())
+        };
+        for file in &committed {
+            if let Some(entry) = entries
+                .get(&file.segment_id)
+                .filter(|entry| entry.data_file.as_deref() == Some(file.url.as_str()))
+            {
+                let decoded = crate::shared_validity::fetch_snapshot_entry_with_extent(
+                    config.context("snapshot validity requires configured shared storage")?,
+                    entry,
+                    usize::try_from(file.record_count)
+                        .context("startup row count exceeds usize")?,
+                    allocator.clone(),
+                )
+                .await?;
+                let (bitmap, charge) = decoded.into_parts();
+                validity_memory.push(charge);
+                bitmaps.insert(file.segment_id.clone(), bitmap);
+            }
+        }
+        let watermark = pinned
+            .metadata()
+            .current_snapshot()
+            .and_then(|snapshot| {
+                snapshot
+                    .summary()
+                    .additional_properties
+                    .get(PROP_KAFKA_OFFSETS)
+            })
+            .map(|encoded| OffsetWatermark::decode(encoded))
+            .transpose()
+            .context("invalid pinned owned-table offset watermark")?;
+        Ok(StartupSnapshot {
+            files: committed,
+            validity: bitmaps,
+            watermark,
+            _validity_memory: validity_memory,
+            _validity_memory_slots: validity_slots,
+            _validity_index_memory: validity_index_memory,
+        })
     }
 
     /// Persist a table's star-tree config to its Iceberg **table** properties so a
@@ -623,10 +1199,209 @@ impl IcebergSink {
     ///
     /// # Errors
     /// Scan-plan failures.
+    fn owned_selection_cache(
+        &self,
+        pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Result<Arc<OwnedSelectionCache>> {
+        let existing = self
+            .selection_cache
+            .lock()
+            .map_err(|error| anyhow::anyhow!("selection cache poisoned: {error}"))?
+            .clone();
+        if let Some(cache) = existing {
+            anyhow::ensure!(
+                cache.matches_pool(pool.as_ref()),
+                "owned selection cache worker pool cannot change"
+            );
+            return Ok(cache);
+        }
+        let mut allocation = crate::index_memory::IndexAllocation::new(pool.clone())?;
+        allocation.charge(
+            std::mem::size_of::<OwnedSelectionCache>() + 2 * std::mem::size_of::<usize>(),
+        )?;
+        let candidate = Arc::new(OwnedSelectionCache {
+            pool: pool.as_ref().map(Arc::downgrade),
+            nodes: std::sync::Mutex::new(None),
+            _allocation: allocation,
+        });
+        let cache = {
+            let mut current = self
+                .selection_cache
+                .lock()
+                .map_err(|error| anyhow::anyhow!("selection cache poisoned: {error}"))?;
+            if let Some(cache) = current.as_ref() {
+                anyhow::ensure!(
+                    cache.matches_pool(pool.as_ref()),
+                    "owned selection cache worker pool cannot change"
+                );
+                Arc::clone(cache)
+            } else {
+                *current = Some(Arc::clone(&candidate));
+                candidate
+            }
+        };
+        if let Some(pool) = pool {
+            let reclaimer: Arc<dyn crate::cache_memory_pool::WorkerCacheReclaimer> = cache.clone();
+            pool.register_cache_reclaimer(Arc::downgrade(&reclaimer));
+        }
+        Ok(cache)
+    }
+
+    pub(crate) async fn append_only_selection_at(
+        &self,
+        table: &str,
+        snapshot_id: i64,
+        pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Result<Option<Arc<OwnedSnapshotSelection>>> {
+        let cache = self.owned_selection_cache(pool.clone())?;
+        let slot = cache.slot(table)?;
+        let mut current = slot.value.lock().await;
+        if let Some(selection) = current
+            .as_ref()
+            .filter(|selection| selection.snapshot_id == snapshot_id)
+        {
+            return Ok(selection.selection.clone());
+        }
+        drop(current.take());
+        let selected = self
+            .load_append_only_selection(table, snapshot_id, pool)
+            .await?;
+        *current = Some(CachedSelection {
+            snapshot_id,
+            selection: selected.clone(),
+        });
+        drop(current);
+        Ok(selected)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection_build_count(&self) -> usize {
+        self.selection_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn select_append_only_snapshot(
+        &self,
+        table: &str,
+        pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Result<Option<Arc<OwnedSnapshotSelection>>> {
+        let Some(snapshot_id) = self.current_snapshot_id(table).await else {
+            return Ok(None);
+        };
+        self.append_only_selection_at(table, snapshot_id, pool)
+            .await
+    }
+
+    async fn load_append_only_selection(
+        &self,
+        table: &str,
+        snapshot_id: i64,
+        pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Result<Option<Arc<OwnedSnapshotSelection>>> {
+        #[cfg(test)]
+        self.selection_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pinned = self.catalog.load_table(&self.table_ident(table)).await?;
+        let selected = pinned
+            .metadata()
+            .snapshot_by_id(snapshot_id)
+            .context("selected owned snapshot no longer exists")?;
+        let properties = &selected.summary().additional_properties;
+        if pinned
+            .metadata()
+            .properties()
+            .contains_key(PROP_UPSERT_CONFIG)
+            || properties.contains_key(PROP_VALIDITY_MANIFEST)
+            || properties.contains_key(PROP_VALIDITY_PROTOCOL)
+        {
+            return Ok(None);
+        }
+        let count = pinned
+            .metadata()
+            .snapshots()
+            .filter(|snapshot| {
+                snapshot
+                    .summary()
+                    .additional_properties
+                    .contains_key(PROP_SEGMENT_ID)
+            })
+            .count();
+        let id_bytes = count
+            .checked_mul(std::mem::size_of::<&str>())
+            .context("snapshot ID index extent overflow")?;
+        let _id_memory = pool
+            .as_ref()
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    id_bytes,
+                )
+            })
+            .transpose()?;
+        let mut ids = Vec::with_capacity(count);
+        for snapshot in pinned.metadata().snapshots() {
+            if let Some(id) = snapshot
+                .summary()
+                .additional_properties
+                .get(PROP_SEGMENT_ID)
+            {
+                ids.push(id.as_str());
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut allocation = crate::index_memory::IndexAllocation::new(pool)?;
+        allocation.charge(
+            std::mem::size_of::<OwnedSnapshotSelection>() + 2 * std::mem::size_of::<usize>(),
+        )?;
+        let mut tasks = pinned
+            .scan()
+            .snapshot_id(snapshot_id)
+            .build()?
+            .plan_files()
+            .await?;
+        let mut files = Vec::new();
+        while let Some(task) = tasks.next().await {
+            let task = task?;
+            if !task.deletes().is_empty() {
+                return Ok(None);
+            }
+            let url = task.data_file_path();
+            let basename = url.rsplit('/').next().unwrap_or(url);
+            let (candidate, _) = basename
+                .rsplit_once('-')
+                .context("owned data file has no segment suffix")?;
+            let id = ids
+                .binary_search(&candidate)
+                .map(|index| ids[index])
+                .map_err(|_| {
+                    anyhow::anyhow!("owned snapshot contains an unidentified data file")
+                })?;
+            append_selection_file(&mut files, &mut allocation, id, &task)?;
+        }
+        files.sort_unstable_by(|left, right| left.segment_id.cmp(&right.segment_id));
+        if files
+            .windows(2)
+            .any(|pair| pair[0].segment_id == pair[1].segment_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(OwnedSnapshotSelection {
+            snapshot_id,
+            files,
+            _allocation: allocation,
+        })))
+    }
+
     pub async fn committed_data_files(&self, table: &str) -> Result<Vec<CommittedDataFile>> {
         let Ok(tbl) = self.catalog.load_table(&self.table_ident(table)).await else {
             return Ok(Vec::new());
         };
+        Self::committed_data_files_in(&tbl, table).await
+    }
+
+    async fn committed_data_files_in(tbl: &Table, table: &str) -> Result<Vec<CommittedDataFile>> {
         if tbl.metadata().current_snapshot_id().is_none() {
             return Ok(Vec::new());
         }
@@ -736,82 +1511,70 @@ impl IcebergSink {
             crate::catalog::Catalog::load(data_dir).context("init replica catalog")?;
         let namespace = self.namespace.to_url_string();
         for table in self.list_owned_tables().await? {
-            let Some(schema) = self.table_arrow_schema(&table).await else {
-                continue; // unreadable schema — skip.
+            let pinned = self
+                .catalog
+                .load_table(&self.table_ident(&table))
+                .await
+                .with_context(|| format!("replica: pin Iceberg table '{table}'"))?;
+            let upsert_config =
+                register_pinned_replica_table(&mut catalog, registry, &namespace, &table, &pinned)
+                    .await?;
+            let committed = Self::committed_data_files_in(&pinned, &table).await?;
+            let shared = registry.shared_index_store();
+            let snapshot_entries = if let Some(manifest) = snapshot_validity_manifest(&pinned)? {
+                let (config, _) = shared
+                    .as_ref()
+                    .context("snapshot-bound validity requires shared index storage")?;
+                crate::shared_validity::resolve_snapshot_validity_with_allocator(
+                    config,
+                    manifest,
+                    crate::bitmap_registry::allocator(bitmap_registry)?,
+                )
+                .await?
+            } else {
+                crate::shared_validity::SnapshotValidityReferences::default()
             };
-            catalog
-                .create_table(&table, schema)
-                .with_context(|| format!("replica: create table '{table}'"))?;
-            if let Some(cfg) = self.get_table_star_tree_config(&table).await {
-                catalog
-                    .set_star_tree_config(&table, cfg.clone())
-                    .with_context(|| format!("replica: set star-tree config for '{table}'"))?;
-                // Rebuild the registry's readiness from the shared index store so
-                // the planner serves committed cold data from the owned star-tree.
-                registry
-                    .discover_ready_artifact(OWNED_CATALOG_NAME, &namespace, &table, cfg)
-                    .await
-                    .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
-            }
 
-            let upsert_pk_cols: Option<Vec<String>> =
-                if let Some(upsert_cfg) = self.get_table_upsert_config(&table).await {
-                    let pk = upsert_cfg.primary_key_columns.clone();
-                    catalog
-                        .set_upsert_config(&table, upsert_cfg)
-                        .with_context(|| format!("replica: set upsert config for '{table}'"))?;
-                    Some(pk)
+            // Snapshot-selected masks are authoritative. Exact typed disk PK
+            // reconstruction supplies only legacy files without selected masks.
+            if let Some(config) = &upsert_config {
+                let needs_legacy = committed.iter().any(|file| {
+                    snapshot_entries
+                        .get(&file.segment_id)
+                        .is_none_or(|entry| entry.data_file.as_deref() != Some(file.url.as_str()))
+                });
+                let mut by_segment = if needs_legacy {
+                    rebuild_snapshot_pk_validity(&pinned, &committed, &config.primary_key_columns)
+                        .await?
                 } else {
-                    None
+                    HashMap::new()
                 };
-
-            let committed = self.committed_data_files(&table).await?;
-
-            // UPSERT replica validity (Phase 5a, fix B): reconstruct each segment's
-            // validity from GROUND TRUTH rather than the shared/published bitmaps
-            // (which are only published at flush and can lag the writer's live
-            // state — a stale shared bitmap would resurrect superseded rows). We
-            // rebuild the PK index from the committed data (PK columns streamed
-            // from Iceberg, oldest-first so newer versions win — the same primitive
-            // the writer runs on restart), then derive each segment's
-            // still-current doc-ids. Robust regardless of shared-store freshness.
-            if let Some(ref pk_cols) = upsert_pk_cols {
-                let tbl = self
-                    .catalog
-                    .load_table(&self.table_ident(&table))
-                    .await
-                    .with_context(|| format!("replica: load table '{table}' for PK rebuild"))?;
-                let mut ordered: Vec<&CommittedDataFile> = committed.iter().collect();
-                ordered.sort_by_key(|df| segment_offset(&df.segment_id));
-                let mut mgr = crate::upsert::manager::PartitionUpsertManager::new(pk_cols.clone());
-                for df in ordered {
-                    let batches = read_pk_columns_via_file_io(&tbl, &df.url, pk_cols)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "replica: read PK columns for '{}' from Iceberg",
-                                df.segment_id
-                            )
-                        })?;
-                    mgr.index_segment_batches(&df.segment_id, &batches, None)
-                        .with_context(|| {
-                            format!("replica: index PK batches for '{}'", df.segment_id)
-                        })?;
-                }
-                // Register EVERY committed segment's valid set — including the
-                // EMPTY set for fully-superseded segments. `valid_doc_ids_by_segment`
-                // only returns segments with ≥1 current row, so a segment whose rows
-                // are ALL superseded by later segments is absent from it; without an
-                // explicit empty bitmap the scan finds no validity and serves all of
-                // its (dead) rows. The empty bitmap makes the scan emit zero.
-                let by_segment = mgr.valid_doc_ids_by_segment();
                 for df in &committed {
-                    let bitmap = by_segment.get(&df.segment_id).cloned().unwrap_or_default();
-                    crate::bitmap_registry::register_bitmap(
+                    let (bitmap, charge) = if let Some(entry) = snapshot_entries
+                        .get(&df.segment_id)
+                        .filter(|entry| entry.data_file.as_deref() == Some(df.url.as_str()))
+                    {
+                        let (config, _) = shared
+                            .as_ref()
+                            .context("snapshot-bound validity requires shared index storage")?;
+                        crate::shared_validity::fetch_snapshot_entry_with_extent(
+                            config,
+                            entry,
+                            usize::try_from(df.record_count)
+                                .context("replica row count exceeds usize")?,
+                            crate::bitmap_registry::allocator(bitmap_registry)?,
+                        )
+                        .await?
+                        .into_parts()
+                    } else {
+                        (by_segment.remove(&df.segment_id).unwrap_or_default(), None)
+                    };
+                    register_replica_bitmap(
                         bitmap_registry,
                         &table,
                         &df.segment_id,
                         bitmap,
+                        charge,
                     )
                     .with_context(|| {
                         format!("replica: register validity for '{}'", df.segment_id)
@@ -847,59 +1610,295 @@ impl IcebergSink {
     }
 }
 
+fn register_replica_bitmap(
+    registry: &crate::bitmap_registry::BitmapRegistry,
+    table: &str,
+    segment: &str,
+    bitmap: roaring::RoaringBitmap,
+    charge: crate::bitmap_journal::Grant,
+) -> Result<()> {
+    match charge {
+        Some(charge) => crate::bitmap_registry::register_bitmap_with_charge(
+            registry, table, segment, bitmap, charge, false,
+        ),
+        None => crate::bitmap_registry::register_durable_bitmap(registry, table, segment, bitmap),
+    }
+}
+
+// Covers the startup mask map and its separately allocated segment-name keys.
+fn startup_validity_index_bytes(files: &[CommittedDataFile]) -> Result<usize> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let buckets = files
+        .len()
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(6))
+        .map(|n| n / 7)
+        .and_then(usize::checked_next_power_of_two)
+        .context("startup validity index capacity overflow")?
+        .max(4);
+    let width = std::mem::size_of::<(String, roaring::RoaringBitmap)>() + 1;
+    let table = buckets
+        .checked_mul(width)
+        .and_then(|n| n.checked_add(16))
+        .context("startup validity index allocation overflow")?;
+    files.iter().try_fold(table, |bytes, file| {
+        bytes
+            .checked_add(file.segment_id.len())
+            .context("startup validity key allocation overflow")
+    })
+}
+
+async fn register_pinned_replica_table(
+    catalog: &mut crate::catalog::Catalog,
+    registry: &crate::iceberg_startree::IcebergStarTreeRegistry,
+    namespace: &str,
+    table: &str,
+    pinned: &Table,
+) -> Result<Option<UpsertConfig>> {
+    let arrow: ArrowSchema = pinned
+        .metadata()
+        .current_schema()
+        .as_ref()
+        .try_into()
+        .with_context(|| format!("replica: decode pinned schema for '{table}'"))?;
+    let schema = Arc::new(
+        pinned
+            .metadata()
+            .properties()
+            .get(PROP_TS_UNITS)
+            .map_or_else(
+                || arrow.clone(),
+                |units| crate::iceberg_schema::denormalize_arrow_schema(&arrow, units),
+            ),
+    );
+    catalog
+        .create_table(table, schema)
+        .with_context(|| format!("replica: create table '{table}'"))?;
+    if let Some(cfg) = pinned
+        .metadata()
+        .properties()
+        .get(PROP_STAR_TREE_CONFIG)
+        .map(|encoded| serde_json::from_str::<StarTreeConfig>(encoded))
+        .transpose()
+        .context("invalid pinned star-tree configuration")?
+    {
+        catalog
+            .set_star_tree_config(table, cfg.clone())
+            .with_context(|| format!("replica: set star-tree config for '{table}'"))?;
+        // Rebuild the registry's readiness from the shared index store so
+        // the planner serves committed cold data from the owned star-tree.
+        registry
+            .discover_ready_artifact(OWNED_CATALOG_NAME, namespace, table, cfg)
+            .await
+            .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
+    }
+
+    let upsert_config = pinned
+        .metadata()
+        .properties()
+        .get(PROP_UPSERT_CONFIG)
+        .map(|encoded| serde_json::from_str::<UpsertConfig>(encoded))
+        .transpose()
+        .context("invalid pinned upsert configuration")?;
+    if let Some(config) = &upsert_config {
+        catalog
+            .set_upsert_config(table, config.clone())
+            .with_context(|| format!("replica: set upsert config for '{table}'"))?;
+    }
+    Ok(upsert_config)
+}
+
+async fn rebuild_snapshot_pk_validity(
+    pinned: &Table,
+    committed: &[CommittedDataFile],
+    pk_cols: &[String],
+) -> Result<HashMap<String, roaring::RoaringBitmap>> {
+    let mut ordered: Vec<&CommittedDataFile> = committed.iter().collect();
+    // Offsets from separate Kafka partitions are incomparable. The pinned
+    // Iceberg append sequence is the durable order of owned data generations.
+    let mut sequences = HashMap::new();
+    for snapshot in pinned.metadata().snapshots() {
+        if let Some(segment) = snapshot
+            .summary()
+            .additional_properties
+            .get(PROP_SEGMENT_ID)
+        {
+            sequences
+                .entry(segment.as_str())
+                .and_modify(|sequence: &mut i64| {
+                    *sequence = (*sequence).max(snapshot.sequence_number());
+                })
+                .or_insert_with(|| snapshot.sequence_number());
+        }
+    }
+    ordered.sort_by_key(|df| sequences.get(df.segment_id.as_str()).copied().unwrap_or(0));
+    let comparison = pinned
+        .metadata()
+        .properties()
+        .get(PROP_UPSERT_CONFIG)
+        .map(|encoded| serde_json::from_str::<UpsertConfig>(encoded))
+        .transpose()
+        .context("invalid pinned Iceberg upsert configuration")?
+        .map(|config| -> Result<Option<String>> {
+            anyhow::ensure!(
+                config.primary_key_columns == pk_cols,
+                "pinned primary-key configuration differs from reconstruction request"
+            );
+            Ok(config.comparison_column)
+        })
+        .transpose()?
+        .flatten();
+    let columns = pk_cols.to_vec();
+    let store_config = crate::upsert::store::StoreConfig::from_env()?;
+    let manager = tokio::task::spawn_blocking(move || {
+        crate::upsert::manager::PartitionUpsertManager::new_with_options(
+            columns,
+            comparison,
+            store_config,
+            None,
+        )
+    })
+    .await
+    .context("snapshot primary-key store initialization failed")??;
+    let columns = manager.projected_columns();
+    let manager = Arc::new(std::sync::Mutex::new(manager));
+    for df in ordered {
+        let stream = projected_batches_via_file_io(pinned, &df.url, &columns).await?;
+        crate::upsert::manager::PartitionUpsertManager::index_stream(
+            Arc::clone(&manager),
+            df.segment_id.clone(),
+            stream,
+        )
+        .await
+        .with_context(|| format!("snapshot: stream PK rows for '{}'", df.segment_id))?;
+    }
+    let mut masks = HashMap::with_capacity(committed.len());
+    for df in committed {
+        let manager = Arc::clone(&manager);
+        let segment_id = df.segment_id.clone();
+        let bitmap = tokio::task::spawn_blocking(move || {
+            manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("snapshot primary-key mask lock: {error}"))?
+                .segment_valid_doc_ids(&segment_id)
+        })
+        .await
+        .context("snapshot validity reconstruction task failed")??;
+        masks.insert(df.segment_id.clone(), bitmap);
+    }
+    Ok(masks)
+}
+
+/// Select the manifest stamped into this exact pinned snapshot.
+/// Owned table-property changes retain the current data snapshot. Unsupported
+/// protocol versions fail loudly rather than reading independent pointers.
+fn append_selection_file(
+    files: &mut Vec<CommittedDataFile>,
+    allocation: &mut crate::index_memory::IndexAllocation,
+    id: &str,
+    task: &iceberg::scan::FileScanTask,
+) -> Result<()> {
+    let url = task.data_file_path();
+    let old_capacity = files.capacity();
+    let new_capacity = if files.len() == old_capacity {
+        old_capacity
+            .checked_mul(2)
+            .context("snapshot file capacity overflow")?
+            .max(4)
+    } else {
+        old_capacity
+    };
+    let slots = if new_capacity == old_capacity {
+        0
+    } else {
+        new_capacity
+            .checked_mul(std::mem::size_of::<CommittedDataFile>())
+            .context("snapshot file descriptor capacity overflow")?
+    };
+    allocation.charge(
+        slots
+            .checked_add(id.len())
+            .and_then(|n| n.checked_add(url.len()))
+            .context("snapshot file identity extent overflow")?,
+    )?;
+    if new_capacity != old_capacity {
+        files.try_reserve_exact(new_capacity - files.len())?;
+        allocation.resize(
+            allocation
+                .reserved_bytes()
+                .saturating_sub(old_capacity * std::mem::size_of::<CommittedDataFile>()),
+        )?;
+    }
+    files.push(CommittedDataFile {
+        segment_id: id.to_owned(),
+        url: url.to_owned(),
+        record_count: task
+            .record_count()
+            .context("owned snapshot file has no exact row count")?,
+        size_bytes: task.length(),
+    });
+    Ok(())
+}
+
+fn snapshot_validity_manifest(table: &Table) -> Result<Option<&str>> {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
+        return Ok(None);
+    };
+    let properties = &snapshot.summary().additional_properties;
+    let Some(manifest) = properties.get(PROP_VALIDITY_MANIFEST) else {
+        anyhow::ensure!(
+            !properties.contains_key(PROP_VALIDITY_PROTOCOL),
+            "snapshot validity protocol marker is missing its required manifest"
+        );
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        properties.get(PROP_VALIDITY_PROTOCOL).map(String::as_str) == Some("1"),
+        "unsupported snapshot validity protocol"
+    );
+    Ok(Some(manifest.as_str()))
+}
+
+fn committed_ids_in(table: &Table) -> HashSet<String> {
+    table
+        .metadata()
+        .snapshots()
+        .filter_map(|snapshot| {
+            snapshot
+                .summary()
+                .additional_properties
+                .get(PROP_SEGMENT_ID)
+                .cloned()
+        })
+        .collect()
+}
+
 /// Read a committed Iceberg data file's primary-key columns (in physical row
 /// order) via the table's `FileIO`. Backend-agnostic: works for the live S3
 /// object store AND a local-FS / in-memory test catalog (unlike the S3-only
 /// `read_record_batches`). Row positions are preserved through the projection, so
 /// the doc-ids derived from the rebuilt PK index align with the validity bitmap
 /// applied on the full scan.
-async fn read_pk_columns_via_file_io(
+async fn projected_batches_via_file_io(
     table: &Table,
     url: &str,
-    pk_cols: &[String],
-) -> Result<Vec<RecordBatch>> {
-    use parquet::arrow::ProjectionMask;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
-    let bytes = table
-        .file_io()
-        .new_input(url)
-        .with_context(|| format!("open Iceberg data file '{url}'"))?
-        .read()
-        .await
-        .with_context(|| format!("read Iceberg data file '{url}'"))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
-        .with_context(|| format!("open parquet reader for '{url}'"))?;
-    let arrow_schema = builder.schema();
-    let indices = pk_cols
+    columns: &[String],
+) -> Result<crate::object_storage::ProjectedBatchStream> {
+    use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+    let reader = crate::parquet_object_reader::IcebergParquetReader::open(table, url).await?;
+    let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+    let indices = columns
         .iter()
-        .map(|c| {
-            arrow_schema
-                .index_of(c)
-                .with_context(|| format!("PK column '{c}' not in data file '{url}'"))
-        })
-        .collect::<Result<Vec<usize>>>()?;
+        .map(|column| builder.schema().index_of(column))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
-    let reader = builder
+    let stream = builder
         .with_projection(mask)
-        .build()
-        .with_context(|| format!("build parquet reader for '{url}'"))?;
-    let mut batches = Vec::new();
-    for b in reader {
-        batches.push(b.with_context(|| format!("read batch from '{url}'"))?);
-    }
-    Ok(batches)
-}
-
-/// Parse the Kafka offset encoded in a deterministic segment id
-/// (`{table}__p{part}__o{offset}`), for ordering segments oldest-first. Returns
-/// `u64::MAX` for an unparseable id so it sorts last (a malformed id never
-/// silently wins last-writer-wins over a well-formed older segment).
-fn segment_offset(segment_id: &str) -> u64 {
-    segment_id
-        .rsplit_once("__o")
-        .and_then(|(_, off)| off.parse::<u64>().ok())
-        .unwrap_or(u64::MAX)
+        .with_batch_size(1024)
+        .build()?;
+    Ok(Box::pin(stream.map(|batch| batch.map_err(Into::into))))
 }
 
 /// Phase-4 hybrid classifier: return a table's **local-tail** sealed segments.
@@ -918,14 +1917,6 @@ pub fn local_tail_segments<'a, S: std::hash::BuildHasher>(
         .iter()
         .filter(|s| !committed.contains(&s.id))
         .collect()
-}
-
-/// Find the snapshot whose summary carries `flaredb.segment_id == segment_id`.
-fn snapshot_id_for_segment(table: &Table, segment_id: &str) -> Option<i64> {
-    table.metadata().snapshots().find_map(|snap| {
-        (snap.summary().additional_properties.get(PROP_SEGMENT_ID) == Some(&segment_id.to_owned()))
-            .then(|| snap.snapshot_id())
-    })
 }
 
 /// Build the `WriterProperties` for a sealed segment from the table's write
@@ -953,12 +1944,22 @@ fn build_segment_writer_properties(
 /// `props` shapes the written Parquet (per-column bloom filters, sorted/no-dict
 /// encodings, row-group sizing). Single-copy sealed storage: the one Iceberg
 /// copy carries the SAME optimizations the local flush write used to apply.
+struct ChargedDataFiles {
+    files: Vec<iceberg::spec::DataFile>,
+    _memory: Arc<crate::ingestion::parquet_metadata_budget::SealParquetMemoryBudget>,
+}
+
 async fn write_batches_as_data_files(
     table: &Table,
     batches: &[RecordBatch],
     file_prefix: &str,
     props: WriterProperties,
-) -> Result<Vec<iceberg::spec::DataFile>> {
+) -> Result<ChargedDataFiles> {
+    let memory = crate::ingestion::seal_resources::SealMemory::current();
+    let writer_capacity = memory.writer_capacity();
+    let _writer_reservation = writer_capacity
+        .map(|bytes| memory.reserve(bytes))
+        .transpose()?;
     let location_generator =
         DefaultLocationGenerator::new(table.metadata()).context("location generator")?;
     // The file name prefix is the (unique) segment id so a second seal of the
@@ -967,8 +1968,15 @@ async fn write_batches_as_data_files(
     // counter — so a fixed prefix would re-emit the same path.)
     let file_name_generator =
         DefaultFileNameGenerator::new(file_prefix.to_owned(), None, DataFileFormat::Parquet);
-    let parquet_writer_builder =
-        ParquetWriterBuilder::new(props, table.metadata().current_schema().clone());
+    let footer_memory = Arc::new(
+        crate::ingestion::parquet_metadata_budget::SealParquetMemoryBudget::new(memory.clone()),
+    );
+    let mut parquet_writer_builder =
+        ParquetWriterBuilder::new(props, table.metadata().current_schema().clone())
+            .with_memory_budget(footer_memory.clone());
+    if let Some(capacity) = writer_capacity {
+        parquet_writer_builder = parquet_writer_builder.with_memory_limit(capacity);
+    }
     let rolling = RollingFileWriterBuilder::new_with_default_file_size(
         parquet_writer_builder,
         table.file_io().clone(),
@@ -994,11 +2002,46 @@ async fn write_batches_as_data_files(
             .context("derive arrow schema from table")?,
     );
     for batch in batches {
-        let aligned = crate::iceberg_schema::cast_batch_to_schema(batch, &table_arrow)
-            .context("align batch to table schema")?;
-        writer.write(aligned).await.context("write batch")?;
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let mut rows = (batch.num_rows() - offset).min(1024);
+            if let Some(capacity) = writer_capacity {
+                let input_quota = capacity / 4;
+                while rows > 1
+                    && crate::ingestion::mutable_segment::materialized_batch_bytes_as(
+                        &batch.slice(offset, rows),
+                        &table_arrow,
+                    )? > input_quota
+                {
+                    rows /= 2;
+                }
+                anyhow::ensure!(
+                    crate::ingestion::mutable_segment::materialized_batch_bytes_as(
+                        &batch.slice(offset, rows),
+                        &table_arrow,
+                    )? <= input_quota,
+                    "Iceberg seal record at row {offset} cannot fit encoding input quota {input_quota}"
+                );
+            }
+            let slice = batch.slice(offset, rows);
+            let mut cast_reservation = memory.reserve(
+                crate::ingestion::mutable_segment::materialized_batch_bytes_as(
+                    &slice,
+                    &table_arrow,
+                )?,
+            )?;
+            let aligned = crate::iceberg_schema::cast_batch_to_schema(&slice, &table_arrow)
+                .context("align batch to table schema")?;
+            let aligned = memory.claim_batch(aligned, &mut cast_reservation)?;
+            writer.write(aligned).await.context("write bounded batch")?;
+            offset += rows;
+        }
     }
-    writer.close().await.context("close data writer")
+    let files = writer.close().await.context("close data writer")?;
+    Ok(ChargedDataFiles {
+        files,
+        _memory: footer_memory,
+    })
 }
 
 #[cfg(test)]
@@ -1059,6 +2102,178 @@ mod tests {
         }
     }
 
+    async fn selection_cache_fixture() -> (tempfile::TempDir, Arc<IcebergSink>, i64) {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use iceberg::CatalogBuilder;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "selection",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    directory.path().to_string_lossy().into_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let sink = Arc::new(IcebergSink::with_catalog(Arc::new(catalog), "ns"));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10]))],
+        )
+        .unwrap();
+        let committed = sink
+            .commit_segment(SegmentCommit {
+                table: "events",
+                arrow_schema: &schema,
+                batches: &[batch],
+                segment_id: "events-with-dashes",
+                watermark: &OffsetWatermark::new("events", vec![(0, 1)]),
+                schema_id: 0,
+                write_config: SegmentWriteConfig::default(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        (directory, sink, committed.snapshot_id)
+    }
+
+    #[tokio::test]
+    async fn selection_cache_admission_identity_and_pinned_reclamation() {
+        use crate::cache_memory_pool::{
+            SharedCacheMemoryPool, WorkerCacheReclaimer, WorkerMemoryKind,
+        };
+        let (_directory, sink, id) = selection_cache_fixture().await;
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(4 * 1024 * 1024, 0, 0).unwrap());
+        let selected = sink
+            .append_only_selection_at("events", id, Some(Arc::clone(&pool)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.files[0].segment_id, "events-with-dashes");
+        assert!(selected.files[0].url.contains("events-with-dashes-"));
+        assert_eq!(selected.files[0].record_count, 1);
+        let cache = sink.owned_selection_cache(Some(Arc::clone(&pool))).unwrap();
+        let baseline = pool.snapshot().total_bytes;
+        let full = pool
+            .try_reserve(WorkerMemoryKind::QueryScratch, pool.available_bytes())
+            .unwrap();
+        let same = sink
+            .append_only_selection_at("events", id, Some(Arc::clone(&pool)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&selected, &same),
+            "warm hit does not re-admit file identities"
+        );
+        assert_eq!(sink.selection_build_count(), 1);
+        assert!(
+            !cache.reclaim_one(),
+            "a query pin retains all selection ownership"
+        );
+        assert!(
+            sink.append_only_selection_at("events", id, None)
+                .await
+                .is_err()
+        );
+        let other = Arc::new(SharedCacheMemoryPool::with_policy(4 * 1024 * 1024, 0, 0).unwrap());
+        assert!(
+            sink.append_only_selection_at("events", id, Some(other))
+                .await
+                .is_err()
+        );
+        drop(full);
+        let weak = Arc::downgrade(&selected);
+        drop((selected, same));
+        assert!(cache.reclaim_one());
+        assert!(weak.upgrade().is_none());
+        assert!(
+            cache.nodes.lock().unwrap().is_none(),
+            "unpinned empty slot metadata is reclaimed too"
+        );
+        assert!(pool.snapshot().total_bytes < baseline);
+        drop((cache, sink));
+        assert_eq!(pool.snapshot().total_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn selection_cache_cancellation_preserves_slot_identity_and_serializes_misses() {
+        use crate::cache_memory_pool::WorkerCacheReclaimer;
+        let (_directory, sink, id) = selection_cache_fixture().await;
+        let cache = sink.owned_selection_cache(None).unwrap();
+        let slot = cache.slot("events").unwrap();
+        let held = slot.value.lock().await;
+        let pending_sink = Arc::clone(&sink);
+        let pending = tokio::spawn(async move {
+            pending_sink
+                .append_only_selection_at("events", id, None)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        assert!(
+            !cache.reclaim_one(),
+            "a live slot holder cannot be unlinked during a canceled wait"
+        );
+        assert!(Arc::ptr_eq(&slot, &cache.slot("events").unwrap()));
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        drop(held);
+        drop(slot);
+        let (first, second) = tokio::join!(
+            sink.append_only_selection_at("events", id, None),
+            sink.append_only_selection_at("events", id, None)
+        );
+        let (first, second) = (first.unwrap().unwrap(), second.unwrap().unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            sink.selection_build_count(),
+            1,
+            "concurrent miss plans one immutable file set"
+        );
+    }
+
+    #[tokio::test]
+    async fn selection_cache_retains_negative_snapshot_result() {
+        let (_directory, sink, id) = selection_cache_fixture().await;
+        sink.set_table_upsert_config(
+            "events",
+            &crate::upsert::UpsertConfig {
+                mode: crate::upsert::UpsertMode::Full,
+                primary_key_columns: vec!["value".to_owned()],
+                comparison_column: None,
+                max_entries: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            sink.append_only_selection_at("events", id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sink.append_only_selection_at("events", id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sink.selection_build_count(),
+            1,
+            "rejected same-ID selection does not reload metadata every query"
+        );
+    }
+
     #[test]
     fn local_tail_excludes_committed_segments() {
         let sealed = vec![
@@ -1101,6 +2316,35 @@ mod tests {
             .into_iter()
             .collect();
         assert!(local_tail_segments(&sealed, &committed).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unresolved_validity_commit_fences_other_seals_until_baseline_ack() {
+        use iceberg::CatalogBuilder;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "fence",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    "memory:///fence".to_owned(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let sink = IcebergSink::with_catalog(Arc::new(catalog), "ns");
+        sink.begin_validity_commit("events", "A").unwrap();
+        sink.committed_ids
+            .lock()
+            .unwrap()
+            .insert("events".to_owned(), HashSet::new());
+        assert!(sink.preflight_validity_seal("events", "B").is_err());
+        assert!(sink.acknowledge_validity_seal("events", "B").is_err());
+        sink.preflight_validity_seal("events", "A").unwrap();
+        assert!(!sink.committed_ids.lock().unwrap().contains_key("events"));
+        sink.acknowledge_validity_seal("events", "A").unwrap();
+        sink.preflight_validity_seal("events", "B").unwrap();
+        sink.preflight_validity_seal("other", "B").unwrap();
     }
 
     /// `committed_segment_ids` + `current_watermark` read back what

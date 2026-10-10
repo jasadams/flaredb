@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
+use crate::index_memory::{IndexAllocation, hash_slots};
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
@@ -136,7 +137,7 @@ impl InvertedIndex {
 
             // Sort values for deterministic output.
             let mut sorted_values: Vec<(&String, &RoaringBitmap)> = value_map.iter().collect();
-            sorted_values.sort_by_key(|(val, _)| val.as_str());
+            sorted_values.sort_unstable_by_key(|(left, _)| *left);
 
             for (val, bitmap) in sorted_values {
                 let val_bytes = val.as_bytes();
@@ -172,6 +173,13 @@ impl InvertedIndex {
     /// Validates the magic bytes and format version. Returns an error if the
     /// data is corrupt or uses an unsupported format version.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
+        Self::read_admitted(reader, &mut IndexAllocation::default())
+    }
+
+    pub(crate) fn read_admitted<R: Read>(
+        reader: &mut R,
+        allocation: &mut IndexAllocation,
+    ) -> Result<Self> {
         let mut magic = [0u8; 6];
         reader
             .read_exact(&mut magic)
@@ -181,32 +189,56 @@ impl InvertedIndex {
         }
 
         let num_columns = read_u32_le(reader).context("failed to read column count")?;
+        allocation.charge(hash_slots(
+            num_columns as usize,
+            std::mem::size_of::<(String, HashMap<String, RoaringBitmap>)>(),
+        )?)?;
         let mut columns: HashMap<String, HashMap<String, RoaringBitmap>> =
             HashMap::with_capacity(num_columns as usize);
 
         for _ in 0..num_columns {
-            let col_name =
-                read_length_prefixed_string(reader).context("failed to read column name")?;
+            let col_name = read_length_prefixed_string(reader, allocation)
+                .context("failed to read column name")?;
 
             let num_values = read_u32_le(reader).context("failed to read value count")?;
+            allocation.charge(hash_slots(
+                num_values as usize,
+                std::mem::size_of::<(String, RoaringBitmap)>(),
+            )?)?;
             let mut value_map: HashMap<String, RoaringBitmap> =
                 HashMap::with_capacity(num_values as usize);
 
             for _ in 0..num_values {
-                let val = read_length_prefixed_string(reader).context("failed to read value")?;
+                let val = read_length_prefixed_string(reader, allocation)
+                    .context("failed to read value")?;
 
                 let bitmap_size = read_u32_le(reader).context("failed to read bitmap size")?;
+                let _wire = allocation.temporary(bitmap_size as usize)?;
                 let mut bitmap_buf = vec![0u8; bitmap_size as usize];
                 reader
                     .read_exact(&mut bitmap_buf)
                     .context("failed to read bitmap data")?;
 
+                let bound = crate::bitmap_registry::validate_bitmap_header(
+                    &mut std::io::Cursor::new(&bitmap_buf),
+                    u32::MAX as usize,
+                )?;
+                let charge = allocation.temporary(bound)?;
                 let bitmap = RoaringBitmap::deserialize_from(&bitmap_buf[..])
                     .context("failed to deserialize RoaringBitmap")?;
 
+                allocation.retain(charge, crate::bitmap_registry::bitmap_clone_bytes(&bitmap)?)?;
+                anyhow::ensure!(
+                    !value_map.contains_key(&val),
+                    "duplicate inverted index value"
+                );
                 value_map.insert(val, bitmap);
             }
 
+            anyhow::ensure!(
+                !columns.contains_key(&col_name),
+                "duplicate inverted index column"
+            );
             columns.insert(col_name, value_map);
         }
 
@@ -369,8 +401,12 @@ fn read_u32_le<R: Read>(reader: &mut R) -> Result<u32> {
 }
 
 /// Read a length-prefixed UTF-8 string from a reader.
-fn read_length_prefixed_string<R: Read>(reader: &mut R) -> Result<String> {
+fn read_length_prefixed_string<R: Read>(
+    reader: &mut R,
+    allocation: &mut IndexAllocation,
+) -> Result<String> {
     let len = read_u32_le(reader)? as usize;
+    allocation.charge(len)?;
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     String::from_utf8(buf).context("invalid UTF-8 in inverted index string")

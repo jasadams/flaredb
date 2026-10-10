@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::SchemaRef;
@@ -8,6 +8,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringBitmap;
 
+use crate::bitmap_registry::{BitmapHandle, BitmapSnapshot, OwnedBitmap};
 use crate::column_cache::DecodedColumnCache;
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::query::CubeQuerier;
@@ -28,14 +29,119 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// Filename for the validity bitmap persisted alongside `data.parquet`.
 const VALID_DOCS_FILENAME: &str = "valid_docs.bitmap";
 
-type RemoteBloomColumns = Arc<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            Arc<tokio::sync::OnceCell<Arc<crate::bloom_filter::BloomFilterSet>>>,
-        >,
-    >,
+type BloomCell = Arc<
+    tokio::sync::OnceCell<crate::index_cache::IndexHandle<crate::bloom_filter::BloomFilterSet>>,
 >;
+type RemoteBloomColumns = Arc<RemoteBloomCache>;
+
+#[derive(Debug)]
+struct RemoteBloomEntry {
+    cell: BloomCell,
+    _allocation: crate::index_memory::IndexAllocation,
+}
+
+#[derive(Debug, Default)]
+struct RemoteBloomState {
+    columns: std::collections::HashMap<String, RemoteBloomEntry>,
+    headers: crate::index_memory::IndexAllocation,
+}
+
+#[derive(Debug, Default)]
+struct RemoteBloomCache {
+    state: std::sync::Mutex<RemoteBloomState>,
+}
+
+impl crate::cache_memory_pool::WorkerCacheReclaimer for RemoteBloomCache {
+    fn reclaim_one(&self) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        state
+            .columns
+            .extract_if(|_, entry| {
+                Arc::strong_count(&entry.cell) == 1
+                    && entry
+                        .cell
+                        .get()
+                        .is_none_or(|index| Arc::strong_count(index) == 1)
+            })
+            .next()
+            .is_some()
+    }
+}
+
+impl RemoteBloomCache {
+    fn len(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.columns.len())
+    }
+
+    fn cell(
+        &self,
+        name: &str,
+        pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Result<BloomCell> {
+        use crate::index_memory::{IndexAllocation, hash_slots};
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("remote bloom coverage lock poisoned"))?;
+        if let Some(entry) = state.columns.get(name) {
+            return Ok(Arc::clone(&entry.cell));
+        }
+        if state.headers.pool().is_none() && pool.is_some() {
+            anyhow::ensure!(
+                state.columns.is_empty(),
+                "cannot configure already populated remote bloom cache"
+            );
+            state.headers = IndexAllocation::new(pool.clone())?;
+        }
+        let header_bytes = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
+        let missing_header_bytes = header_bytes.saturating_sub(state.headers.reserved_bytes());
+        state.headers.charge(missing_header_bytes)?;
+        let mut allocation = IndexAllocation::new(pool)?;
+        allocation.charge(
+            name.len()
+                .checked_add(std::mem::size_of::<
+                    tokio::sync::OnceCell<
+                        crate::index_cache::IndexHandle<crate::bloom_filter::BloomFilterSet>,
+                    >,
+                >())
+                .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>()))
+                .context("remote bloom cell allocation overflow")?,
+        )?;
+        if state.columns.len() == state.columns.capacity() {
+            let bytes = hash_slots(
+                state
+                    .columns
+                    .len()
+                    .checked_add(1)
+                    .context("remote bloom map overflow")?,
+                std::mem::size_of::<(String, RemoteBloomEntry)>(),
+            )?;
+            let scratch = state.headers.temporary(bytes)?;
+            state
+                .columns
+                .try_reserve(1)
+                .context("allocate remote bloom coverage map")?;
+            state.headers.retain(scratch, bytes)?;
+            state.headers.resize(
+                bytes
+                    .checked_add(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+                    .context("remote bloom header allocation overflow")?,
+            )?;
+        }
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        state.columns.insert(
+            name.to_owned(),
+            RemoteBloomEntry {
+                cell: Arc::clone(&cell),
+                _allocation: allocation,
+            },
+        );
+        drop(state);
+        Ok(cell)
+    }
+}
 
 // ─── ParquetSegment ─────────────────────────────────────────────────────
 
@@ -55,9 +161,8 @@ type RemoteBloomColumns = Arc<
 pub struct ParquetSegment {
     segment_dir: PathBuf,
     local_generation: Option<std::result::Result<String, Arc<str>>>,
-    index_generation: Option<String>,
-    /// Retain the directory inode so replacement sidecars cannot reuse its identity.
-    index_directory_handle: Option<Arc<std::fs::File>>,
+    index_generation:
+        Option<std::result::Result<crate::directory_generation::DirectoryGeneration, Arc<str>>>,
     schema: SchemaRef,
     star_tree_config: Option<StarTreeConfig>,
     /// Per-segment handle for accessing all index types (star-tree,
@@ -78,7 +183,8 @@ pub struct ParquetSegment {
     /// Validity bitmap for upsert tables. Protected by `RwLock` for
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
-    valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
+    valid_doc_ids: Option<BitmapHandle>,
+    filter_memory: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
     /// Row count from the catalog metadata. Used by the metadata-only
     /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
     catalog_row_count: usize,
@@ -128,6 +234,8 @@ pub struct ParquetSegment {
     lazy_bloom: RemoteBloomColumns,
     metadata_cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
     native_scan_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Ownership of this captured descriptor allocation follows query clones.
+    capture_allocation: Option<Arc<crate::cache_memory_pool::WorkerMemoryReservation>>,
 }
 
 impl std::fmt::Debug for ParquetSegment {
@@ -158,15 +266,143 @@ impl std::fmt::Debug for ParquetSegment {
                 "lazy_column_stats_populated",
                 &self.lazy_column_stats.get().is_some(),
             )
-            .field(
-                "remote_bloom_columns",
-                &self.lazy_bloom.lock().map_or(0, |columns| columns.len()),
-            )
+            .field("remote_bloom_columns", &self.lazy_bloom.len())
             .finish_non_exhaustive()
     }
 }
 
 impl ParquetSegment {
+    /// Detach row visibility while preserving immutable file/index/cache identity.
+    /// Coordination holds its publication barrier across all table captures.
+    pub(crate) fn capture_validity_generation(self: &Arc<Self>) -> Result<Arc<Self>> {
+        let Some(validity) = &self.valid_doc_ids else {
+            return Ok(Arc::clone(self));
+        };
+        let bitmap = validity
+            .read()
+            .map_err(|error| anyhow::anyhow!("captured validity lock poisoned: {error}"))?;
+        let memory = self.filter_memory_pool();
+        let charge = memory
+            .as_ref()
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    crate::bitmap_registry::bitmap_clone_bytes(&bitmap)?,
+                )
+                .map_err(anyhow::Error::from)
+            })
+            .transpose()?;
+        let snapshot = BitmapSnapshot::from_admitted(bitmap.clone(), memory, charge)?;
+        drop(bitmap);
+        let owner = snapshot.into_owned()?;
+        let mut captured = self.clone_admitted_descriptor()?;
+        captured.valid_doc_ids = Some(Arc::new(owner));
+        Ok(Arc::new(captured))
+    }
+
+    /// Preserve scan metadata configuration without an uncharged descriptor clone.
+    pub(crate) fn clone_with_metadata_cache(
+        self: &Arc<Self>,
+        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    ) -> Result<Arc<Self>> {
+        let mut captured = self.clone_admitted_descriptor()?;
+        captured.metadata_cache = cache;
+        Ok(Arc::new(captured))
+    }
+
+    fn clone_admitted_descriptor(&self) -> Result<Self> {
+        let allocation = self
+            .filter_memory_pool()
+            .as_ref()
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    self.capture_descriptor_bytes()?,
+                )
+                .map_err(anyhow::Error::from)
+            })
+            .transpose()?;
+        let mut captured = self.clone();
+        captured.capture_allocation = allocation.map(Arc::new);
+        Ok(captured)
+    }
+
+    fn capture_descriptor_bytes(&self) -> Result<usize> {
+        let config_bytes = |config: &StarTreeConfig| -> Result<usize> {
+            let dimensions = config
+                .dimensions_split_order
+                .len()
+                .checked_mul(std::mem::size_of::<String>())
+                .context("captured dimension extent overflow")?;
+            let metrics = config
+                .metric_aggregations
+                .len()
+                .checked_mul(std::mem::size_of::<
+                    crate::star_tree::config::MetricAggregation,
+                >())
+                .context("captured metric extent overflow")?;
+            let bytes =
+                config
+                    .dimensions_split_order
+                    .iter()
+                    .try_fold(dimensions, |bytes, value| {
+                        bytes
+                            .checked_add(value.len())
+                            .context("captured dimension extent overflow")
+                    })?;
+            config.metric_aggregations.iter().try_fold(
+                bytes
+                    .checked_add(metrics)
+                    .context("captured configuration extent overflow")?,
+                |bytes, metric| {
+                    metric
+                        .functions
+                        .len()
+                        .checked_mul(std::mem::size_of::<
+                            crate::star_tree::config::AggregationFunction,
+                        >())
+                        .and_then(|functions| bytes.checked_add(functions))
+                        .and_then(|bytes| bytes.checked_add(metric.column.len()))
+                        .context("captured metric extent overflow")
+                },
+            )
+        };
+        let mut bytes = std::mem::size_of::<Self>()
+            + std::mem::size_of::<crate::cache_memory_pool::WorkerMemoryReservation>()
+            + 4 * std::mem::size_of::<usize>();
+        for extent in [
+            self.segment_dir.as_os_str().len(),
+            self.local_generation
+                .as_ref()
+                .and_then(|value| value.as_ref().ok())
+                .map_or(0, String::len),
+            self.index_generation
+                .as_ref()
+                .and_then(|value| value.as_ref().err())
+                .map_or(0, |error| error.len()),
+            self.parquet_location.as_ref().map_or(0, String::len),
+            self.indexes.clone_allocation_bytes()?,
+        ] {
+            bytes = bytes
+                .checked_add(extent)
+                .context("captured descriptor extent overflow")?;
+        }
+        for config in [&self.star_tree_config, &self.cube_index_config]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes
+                .checked_add(config_bytes(config)?)
+                .context("captured descriptor extent overflow")?;
+        }
+        Ok(bytes)
+    }
+
+    /// Stable storage identity used by the incremental provider descriptor map.
+    pub(crate) fn segment_directory(&self) -> &std::path::Path {
+        &self.segment_dir
+    }
+
     /// Create a new `ParquetSegment` wrapping the given segment directory.
     ///
     /// The directory is expected to contain `data.parquet` and optionally
@@ -199,7 +435,7 @@ impl ParquetSegment {
         valid_doc_ids: Option<RoaringBitmap>,
         catalog_row_count: usize,
     ) -> Self {
-        let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
+        let index_generation = capture_index_directory(&segment_dir);
         let local_generation = (true).then(|| {
             crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
                 .map_err(|error| Arc::<str>::from(error.to_string()))
@@ -245,7 +481,6 @@ impl ParquetSegment {
             segment_dir,
             local_generation,
             index_generation,
-            index_directory_handle,
             schema,
             star_tree_config,
             indexes,
@@ -253,7 +488,8 @@ impl ParquetSegment {
             has_star_tree_file,
             has_cube_index_file,
             has_parquet_file,
-            valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
+            filter_memory: None,
+            valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(OwnedBitmap::new(bm))),
             catalog_row_count,
             parquet_location: None,
             parquet_size_bytes_cached,
@@ -264,9 +500,10 @@ impl ParquetSegment {
                 1024,
             )),
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            capture_allocation: None,
             parquet_metadata: Arc::new(std::sync::OnceLock::new()),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
-            lazy_bloom: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            lazy_bloom: Arc::new(RemoteBloomCache::default()),
         }
     }
 
@@ -283,7 +520,7 @@ impl ParquetSegment {
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
         cube_index_config: Option<StarTreeConfig>,
-        valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
+        valid_doc_ids: Option<BitmapHandle>,
         catalog_row_count: usize,
         star_tree_cache: Arc<StarTreeIndexCache>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
@@ -323,7 +560,7 @@ impl ParquetSegment {
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
         cube_index_config: Option<StarTreeConfig>,
-        valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
+        valid_doc_ids: Option<BitmapHandle>,
         catalog_row_count: usize,
         star_tree_cache: Arc<StarTreeIndexCache>,
         inverted_cache: Option<Arc<InvertedIndexCache>>,
@@ -332,9 +569,16 @@ impl ParquetSegment {
         parquet_location: Option<String>,
         size_bytes: u64,
     ) -> Self {
-        let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let local_generation = (parquet_location.is_none()).then(|| {
-            crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
+        let index_generation = capture_index_directory(&segment_dir);
+        // Iceberg FileIO can name an immutable local warehouse object as well
+        // as an S3 URL. Capture the actual local object generation in either
+        // local form; sidecar directory identity remains independent.
+        let local_path = parquet_location.as_ref().map_or_else(
+            || Some(segment_dir.join("data.parquet")),
+            |location| (!location.contains("://")).then(|| PathBuf::from(location)),
+        );
+        let local_generation = local_path.map(|path| {
+            crate::file_lifetime::local_generation(&path)
                 .map_err(|error| Arc::<str>::from(error.to_string()))
         });
         let has_star_tree_file =
@@ -369,7 +613,6 @@ impl ParquetSegment {
             segment_dir,
             local_generation,
             index_generation,
-            index_directory_handle,
             schema,
             star_tree_config,
             indexes,
@@ -377,6 +620,9 @@ impl ParquetSegment {
             has_star_tree_file,
             has_cube_index_file,
             has_parquet_file,
+            filter_memory: valid_doc_ids
+                .as_ref()
+                .and_then(|bitmap| bitmap.memory_pool()),
             valid_doc_ids,
             catalog_row_count,
             parquet_location,
@@ -388,9 +634,10 @@ impl ParquetSegment {
                 1024,
             )),
             native_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            capture_allocation: None,
             parquet_metadata: Arc::new(std::sync::OnceLock::new()),
             lazy_column_stats: Arc::new(std::sync::OnceLock::new()),
-            lazy_bloom: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            lazy_bloom: Arc::new(RemoteBloomCache::default()),
         }
     }
 
@@ -616,28 +863,28 @@ impl ParquetSegment {
     /// Get the star-tree index, loading it through the shared cache on
     /// first access. Delegates to [`SegmentIndexes::star_tree`] which
     /// handles the file-existence check and cache lookup.
-    fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
+    fn get_star_tree_index(&self) -> Result<crate::index_cache::IndexHandle<StarTreeIndex>> {
         self.indexes
             .star_tree()?
             .ok_or_else(|| crate::segment_query::IndexSnapshotUnavailable.into())
     }
 
     fn index_generation_matches(&self) -> bool {
-        let Some(expected) = self.index_generation.as_ref() else {
+        let Some(Ok(expected)) = self.index_generation.as_ref() else {
             return false;
         };
-        self.index_directory_handle.as_ref().is_some_and(|handle| {
-            handle
-                .metadata()
-                .ok()
-                .and_then(|metadata| index_metadata_generation(&metadata))
-                .as_ref()
-                == Some(expected)
-                && index_directory_generation(&self.segment_dir).as_ref() == Some(expected)
-        })
+        expected.is_current(&self.segment_dir).unwrap_or(false)
+    }
+
+    fn validate_index_capture(&self) -> Result<()> {
+        if let Some(Err(error)) = &self.index_generation {
+            anyhow::bail!("capture immutable index directory generation: {error}");
+        }
+        Ok(())
     }
 
     fn validate_index_generation(&self) -> Result<()> {
+        self.validate_index_capture()?;
         if !self.index_generation_matches() || self.has_invalidated_rows() {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
         }
@@ -790,15 +1037,50 @@ impl ParquetSegment {
     /// Sidecars belong to the directory generation captured with this segment.
     /// A remote object remains readable after its local sidecars are replaced;
     /// its scan then uses predicates on raw rows instead of foreign row IDs.
-    pub(crate) fn scan_index_bitmap(&self, request: &AggregationRequest) -> Option<RoaringBitmap> {
+    pub(crate) fn scan_index_bitmap(
+        &self,
+        request: &AggregationRequest,
+    ) -> Result<Option<crate::bitmap_registry::BitmapSnapshot>> {
+        self.validate_index_capture()?;
         if self.footer_proves_no_match(request) {
-            return Some(RoaringBitmap::new());
+            return Ok(Some(crate::bitmap_registry::BitmapSnapshot::untracked(
+                RoaringBitmap::new(),
+            )));
         }
         if !self.index_generation_matches() {
-            return None;
+            return Ok(None);
         }
+        let memory = self.filter_memory_pool();
+        let charge = crate::index_filter::reserve_filter_workspace(
+            memory.as_ref(),
+            self.catalog_row_count,
+            request.predicates.len() + request.range_predicates.len(),
+            0,
+        )?;
         self.build_filter_snapshot(request)
             .and_then(|filter| filter.bitmap())
+            .map(|bitmap| {
+                crate::bitmap_registry::BitmapSnapshot::from_admitted(bitmap, memory, charge)
+            })
+            .transpose()
+    }
+
+    fn filter_memory_pool(&self) -> Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>> {
+        self.column_cache
+            .as_ref()
+            .and_then(|cache| cache.worker_memory_pool())
+            .or_else(|| self.filter_memory.clone())
+            .or_else(|| {
+                self.valid_doc_ids
+                    .as_ref()
+                    .and_then(|bitmap| bitmap.memory_pool())
+            })
+    }
+
+    /// Match pinned snapshot visibility without conflating writer file sizes.
+    pub(crate) fn matches_snapshot_file(&self, row_count: u64, location: &str) -> bool {
+        u64::try_from(self.catalog_row_count).ok() == Some(row_count)
+            && self.parquet_location.as_deref() == Some(location)
     }
 
     pub(crate) fn matches_catalog_file(
@@ -882,6 +1164,7 @@ impl Segment for ParquetSegment {
         request: &AggregationRequest,
         execution: &crate::query_exec::ScanExecutionContext,
     ) -> Result<RecordBatch> {
+        self.validate_index_capture()?;
         if self.can_use_cube_index(request) && self.star_tree_request(request).is_none() {
             self.query_via_cube_async(request, Some(execution)).await
         } else if self.can_use_index(request) {
@@ -900,6 +1183,7 @@ impl Segment for ParquetSegment {
         self: Arc<Self>,
         request: &AggregationRequest,
     ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        self.validate_index_capture()?;
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
             Ok(self.parquet_path().map(|_| {
@@ -918,6 +1202,7 @@ impl Segment for ParquetSegment {
     }
 
     fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.validate_index_capture()?;
         self.star_tree_request(request).map_or_else(
             || {
                 if self.can_use_cube_index(request) {
@@ -952,6 +1237,7 @@ impl Segment for ParquetSegment {
     /// concurrently and overlap their S3 read latency. The index branches
     /// (star-tree / cube) are CPU-bound and run inline.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.validate_index_capture()?;
         if let Some(st_request) = self.star_tree_request(request) {
             let segment = self.clone();
             let request = st_request.into_owned();
@@ -975,6 +1261,7 @@ impl Segment for ParquetSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.validate_index_capture()?;
         let seg_name = self
             .segment_dir
             .file_name()
@@ -1051,6 +1338,24 @@ impl Segment for ParquetSegment {
             })
     }
 
+    fn filtered_count(&self, request: &AggregationRequest) -> Result<Option<usize>> {
+        let memory = self.filter_memory_pool();
+        let _charge = crate::index_filter::reserve_filter_workspace(
+            memory.as_ref(),
+            self.catalog_row_count,
+            request.predicates.len() + request.range_predicates.len(),
+            0,
+        )?;
+        crate::file_lifetime::with_local_mutation(|| {
+            Ok(self.build_filter_snapshot(request).and_then(|filter| {
+                filter
+                    .can_optimize_count()
+                    .then(|| filter.count())
+                    .flatten()
+            }))
+        })
+    }
+
     fn can_prune(&self, request: &AggregationRequest) -> bool {
         crate::file_lifetime::with_local_mutation(|| Ok(self.can_prune_snapshot(request)))
             .unwrap_or_else(|error| {
@@ -1070,22 +1375,20 @@ impl ParquetSegment {
     /// (append-only) — i.e. all rows are valid. Used by the native scan path to
     /// exclude upsert-invalidated rows (single-copy step 4.4).
     #[must_use]
-    pub fn valid_doc_ids_snapshot(&self) -> Option<RoaringBitmap> {
-        let lock = self.valid_doc_ids.as_ref()?;
-        lock.read().ok().map(|bm| bm.clone())
+    pub const fn has_validity_bitmap(&self) -> bool {
+        self.valid_doc_ids.is_some()
     }
 
-    /// Capture visibility once for a provider plan. Predicate indexes operate
-    /// independently of validity, then intersect this authoritative snapshot.
-    pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<RoaringBitmap>)> {
+    pub fn valid_doc_ids_snapshot(&self) -> Option<BitmapSnapshot> {
+        self.valid_doc_ids.as_ref()?.snapshot().ok()
+    }
+
+    /// Capture validity with admission before any deep clone.
+    pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<BitmapSnapshot>)> {
         let validity = self
             .valid_doc_ids
             .as_ref()
-            .map(|lock| {
-                lock.read()
-                    .map(|bitmap| bitmap.clone())
-                    .map_err(|error| anyhow::anyhow!("validity lock poisoned: {error}"))
-            })
+            .map(|bitmap| bitmap.snapshot())
             .transpose()?;
         let mut indexes = self.clone();
         indexes.valid_doc_ids = None;
@@ -1177,33 +1480,48 @@ impl ParquetSegment {
         ) else {
             return Ok(());
         };
-        let cells = {
-            let mut columns = self
-                .lazy_bloom
-                .lock()
-                .map_err(|_| anyhow::anyhow!("remote bloom coverage lock poisoned"))?;
-            predicates
-                .iter()
-                .filter(|predicate| self.schema.field_with_name(&predicate.column).is_ok())
-                .map(|predicate| {
-                    let cell = columns
-                        .entry(predicate.column.clone())
-                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()));
-                    (predicate.column.clone(), Arc::clone(cell))
-                })
-                .collect::<Vec<_>>()
-        };
+        let pool = self.filter_memory_pool();
+        let _cells_charge = pool
+            .as_ref()
+            .map(|pool| {
+                let bytes = predicates.iter().try_fold(0usize, |bytes, predicate| {
+                    bytes
+                        .checked_add(predicate.column.len())
+                        .and_then(|bytes| {
+                            bytes.checked_add(std::mem::size_of::<(String, BloomCell)>())
+                        })
+                        .context("remote bloom request allocation overflow")
+                })?;
+                Ok::<_, anyhow::Error>(pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    bytes,
+                )?)
+            })
+            .transpose()?;
+        if let Some(pool) = &pool {
+            let reclaimer: Arc<dyn crate::cache_memory_pool::WorkerCacheReclaimer> =
+                self.lazy_bloom.clone();
+            pool.register_cache_reclaimer(Arc::downgrade(&reclaimer));
+        }
+        let mut cells = Vec::with_capacity(predicates.len());
+        for predicate in predicates {
+            if self.schema.field_with_name(&predicate.column).is_ok() {
+                let cell = self.lazy_bloom.cell(&predicate.column, pool.clone())?;
+                cells.push((predicate.column.clone(), cell));
+            }
+        }
         if cells.is_empty() {
             return Ok(());
         }
         let metadata = self.segment_footer_metadata(Some((url, cfg))).await?;
         for (column, cell) in cells {
             cell.get_or_try_init(|| async {
-                let bloom = crate::bloom_filter::BloomFilterSet::load_columns_from_object_store(
+                let bloom = crate::bloom_filter::BloomFilterSet::load_columns_admitted(
                     cfg,
                     url,
                     Arc::clone(&metadata),
                     &[column],
+                    self.filter_memory_pool(),
                 )
                 .await?;
                 Ok::<_, anyhow::Error>(Arc::new(bloom))
@@ -1214,13 +1532,14 @@ impl ParquetSegment {
     }
 
     fn remote_bloom_proves_absent(&self, predicates: &[(String, String)]) -> bool {
-        let Ok(columns) = self.lazy_bloom.lock() else {
+        let Ok(state) = self.lazy_bloom.state.lock() else {
             return false;
         };
         predicates.iter().any(|(column, value)| {
-            columns
+            state
+                .columns
                 .get(column)
-                .and_then(|cell| cell.get())
+                .and_then(|entry| entry.cell.get())
                 .is_some_and(|bloom| bloom.is_absent(column, value.as_bytes()))
         })
     }
@@ -1259,7 +1578,10 @@ impl ParquetSegment {
     /// Query the range index for a specific column. Returns `None` if the
     /// range index is unavailable for this column. Called inside
     /// `build_filter()` for range predicate evaluation.
-    fn range_match_internal(&self, column: &str) -> Option<Arc<crate::range_bitmap::RangeBitmap>> {
+    fn range_match_internal(
+        &self,
+        column: &str,
+    ) -> Option<crate::index_cache::IndexHandle<crate::range_bitmap::RangeBitmap>> {
         self.indexes.range(column).ok().flatten()
     }
 
@@ -1365,40 +1687,15 @@ impl ParquetSegment {
     }
 }
 
-fn capture_index_directory(directory: &Path) -> (Option<String>, Option<Arc<std::fs::File>>) {
-    let captured = (|| {
-        let handle = std::fs::File::open(directory).ok()?;
-        let metadata = handle.metadata().ok()?;
-        let generation = index_metadata_generation(&metadata)?;
-        if index_directory_generation(directory).as_ref() != Some(&generation) {
-            return None;
+fn capture_index_directory(
+    directory: &Path,
+) -> Option<std::result::Result<crate::directory_generation::DirectoryGeneration, Arc<str>>> {
+    match crate::directory_generation::capture(directory) {
+        Ok(generation) => generation.map(Ok),
+        Err(error) => {
+            tracing::error!(path = %directory.display(), %error, "capture immutable index directory generation");
+            Some(Err(Arc::from(error.to_string())))
         }
-        Some((generation, Arc::new(handle)))
-    })();
-    captured.map_or((None, None), |(generation, handle)| {
-        (Some(generation), Some(handle))
-    })
-}
-
-fn index_directory_generation(directory: &Path) -> Option<String> {
-    index_metadata_generation(&std::fs::metadata(directory).ok()?)
-}
-
-fn index_metadata_generation(metadata: &std::fs::Metadata) -> Option<String> {
-    if !metadata.is_dir() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        metadata
-            .created()
-            .ok()
-            .map(|created| format!("{created:?}"))
     }
 }
 
@@ -1647,9 +1944,111 @@ mod tests {
     use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
-    #[cfg(unix)]
     #[test]
-    fn retained_index_directory_handle_rejects_replacement_and_survives_clone() {
+    fn detached_validity_keeps_old_rows_and_charge_after_live_changes() {
+        let directory = TempDir::new().unwrap();
+        let pool = Arc::new(
+            crate::cache_memory_pool::SharedCacheMemoryPool::with_policy(1 << 20, 0, 0).unwrap(),
+        );
+        let mut segment = ParquetSegment::new(
+            directory.path().to_path_buf(),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some((0..3).collect()),
+            3,
+        );
+        segment.filter_memory = Some(Arc::clone(&pool));
+        let segment = Arc::new(segment);
+        let captured = segment.capture_validity_generation().unwrap();
+        assert_eq!(captured.row_count(), Some(3));
+        assert!(Arc::ptr_eq(
+            &segment.metadata_cache,
+            &captured.metadata_cache
+        ));
+        assert!(Arc::ptr_eq(
+            &segment.native_scan_count,
+            &captured.native_scan_count
+        ));
+        segment
+            .valid_doc_ids
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .remove(1);
+        assert_eq!(segment.row_count(), Some(2));
+        assert_eq!(captured.row_count(), Some(3));
+        drop(segment);
+        assert!(pool.snapshot().query_bytes > 0);
+        drop(captured);
+        assert_eq!(pool.snapshot().total_bytes, 0);
+    }
+
+    #[test]
+    fn detached_descriptor_denial_preserves_live_identity_and_visibility() {
+        let directory = TempDir::new().unwrap();
+        let pool = Arc::new(
+            crate::cache_memory_pool::SharedCacheMemoryPool::with_policy(1 << 20, 0, 0).unwrap(),
+        );
+        let mut segment = ParquetSegment::new(
+            directory.path().to_path_buf(),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some((0..3).collect()),
+            3,
+        );
+        segment.filter_memory = Some(Arc::clone(&pool));
+        let segment = Arc::new(segment);
+        let identity = Arc::clone(segment.valid_doc_ids.as_ref().unwrap());
+        let held = pool
+            .try_reserve(
+                crate::cache_memory_pool::WorkerMemoryKind::ResidentMetadata,
+                pool.available_bytes(),
+            )
+            .unwrap();
+        let baseline = pool.snapshot().total_bytes;
+        assert!(segment.capture_validity_generation().is_err());
+        assert_eq!(segment.row_count(), Some(3));
+        assert!(Arc::ptr_eq(
+            &identity,
+            segment.valid_doc_ids.as_ref().unwrap()
+        ));
+        assert_eq!(pool.snapshot().total_bytes, baseline);
+        drop((held, segment, identity));
+        assert_eq!(pool.snapshot().total_bytes, 0);
+    }
+
+    #[test]
+    fn remote_bloom_cells_keep_charges_while_pinned_and_reclaim_idle_coverage() {
+        use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerCacheReclaimer};
+        let pool = Arc::new(SharedCacheMemoryPool::new(1 << 20));
+        let cache = RemoteBloomCache::default();
+        let cell = cache.cell("event_type", Some(Arc::clone(&pool))).unwrap();
+        let charged = pool.snapshot().metadata_bytes;
+        assert!(charged > 0);
+        assert!(!cache.reclaim_one());
+        drop(cell);
+        assert!(cache.reclaim_one());
+        assert_eq!(cache.len(), 0);
+        assert!(pool.snapshot().metadata_bytes < charged);
+        assert!(
+            pool.snapshot().metadata_bytes > 0,
+            "retained map buckets remain charged"
+        );
+        drop(cache);
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+    }
+
+    #[test]
+    fn remote_bloom_denial_precedes_cell_and_map_insertion() {
+        let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(1));
+        let cache = RemoteBloomCache::default();
+        assert!(cache.cell("oversized", Some(pool)).is_err());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn index_directory_token_rejects_replacement_and_survives_clone() {
         let temporary = TempDir::new().expect("temporary directory");
         let directory = temporary.path().join("segment");
         std::fs::create_dir(&directory).expect("create sidecar directory");
@@ -1663,41 +2062,83 @@ mod tests {
         assert!(segment.index_generation_matches());
         let captured = segment.index_generation.clone();
         let cloned = segment.clone();
-        assert!(Arc::ptr_eq(
-            segment
-                .index_directory_handle
-                .as_ref()
-                .expect("captured handle"),
-            cloned
-                .index_directory_handle
-                .as_ref()
-                .expect("cloned handle"),
-        ));
+        assert_eq!(cloned.index_generation, captured);
 
         let retired = temporary.path().join("retired");
         std::fs::rename(&directory, &retired).expect("retire directory");
-        std::fs::remove_dir(&retired).expect("remove retired directory");
+        std::fs::remove_dir_all(&retired).expect("remove retired directory");
         std::fs::create_dir(&directory).expect("replace sidecar directory");
         drop(segment);
-
-        let metadata = cloned
-            .index_directory_handle
-            .as_ref()
-            .expect("retained directory handle")
-            .metadata()
-            .expect("read unlinked directory identity");
-        assert_eq!(index_metadata_generation(&metadata), captured);
-        assert_ne!(index_directory_generation(&directory), captured);
+        let replacement = capture_index_directory(&directory);
+        assert_ne!(replacement, captured);
         assert!(!cloned.index_generation_matches());
         assert!(cloned.validate_index_generation().is_err());
     }
 
     #[test]
-    fn absent_sidecar_directory_has_no_generation_handle() {
+    fn absent_sidecar_directory_has_no_generation_token() {
         let temporary = TempDir::new().expect("temporary directory");
-        let (generation, handle) = capture_index_directory(&temporary.path().join("absent"));
-        assert!(generation.is_none());
-        assert!(handle.is_none());
+        assert!(capture_index_directory(&temporary.path().join("absent")).is_none());
+    }
+
+    #[test]
+    fn corrupt_directory_marker_surfaces_capture_error_without_scan_downgrade() {
+        let temporary = TempDir::new().unwrap();
+        std::fs::write(
+            temporary
+                .path()
+                .join(crate::directory_generation::MARKER_FILENAME),
+            b"broken",
+        )
+        .unwrap();
+        let segment = ParquetSegment::new(
+            temporary.path().to_path_buf(),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            None,
+            0,
+        );
+        assert!(!segment.index_generation_matches());
+        assert!(segment.validate_index_capture().is_err());
+        assert!(segment.validate_index_generation().is_err());
+        assert!(
+            segment
+                .query(&AggregationRequest {
+                    group_by: Vec::new(),
+                    aggregates: Vec::new(),
+                    predicates: Vec::new(),
+                    range_predicates: Vec::new(),
+                    exclusion_predicates: Vec::new(),
+                })
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_history_segments_do_not_retain_directory_file_descriptors() {
+        let temporary = TempDir::new().unwrap();
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let segments: Vec<_> = (0..1100)
+            .map(|number| {
+                let directory = temporary.path().join(number.to_string());
+                std::fs::create_dir(&directory).unwrap();
+                let segment = ParquetSegment::new(directory, Arc::clone(&schema), None, None, 0);
+                assert!(segment.index_generation_matches());
+                segment
+            })
+            .collect();
+        let descriptors = std::fs::read_dir("/proc/self/fd").unwrap();
+        let held = descriptors
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|path| path.starts_with(temporary.path()))
+            .count();
+        assert_eq!(
+            held, 0,
+            "resident history owns identities, not open directories"
+        );
+        assert_eq!(segments.len(), 1100);
     }
 
     async fn assert_s3_footer_reused(

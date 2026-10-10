@@ -62,6 +62,8 @@ pub struct IcebergSegmentSource {
     /// reads metric data lazily from the file, so the file must outlive the
     /// resident index; this directory is the long-lived home for it.
     artifact_cache_dir: PathBuf,
+    #[cfg(test)]
+    metadata_resolutions: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for IcebergSegmentSource {
@@ -70,6 +72,16 @@ impl std::fmt::Debug for IcebergSegmentSource {
             .field("artifact_cache_dir", &self.artifact_cache_dir)
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct SelectedArtifact {
+    qualified: String,
+    catalog: String,
+    snapshot_id: i64,
+    ready: crate::iceberg_startree::registry::ReadyArtifact,
+    allocation: crate::index_memory::IndexAllocation,
+    config_allocation: crate::index_memory::IndexAllocation,
 }
 
 impl IcebergSegmentSource {
@@ -84,6 +96,8 @@ impl IcebergSegmentSource {
             registry,
             index_cache,
             artifact_cache_dir,
+            #[cfg(test)]
+            metadata_resolutions: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -95,6 +109,52 @@ impl IcebergSegmentSource {
         self.registry.has_catalog(catalog_name)
     }
 
+    #[cfg(test)]
+    pub(crate) fn metadata_resolution_count(&self) -> usize {
+        self.metadata_resolutions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) async fn selected_snapshot_id(
+        &self,
+        table: &IcebergTableRef,
+    ) -> Result<Option<i64>> {
+        let bytes = table
+            .catalog
+            .len()
+            .checked_add(table.namespace.len())
+            .and_then(|bytes| bytes.checked_add(table.table.len()))
+            .and_then(|bytes| bytes.checked_add(2))
+            .context("snapshot selection identity overflow")?;
+        let pool = self.index_cache.memory_pool()?;
+        let _identity_memory = pool
+            .as_ref()
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    bytes,
+                )
+            })
+            .transpose()?;
+        let qualified = table.qualified();
+        if let Some(snapshot_id) = self.registry.cached_current_snapshot(&qualified) {
+            return Ok(Some(snapshot_id));
+        }
+        let Some((catalog, _)) = self.registry.catalog(&table.catalog)? else {
+            return Ok(None);
+        };
+        match self.current_snapshot(&catalog, table).await {
+            Err(error)
+                if error
+                    .downcast_ref::<iceberg::Error>()
+                    .is_some_and(|error| error.kind() == iceberg::ErrorKind::TableNotFound) =>
+            {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
     /// Resolve the table's current snapshot id from the attached catalog and
     /// refresh the registry's TTL cache. Returns `None` for an empty table.
     async fn current_snapshot(
@@ -102,6 +162,9 @@ impl IcebergSegmentSource {
         catalog: &Arc<dyn Catalog>,
         table: &IcebergTableRef,
     ) -> Result<Option<i64>> {
+        #[cfg(test)]
+        self.metadata_resolutions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ident = TableIdent::new(
             NamespaceIdent::new(table.namespace.clone()),
             table.table.clone(),
@@ -155,6 +218,68 @@ impl IcebergSegmentSource {
         Ok(vec![Arc::new(segment) as Arc<dyn Segment>])
     }
 
+    pub(crate) fn select_at(
+        &self,
+        table: &IcebergTableRef,
+        snapshot_id: i64,
+    ) -> Result<Option<SelectedArtifact>> {
+        let pool = self.index_cache.memory_pool()?;
+        let qualified_bytes = table
+            .catalog
+            .len()
+            .checked_add(table.namespace.len())
+            .and_then(|bytes| bytes.checked_add(table.table.len()))
+            .and_then(|bytes| bytes.checked_add(2))
+            .context("artifact table identity overflow")?;
+        let mut allocation = crate::index_memory::IndexAllocation::new(pool.clone())?;
+        allocation.charge(
+            qualified_bytes
+                .checked_mul(2)
+                .and_then(|bytes| bytes.checked_add(table.catalog.len()))
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        std::mem::size_of::<IcebergStarTreeSegment>()
+                            + 4 * std::mem::size_of::<usize>(),
+                    )
+                })
+                .context("artifact owner extent overflow")?,
+        )?;
+        let qualified = table.qualified();
+        let Some((ready, config_allocation)) =
+            self.registry
+                .ready_artifact_admitted(&qualified, snapshot_id, pool)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SelectedArtifact {
+            qualified,
+            catalog: table.catalog.clone(),
+            snapshot_id,
+            ready,
+            allocation,
+            config_allocation,
+        }))
+    }
+
+    pub(crate) async fn loads_at(&self, selection: SelectedArtifact) -> Result<Arc<dyn Segment>> {
+        let index = self
+            .load_index(
+                &selection.catalog,
+                &selection.ready.artifact_url,
+                selection.snapshot_id,
+                &selection.qualified,
+            )
+            .await?;
+        let segment = IcebergStarTreeSegment::new_admitted(
+            Arc::from(selection.qualified.as_str()),
+            SnapshotId(selection.snapshot_id),
+            index,
+            selection.ready.config,
+            (selection.allocation, selection.config_allocation),
+        );
+        Ok(Arc::new(segment))
+    }
+
     /// Download the artifact (if not already cached locally) and load it through
     /// the shared LRU cache, returning the resident index.
     async fn load_index(
@@ -163,7 +288,7 @@ impl IcebergSegmentSource {
         artifact_url: &str,
         snapshot_id: i64,
         qualified: &str,
-    ) -> Result<Arc<crate::star_tree::builder::StarTreeIndex>> {
+    ) -> Result<crate::index_cache::IndexHandle<crate::star_tree::builder::StarTreeIndex>> {
         let local_path = self
             .artifact_cache_dir
             .join(format!("{qualified}.{snapshot_id}.startree-v1.idx"));
@@ -179,24 +304,20 @@ impl IcebergSegmentSource {
             let cfg = read_config_for_artifact(&object_store, artifact_url)?;
             let key = key_from_s3_url(artifact_url, &cfg.bucket)
                 .with_context(|| format!("malformed artifact URL: {artifact_url}"))?;
-            let bytes = crate::object_storage::get_object_bytes(&cfg, key)
-                .await
-                .with_context(|| {
-                    format!("failed to download star-tree artifact for '{qualified}'")
-                })?;
-            std::fs::create_dir_all(&self.artifact_cache_dir).with_context(|| {
-                format!(
-                    "failed to create artifact cache dir {}",
-                    self.artifact_cache_dir.display()
-                )
-            })?;
-            // Atomic publish: write to a temp file in the same dir, then rename,
-            // so a concurrent loader never sees a partial index file.
-            let tmp = local_path.with_extension("idx.tmp");
-            std::fs::write(&tmp, &bytes).with_context(|| {
-                format!("failed to write artifact cache file {}", tmp.display())
-            })?;
-            std::fs::rename(&tmp, &local_path).with_context(|| {
+            std::fs::create_dir_all(&self.artifact_cache_dir)?;
+            // A unique temporary path avoids concurrent loaders overwriting
+            // each other's partial download. Temp ownership cleans up on error.
+            let temporary = tempfile::NamedTempFile::new_in(&self.artifact_cache_dir)?;
+            let tmp = temporary.path();
+            crate::object_storage::download_index_admitted(
+                &cfg,
+                key,
+                tmp,
+                self.index_cache.memory_pool()?,
+            )
+            .await
+            .with_context(|| format!("failed to download star-tree artifact for '{qualified}'"))?;
+            std::fs::rename(tmp, &local_path).with_context(|| {
                 format!(
                     "failed to publish artifact cache file {}",
                     local_path.display()

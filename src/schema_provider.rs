@@ -112,7 +112,7 @@ impl OlapSchema {
         table_name: &str,
         segment_id: &str,
         segment_dir: &std::path::Path,
-    ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
+    ) -> Option<crate::bitmap_registry::BitmapHandle> {
         crate::bitmap_registry::resolve_validity(
             self.bitmap_registry.as_ref(),
             table_name,

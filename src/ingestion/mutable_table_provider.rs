@@ -87,9 +87,88 @@ pub fn get_table_provider(
 ///
 /// The mutable segments list is behind an `RwLock` so the ingestion task can
 /// add or remove segments concurrently with query execution.
+/// Exact source event whose local visibility transition is being applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibilityOwner {
+    pub partition: i32,
+    pub offset: i64,
+}
+
+#[derive(Debug, Default)]
+struct PublicationState {
+    recovery_closed: bool,
+    unresolved: Option<VisibilityOwner>,
+}
+impl PublicationState {
+    fn ensure_ready(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.recovery_closed,
+            "table generation unavailable: ingestion recovery in progress"
+        );
+        if let Some(owner) = self.unresolved {
+            return Err(GenerationUnavailable(owner).into());
+        }
+        Ok(())
+    }
+}
+
+/// New planning must retry until this exact event's visibility is repaired.
+#[derive(Debug)]
+pub struct GenerationUnavailable(pub VisibilityOwner);
+impl fmt::Display for GenerationUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "table generation unavailable: unresolved partition {} offset {}",
+            self.0.partition, self.0.offset
+        )
+    }
+}
+impl std::error::Error for GenerationUnavailable {}
+
+type ImmutableSegmentRegistry =
+    Arc<RwLock<Option<HashMap<std::path::PathBuf, Arc<crate::parquet_segment::ParquetSegment>>>>>;
+
+#[derive(Debug)]
+pub(crate) struct NativeGeneration {
+    snapshots: Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>,
+    immutable: Arc<dyn TableProvider>,
+    memory: Option<Arc<crate::cache_memory_pool::WorkerMemoryReservation>>,
+}
+
+pub(crate) struct AggregationGeneration {
+    pub(crate) coalesced_snapshot: bool,
+    pub(crate) segments: Vec<Arc<dyn crate::segment_query::Segment>>,
+    pub(crate) memory: Option<Arc<crate::cache_memory_pool::WorkerMemoryReservation>>,
+}
+
+impl std::fmt::Debug for AggregationGeneration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AggregationGeneration")
+            .field("segment_count", &self.segments.len())
+            .field("coalesced_snapshot", &self.coalesced_snapshot)
+            .field("memory", &self.memory)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct GenerationCapture {
+    schema: SchemaRef,
+    immutable_table: Arc<RwLock<Arc<dyn TableProvider>>>,
+    immutable_segments: ImmutableSegmentRegistry,
+    publication: Arc<RwLock<PublicationState>>,
+    mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
+    parquet_metadata_cache: Arc<ParquetMetadataCache>,
+}
+
 pub struct MutableTableProvider {
     schema: SchemaRef,
-    immutable_table: RwLock<Arc<dyn TableProvider>>,
+    immutable_table: Arc<RwLock<Arc<dyn TableProvider>>>,
+    immutable_segments: ImmutableSegmentRegistry,
+    publication: Arc<RwLock<PublicationState>>,
+    descriptor_updates: std::sync::atomic::AtomicUsize,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
     /// S3 object storage config. When set, immutable segments rebuilt from the
@@ -123,6 +202,193 @@ pub struct MutableTableProvider {
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
 }
 
+impl GenerationCapture {
+    fn generation_memory(
+        &self,
+        hot: usize,
+        cold: usize,
+    ) -> Result<Option<Arc<crate::cache_memory_pool::WorkerMemoryReservation>>> {
+        let pool = self.parquet_metadata_cache.memory_pool()?;
+        let Some(pool) = pool else {
+            return Ok(None);
+        };
+        let bytes = hot
+            .checked_mul(
+                std::mem::size_of::<Vec<datafusion::arrow::record_batch::RecordBatch>>()
+                    + std::mem::size_of::<Arc<dyn crate::segment_query::Segment>>()
+                    + 2 * std::mem::size_of::<Arc<dyn ExecutionPlan>>(),
+            )
+            .and_then(|n| {
+                cold.checked_mul(
+                    std::mem::size_of::<Arc<crate::parquet_segment::ParquetSegment>>()
+                        + std::mem::size_of::<Arc<dyn crate::segment_query::Segment>>(),
+                )
+                .and_then(|m| n.checked_add(m))
+            })
+            .and_then(|n| {
+                n.checked_add(
+                    std::mem::size_of::<NativeGeneration>()
+                        + std::mem::size_of::<crate::table_provider::SegmentTable>()
+                        + std::mem::size_of::<crate::cache_memory_pool::WorkerMemoryReservation>()
+                        + 4 * std::mem::size_of::<usize>(),
+                )
+            })
+            .context("query generation storage extent overflow")?;
+        Ok(Some(Arc::new(pool.try_reserve(
+            crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+            bytes,
+        )?)))
+    }
+
+    fn capture_cold_segments(
+        segments: &HashMap<std::path::PathBuf, Arc<crate::parquet_segment::ParquetSegment>>,
+    ) -> Result<Vec<Arc<crate::parquet_segment::ParquetSegment>>> {
+        let mut captured = Vec::with_capacity(segments.len());
+        for segment in segments.values() {
+            captured.push(segment.capture_validity_generation()?);
+        }
+        Ok(captured)
+    }
+
+    fn capture_native_generation(&self, projection: Option<&[usize]>) -> Result<NativeGeneration> {
+        let publication = self
+            .publication
+            .read()
+            .map_err(|e| anyhow::anyhow!("provider publication lock poisoned: {e}"))?;
+        publication.ensure_ready()?;
+        let hot = self
+            .mutable_segments
+            .read()
+            .map_err(|e| anyhow::anyhow!("mutable segments lock poisoned: {e}"))?;
+        let cold = self
+            .immutable_segments
+            .read()
+            .map_err(|e| anyhow::anyhow!("immutable segments lock poisoned: {e}"))?;
+        let memory = self.generation_memory(hot.len(), cold.as_ref().map_or(0, HashMap::len))?;
+        let mut snapshots = Vec::with_capacity(hot.len());
+        for segment in hot.iter() {
+            snapshots.push(segment.snapshot_projected(projection)?);
+        }
+        let template = self
+            .immutable_table
+            .read()
+            .map_err(|e| anyhow::anyhow!("immutable table lock poisoned: {e}"))?;
+        let immutable: Arc<dyn TableProvider> = if let Some(cold) = cold.as_ref() {
+            let captured = Self::capture_cold_segments(cold)?;
+            if let Some(table) = template.downcast_ref::<crate::table_provider::SegmentTable>() {
+                Arc::new(table.with_captured_segments(captured))
+            } else {
+                Arc::new(crate::table_provider::SegmentTable::new(
+                    Arc::clone(&self.schema),
+                    captured,
+                    Arc::clone(&self.parquet_metadata_cache),
+                ))
+            }
+        } else {
+            Arc::clone(&template)
+        };
+        drop(template);
+        drop(cold);
+        drop(hot);
+        drop(publication);
+        Ok(NativeGeneration {
+            snapshots,
+            immutable,
+            memory,
+        })
+    }
+
+    pub(crate) fn capture_aggregation_generation(
+        &self,
+        request: &crate::segment_query::AggregationRequest,
+    ) -> Result<AggregationGeneration> {
+        self.capture_aggregation_generation_with_snapshot(request, None)
+    }
+
+    fn capture_aggregation_generation_with_snapshot(
+        &self,
+        request: &crate::segment_query::AggregationRequest,
+        selection: Option<&crate::iceberg_sink::OwnedSnapshotSelection>,
+    ) -> Result<AggregationGeneration> {
+        let publication = self
+            .publication
+            .read()
+            .map_err(|e| anyhow::anyhow!("provider publication lock poisoned: {e}"))?;
+        publication.ensure_ready()?;
+        let hot = self
+            .mutable_segments
+            .read()
+            .map_err(|e| anyhow::anyhow!("mutable segments lock poisoned: {e}"))?;
+        let cold_guard = self
+            .immutable_segments
+            .read()
+            .map_err(|e| anyhow::anyhow!("immutable segments lock poisoned: {e}"))?;
+        let cold = cold_guard
+            .as_ref()
+            .context("custom generation capture requires immutable segment descriptors")?;
+        let coalesced_snapshot = selection.is_some_and(|selection| {
+            let mut covered = 0usize;
+            for (path, segment) in cold {
+                if segment.has_validity_bitmap() {
+                    return false;
+                }
+                let Some(id) = path.file_name().and_then(|name| name.to_str()) else {
+                    return false;
+                };
+                if let Ok(index) = selection
+                    .files
+                    .binary_search_by(|file| file.segment_id.as_str().cmp(id))
+                {
+                    let file = &selection.files[index];
+                    if !segment.matches_snapshot_file(file.record_count, &file.url) {
+                        return false;
+                    }
+                    let Some(next) = covered.checked_add(1) else {
+                        return false;
+                    };
+                    covered = next;
+                }
+            }
+            covered == selection.files.len() && covered != 0
+        });
+        let capacity = hot
+            .len()
+            .checked_add(cold.len())
+            .context("query generation segment count overflow")?;
+        let memory = self.generation_memory(hot.len(), cold.len())?;
+        let mut segments: Vec<Arc<dyn crate::segment_query::Segment>> =
+            Vec::with_capacity(capacity);
+        for segment in hot.iter() {
+            let input = segment.capture_aggregation_generation(request)?;
+            segments.push(Arc::new(super::frozen_segment::FrozenSegment::new(input)));
+        }
+        for (path, segment) in cold {
+            let covered = coalesced_snapshot
+                && selection.is_some_and(|selection| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|id| {
+                            selection
+                                .files
+                                .binary_search_by(|file| file.segment_id.as_str().cmp(id))
+                                .is_ok()
+                        })
+                });
+            if !covered {
+                segments.push(segment.capture_validity_generation()?);
+            }
+        }
+        drop(cold_guard);
+        drop(hot);
+        drop(publication);
+        Ok(AggregationGeneration {
+            coalesced_snapshot,
+            segments,
+            memory,
+        })
+    }
+}
+
 impl fmt::Debug for MutableTableProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let segment_count = self.mutable_segments.read().map_or(0, |guard| guard.len());
@@ -134,6 +400,128 @@ impl fmt::Debug for MutableTableProvider {
 }
 
 impl MutableTableProvider {
+    /// Permanently close this provider to new generation captures before a
+    /// coordinator replaces its masks/PK state. Captured physical plans own
+    /// detached inputs and may finish; no lock is retained through recovery IO.
+    /// # Errors
+    /// Returns a poisoned provider publication lock.
+    pub fn close_for_recovery(&self) -> Result<()> {
+        self.publication
+            .write()
+            .map_err(|error| anyhow::anyhow!("provider recovery lock poisoned: {error}"))?
+            .recovery_closed = true;
+        Ok(())
+    }
+
+    /// Apply one complete source event atomically against generation capture.
+    /// Failure keeps new readers fenced until this exact owner repairs it.
+    pub fn with_upsert_visibility<T>(
+        &self,
+        owner: VisibilityOwner,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut publication = self
+            .publication
+            .write()
+            .map_err(|e| anyhow::anyhow!("provider publication lock poisoned: {e}"))?;
+        anyhow::ensure!(
+            !publication.recovery_closed,
+            "table generation unavailable: ingestion recovery in progress"
+        );
+        if publication
+            .unresolved
+            .is_some_and(|pending| pending != owner)
+        {
+            publication.ensure_ready()?;
+        }
+        publication.unresolved = Some(owner);
+        let result = apply();
+        if result.is_ok() {
+            publication.unresolved = None;
+        }
+        result
+    }
+
+    fn capture_handle(&self) -> GenerationCapture {
+        GenerationCapture {
+            schema: Arc::clone(&self.schema),
+            immutable_table: Arc::clone(&self.immutable_table),
+            immutable_segments: Arc::clone(&self.immutable_segments),
+            publication: Arc::clone(&self.publication),
+            mutable_segments: Arc::clone(&self.mutable_segments),
+            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
+        }
+    }
+
+    pub(crate) fn capture_aggregation_generation(
+        &self,
+        request: &crate::segment_query::AggregationRequest,
+    ) -> Result<AggregationGeneration> {
+        self.capture_handle()
+            .capture_aggregation_generation(request)
+    }
+
+    pub(crate) fn capture_aggregation_generation_with_snapshot(
+        &self,
+        request: &crate::segment_query::AggregationRequest,
+        selection: Option<&crate::iceberg_sink::OwnedSnapshotSelection>,
+    ) -> Result<AggregationGeneration> {
+        self.capture_handle()
+            .capture_aggregation_generation_with_snapshot(request, selection)
+    }
+
+    pub(crate) fn prepare_aggregation_request(
+        &self,
+        request: &crate::segment_query::AggregationRequest,
+    ) -> Result<(
+        crate::segment_query::AggregationRequest,
+        Option<crate::cache_memory_pool::WorkerMemoryReservation>,
+    )> {
+        let bytes = super::frozen_segment::request_allocation_bytes(request)?
+            .checked_add(
+                std::mem::size_of::<crate::cache_memory_pool::WorkerMemoryReservation>()
+                    + 2 * std::mem::size_of::<usize>(),
+            )
+            .context("query request owner extent overflow")?;
+        let charge = self
+            .parquet_metadata_cache
+            .memory_pool()?
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    bytes,
+                )
+            })
+            .transpose()?;
+        Ok((request.clone(), charge))
+    }
+
+    async fn capture_native(&self, projection: Option<&[usize]>) -> Result<NativeGeneration> {
+        let handle = self.capture_handle();
+        let bytes = projection
+            .map_or(0, std::mem::size_of_val)
+            .checked_add(std::mem::size_of::<GenerationCapture>())
+            .context("capture request extent overflow")?;
+        let charge = handle
+            .parquet_metadata_cache
+            .memory_pool()?
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    bytes,
+                )
+            })
+            .transpose()?;
+        let projection = projection.map(<[usize]>::to_vec);
+        tokio::task::spawn_blocking(move || {
+            let capture = handle.capture_native_generation(projection.as_deref());
+            drop((projection, charge));
+            capture
+        })
+        .await
+        .context("native generation capture failed")?
+    }
+
     /// Create a new `MutableTableProvider` from the table schema, an immutable
     /// table provider (typically a `SegmentTable`), and a shared list of active
     /// mutable segments.
@@ -143,9 +531,26 @@ impl MutableTableProvider {
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
     ) -> Self {
+        let immutable_segments = immutable_table
+            .downcast_ref::<crate::table_provider::SegmentTable>()
+            .map(|table| {
+                table
+                    .segments()
+                    .iter()
+                    .map(|segment| {
+                        (
+                            segment.segment_directory().to_path_buf(),
+                            Arc::clone(segment),
+                        )
+                    })
+                    .collect()
+            });
         Self {
             schema,
-            immutable_table: RwLock::new(immutable_table),
+            immutable_segments: Arc::new(RwLock::new(immutable_segments)),
+            publication: Arc::new(RwLock::new(PublicationState::default())),
+            descriptor_updates: std::sync::atomic::AtomicUsize::new(0),
+            immutable_table: Arc::new(RwLock::new(immutable_table)),
             mutable_segments,
             parquet_metadata_cache,
             object_store_config: None,
@@ -155,6 +560,12 @@ impl MutableTableProvider {
             range_cache: None,
             bitmap_registry: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn descriptor_update_count(&self) -> usize {
+        self.descriptor_updates
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Attach an S3 object storage config so immutable segments rebuilt from the
@@ -210,10 +621,36 @@ impl MutableTableProvider {
 
     /// Replace the immutable backing table (e.g. after a flush writes a new
     /// Parquet segment that the old `SegmentTable` doesn't know about).
-    pub fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) {
-        if let Ok(mut guard) = self.immutable_table.write() {
-            *guard = new_table;
-        }
+    pub fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) -> Result<()> {
+        let publication = self
+            .publication
+            .write()
+            .map_err(|e| anyhow::anyhow!("provider publication lock poisoned: {e}"))?;
+        publication.ensure_ready()?;
+        let segments = new_table
+            .downcast_ref::<crate::table_provider::SegmentTable>()
+            .map(|table| {
+                table
+                    .segments()
+                    .iter()
+                    .map(|segment| {
+                        (
+                            segment.segment_directory().to_path_buf(),
+                            Arc::clone(segment),
+                        )
+                    })
+                    .collect()
+            });
+        *self
+            .immutable_segments
+            .write()
+            .map_err(|e| anyhow::anyhow!("immutable segments lock poisoned: {e}"))? = segments;
+        *self
+            .immutable_table
+            .write()
+            .map_err(|e| anyhow::anyhow!("immutable table lock poisoned: {e}"))? = new_table;
+        drop(publication);
+        Ok(())
     }
 
     /// Snapshot whether each immutable segment currently carries a validity
@@ -231,17 +668,15 @@ impl MutableTableProvider {
     /// poisoned lock signals a prior panic — not recoverable states to paper over.
     #[must_use]
     pub fn immutable_validity_flags(&self) -> Vec<bool> {
-        let guard = self
-            .immutable_table
+        let segments = self
+            .immutable_segments
             .read()
-            .expect("immutable_table lock poisoned");
-        guard
+            .expect("immutable segments lock poisoned");
+        segments
             .as_ref()
-            .downcast_ref::<crate::table_provider::SegmentTable>()
             .expect("immutable backing table is always a SegmentTable")
-            .segments()
-            .iter()
-            .map(|seg| seg.valid_doc_ids_snapshot().is_some())
+            .values()
+            .map(|seg| seg.has_validity_bitmap())
             .collect()
     }
 
@@ -256,6 +691,54 @@ impl MutableTableProvider {
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
     ) -> Result<()> {
+        let new_immutable = self.build_immutable_from_catalog(catalog, table_name, None)?;
+        self.swap_immutable(new_immutable)?;
+        Ok(())
+    }
+
+    /// Publish a single sealed descriptor and remove its captured hot rows in
+    /// one generation. Queries snapshot both sides under the same read barrier.
+    pub(crate) fn publish_sealed_segment(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        table_name: &str,
+        segment_id: &str,
+        mutable: &MutableSegment,
+    ) -> Result<()> {
+        let new_table = self.build_immutable_from_catalog(catalog, table_name, Some(segment_id))?;
+        let publication = self
+            .publication
+            .write()
+            .map_err(|e| anyhow::anyhow!("provider publication lock poisoned: {e}"))?;
+        publication.ensure_ready()?;
+        let mut segments_guard = self
+            .immutable_segments
+            .write()
+            .map_err(|e| anyhow::anyhow!("immutable segments lock poisoned: {e}"))?;
+        let segments = segments_guard
+            .as_mut()
+            .context("incremental seal requires a SegmentTable backing provider")?;
+        for segment in new_table.segments() {
+            segments.insert(
+                segment.segment_directory().to_path_buf(),
+                Arc::clone(segment),
+            );
+            self.descriptor_updates
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            metrics::counter!("flaredb_seal_provider_entries_updated_total").increment(1);
+        }
+        drop(segments_guard);
+        mutable.drop_flushed()?;
+        drop(publication);
+        Ok(())
+    }
+
+    fn build_immutable_from_catalog(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        table_name: &str,
+        segment_id: Option<&str>,
+    ) -> Result<Arc<crate::table_provider::SegmentTable>> {
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -263,9 +746,17 @@ impl MutableTableProvider {
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
         let data_dir = cat.data_dir().to_path_buf();
-        let seg_data: Vec<_> = table_meta
-            .segments()
-            .iter()
+        let selected: Vec<_> = if let Some(id) = segment_id {
+            vec![
+                table_meta
+                    .segment(id)
+                    .with_context(|| format!("segment '{id}' missing from table '{table_name}'"))?,
+            ]
+        } else {
+            table_meta.segments().iter().collect()
+        };
+        let seg_data: Vec<_> = selected
+            .into_iter()
             .map(|seg| {
                 (
                     seg.id.clone(),
@@ -340,8 +831,7 @@ impl MutableTableProvider {
             segments,
             Arc::clone(&self.parquet_metadata_cache),
         ));
-        self.swap_immutable(new_immutable);
-        Ok(())
+        Ok(new_immutable)
     }
 }
 
@@ -393,40 +883,21 @@ impl TableProvider for MutableTableProvider {
         let proj_slice = projection
             .filter(|v| !v.is_empty())
             .map(std::vec::Vec::as_slice);
-        let snapshots = {
-            let guard = self.mutable_segments.read().map_err(|e| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "mutable segments lock poisoned: {e}"
-                ))
-            })?;
-            guard
-                .iter()
-                .map(|seg| seg.snapshot_projected(proj_slice))
-                .collect::<Vec<_>>()
-        };
-
-        // Clone the immutable table Arc under a brief read lock, then scan
-        // outside the lock to avoid holding it across async work.
-        let immutable = {
-            let guard = self.immutable_table.read().map_err(|e| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "immutable table lock poisoned: {e}"
-                ))
-            })?;
-            Arc::clone(&guard)
-        };
+        let NativeGeneration {
+            snapshots,
+            immutable,
+            memory,
+        } = self
+            .capture_native(proj_slice)
+            .await
+            .map_err(|e| datafusion::common::DataFusionError::External(e.into()))?;
         let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
 
         // Build MemoryExec plans from non-empty snapshots.
         // When we projected during snapshot, the batches already have the
         // projected schema, so pass projection=None to MemorySourceConfig.
         let mut mutable_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
-        for snapshot_result in snapshots {
-            let batches = snapshot_result.map_err(|e| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "failed to snapshot mutable segment: {e}"
-                ))
-            })?;
+        for batches in snapshots {
             if batches.is_empty() {
                 continue;
             }
@@ -469,7 +940,13 @@ impl TableProvider for MutableTableProvider {
             "MutableTableProvider::scan complete",
         );
 
-        plan
+        plan.map(|plan| {
+            let resources = memory
+                .into_iter()
+                .map(|owner| owner as Arc<dyn fmt::Debug + Send + Sync>)
+                .collect();
+            crate::file_lifetime::LeaseExec::wrap_with_resources(plan, Vec::new(), resources)
+        })
     }
 }
 
@@ -526,6 +1003,258 @@ mod tests {
             ],
         )
         .expect("failed to create test RecordBatch")
+    }
+
+    struct VisibilityFixture {
+        _directory: TempDir,
+        provider: Arc<MutableTableProvider>,
+        mutable: Arc<MutableSegment>,
+        cold: crate::bitmap_registry::BitmapHandle,
+        candidate: u32,
+        _activation: Option<crate::cache_memory_pool::WorkerMemoryReservation>,
+    }
+
+    async fn visibility_fixture() -> VisibilityFixture {
+        let directory = TempDir::new().unwrap();
+        let csv = write_csv(
+            directory.path(),
+            "old.csv",
+            "city,country,population\nTokyo,Japan,10\n",
+        );
+        let (schema, meta) = write_segment(
+            &csv,
+            "generation_fixture",
+            directory.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let cold = Arc::new(crate::bitmap_registry::OwnedBitmap::new((0..1).collect()));
+        let segment = Arc::new(crate::parquet_segment::ParquetSegment::with_index_cache(
+            directory
+                .path()
+                .join("tables/generation_fixture")
+                .join(&meta.id),
+            Arc::clone(&schema),
+            None,
+            None,
+            Some(Arc::clone(&cold)),
+            1,
+            Arc::new(StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+        ));
+        let metadata = Arc::new(ParquetMetadataCache::new(0));
+        let immutable: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![segment],
+            Arc::clone(&metadata),
+        ));
+        let mutable = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 1, 0));
+        let (candidate, activation) = mutable
+            .append_unpublished(&make_batch(&schema, &["London"], &["UK"], &[20]), 7)
+            .unwrap();
+        let provider = Arc::new(MutableTableProvider::new(
+            schema,
+            immutable,
+            Arc::new(RwLock::new(vec![Arc::clone(&mutable)])),
+            metadata,
+        ));
+        VisibilityFixture {
+            _directory: directory,
+            provider,
+            mutable,
+            cold,
+            candidate,
+            _activation: activation,
+        }
+    }
+
+    fn captured_count_request() -> crate::segment_query::AggregationRequest {
+        crate::segment_query::AggregationRequest {
+            group_by: vec![],
+            aggregates: vec![crate::segment_query::AggregateExpr {
+                column: "*".to_owned(),
+                function: crate::segment_query::AggFunction::Count,
+            }],
+            predicates: vec![],
+            range_predicates: vec![],
+            exclusion_predicates: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_visibility_keeps_new_capture_fenced_and_old_plans_readable() {
+        let fixture = visibility_fixture().await;
+        let old_native = fixture.provider.capture_native(None).await.unwrap();
+        let request = captured_count_request();
+        let old_custom = fixture
+            .provider
+            .capture_aggregation_generation(&request)
+            .unwrap();
+        let owner = VisibilityOwner {
+            partition: 1,
+            offset: 7,
+        };
+        assert!(
+            fixture
+                .provider
+                .with_upsert_visibility(owner, || -> Result<()> {
+                    fixture.cold.write().unwrap().remove(0);
+                    anyhow::bail!("injected failure before candidate activation");
+                })
+                .is_err()
+        );
+        let failure = fixture.provider.capture_native(None).await.unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<GenerationUnavailable>().unwrap().0,
+            owner
+        );
+        assert!(
+            fixture
+                .provider
+                .capture_aggregation_generation(&request)
+                .is_err()
+        );
+        let mut called = false;
+        assert!(
+            fixture
+                .provider
+                .with_upsert_visibility(
+                    VisibilityOwner {
+                        partition: 2,
+                        offset: 7
+                    },
+                    || {
+                        called = true;
+                        Ok(())
+                    }
+                )
+                .is_err()
+        );
+        assert!(!called, "an unrelated event cannot clear failed visibility");
+        let old_context = SessionContext::new_with_config(crate::default_session_config());
+        old_context
+            .register_table("old_generation", old_native.immutable)
+            .unwrap();
+        let old = old_context
+            .sql("SELECT COUNT(*) FROM old_generation")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            old[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        let exec = crate::query_exec::SegmentQueryExec::new(
+            "old_custom".to_owned(),
+            old_custom.segments,
+            request,
+            Arc::new(Schema::new(vec![Field::new(
+                "count",
+                DataType::Int64,
+                false,
+            )])),
+            None,
+        )
+        .await;
+        assert!(
+            exec.is_metadata_only(),
+            "captured COUNT keeps its metadata path"
+        );
+        let old = datafusion::physical_plan::collect(Arc::new(exec), old_context.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            old[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        fixture
+            .provider
+            .with_upsert_visibility(owner, || fixture.mutable.mark_row_valid(fixture.candidate))
+            .unwrap();
+        assert_eq!(
+            count_via_scan(&fixture.provider, "repaired_generation").await,
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paused_visibility_blocks_both_capture_paths_until_activation() {
+        let fixture = visibility_fixture().await;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let provider = Arc::clone(&fixture.provider);
+        let cold = Arc::clone(&fixture.cold);
+        let mutable = Arc::clone(&fixture.mutable);
+        let candidate = fixture.candidate;
+        let writer = tokio::task::spawn_blocking(move || {
+            provider.with_upsert_visibility(
+                VisibilityOwner {
+                    partition: 1,
+                    offset: 7,
+                },
+                || {
+                    cold.write().unwrap().remove(0);
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    mutable.mark_row_valid(candidate)
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(fixture.provider.publication.try_read().is_err());
+        let provider = Arc::clone(&fixture.provider);
+        let native = tokio::spawn(async move { provider.capture_native(None).await });
+        let provider = Arc::clone(&fixture.provider);
+        let custom = tokio::task::spawn_blocking(move || {
+            provider.capture_aggregation_generation(&captured_count_request())
+        });
+        assert!(!native.is_finished());
+        assert!(!custom.is_finished());
+        release_tx.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        let native = native.await.unwrap().unwrap();
+        assert_eq!(
+            native
+                .snapshots
+                .iter()
+                .flatten()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        let custom = custom.await.unwrap().unwrap();
+        assert_eq!(
+            custom
+                .segments
+                .iter()
+                .map(|segment| segment.row_count().unwrap())
+                .sum::<usize>(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -716,8 +1445,8 @@ mod tests {
     /// mutable→immutable flush.
     ///
     /// Drives the flush handoff in the SAME ORDER production uses
-    /// (`freeze_capture` → durable Parquet write → catalog `add_segment`+`save`
-    /// → `refresh_immutable_from_catalog` → `drop_flushed`) and probes
+    /// (`freeze_capture` → durable Parquet write → incremental descriptor
+    /// persistence → atomic provider publication and `drop_flushed`) and probes
     /// `COUNT(*)` through the real scan path at every observable point. The
     /// visible total must be monotonic non-decreasing and never fall below the
     /// pre-flush total (N×S + F).
@@ -727,7 +1456,7 @@ mod tests {
     /// before `refresh_immutable_from_catalog` makes the new segment visible.
     /// On the pre-fix code this probe returns N×S (F short); with the two-phase
     /// split it returns N×S + F.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn count_star_never_dips_across_flush_fla118() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path().join("data");
@@ -847,9 +1576,8 @@ mod tests {
         // 3. Commit to catalog.
         {
             let mut cat = catalog.write().expect("catalog lock");
-            cat.add_segment(table_name, new_meta)
-                .expect("add_segment should succeed");
-            cat.save().expect("catalog save should succeed");
+            cat.persist_sealed_segment(table_name, new_meta.clone())
+                .expect("persist segment descriptor should succeed");
         }
 
         let at_commit = count_via_scan(&provider, table_name).await;
@@ -858,22 +1586,33 @@ mod tests {
             "COUNT(*) dipped after catalog commit (FLA-118): expected >= {pre_flush}, got {at_commit}"
         );
 
-        // 4. Make the new immutable segment query-visible.
+        // Query planning races the real atomic hot/cold publication. Every
+        // observed generation must contain exactly five rows, never eight/ two.
+        let barrier = Arc::new(tokio::sync::Barrier::new(17));
+        let mut readers = Vec::new();
+        for _ in 0..16 {
+            let provider = Arc::clone(&provider);
+            let barrier = Arc::clone(&barrier);
+            readers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for _ in 0..4 {
+                    assert_eq!(count_via_scan(&provider, table_name).await, 5);
+                }
+            }));
+        }
+        barrier.wait().await;
         provider
-            .refresh_immutable_from_catalog(&catalog, table_name)
-            .expect("refresh_immutable_from_catalog should succeed");
-
-        // Both sources now contribute (immutable=5, mutable still=3) → 8.
-        let at_refresh = count_via_scan(&provider, table_name).await;
-        assert!(
-            at_refresh >= pre_flush,
-            "COUNT(*) dipped after refresh (FLA-118): expected >= {pre_flush}, got {at_refresh}"
+            .publish_sealed_segment(&catalog, table_name, &new_meta.id, &mutable_seg)
+            .expect("atomic sealed publication should succeed");
+        for reader in readers {
+            reader.await.unwrap();
+        }
+        assert_eq!(
+            provider
+                .descriptor_updates
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
-
-        // 5. NOW drop the flushed rows from the mutable snapshot.
-        mutable_seg
-            .drop_flushed()
-            .expect("drop_flushed should succeed");
 
         let post_flush = count_via_scan(&provider, table_name).await;
         assert_eq!(
@@ -881,18 +1620,10 @@ mod tests {
             "post-flush COUNT(*) should equal pre-flush total (no rows lost)"
         );
 
-        // The visible total must never drop BELOW the pre-flush baseline at any
-        // step of the handoff (the FLA-118 guarantee). A transient OVERcount is
-        // allowed (and expected at `at_refresh`, where the new immutable segment
-        // is visible while the mutable rows have not yet been dropped), so we
-        // assert `>= pre_flush` rather than strict step-over-step monotonicity.
-        let series = [
-            pre_flush, at_capture, at_parquet, at_commit, at_refresh, post_flush,
-        ];
-        for value in series {
-            assert!(
-                value >= pre_flush,
-                "COUNT(*) fell below pre-flush total during flush: series = {series:?}"
+        for value in [pre_flush, at_capture, at_parquet, at_commit, post_flush] {
+            assert_eq!(
+                value, pre_flush,
+                "each provider generation must contain exactly the same rows"
             );
         }
     }
@@ -1031,6 +1762,89 @@ mod tests {
             count_col.value(0),
             3,
             "should return 3 rows across two mutable segments"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_close_rejects_delayed_planning_and_preserves_detached_native_custom_plans() {
+        let fixture = visibility_fixture().await;
+        let ctx = SessionContext::new_with_config(crate::default_session_config());
+        ctx.register_table(
+            "events",
+            Arc::clone(&fixture.provider) as Arc<dyn TableProvider>,
+        )
+        .unwrap();
+        let delayed = ctx.sql("SELECT COUNT(*) FROM events").await.unwrap();
+        let native = ctx
+            .sql("SELECT COUNT(*) FROM events")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let request = captured_count_request();
+        let captured = fixture
+            .provider
+            .capture_aggregation_generation(&request)
+            .unwrap();
+        fixture.provider.close_for_recovery().unwrap();
+        fixture.cold.write().unwrap().clear();
+        assert!(delayed.collect().await.is_err());
+        assert!(fixture.provider.capture_native(None).await.is_err());
+        assert!(
+            fixture
+                .provider
+                .capture_aggregation_generation(&request)
+                .is_err()
+        );
+        let old = datafusion::physical_plan::collect(native, ctx.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            old[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        let exec = crate::query_exec::SegmentQueryExec::new(
+            "old_custom".to_owned(),
+            captured.segments,
+            request,
+            Arc::new(Schema::new(vec![Field::new(
+                "count",
+                DataType::Int64,
+                false,
+            )])),
+            None,
+        )
+        .await;
+        let old = datafusion::physical_plan::collect(Arc::new(exec), ctx.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            old[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        // Success publishes a new provider; old handles stay closed permanently.
+        assert!(
+            fixture
+                .provider
+                .with_upsert_visibility(
+                    VisibilityOwner {
+                        partition: 1,
+                        offset: 7
+                    },
+                    || Ok(())
+                )
+                .is_err()
         );
     }
 }

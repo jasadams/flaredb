@@ -476,6 +476,14 @@ pub fn local_generation(path: &Path) -> Result<String> {
     generation_identity(&source, &std::fs::metadata(&source)?)
 }
 
+/// Plan a staged inode's identity at its final canonical location. Publication
+/// must recheck `local_generation` after rename before committing this identity.
+pub(crate) fn staged_local_generation(source: &Path, final_path: &Path) -> Result<String> {
+    let target = std::fs::canonicalize(final_path)
+        .with_context(|| format!("resolve final immutable path {}", final_path.display()))?;
+    generation_identity(&target, &std::fs::metadata(source)?)
+}
+
 fn generation_identity(source: &Path, metadata: &std::fs::Metadata) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(source.as_os_str().as_encoded_bytes());
@@ -732,6 +740,7 @@ pub fn finish_remote_retirement(location: &str) -> Result<()> {
 pub struct LeaseExec {
     inner: Arc<dyn ExecutionPlan>,
     leases: Vec<Arc<FileLease>>,
+    resources: Vec<Arc<dyn fmt::Debug + Send + Sync>>,
 }
 
 impl LeaseExec {
@@ -740,10 +749,23 @@ impl LeaseExec {
         inner: Arc<dyn ExecutionPlan>,
         leases: Vec<Arc<FileLease>>,
     ) -> Arc<dyn ExecutionPlan> {
-        if leases.is_empty() {
+        Self::wrap_with_resources(inner, leases, Vec::new())
+    }
+
+    /// Retain admission grants with both the plan and every executing stream.
+    pub fn wrap_with_resources(
+        inner: Arc<dyn ExecutionPlan>,
+        leases: Vec<Arc<FileLease>>,
+        resources: Vec<Arc<dyn fmt::Debug + Send + Sync>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        if leases.is_empty() && resources.is_empty() {
             return inner;
         }
-        Arc::new(Self { inner, leases })
+        Arc::new(Self {
+            inner,
+            leases,
+            resources,
+        })
     }
 }
 
@@ -782,7 +804,11 @@ impl ExecutionPlan for LeaseExec {
             ));
         }
         let inner = children.remove(0);
-        Ok(Self::wrap(inner, self.leases.clone()))
+        Ok(Self::wrap_with_resources(
+            inner,
+            self.leases.clone(),
+            self.resources.clone(),
+        ))
     }
     fn execute(
         &self,
@@ -792,12 +818,12 @@ impl ExecutionPlan for LeaseExec {
         let stream = self.inner.execute(partition, context)?;
         let schema = stream.schema();
         let leased = futures::stream::try_unfold(
-            (stream, self.leases.clone()),
-            |(mut stream, leases)| async move {
+            (stream, self.leases.clone(), self.resources.clone()),
+            |(mut stream, leases, resources)| async move {
                 Ok(stream
                     .try_next()
                     .await?
-                    .map(|batch| (batch, (stream, leases))))
+                    .map(|batch| (batch, (stream, leases, resources))))
             },
         );
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, leased)))
@@ -835,9 +861,9 @@ impl ExecutionPlan for LeaseExec {
         &self,
         state: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Option<Arc<dyn ExecutionPlan>> {
-        self.inner
-            .with_new_state(state)
-            .map(|inner| Self::wrap(inner, self.leases.clone()))
+        self.inner.with_new_state(state).map(|inner| {
+            Self::wrap_with_resources(inner, self.leases.clone(), self.resources.clone())
+        })
     }
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
@@ -852,24 +878,23 @@ impl ExecutionPlan for LeaseExec {
         self.inner.fetch()
     }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        self.inner
-            .with_fetch(limit)
-            .map(|inner| Self::wrap(inner, self.leases.clone()))
+        self.inner.with_fetch(limit).map(|inner| {
+            Self::wrap_with_resources(inner, self.leases.clone(), self.resources.clone())
+        })
     }
     fn with_preserve_order(&self, preserve: bool) -> Option<Arc<dyn ExecutionPlan>> {
-        self.inner
-            .with_preserve_order(preserve)
-            .map(|inner| Self::wrap(inner, self.leases.clone()))
+        self.inner.with_preserve_order(preserve).map(|inner| {
+            Self::wrap_with_resources(inner, self.leases.clone(), self.resources.clone())
+        })
     }
     fn repartitioned(
         &self,
         partitions: usize,
         config: &ConfigOptions,
     ) -> datafusion::common::Result<Option<Arc<dyn ExecutionPlan>>> {
-        Ok(self
-            .inner
-            .repartitioned(partitions, config)?
-            .map(|inner| Self::wrap(inner, self.leases.clone())))
+        Ok(self.inner.repartitioned(partitions, config)?.map(|inner| {
+            Self::wrap_with_resources(inner, self.leases.clone(), self.resources.clone())
+        }))
     }
     fn try_swapping_with_projection(
         &self,
@@ -878,7 +903,9 @@ impl ExecutionPlan for LeaseExec {
         Ok(self
             .inner
             .try_swapping_with_projection(projection)?
-            .map(|inner| Self::wrap(inner, self.leases.clone())))
+            .map(|inner| {
+                Self::wrap_with_resources(inner, self.leases.clone(), self.resources.clone())
+            }))
     }
     fn gather_filters_for_pushdown(
         &self,
@@ -892,10 +919,9 @@ impl ExecutionPlan for LeaseExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> datafusion::common::Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
-        Ok(self
-            .inner
-            .try_pushdown_sort(order)?
-            .map(|inner| Self::wrap(inner, self.leases.clone())))
+        Ok(self.inner.try_pushdown_sort(order)?.map(|inner| {
+            Self::wrap_with_resources(inner, self.leases.clone(), self.resources.clone())
+        }))
     }
 }
 
@@ -905,6 +931,24 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::physical_plan::empty::EmptyExec;
     use futures::StreamExt;
+
+    #[tokio::test]
+    async fn opaque_grant_follows_stream_after_plan_drop() {
+        use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerMemoryKind};
+        let pool = Arc::new(SharedCacheMemoryPool::new(100));
+        let grant = Arc::new(
+            pool.try_reserve(WorkerMemoryKind::ResidentMetadata, 100)
+                .unwrap(),
+        );
+        let schema = Arc::new(Schema::empty());
+        let inner = Arc::new(EmptyExec::new(schema));
+        let plan = LeaseExec::wrap_with_resources(inner, Vec::new(), vec![grant]);
+        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        drop(plan);
+        assert_eq!(pool.available_bytes(), 0);
+        drop(stream);
+        assert_eq!(pool.available_bytes(), 100);
+    }
 
     fn wait_for_cleanup() {
         let (completed, receiver) = std::sync::mpsc::channel();

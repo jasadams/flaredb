@@ -213,6 +213,7 @@ async fn read_replica_serves_committed_from_iceberg() {
         range_cache_bytes: 64 * 1024 * 1024,
         column_cache_bytes: 0,
         memory_limit_bytes: 0,
+        memory_headroom_bytes: None,
         index_prefix: "flaredb-index".to_owned(),
     };
     let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
@@ -295,6 +296,7 @@ async fn read_replica_serves_select_star_from_iceberg() {
         range_cache_bytes: 64 * 1024 * 1024,
         column_cache_bytes: 0,
         memory_limit_bytes: 0,
+        memory_headroom_bytes: None,
         index_prefix: "flaredb-index".to_owned(),
     };
     let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
@@ -428,6 +430,7 @@ async fn read_replica_serves_ms_timestamp_from_iceberg() {
         range_cache_bytes: 64 * 1024 * 1024,
         column_cache_bytes: 0,
         memory_limit_bytes: 0,
+        memory_headroom_bytes: None,
         index_prefix: "flaredb-index".to_owned(),
     };
     let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)
@@ -572,6 +575,7 @@ async fn read_replica_reconstructs_upsert_validity_from_iceberg_ground_truth() {
         range_cache_bytes: 64 * 1024 * 1024,
         column_cache_bytes: 0,
         memory_limit_bytes: 0,
+        memory_headroom_bytes: None,
         index_prefix: "flaredb-index".to_owned(),
     };
     let replica = build_engine(&replica_sink, &s3, &replica_data_dir, &replica_config)

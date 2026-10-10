@@ -73,6 +73,29 @@ impl DimensionDictionary {
         &self.sorted_values
     }
 
+    pub(super) fn allocation_bytes(&self) -> Result<usize> {
+        let buckets = self
+            .value_to_id
+            .capacity()
+            .checked_add(1)
+            .and_then(usize::checked_next_power_of_two)
+            .context("dictionary capacity overflow")?;
+        let mut bytes = buckets
+            .checked_mul(std::mem::size_of::<(String, i32)>() + 1)
+            .and_then(|bytes| bytes.checked_add(16))
+            .context("dictionary byte size overflow")?;
+        bytes = bytes
+            .checked_add(self.sorted_values.capacity() * std::mem::size_of::<String>())
+            .and_then(|bytes| bytes.checked_add(self.column_name.capacity()))
+            .context("dictionary byte size overflow")?;
+        for value in self.sorted_values.iter().chain(self.value_to_id.keys()) {
+            bytes = bytes
+                .checked_add(value.capacity())
+                .context("dictionary byte size overflow")?;
+        }
+        Ok(bytes)
+    }
+
     /// Number of distinct values (not counting the star sentinel).
     pub const fn len(&self) -> usize {
         self.sorted_values.len()

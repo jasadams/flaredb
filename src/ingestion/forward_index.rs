@@ -21,7 +21,8 @@
 //! fixed chunks give us zero-copy reads, not lock-free reads. Unsafe memory
 //! access for lock-free iteration is forbidden by `docs/CODING_STANDARDS.md`.
 
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -31,42 +32,147 @@ use datafusion::arrow::datatypes::Int32Type;
 /// Sentinel dict ID marking a null row in the forward index.
 const NULL_ID: i32 = -1;
 
+fn hash_slot(hasher: &RandomState, value: &str, slots: usize) -> usize {
+    let mask = u64::try_from(slots - 1).expect("slot count fits u64");
+    usize::try_from(hasher.hash_one(value) & mask).expect("masked hash fits slot count")
+}
+
+const fn arc_value_bytes(bytes: usize) -> usize {
+    let word = std::mem::size_of::<usize>();
+    (bytes + 2 * word).div_ceil(word) * word
+}
+
 /// Monotonic value→id interner for a single string column. IDs are assigned in
 /// first-seen order and never change for the life of the segment (mirrors
 /// Pinot's `BaseOnHeapMutableDictionary`).
 #[derive(Debug, Default)]
 pub(crate) struct MutableDictionary {
-    value_to_id: HashMap<Arc<str>, i32>,
+    // Explicit open-address table makes allocation capacity observable without
+    // depending on private std/hashbrown bucket and control-byte layouts.
+    slots: Vec<usize>,
+    hasher: RandomState,
     id_to_value: Vec<Arc<str>>,
+    value_bytes: usize,
+    payload_bytes: usize,
 }
 
 impl MutableDictionary {
-    /// Intern a value, returning its stable dict ID (assigning a new one if
-    /// previously unseen).
+    fn lookup(&self, value: &str) -> Option<i32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut slot = hash_slot(&self.hasher, value, self.slots.len());
+        loop {
+            let id = self.slots[slot];
+            if id == usize::MAX {
+                return None;
+            }
+            if self.id_to_value[id].as_ref() == value {
+                return i32::try_from(id).ok();
+            }
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    fn reserve_values(&mut self, additional: usize) {
+        let entries = self.id_to_value.len() + additional;
+        if entries > self.id_to_value.capacity() {
+            let capacity = entries.max(4).next_power_of_two();
+            self.id_to_value
+                .reserve_exact(capacity - self.id_to_value.len());
+        }
+        let slots = (entries.max(1) * 2).next_power_of_two();
+        if slots > self.slots.len() {
+            let mut replacement = vec![usize::MAX; slots];
+            for (id, value) in self.id_to_value.iter().enumerate() {
+                let mut slot = hash_slot(&self.hasher, value.as_ref(), slots);
+                while replacement[slot] != usize::MAX {
+                    slot = (slot + 1) & (slots - 1);
+                }
+                replacement[slot] = id;
+            }
+            self.slots = replacement;
+        }
+    }
+
+    /// IDs stay stable; the table remains at most half full for bounded probing.
     fn intern(&mut self, value: &str) -> Result<i32> {
-        if let Some(&id) = self.value_to_id.get(value) {
+        if let Some(id) = self.lookup(value) {
             return Ok(id);
         }
         let id = i32::try_from(self.id_to_value.len())
             .context("string column cardinality exceeds i32::MAX")?;
+        self.reserve_values(1);
         let shared: Arc<str> = Arc::from(value);
-        self.id_to_value.push(Arc::clone(&shared));
-        self.value_to_id.insert(shared, id);
+        self.value_bytes += arc_value_bytes(value.len());
+        self.payload_bytes += value.len();
+        let mut slot = hash_slot(&self.hasher, value, self.slots.len());
+        while self.slots[slot] != usize::MAX {
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+        self.slots[slot] = self.id_to_value.len();
+        self.id_to_value.push(shared);
         Ok(id)
     }
 
     /// Arrow `StringArray` of the dictionary values, ordered by ID: position
     /// `i` holds the value whose dict ID is `i`.
     fn values_array(&self) -> StringArray {
-        StringArray::from_iter_values(self.id_to_value.iter().map(|s| &**s))
+        let bytes = self.id_to_value.iter().map(|value| value.len()).sum();
+        let mut builder =
+            datafusion::arrow::array::StringBuilder::with_capacity(self.id_to_value.len(), bytes);
+        for value in &self.id_to_value {
+            builder.append_value(value);
+        }
+        builder.finish()
     }
 
-    /// Approximate heap size: the value bytes plus per-entry map/vec overhead.
-    fn memory_bytes(&self) -> usize {
-        let value_bytes: usize = self.id_to_value.iter().map(|s| s.len()).sum();
-        // Each distinct value is held once (Arc<str>) and referenced from both
-        // the map and the vec; ~24 bytes/entry of pointer + hash bookkeeping.
-        value_bytes + self.id_to_value.len() * 24
+    /// Allocated vector/table capacities and owned string payload/header bytes.
+    const fn memory_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<usize>()
+            + self.id_to_value.capacity() * std::mem::size_of::<Arc<str>>()
+            + self.value_bytes
+    }
+
+    fn append_allocation_bound(&self, arr: &StringArray) -> Result<usize> {
+        let potential = arr
+            .iter()
+            .flatten()
+            .filter(|value| self.lookup(value).is_none())
+            .count();
+        let entries = self
+            .id_to_value
+            .len()
+            .checked_add(potential)
+            .context("dictionary size overflow")?;
+        i32::try_from(entries).context("string column cardinality exceeds i32::MAX")?;
+        let slots = entries
+            .max(1)
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .context("dictionary capacity overflow")?;
+        let values = arr
+            .iter()
+            .flatten()
+            .filter(|value| self.lookup(value).is_none())
+            .try_fold(0usize, |total, value| {
+                total
+                    .checked_add(arc_value_bytes(value.len()))
+                    .context("dictionary payload overflow")
+            })?;
+        // Reserve the full replacement table/vector as transient reallocation
+        // scratch while their old allocations are still alive.
+        Ok(values
+            + if slots > self.slots.len() {
+                slots * std::mem::size_of::<usize>()
+            } else {
+                0
+            }
+            + if entries > self.id_to_value.capacity() {
+                entries.max(4).next_power_of_two() * std::mem::size_of::<Arc<str>>()
+            } else {
+                0
+            })
     }
 }
 
@@ -85,13 +191,28 @@ pub(crate) struct DictColumn {
     frozen_row_count: usize,
     /// Mutable keys for the current (un-frozen) batch.
     active_keys: Vec<i32>,
+    active_utf8_bytes: usize,
+    frozen_utf8_bytes: usize,
+    frozen_capacity_bytes: usize,
 }
 
 impl DictColumn {
     /// Append every row of an Arrow `StringArray` (nulls preserved), interning
     /// values into the segment dictionary.
     pub(crate) fn append_string_array(&mut self, arr: &StringArray) -> Result<()> {
-        self.active_keys.reserve(arr.len());
+        let required = self
+            .active_keys
+            .len()
+            .checked_add(arr.len())
+            .context("key row overflow")?;
+        if required > self.active_keys.capacity() {
+            let capacity = required
+                .checked_next_power_of_two()
+                .context("key capacity overflow")?;
+            self.active_keys
+                .reserve_exact(capacity - self.active_keys.len());
+        }
+        self.active_utf8_bytes += arr.iter().flatten().map(str::len).sum::<usize>();
         for i in 0..arr.len() {
             if arr.is_null(i) {
                 self.active_keys.push(NULL_ID);
@@ -103,12 +224,104 @@ impl DictColumn {
         Ok(())
     }
 
+    /// Upper bound for dictionary growth, a geometrically sized replacement
+    /// key vector, and optional immutable key conversion. Old allocations stay
+    /// charged while replacements are allocated; no Arrow data is cloned here.
+    pub(crate) fn append_allocation_bound(&self, arr: &StringArray) -> Result<usize> {
+        let rows = self
+            .active_keys
+            .len()
+            .checked_add(arr.len())
+            .context("key row overflow")?;
+        let keys = if rows > self.active_keys.capacity() {
+            rows.checked_next_power_of_two()
+                .context("key capacity overflow")?
+                * std::mem::size_of::<i32>()
+        } else {
+            0
+        };
+        let validity = rows.div_ceil(8).div_ceil(64) * 64;
+        let chunks = if self.frozen_keys.len() == self.frozen_keys.capacity() {
+            (self.frozen_keys.len() + 1) * std::mem::size_of::<Arc<Int32Array>>()
+        } else {
+            0
+        };
+        Ok(self.dict.append_allocation_bound(arr)?
+            + chunks
+            + keys
+            + (rows * std::mem::size_of::<i32>()).div_ceil(64) * 64
+            + validity
+            + 2 * crate::cache_memory_pool::SharedCacheMemoryPool::buffer_claim_header_bytes())
+    }
+
+    pub(crate) const fn retained_memory_bytes(&self) -> usize {
+        self.active_keys.capacity() * std::mem::size_of::<i32>()
+            + self.frozen_keys.capacity() * std::mem::size_of::<Arc<Int32Array>>()
+            + self.dict.memory_bytes()
+    }
+
+    pub(crate) const fn dictionary_array_bytes(&self) -> usize {
+        (self.dict.id_to_value.len() + 1) * std::mem::size_of::<i32>()
+            + self.dict.payload_bytes.div_ceil(64) * 64
+    }
+
+    pub(crate) fn prospective_capture_bytes(&self, arr: &StringArray) -> Result<usize> {
+        let payload = arr.iter().flatten().try_fold(0usize, |total, value| {
+            total
+                .checked_add(value.len())
+                .context("capture string payload overflow")
+        })?;
+        let new_values = arr
+            .iter()
+            .flatten()
+            .filter(|value| self.dict.lookup(value).is_none())
+            .count();
+        let dictionary = self.dictionary_array_bytes()
+            + new_values * std::mem::size_of::<i32>()
+            + payload.div_ceil(64) * 64;
+        let expanded = self.expanded_utf8_bytes()
+            + (arr.len() + 1) * std::mem::size_of::<i32>()
+            + payload.div_ceil(64) * 64
+            + arr.len().div_ceil(8).div_ceil(64) * 64;
+        Ok(dictionary + expanded)
+    }
+
+    pub(crate) fn point_snapshot_bytes(&self) -> usize {
+        let payload = self
+            .dict
+            .id_to_value
+            .iter()
+            .map(|value| value.len())
+            .max()
+            .unwrap_or(0);
+        // One output string (two offsets), a possible key/validity buffer,
+        // and one independently rounded Utf8 data/validity allocation.
+        2 * std::mem::size_of::<i32>()
+            + std::mem::size_of::<i32>()
+            + 2 * 64
+            + payload.div_ceil(64) * 64
+    }
+
+    pub(crate) const fn expanded_utf8_bytes(&self) -> usize {
+        self.frozen_utf8_bytes
+            + if self.active_keys.is_empty() {
+                0
+            } else {
+                (self.active_keys.len() + 1) * std::mem::size_of::<i32>()
+                    + self.active_utf8_bytes.div_ceil(64) * 64
+                    + self.active_keys.len().div_ceil(8).div_ceil(64) * 64
+            }
+    }
+
     /// Reset to empty (used when the segment is frozen/flushed).
     pub(crate) fn clear(&mut self) {
         self.dict = MutableDictionary::default();
         self.frozen_keys.clear();
         self.frozen_row_count = 0;
         self.active_keys.clear();
+        self.active_utf8_bytes = 0;
+        self.frozen_utf8_bytes = 0;
+        self.frozen_capacity_bytes = 0;
     }
 
     /// Freeze the current `active_keys` into an immutable `Arc<Int32Array>`
@@ -118,14 +331,61 @@ impl DictColumn {
         if self.active_keys.is_empty() {
             return;
         }
-        let array: Int32Array = self
-            .active_keys
-            .iter()
-            .map(|&k| (k != NULL_ID).then_some(k))
-            .collect();
+        let mut builder =
+            datafusion::arrow::array::Int32Builder::with_capacity(self.active_keys.len());
+        for &key in &self.active_keys {
+            builder.append_option((key != NULL_ID).then_some(key));
+        }
+        let array = builder.finish();
+        self.frozen_capacity_bytes += array.get_array_memory_size();
+        self.frozen_utf8_bytes += (array.len() + 1) * std::mem::size_of::<i32>()
+            + self.active_utf8_bytes.div_ceil(64) * 64
+            + array.len().div_ceil(8).div_ceil(64) * 64;
+        self.active_utf8_bytes = 0;
         self.frozen_row_count += array.len();
+        self.frozen_keys.reserve_exact(1);
         self.frozen_keys.push(Arc::new(array));
         self.active_keys.clear();
+    }
+
+    pub(crate) fn claim_frozen_keys_with_plan(
+        &mut self,
+        pool: &Arc<crate::cache_memory_pool::SharedCacheMemoryPool>,
+        charge: &mut crate::cache_memory_pool::WorkerMemoryReservation,
+        plan: &mut crate::cache_memory_pool::BufferRegistryPlan,
+    ) -> Result<()> {
+        if let Some(last) = self.frozen_keys.last_mut() {
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new(
+                    "keys",
+                    datafusion::arrow::datatypes::DataType::Int32,
+                    true,
+                ),
+            ]));
+            let batch = datafusion::arrow::array::RecordBatch::try_new(
+                schema,
+                vec![Arc::clone(last) as ArrayRef],
+            )?;
+            let claimed = pool.claim_batch_with_reservation_and_plan(batch, charge, plan)?;
+            self.frozen_capacity_bytes +=
+                pool.array_owner_header_bytes(&claimed.column(0).to_data());
+            *last = Arc::new(
+                claimed
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .context("claimed keys have wrong type")?
+                    .clone(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn frozen_memory_bytes(
+        &self,
+        _pool: Option<&crate::cache_memory_pool::SharedCacheMemoryPool>,
+    ) -> usize {
+        self.frozen_capacity_bytes
     }
 
     /// Dict IDs for rows `[start, start+len)` as an `Arc<Int32Array>` (nulls
@@ -243,16 +503,6 @@ impl DictColumn {
         bitmap
     }
 
-    /// Approximate in-memory size: frozen chunks + active keys + dictionary.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        let frozen: usize = self
-            .frozen_keys
-            .iter()
-            .map(|c| c.get_array_memory_size())
-            .sum();
-        frozen + self.active_keys.capacity() * std::mem::size_of::<i32>() + self.dict.memory_bytes()
-    }
-
     /// Arrow `StringArray` of the full dictionary values, ordered by ID.
     /// Callers that need multiple slices from the same dictionary should call
     /// this once and pass the result to [`dictionary_slice_with_values`] to
@@ -301,6 +551,28 @@ mod tests {
         (0..arr.len())
             .map(|i| (!arr.is_null(i)).then(|| arr.value(i).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn active_key_growth_is_amortized_and_replacement_is_funded() {
+        let mut column = DictColumn::default();
+        let mut growths = 0;
+        for row in 0..4000 {
+            let input = StringArray::from(vec![if row % 2 == 0 { Some("value") } else { None }]);
+            let old = column.active_keys.capacity();
+            let bound = column.append_allocation_bound(&input).unwrap();
+            column.append_string_array(&input).unwrap();
+            let new = column.active_keys.capacity();
+            if new != old {
+                growths += 1;
+                // The old allocation remains charged by its resident owner;
+                // the append grant funds the complete replacement, not delta.
+                assert!(bound >= new * std::mem::size_of::<i32>());
+            }
+        }
+        assert_eq!(growths, 13);
+        assert_eq!(column.active_keys.capacity(), 4096);
+        assert_eq!(column.keys_slice(0, 4000).null_count(), 2000);
     }
 
     #[test]

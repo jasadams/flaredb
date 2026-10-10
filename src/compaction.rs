@@ -190,6 +190,7 @@ struct CompactionContext<'a> {
     parquet_metadata_cache: &'a ParquetMetadataCache,
     decoded_column_cache: Option<&'a DecodedColumnCache>,
     object_store_config: Option<&'a ObjectStorageConfig>,
+    shared_validity_store: Option<&'a (Arc<ObjectStorageConfig>, Arc<str>)>,
     /// Queue of superseded S3 objects awaiting deferred deletion (FLA-117).
     /// Enqueues here protect in-flight readers from a mid-scan object delete.
     deferred_deletes: &'a DeferredDeleteQueue,
@@ -270,6 +271,7 @@ pub struct BackgroundCompactionTask {
     /// When set, compaction downloads remote Parquet files, compacts them locally,
     /// re-uploads the result, and deletes the old S3 objects.
     object_store_config: Option<Arc<ObjectStorageConfig>>,
+    shared_validity_store: Option<(Arc<ObjectStorageConfig>, Arc<str>)>,
     /// Queue of superseded S3 objects awaiting deferred deletion (FLA-117).
     /// Shared between the scan body (which enqueues) and the loop (which drains
     /// eligible entries each pass). Queries never touch this.
@@ -314,6 +316,7 @@ impl BackgroundCompactionTask {
             handle: None,
             policy: CompactionPolicy::default(),
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: Arc::new(Mutex::new(Vec::new())),
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         }
@@ -332,6 +335,20 @@ impl BackgroundCompactionTask {
     pub fn with_object_store_config(mut self, config: Arc<ObjectStorageConfig>) -> Self {
         self.object_store_config = Some(config);
         self
+    }
+
+    /// Configure the authoritative validity store before starting compaction.
+    /// Its namespace may differ from the Parquet data bucket.
+    pub fn set_shared_validity_store(
+        &mut self,
+        store: Option<(Arc<ObjectStorageConfig>, Arc<str>)>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.handle.is_none(),
+            "configure validity storage before starting compaction"
+        );
+        self.shared_validity_store = store;
+        Ok(())
     }
 
     /// Override the grace period before a superseded S3 object is physically
@@ -375,6 +392,7 @@ impl BackgroundCompactionTask {
         let scan_interval_secs = self.policy.scan_interval.as_secs();
         let policy = self.policy.clone();
         let object_store_config = self.object_store_config.clone();
+        let shared_validity_store = self.shared_validity_store.clone();
         let deferred_deletes = Arc::clone(&self.deferred_deletes);
         let orphan_grace = self.orphan_grace;
 
@@ -403,6 +421,7 @@ impl BackgroundCompactionTask {
                     let cache_c = Arc::clone(&parquet_metadata_cache);
                     let decoded_cache_c = decoded_column_cache.clone();
                     let osc_c = object_store_config.clone();
+                    let validity_c = shared_validity_store.clone();
                     let deferred_c = Arc::clone(&deferred_deletes);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         let ctx = CompactionContext {
@@ -414,6 +433,7 @@ impl BackgroundCompactionTask {
                             parquet_metadata_cache: &cache_c,
                             decoded_column_cache: decoded_cache_c.as_deref(),
                             object_store_config: osc_c.as_deref(),
+                            shared_validity_store: validity_c.as_ref(),
                             deferred_deletes: &deferred_c,
                             orphan_grace,
                         };
@@ -508,7 +528,19 @@ impl std::fmt::Debug for CompactionPolicy {
 ///   to `seg/` as safest recovery
 /// - **Case 5**: `seg.compacting` alone (no `seg`, no `seg.old`) → orphaned
 ///   from very early failure before backup was attempted → delete `.compacting/`
+type CompactionAuthority<'a> = dyn Fn(&str, &str) -> Result<Option<&'a str>> + 'a;
+
+#[cfg(test)]
 pub(crate) fn recover_incomplete_compactions(data_dir: &std::path::Path) {
+    // Legacy callers have no selected authority. Native-marker generations
+    // remain untouched until a caller supplies a committed checkpoint view.
+    recover_incomplete_compactions_with_authority(data_dir, &|_, _| Ok(None));
+}
+
+pub(crate) fn recover_incomplete_compactions_with_authority(
+    data_dir: &std::path::Path,
+    authority: &CompactionAuthority<'_>,
+) {
     let Ok(table_entries) = std::fs::read_dir(data_dir.join("tables")) else {
         return; // No tables directory — nothing to recover.
     };
@@ -522,12 +554,12 @@ pub(crate) fn recover_incomplete_compactions(data_dir: &std::path::Path) {
             continue;
         }
 
-        recover_table_compactions(&table_entry.path());
+        recover_table_compactions(&table_entry.path(), authority);
     }
 }
 
 /// Recover incomplete compactions within a single table directory.
-fn recover_table_compactions(dir: &std::path::Path) {
+fn recover_table_compactions(dir: &std::path::Path, authority: &CompactionAuthority<'_>) {
     let Ok(segment_entries) = std::fs::read_dir(dir) else {
         tracing::warn!(
             "compaction recovery: failed to read table dir {}",
@@ -549,7 +581,7 @@ fn recover_table_compactions(dir: &std::path::Path) {
     }
 
     recover_staging_dirs(dir, &dir_names);
-    recover_old_dirs(dir, &dir_names);
+    recover_old_dirs(dir, &dir_names, authority);
 }
 
 /// Process `.compacting` directories: Cases 1, 2, and 5.
@@ -611,7 +643,11 @@ fn recover_staging_dirs(dir: &std::path::Path, dir_names: &[String]) {
 }
 
 /// Process `.old` directories not already handled by staging recovery: Cases 3 and 4.
-fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
+fn recover_old_dirs(
+    dir: &std::path::Path,
+    dir_names: &[String],
+    authority: &CompactionAuthority<'_>,
+) {
     for name in dir_names.iter().filter(|n| {
         std::path::Path::new(n)
             .extension()
@@ -628,12 +664,19 @@ fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
         }
 
         if segment_path.exists() {
-            match recover_remote_publication(dir, base_id, &segment_path, &old_path) {
+            match recover_native_publication(dir, base_id, &segment_path, &old_path, authority)
+                .and_then(|handled| {
+                    if handled {
+                        Ok(true)
+                    } else {
+                        recover_remote_publication(dir, base_id, &segment_path, &old_path)
+                    }
+                }) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
                     tracing::error!(
-                        "compaction recovery: cannot resolve remote publication: {error:#}"
+                        "compaction recovery: cannot resolve storage publication: {error:#}"
                     );
                     continue;
                 }
@@ -658,8 +701,10 @@ fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
                 segment_path.display(),
                 old_path.display()
             );
-            if let Err(e) = std::fs::rename(&old_path, &segment_path) {
-                tracing::warn!("compaction recovery: failed to restore from orphaned old: {e}");
+            if let Err(e) = std::fs::rename(&old_path, &segment_path)
+                .and_then(|()| std::fs::File::open(dir)?.sync_all())
+            {
+                tracing::warn!("compaction recovery: failed to durably restore orphaned old: {e}");
             }
         }
     }
@@ -667,8 +712,28 @@ fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
 
 /// Scan upsert tables for compaction candidates, then compact or delete each.
 fn scan_and_compact(ctx: &CompactionContext<'_>, policy: &CompactionPolicy) {
-    // Recover from any incomplete compaction operations before scanning.
-    recover_incomplete_compactions(ctx.data_dir);
+    // Borrow one selected catalog view for recovery; never parse history per
+    // segment. An ambiguous checkpoint is not permission to delete a backup.
+    {
+        let Ok(catalog) = ctx.catalog.read() else {
+            tracing::error!("compaction recovery: catalog lock poisoned");
+            return;
+        };
+        match catalog.checkpoint_durability_pending() {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(error) => {
+                tracing::error!("compaction recovery: checkpoint unavailable: {error:#}");
+                return;
+            }
+        }
+        recover_incomplete_compactions_with_authority(ctx.data_dir, &|table, segment| {
+            Ok(catalog
+                .get_table(table)
+                .and_then(|metadata| metadata.committed_validity().get(segment))
+                .map(|reference| reference.data_identity.as_str()))
+        });
+    }
 
     // Sweep segment directories that were logically deleted on an earlier
     // pass (or orphaned by a crash). The age guard gives in-flight queries
@@ -783,6 +848,14 @@ fn collect_compaction_candidates(
                 continue;
             }
 
+            if crate::bitmap_registry::has_pending_replacement(
+                bitmap_registry,
+                table_name,
+                &seg.id,
+            )? {
+                continue;
+            }
+
             // Live invalid count from the in-memory registry bitmap (current
             // even on idle tables); fall back to the catalog's recorded count.
             let invalid_count =
@@ -869,6 +942,31 @@ fn delete_dead_segment(
     segment_id: &str,
     parquet_location: Option<&str>,
 ) -> Result<()> {
+    let gate = crate::bitmap_registry::publication_lock(ctx.bitmap_registry, table_name)?;
+    let Ok(_publication) = gate.try_lock() else {
+        return Ok(());
+    };
+    let manager = ctx
+        .pk_index_registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("PK registry lock poisoned: {e}"))?
+        .get(table_name)
+        .map(Arc::clone);
+    let mut manager_guard = manager
+        .as_ref()
+        .map(|manager| {
+            manager
+                .lock()
+                .map_err(|e| anyhow::anyhow!("PK manager lock poisoned: {e}"))
+        })
+        .transpose()?;
+    if crate::bitmap_registry::has_pending_replacement(ctx.bitmap_registry, table_name, segment_id)?
+    {
+        return Ok(());
+    }
+    if let Some(manager) = &manager_guard {
+        manager.prepare_retirement(segment_id)?;
+    }
     {
         let mut cat = ctx
             .catalog
@@ -894,6 +992,11 @@ fn delete_dead_segment(
             })?;
     }
 
+    if let Some(manager) = manager_guard.as_deref_mut() {
+        manager.remove_segment(segment_id)?;
+        manager.flush()?;
+    }
+    drop(manager_guard);
     invalidate_segment_columns(
         ctx,
         &ctx.data_dir
@@ -1323,6 +1426,112 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
     Ok(())
 }
 
+struct PreparedCompactionPublication {
+    original: crate::catalog::SegmentMetadata,
+    updated: crate::catalog::SegmentMetadata,
+    previous_reference: Option<crate::catalog::CommittedValidityReference>,
+    renewed_reference: Option<crate::catalog::CommittedValidityReference>,
+    source_identity: String,
+    fresh: crate::bitmap_registry::BitmapHandle,
+}
+
+fn prepare_compaction_publication(
+    ctx: &CompactionContext<'_>,
+    table_name: &str,
+    segment_id: &str,
+    staged: &StagedRewrite<'_>,
+) -> Result<PreparedCompactionPublication> {
+    let catalog = ctx
+        .catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+    let metadata = catalog
+        .get_table(table_name)
+        .context("compaction table missing")?;
+    let original = metadata
+        .segment(segment_id)
+        .context("compaction segment missing")?
+        .clone();
+    let previous_reference = metadata.committed_validity().get(segment_id).cloned();
+    drop(catalog);
+    if let Some(remote) = staged.remote {
+        anyhow::ensure!(
+            original.parquet_location.as_deref() == Some(remote.original_location.as_str()),
+            "remote compaction snapshot changed before validity staging"
+        );
+    }
+    let source_identity =
+        crate::local_validity::data_identity(ctx.data_dir, table_name, &original)?;
+    let updated = compacted_metadata(&original, staged);
+    let fresh = crate::bitmap_journal::JournalBitmap::all_valid(
+        staged.live_row_count,
+        &crate::bitmap_registry::allocator(ctx.bitmap_registry)?,
+    )?;
+    let renewed_reference = previous_reference
+        .as_ref()
+        .map(|previous| {
+            tokio::runtime::Handle::current().block_on(
+                crate::local_validity::stage_compaction_reference(
+                    crate::local_validity::CompactionValiditySource {
+                        root: ctx.data_dir,
+                        table: table_name,
+                        segment: &updated,
+                        staging_directory: staged.staging_dir,
+                        previous,
+                    },
+                    &fresh,
+                    ctx.shared_validity_store,
+                    &crate::bitmap_registry::allocator(ctx.bitmap_registry)?,
+                ),
+            )
+        })
+        .transpose()?;
+    let (fresh, charge) = Arc::try_unwrap(fresh)
+        .map_err(|_| anyhow::anyhow!("compaction target unexpectedly shared"))?
+        .into_parts();
+    let fresh =
+        crate::bitmap_registry::owned_bitmap_with_charge(ctx.bitmap_registry, fresh, charge)?;
+    Ok(PreparedCompactionPublication {
+        original,
+        updated,
+        previous_reference,
+        renewed_reference,
+        source_identity,
+        fresh,
+    })
+}
+
+fn checkpoint_original_compaction_authority(
+    ctx: &CompactionContext<'_>,
+    table_name: &str,
+    segment_id: &str,
+) -> Result<()> {
+    let catalog = ctx
+        .catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+    let metadata = catalog
+        .get_table(table_name)
+        .context("compaction table disappeared")?;
+    if let Some(reference) = metadata.committed_validity().get(segment_id) {
+        let segment = metadata
+            .segment(segment_id)
+            .context("compaction segment disappeared")?;
+        anyhow::ensure!(
+            crate::local_validity::data_identity(ctx.data_dir, table_name, segment)?
+                == reference.data_identity,
+            "original compaction authority differs from selected data"
+        );
+        // Maintenance only; ordinary seals continue writing changed descriptors.
+        // An ambiguous rename/fsync failure aborts before journal or promotion.
+        catalog
+            .save()
+            .context("checkpoint original authority before compaction rewrite")?;
+    }
+    drop(catalog);
+    Ok(())
+}
+
 /// Phase 2 of [`compact_segment`]: acquire the upsert manager lock, atomically
 /// swap the segment directory and live bitmap state, evict the metadata cache
 /// entry, and rebuild the PK index in the new `doc_id` space.
@@ -1337,6 +1546,9 @@ fn commit_segment_rewrite(
     segment_id: &str,
     staged: &StagedRewrite<'_>,
 ) -> Result<bool> {
+    // Fallible local/shared staging completes before any manager, publication,
+    // catalog-write, bitmap-write or global file-lifetime lock is held.
+    let prepared = prepare_compaction_publication(ctx, table_name, segment_id, staged)?;
     // Freeze upsert processing for the table. Multi-partition tables share
     // one manager, so this blocks every partition's upsert path at once.
     let manager_arc = ctx
@@ -1354,14 +1566,24 @@ fn commit_segment_rewrite(
         None => None,
     };
 
-    let swapped = swap_segment_and_live_state(
+    // Checkpoint descriptor-backed originals before beginning the persistent
+    // rewrite journal. Failure here leaves the manager and doc space untouched.
+    checkpoint_original_compaction_authority(ctx, table_name, segment_id)?;
+    if let Some(manager) = manager_guard.as_ref() {
+        manager.begin_segment_rewrite(segment_id)?;
+    }
+    let (swapped, durability_error) = swap_segment_and_live_state(
         ctx.catalog,
         table_name,
         segment_id,
         ctx.bitmap_registry,
         staged,
+        prepared,
     )?;
     if !swapped {
+        if let Some(manager) = manager_guard.as_ref() {
+            manager.cancel_segment_rewrite(segment_id)?;
+        }
         // Upserts invalidated more rows while the staging files were being
         // written — the rewrite is stale. Abort; the segment remains a
         // candidate and the next scan retries against the newer bitmap.
@@ -1396,6 +1618,20 @@ fn commit_segment_rewrite(
             })?;
     }
     drop(manager_guard);
+
+    if let Some(error) = durability_error {
+        // The renamed checkpoint already describes the promoted generation.
+        // Finish live publication, but retain both recovery generations and
+        // report the failed durability barrier rather than rolling data back.
+        if let Some(provider) = crate::ingestion::mutable_table_provider::get_table_provider(
+            ctx.provider_registry,
+            table_name,
+        ) {
+            provider.refresh_immutable_from_catalog(ctx.catalog, table_name)?;
+        }
+        return Err(error)
+            .context("compacted generation visible with pending checkpoint durability");
+    }
 
     // Clean up the backup directory.
     if staged.backup_dir.exists() {
@@ -1463,6 +1699,9 @@ fn retire_unreferenced_rewrite(
             .catalog
             .read()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        if cat.checkpoint_durability_pending()? {
+            return Ok(());
+        }
         cat.get_table(table_name)
             .and_then(|table| {
                 table
@@ -1733,7 +1972,12 @@ fn swap_segment_and_live_state(
     segment_id: &str,
     bitmap_registry: &BitmapRegistry,
     staged: &StagedRewrite<'_>,
-) -> Result<bool> {
+    prepared: PreparedCompactionPublication,
+) -> Result<(bool, Option<anyhow::Error>)> {
+    let gate = crate::bitmap_registry::publication_lock(bitmap_registry, table_name)?;
+    let Ok(_publication) = gate.try_lock() else {
+        return Ok((false, None));
+    };
     let mut cat = catalog
         .write()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -1742,29 +1986,240 @@ fn swap_segment_and_live_state(
     // invalidated further rows while the staging files were written.
     let registry_entry =
         crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id);
-    if let Some(ref bitmap_lock) = registry_entry {
-        let live = bitmap_lock
-            .read()
-            .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?;
-        if *live != *staged.bitmap_snapshot {
-            return Ok(false);
-        }
+    if !compaction_bitmap_matches(registry_entry.as_ref(), staged.bitmap_snapshot)? {
+        return Ok((false, None));
     }
 
-    let original = cat
+    let PreparedCompactionPublication {
+        original,
+        updated,
+        previous_reference,
+        renewed_reference,
+        source_identity,
+        fresh,
+    } = prepared;
+    let metadata = cat
         .get_table(table_name)
-        .context("table disappeared during compaction")?
-        .segments()
-        .iter()
-        .find(|segment| segment.id == segment_id)
-        .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?
-        .clone();
-    if let Some(remote) = staged.remote {
-        anyhow::ensure!(
-            original.parquet_location.as_deref() == Some(remote.original_location.as_str()),
-            "remote compaction snapshot changed before publication"
-        );
+        .context("table disappeared during compaction")?;
+    let current = metadata
+        .segment(segment_id)
+        .context("segment disappeared during compaction")?;
+    if crate::local_validity::data_identity(
+        staged
+            .segment_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(std::path::Path::parent)
+            .context("compaction root missing")?,
+        table_name,
+        current,
+    )? != source_identity
+        || metadata.committed_validity().get(segment_id) != previous_reference.as_ref()
+    {
+        return Ok((false, None));
     }
+
+    let result = crate::file_lifetime::with_local_mutation(|| {
+        // Resolve fallible locks before touching live files. Snapshot readers
+        // acquire this same storage barrier before examining registry/sidecars.
+        let mut bitmaps = bitmap_registry
+            .write()
+            .map_err(|error| anyhow::anyhow!("bitmap registry lock poisoned: {error}"))?;
+        if let Some(current) = bitmaps
+            .get(table_name)
+            .and_then(|table| table.get(segment_id))
+        {
+            let live = current
+                .read()
+                .map_err(|e| anyhow::anyhow!("bitmap lock poisoned: {e}"))?;
+            if *live != *staged.bitmap_snapshot {
+                return Ok((false, None));
+            }
+        }
+        if crate::bitmap_registry::has_pending_replacement(bitmap_registry, table_name, segment_id)?
+        {
+            return Ok((false, None));
+        }
+        let replacement_slot = bitmaps
+            .get_mut(table_name)
+            .and_then(|table| table.get_mut(segment_id));
+        anyhow::ensure!(
+            registry_entry.is_none() || replacement_slot.is_some(),
+            "compaction bitmap identity disappeared before publication"
+        );
+        let mut maintenance = registry_entry
+            .as_ref()
+            .map(|current| {
+                crate::bitmap_registry::prepare_maintenance_publication(
+                    bitmap_registry,
+                    table_name,
+                    segment_id,
+                    current,
+                    &fresh,
+                )
+            })
+            .transpose()?;
+        let durability_error = publish_compaction_storage(
+            &mut cat,
+            table_name,
+            staged,
+            CompactionChange {
+                segment_id,
+                original,
+                updated,
+                previous_reference,
+                renewed_reference,
+            },
+        )?;
+        if let Some(slot) = replacement_slot {
+            *slot = fresh;
+        }
+        commit_compaction_maintenance(maintenance.take());
+        drop(maintenance);
+        drop(bitmaps);
+        Ok((true, durability_error))
+    })?;
+    drop(cat);
+
+    Ok(result)
+}
+
+fn commit_compaction_maintenance(
+    maintenance: Option<crate::bitmap_registry::MaintenancePublication<'_>>,
+) {
+    if let Some(maintenance) = maintenance {
+        maintenance.commit();
+    }
+}
+
+fn compaction_bitmap_matches(
+    bitmap: Option<&crate::bitmap_registry::BitmapHandle>,
+    snapshot: &RoaringBitmap,
+) -> Result<bool> {
+    let Some(bitmap) = bitmap else {
+        return Ok(true);
+    };
+    let live = bitmap
+        .read()
+        .map_err(|error| anyhow::anyhow!("compaction bitmap poisoned: {error}"))?;
+    Ok(*live == *snapshot)
+}
+
+struct CompactionChange<'a> {
+    segment_id: &'a str,
+    original: crate::catalog::SegmentMetadata,
+    updated: crate::catalog::SegmentMetadata,
+    previous_reference: Option<crate::catalog::CommittedValidityReference>,
+    renewed_reference: Option<crate::catalog::CommittedValidityReference>,
+}
+
+fn publish_compaction_storage(
+    cat: &mut Catalog,
+    table_name: &str,
+    staged: &StagedRewrite<'_>,
+    change: CompactionChange<'_>,
+) -> Result<Option<anyhow::Error>> {
+    let CompactionChange {
+        segment_id,
+        original,
+        updated,
+        previous_reference,
+        renewed_reference,
+    } = change;
+    if staged.remote.is_none()
+        && let Some(reference) = &previous_reference
+    {
+        write_native_authority_marker(staged.staging_dir, &reference.data_identity)?;
+    }
+    promote_staged_directory(staged)?;
+    #[cfg(test)]
+    FAIL_NATIVE_REWRITE_CHECKPOINT.with(|fail| {
+        if fail.replace(false) {
+            cat.fail_next_checkpoint_syncs(1);
+        }
+    });
+    #[cfg(test)]
+    if FAIL_COMPACTION_ROLLBACK_FSYNC.with(std::cell::Cell::get) {
+        // Fail the rewrite checkpoint before rename, after the maintenance
+        // checkpoint already succeeded; then fail rollback's final fsync.
+        let root = staged
+            .segment_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(std::path::Path::parent)
+            .context("compaction root missing")?;
+        std::fs::create_dir(root.join("catalog.json.tmp"))?;
+    }
+    let publication = (|| {
+        // No upload/admission here: verify the staged object's predicted
+        // identity after rename, before committing its data/validity generation.
+        if let Some(reference) = &renewed_reference {
+            let root = staged
+                .segment_dir
+                .parent()
+                .and_then(std::path::Path::parent)
+                .and_then(std::path::Path::parent)
+                .context("compaction root missing")?;
+            anyhow::ensure!(
+                crate::local_validity::data_identity(root, table_name, &updated)?
+                    == reference.data_identity,
+                "promoted data differs from staged validity identity"
+            );
+        }
+        cat.remove_segment(table_name, segment_id)?;
+        cat.add_segment(table_name, updated)?;
+        if let Some(reference) = renewed_reference {
+            cat.replace_committed_validity(table_name, segment_id, reference)?;
+        }
+        cat.save()
+    })();
+    match publication {
+        Ok(()) => Ok(None),
+        Err(error) if Catalog::checkpoint_visible_after_failure(&error) => Ok(Some(error)),
+        Err(error) => {
+            rollback_compaction_storage(
+                cat,
+                table_name,
+                segment_id,
+                staged,
+                original,
+                previous_reference,
+            )?;
+            Err(error).context("publish compacted storage generation")
+        }
+    }
+}
+
+fn rollback_compaction_storage(
+    cat: &mut Catalog,
+    table_name: &str,
+    segment_id: &str,
+    staged: &StagedRewrite<'_>,
+    original: crate::catalog::SegmentMetadata,
+    previous_reference: Option<crate::catalog::CommittedValidityReference>,
+) -> Result<()> {
+    // Fence before the first fallible rename. Every error retains this fence.
+    cat.fence_compaction_repair();
+    std::fs::rename(staged.segment_dir, staged.staging_dir)
+        .context("rollback compacted directory after catalog publication failure")?;
+    std::fs::rename(staged.backup_dir, staged.segment_dir)
+        .context("restore original directory after catalog publication failure")?;
+    cat.remove_segment(table_name, segment_id)?;
+    cat.add_segment(table_name, original)?;
+    if let Some(reference) = previous_reference {
+        cat.replace_committed_validity(table_name, segment_id, reference)?;
+    }
+    // Restore authority before the barrier; even a failed fsync leaves the
+    // in-memory metadata complete, with publication still fenced.
+    sync_compaction_rollback(staged.segment_dir)?;
+    cat.finish_compaction_repair();
+    Ok(())
+}
+
+fn compacted_metadata(
+    original: &crate::catalog::SegmentMetadata,
+    staged: &StagedRewrite<'_>,
+) -> crate::catalog::SegmentMetadata {
     let mut updated = original.clone();
     updated.row_count = staged.live_row_count;
     updated.size_bytes = staged.new_size;
@@ -1778,43 +2233,7 @@ fn swap_segment_and_live_state(
     if let Some(remote) = staged.remote {
         updated.parquet_location = Some(remote.location.clone());
     }
-    let count =
-        u32::try_from(staged.live_row_count).context("compacted row count exceeds u32::MAX")?;
-    let fresh: RoaringBitmap = (0..count).collect();
-
-    crate::file_lifetime::with_local_mutation(|| {
-        // Resolve fallible locks before touching live files. Snapshot readers
-        // acquire this same storage barrier before examining registry/sidecars.
-        let mut bitmaps = bitmap_registry
-            .write()
-            .map_err(|error| anyhow::anyhow!("bitmap registry lock poisoned: {error}"))?;
-        promote_staged_directory(staged)?;
-        let publication = (|| {
-            cat.remove_segment(table_name, segment_id)?;
-            cat.add_segment(table_name, updated)?;
-            cat.save()
-        })();
-        if let Err(error) = publication {
-            cat.remove_segment(table_name, segment_id)?;
-            cat.add_segment(table_name, original)?;
-            std::fs::rename(staged.segment_dir, staged.staging_dir)
-                .context("rollback compacted directory after catalog publication failure")?;
-            std::fs::rename(staged.backup_dir, staged.segment_dir)
-                .context("restore original directory after catalog publication failure")?;
-            return Err(error).context("publish compacted storage generation");
-        }
-        if registry_entry.is_some() {
-            bitmaps
-                .entry(table_name.to_owned())
-                .or_default()
-                .insert(segment_id.to_owned(), Arc::new(RwLock::new(fresh)));
-        }
-        drop(bitmaps);
-        Ok(())
-    })?;
-    drop(cat);
-
-    Ok(true)
+    updated
 }
 
 /// Promote staged sidecars/data, restoring the original if promotion fails.
@@ -1827,6 +2246,98 @@ fn promote_staged_directory(staged: &StagedRewrite<'_>) -> Result<()> {
         return Err(error).context("promote compacted directory");
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    // Runs only on the synchronous compaction worker, after the originals'
+    // mandatory maintenance checkpoint and before the rewrite checkpoint.
+    static FAIL_NATIVE_REWRITE_CHECKPOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_COMPACTION_ROLLBACK_FSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_compaction_rollback(segment: &std::path::Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_COMPACTION_ROLLBACK_FSYNC.with(|fail| fail.replace(false)) {
+        anyhow::bail!("injected rollback directory fsync failure after exact-ref restoration");
+    }
+    std::fs::File::open(
+        segment
+            .parent()
+            .context("rollback table directory missing")?,
+    )?
+    .sync_all()?;
+    Ok(())
+}
+
+const NATIVE_AUTHORITY_MARKER: &str = "compaction.native-authority";
+
+fn write_native_authority_marker(staging: &std::path::Path, previous: &str) -> Result<()> {
+    use std::io::Write;
+    let mut marker = std::fs::File::create(staging.join(NATIVE_AUTHORITY_MARKER))?;
+    marker.write_all(previous.as_bytes())?;
+    marker.sync_all()?;
+    std::fs::File::open(staging)?.sync_all()?;
+    Ok(())
+}
+
+/// Promotion is not a native commit. Retain the old generation unless the
+/// persisted exact reference selects the promoted object.
+fn recover_native_publication(
+    table_dir: &std::path::Path,
+    segment_id: &str,
+    segment_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+    authority: &CompactionAuthority<'_>,
+) -> Result<bool> {
+    crate::file_lifetime::with_local_mutation(|| {
+        use std::io::Read;
+        let marker = segment_dir.join(NATIVE_AUTHORITY_MARKER);
+        if !marker.try_exists()? {
+            return Ok(false);
+        }
+        let mut marker_file = std::fs::File::open(&marker)?;
+        anyhow::ensure!(
+            marker_file.metadata()?.len() == 70,
+            "invalid native recovery marker extent"
+        );
+        let mut marker_bytes = [0; 70];
+        marker_file.read_exact(&mut marker_bytes)?;
+        let previous = std::str::from_utf8(&marker_bytes)?;
+        anyhow::ensure!(
+            previous.starts_with("local:"),
+            "invalid native compaction recovery identity"
+        );
+        let table = table_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("compaction table name missing")?;
+        let reference = authority(table, segment_id)?.context(
+            "native compaction requires selected checkpoint authority; retain both generations",
+        )?;
+        let current = format!(
+            "local:{}",
+            crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))?
+        );
+        if reference == current {
+            // Leave backup cleanup to the existing caller. Marker removal is
+            // optional cleanup; a crash before removal remains deterministic.
+            std::fs::remove_file(marker)?;
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            reference == previous,
+            "native compaction authority selects neither generation; retain both"
+        );
+        std::fs::remove_dir_all(segment_dir)?;
+        std::fs::rename(backup_dir, segment_dir)?;
+        std::fs::File::open(table_dir)?.sync_all()?;
+        Ok(true)
+    })
 }
 
 /// Restore the preceding remote generation when promotion preceded the durable
@@ -2598,6 +3109,7 @@ mod tests {
                 parquet_metadata_cache: &self.cache,
                 decoded_column_cache: None,
                 object_store_config: Some(&self.config),
+                shared_validity_store: None,
                 deferred_deletes: &self.deferred,
                 orphan_grace: Duration::ZERO,
             }
@@ -2681,6 +3193,144 @@ mod tests {
         });
     }
 
+    fn publish_new_remote_source_before_prepare(
+        fixture: &RemoteRewriteFixture,
+        shared: &(Arc<ObjectStorageConfig>, Arc<str>),
+    ) -> (SegmentMetadata, Vec<RecordBatch>) {
+        let directory = write_test_segment(
+            fixture.root.path(),
+            "alternate",
+            "source-b",
+            &[11, 12, 13, 14],
+            &["w", "x", "y", "z"],
+            &[1, 3],
+        );
+        let data = directory.join("data.parquet");
+        let store = crate::object_storage::build_object_store(&fixture.config).unwrap();
+        tokio::runtime::Handle::current()
+            .block_on(crate::object_storage::upload_to_object_store(
+                &store,
+                &data,
+                &fixture
+                    .config
+                    .segment_key_versioned("users", "remote", "current-b"),
+            ))
+            .unwrap();
+        let mut next = fixture.metadata();
+        next.parquet_location = Some(fixture.config.segment_url_versioned(
+            "users",
+            "remote",
+            "current-b",
+        ));
+        next.size_bytes = std::fs::metadata(&data).unwrap().len();
+        let mut references = crate::local_validity::StartupValidity::new(1, &None).unwrap();
+        tokio::runtime::Handle::current()
+            .block_on(references.stage(
+                fixture.root.path(),
+                "users",
+                &next,
+                &[1, 3].into_iter().collect(),
+                Some(shared),
+                &None,
+            ))
+            .unwrap();
+        let mut catalog = fixture.catalog.write().unwrap();
+        catalog.remove_segment("users", "remote").unwrap();
+        catalog.add_segment("users", next.clone()).unwrap();
+        catalog
+            .publish_native_validity_migration("users", references)
+            .unwrap();
+        drop(catalog);
+        (next, read_parquet_batches(&data).unwrap().1)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn staged_remote_a_is_rejected_if_catalog_selects_b_before_prepare() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let prepared_a = fixture.prepare();
+            let shared = (
+                Arc::new(fixture.config.clone()),
+                Arc::<str>::from("validity-only"),
+            );
+            let (selected_b, batches) = publish_new_remote_source_before_prepare(&fixture, &shared);
+            let bitmap: RoaringBitmap = [1, 3].into_iter().collect();
+            let mut manager =
+                crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]).unwrap();
+            manager
+                .index_segment_batches("remote", &batches, Some(&bitmap))
+                .unwrap();
+            let manager = Arc::new(Mutex::new(manager));
+            fixture
+                .pk
+                .write()
+                .unwrap()
+                .insert("users".to_owned(), Arc::clone(&manager));
+            // Equal bitmaps cannot establish that staged rows came from B.
+            assert_eq!(
+                *crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                    .unwrap()
+                    .read()
+                    .unwrap(),
+                prepared_a.bitmap
+            );
+            let mut context = fixture.context();
+            context.shared_validity_store = Some(&shared);
+            crate::shared_validity::fail_local_stage_after(&shared.0, 0);
+            let error = commit_segment_rewrite(&context, "users", "remote", &prepared_a.staged())
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("snapshot changed before validity staging"));
+            assert_eq!(
+                fixture.metadata().parquet_location,
+                selected_b.parquet_location
+            );
+            assert_eq!(fixture.metadata().row_count, 4);
+            assert!(!prepared_a.backup.exists());
+            let incoming = RecordBatch::try_new(
+                test_schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![99])),
+                    Arc::new(StringArray::from(vec!["new"])),
+                ],
+            )
+            .unwrap();
+            let mutable = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+                test_schema(),
+                0,
+                0,
+            ));
+            manager
+                .lock()
+                .unwrap()
+                .prepare_append(&mutable, 0, &incoming)
+                .unwrap();
+            assert_eq!(
+                manager
+                    .lock()
+                    .unwrap()
+                    .segment_valid_doc_ids("remote")
+                    .unwrap(),
+                bitmap
+            );
+            // The upload-failure hook must remain unused: rejection happened
+            // before required immutable validity upload as well as REWRITE.
+            let reference = fixture
+                .catalog
+                .read()
+                .unwrap()
+                .get_table("users")
+                .unwrap()
+                .committed_validity()["remote"]
+                .clone();
+            let stage_error = tokio::runtime::Handle::current()
+                .block_on(crate::shared_validity::stage_local_version(
+                    &shared.0, &shared.1, "users", &reference, &bitmap, &None,
+                ))
+                .unwrap_err();
+            assert!(format!("{stage_error:#}").contains("injected required shared bitmap upload"));
+        });
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_remote_rewrite_retires_only_unpublished_upload() {
         tokio::task::block_in_place(|| {
@@ -2722,6 +3372,991 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn renamed_checkpoint_sync_failure_preserves_compacted_generation_and_both_objects() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let prepared = fixture.prepare();
+            fixture
+                .catalog
+                .read()
+                .unwrap()
+                .fail_next_checkpoint_syncs(1);
+            assert!(
+                commit_segment_rewrite(&fixture.context(), "users", "remote", &prepared.staged())
+                    .is_err()
+            );
+            assert_eq!(fixture.metadata().row_count, 2);
+            assert_eq!(
+                fixture.metadata().parquet_location.as_deref(),
+                Some(prepared.remote.location.as_str())
+            );
+            assert!(
+                prepared.backup.exists(),
+                "ambiguous directory durability retains rollback data"
+            );
+            let current =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote").unwrap();
+            assert_eq!(*current.read().unwrap(), [0, 1].into_iter().collect());
+            retire_unreferenced_rewrite(&fixture.context(), "users", "remote", &prepared.remote)
+                .unwrap();
+            assert!(
+                fixture.deferred.lock().unwrap().is_empty(),
+                "neither object retires behind an uncertain checkpoint"
+            );
+            recover_incomplete_compactions(fixture.root.path());
+            let recovered = Catalog::load(fixture.root.path()).unwrap();
+            let metadata = recovered
+                .get_table("users")
+                .unwrap()
+                .segment("remote")
+                .unwrap();
+            assert_eq!(metadata.row_count, 2);
+            assert_eq!(
+                metadata.parquet_location.as_deref(),
+                Some(prepared.remote.location.as_str())
+            );
+            assert_eq!(
+                ParquetSegment::load_bitmap(&prepared.segment)
+                    .unwrap()
+                    .unwrap(),
+                [0, 1].into_iter().collect()
+            );
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_replacement_blocks_candidate_rewrite_and_dead_segment_deletion() {
+        tokio::task::block_in_place(|| {
+            let fixture = RemoteRewriteFixture::new();
+            let prepared = fixture.prepare();
+            let bitmap =
+                crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote").unwrap();
+            let mut live = bitmap.write().unwrap();
+            crate::bitmap_registry::invalidate_for_partition(
+                &fixture.bitmaps,
+                "users",
+                "remote",
+                &bitmap,
+                &mut live,
+                1,
+                7,
+            )
+            .unwrap();
+            drop(live);
+            let policy = CompactionPolicy {
+                min_segment_age: Duration::ZERO,
+                min_invalid_rows: 1,
+                min_invalid_ratio: 0.0,
+                ..CompactionPolicy::default()
+            };
+            let (compact, delete) =
+                collect_compaction_candidates(&fixture.catalog, &fixture.bitmaps, &policy).unwrap();
+            assert!(compact.is_empty() && delete.is_empty());
+            assert!(
+                !commit_segment_rewrite(&fixture.context(), "users", "remote", &prepared.staged())
+                    .unwrap()
+            );
+            delete_dead_segment(
+                &fixture.context(),
+                "users",
+                "remote",
+                Some(&prepared.remote.original_location),
+            )
+            .unwrap();
+            assert_eq!(fixture.metadata().row_count, 4);
+            assert!(fixture.deferred.lock().unwrap().is_empty());
+        });
+    }
+
+    async fn migrate_compaction_fixture(root: &std::path::Path) -> Arc<RwLock<Catalog>> {
+        let catalog = setup_compaction_fixture(root, &[0, 2, 4], 2);
+        let metadata = catalog
+            .read()
+            .unwrap()
+            .get_table("users")
+            .unwrap()
+            .segment("seg-live")
+            .unwrap()
+            .clone();
+        let bitmap = [0, 2, 4].into_iter().collect();
+        let mut startup = crate::local_validity::StartupValidity::new(1, &None).unwrap();
+        startup
+            .stage(root, "users", &metadata, &bitmap, None, &None)
+            .await
+            .unwrap();
+        catalog
+            .write()
+            .unwrap()
+            .publish_native_validity_migration("users", startup)
+            .unwrap();
+        catalog
+    }
+
+    async fn assert_native_restart_query(root: &std::path::Path) {
+        let catalog = Catalog::load(root).unwrap();
+        let table = catalog.get_table("users").unwrap();
+        let metadata = table.segment("seg-live").unwrap();
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        crate::local_validity::load_committed(
+            root,
+            "users",
+            metadata,
+            &table.committed_validity()["seg-live"],
+            &None,
+        )
+        .unwrap()
+        .install(&registry, "users", "seg-live")
+        .unwrap();
+        // Registry hydration uses exact authority. Later sidecar damage must
+        // not replace the selected mask used to build the production provider.
+        let mut sidecar =
+            std::fs::File::create(root.join("tables/users/seg-live/valid_docs.bitmap")).unwrap();
+        RoaringBitmap::new().serialize_into(&mut sidecar).unwrap();
+        sidecar.sync_all().unwrap();
+        let schema = test_schema();
+        let cache = Arc::new(ParquetMetadataCache::new(0));
+        let immutable = Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            Arc::clone(&cache),
+        ));
+        let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            schema,
+            immutable,
+            Arc::new(RwLock::new(vec![])),
+            cache,
+        )
+        .with_bitmap_registry(registry);
+        let catalog = Arc::new(RwLock::new(catalog));
+        provider
+            .refresh_immutable_from_catalog(&catalog, "users")
+            .unwrap();
+        let context =
+            datafusion::prelude::SessionContext::new_with_config(crate::default_session_config());
+        context.register_table("users", Arc::new(provider)).unwrap();
+        let batches = context
+            .sql("SELECT id FROM users ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, [1, 3, 5]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn migrated_native_compaction_renews_exact_authority_on_restart() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        let old_identity = catalog
+            .read()
+            .unwrap()
+            .get_table("users")
+            .unwrap()
+            .committed_validity()["seg-live"]
+            .data_identity
+            .clone();
+        tokio::task::block_in_place(|| {
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(
+                &bitmaps,
+                "users",
+                "seg-live",
+                [0, 2, 4].into_iter().collect(),
+            )
+            .unwrap();
+            let pk = crate::upsert::new_pk_index_registry();
+            let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+            let cache = ParquetMetadataCache::new(0);
+            let deferred = test_deferred_queue();
+            compact_segment(
+                &CompactionContext {
+                    catalog: &catalog,
+                    data_dir: root.path(),
+                    bitmap_registry: &bitmaps,
+                    pk_index_registry: &pk,
+                    provider_registry: &providers,
+                    parquet_metadata_cache: &cache,
+                    decoded_column_cache: None,
+                    object_store_config: None,
+                    shared_validity_store: None,
+                    deferred_deletes: &deferred,
+                    orphan_grace: ORPHAN_DIR_MIN_AGE,
+                },
+                "users",
+                "seg-live",
+            )
+            .unwrap();
+            let reopened = Catalog::load(root.path()).unwrap();
+            let table = reopened.get_table("users").unwrap();
+            let segment = table.segment("seg-live").unwrap();
+            let reference = &table.committed_validity()["seg-live"];
+            assert_ne!(reference.data_identity, old_identity);
+            assert_eq!(segment.row_count, 3);
+            assert!(table.native_validity_migration().is_some());
+            assert_eq!(
+                *crate::local_validity::load_committed(
+                    root.path(),
+                    "users",
+                    segment,
+                    reference,
+                    &None
+                )
+                .unwrap(),
+                [0, 1, 2].into_iter().collect()
+            );
+        });
+        assert_native_restart_query(root.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_promotion_before_checkpoint_restores_exact_old_generation() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        tokio::task::block_in_place(|| {
+            let segment = root.path().join("tables/users/seg-live");
+            let staging = segment.with_extension("compacting");
+            let backup = segment.with_extension("old");
+            write_test_segment(
+                root.path(),
+                "users",
+                "seg-live.compacting",
+                &[1, 3, 5],
+                &["Alice", "Charlie", "Eve"],
+                &[0, 1, 2],
+            );
+            let previous = catalog
+                .read()
+                .unwrap()
+                .get_table("users")
+                .unwrap()
+                .committed_validity()["seg-live"]
+                .data_identity
+                .clone();
+            write_native_authority_marker(&staging, &previous).unwrap();
+            std::fs::rename(&segment, &backup).unwrap();
+            std::fs::rename(&staging, &segment).unwrap();
+            // A real startup runs directory recovery before exact-ref restore.
+            let reopened = Catalog::load(root.path()).unwrap();
+            let table = reopened.get_table("users").unwrap();
+            let selected = table.segment("seg-live").unwrap();
+            assert_eq!(selected.row_count, 5);
+            assert_eq!(
+                crate::local_validity::data_identity(root.path(), "users", selected).unwrap(),
+                previous
+            );
+            assert_eq!(
+                *crate::local_validity::load_committed(
+                    root.path(),
+                    "users",
+                    selected,
+                    &table.committed_validity()["seg-live"],
+                    &None
+                )
+                .unwrap(),
+                [0, 2, 4].into_iter().collect()
+            );
+            assert!(!backup.exists());
+        });
+        assert_native_restart_query(root.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_checkpoint_visible_fsync_failure_keeps_new_authority() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        tokio::task::block_in_place(|| {
+            let segment = root.path().join("tables/users/seg-live");
+            let staging = segment.with_extension("compacting");
+            let backup = segment.with_extension("old");
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(
+                &bitmaps,
+                "users",
+                "seg-live",
+                [0, 2, 4].into_iter().collect(),
+            )
+            .unwrap();
+            let pk = crate::upsert::new_pk_index_registry();
+            let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+            let cache = ParquetMetadataCache::new(0);
+            let deferred = test_deferred_queue();
+            let context = CompactionContext {
+                catalog: &catalog,
+                data_dir: root.path(),
+                bitmap_registry: &bitmaps,
+                pk_index_registry: &pk,
+                provider_registry: &providers,
+                parquet_metadata_cache: &cache,
+                decoded_column_cache: None,
+                object_store_config: None,
+                shared_validity_store: None,
+                deferred_deletes: &deferred,
+                orphan_grace: ORPHAN_DIR_MIN_AGE,
+            };
+            let (bitmap, rows, size) =
+                stage_live_rows(&context, "users", "seg-live", &segment, &staging)
+                    .unwrap()
+                    .unwrap();
+            FAIL_NATIVE_REWRITE_CHECKPOINT.with(|fail| fail.set(true));
+            assert!(
+                commit_segment_rewrite(
+                    &context,
+                    "users",
+                    "seg-live",
+                    &StagedRewrite {
+                        segment_dir: &segment,
+                        staging_dir: &staging,
+                        backup_dir: &backup,
+                        bitmap_snapshot: &bitmap,
+                        live_row_count: rows,
+                        new_size: size,
+                        remote: None,
+                    }
+                )
+                .is_err()
+            );
+            assert!(backup.exists());
+            assert_eq!(
+                catalog
+                    .read()
+                    .unwrap()
+                    .get_table("users")
+                    .unwrap()
+                    .segment("seg-live")
+                    .unwrap()
+                    .row_count,
+                3
+            );
+            let reopened = Catalog::load(root.path()).unwrap();
+            let table = reopened.get_table("users").unwrap();
+            assert_eq!(table.segment("seg-live").unwrap().row_count, 3);
+            assert_eq!(
+                table.committed_validity()["seg-live"].data_identity,
+                crate::local_validity::data_identity(
+                    root.path(),
+                    "users",
+                    table.segment("seg-live").unwrap()
+                )
+                .unwrap()
+            );
+            assert!(!backup.exists());
+        });
+        assert_native_restart_query(root.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_rollback_interrupted_after_remove_restores_orphan_backup() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        let segment = root.path().join("tables/users/seg-live");
+        let staging = segment.with_extension("compacting");
+        let backup = segment.with_extension("old");
+        write_test_segment(
+            root.path(),
+            "users",
+            "seg-live.compacting",
+            &[1, 3, 5],
+            &["Alice", "Charlie", "Eve"],
+            &[0, 1, 2],
+        );
+        let previous = catalog
+            .read()
+            .unwrap()
+            .get_table("users")
+            .unwrap()
+            .committed_validity()["seg-live"]
+            .data_identity
+            .clone();
+        write_native_authority_marker(&staging, &previous).unwrap();
+        std::fs::rename(&segment, &backup).unwrap();
+        std::fs::rename(&staging, &segment).unwrap();
+        // Crash point inside recovery: new generation removed, old not yet restored.
+        std::fs::remove_dir_all(&segment).unwrap();
+        let reopened = Catalog::load(root.path()).unwrap();
+        let table = reopened.get_table("users").unwrap();
+        assert_eq!(table.segment("seg-live").unwrap().row_count, 5);
+        assert_eq!(
+            table.committed_validity()["seg-live"].data_identity,
+            previous
+        );
+        assert!(!backup.exists());
+        assert_native_restart_query(root.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn descriptor_only_original_is_checkpointed_before_compaction_promotion() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        // Keep the migrated table but remove its segment from the checkpoint,
+        // then republish it exclusively through a normal-seal descriptor.
+        let metadata = {
+            let mut catalog = catalog.write().unwrap();
+            let original = catalog
+                .get_table("users")
+                .unwrap()
+                .segment("seg-live")
+                .unwrap()
+                .clone();
+            catalog.remove_segment("users", "seg-live").unwrap();
+            catalog.save().unwrap();
+            original
+        };
+        let mut references = crate::local_validity::StartupValidity::new(1, &None).unwrap();
+        references
+            .stage(
+                root.path(),
+                "users",
+                &metadata,
+                &[0, 2, 4].into_iter().collect(),
+                None,
+                &None,
+            )
+            .await
+            .unwrap();
+        catalog
+            .write()
+            .unwrap()
+            .persist_sealed_segment_with_validity("users", metadata, references.references, 0, 17)
+            .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("catalog.json")).unwrap())
+                .unwrap();
+        assert!(
+            raw["tables"]["users"]["committed_validity"]
+                .get("seg-live")
+                .is_none()
+        );
+        tokio::task::block_in_place(|| {
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(
+                &bitmaps,
+                "users",
+                "seg-live",
+                [0, 2, 4].into_iter().collect(),
+            )
+            .unwrap();
+            let pk = crate::upsert::new_pk_index_registry();
+            let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+            let cache = ParquetMetadataCache::new(0);
+            let deferred = test_deferred_queue();
+            let context = CompactionContext {
+                catalog: &catalog,
+                data_dir: root.path(),
+                bitmap_registry: &bitmaps,
+                pk_index_registry: &pk,
+                provider_registry: &providers,
+                parquet_metadata_cache: &cache,
+                decoded_column_cache: None,
+                object_store_config: None,
+                shared_validity_store: None,
+                deferred_deletes: &deferred,
+                orphan_grace: ORPHAN_DIR_MIN_AGE,
+            };
+            // A failed originals checkpoint must abort before directory mutation.
+            catalog.read().unwrap().fail_next_checkpoint_syncs(1);
+            assert!(compact_segment(&context, "users", "seg-live").is_err());
+            let directory = root.path().join("tables/users/seg-live");
+            assert!(!directory.with_extension("old").exists());
+            assert!(!directory.join(NATIVE_AUTHORITY_MARKER).exists());
+            let reopened = Catalog::load(root.path()).unwrap();
+            let table = reopened.get_table("users").unwrap();
+            assert_eq!(table.segment("seg-live").unwrap().row_count, 5);
+            assert_eq!(table.committed_offsets().get(&0), Some(&17));
+            assert_eq!(
+                table.committed_validity()["seg-live"].data_identity,
+                crate::local_validity::data_identity(
+                    root.path(),
+                    "users",
+                    table.segment("seg-live").unwrap()
+                )
+                .unwrap()
+            );
+        });
+        assert_native_restart_query(root.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn original_checkpoint_failure_leaves_nonempty_disk_manager_writable() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        tokio::task::block_in_place(|| {
+            let directory = root.path().join("tables/users/seg-live");
+            let bitmap: RoaringBitmap = [0, 2, 4].into_iter().collect();
+            let mut manager =
+                crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]).unwrap();
+            let (_, batches) = read_parquet_batches(&directory.join("data.parquet")).unwrap();
+            manager
+                .index_segment_batches("seg-live", &batches, Some(&bitmap))
+                .unwrap();
+            assert_eq!(manager.segment_valid_doc_ids("seg-live").unwrap(), bitmap);
+            let manager = Arc::new(Mutex::new(manager));
+            let pk = crate::upsert::new_pk_index_registry();
+            pk.write()
+                .unwrap()
+                .insert("users".to_owned(), Arc::clone(&manager));
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(&bitmaps, "users", "seg-live", bitmap.clone())
+                .unwrap();
+            let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+            let cache = ParquetMetadataCache::new(0);
+            let deferred = test_deferred_queue();
+            let context = CompactionContext {
+                catalog: &catalog,
+                data_dir: root.path(),
+                bitmap_registry: &bitmaps,
+                pk_index_registry: &pk,
+                provider_registry: &providers,
+                parquet_metadata_cache: &cache,
+                decoded_column_cache: None,
+                object_store_config: None,
+                shared_validity_store: None,
+                deferred_deletes: &deferred,
+                orphan_grace: ORPHAN_DIR_MIN_AGE,
+            };
+            catalog.read().unwrap().fail_next_checkpoint_syncs(1);
+            assert!(compact_segment(&context, "users", "seg-live").is_err());
+            assert!(!directory.with_extension("old").exists());
+            let mutable = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+                test_schema(),
+                0,
+                0,
+            ));
+            let incoming = RecordBatch::try_new(
+                test_schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![99])),
+                    Arc::new(StringArray::from(vec!["new"])),
+                ],
+            )
+            .unwrap();
+            // This actual manager API rejects any leftover REWRITE journal.
+            manager
+                .lock()
+                .unwrap()
+                .prepare_append(&mutable, 0, &incoming)
+                .unwrap();
+            assert_eq!(
+                manager
+                    .lock()
+                    .unwrap()
+                    .segment_valid_doc_ids("seg-live")
+                    .unwrap(),
+                bitmap
+            );
+            compact_segment(&context, "users", "seg-live").unwrap();
+            assert_eq!(
+                manager
+                    .lock()
+                    .unwrap()
+                    .segment_valid_doc_ids("seg-live")
+                    .unwrap(),
+                [0, 1, 2].into_iter().collect()
+            );
+            manager
+                .lock()
+                .unwrap()
+                .prepare_append(&mutable, 0, &incoming)
+                .unwrap();
+        });
+        assert_native_restart_query(root.path()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restored_reference_survives_rollback_fsync_failure_and_fences_publication() {
+        let root = TempDir::new().unwrap();
+        let catalog = migrate_compaction_fixture(root.path()).await;
+        tokio::task::block_in_place(|| {
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(
+                &bitmaps,
+                "users",
+                "seg-live",
+                [0, 2, 4].into_iter().collect(),
+            )
+            .unwrap();
+            let pk = crate::upsert::new_pk_index_registry();
+            let providers = crate::ingestion::mutable_table_provider::new_table_provider_registry();
+            let cache = ParquetMetadataCache::new(0);
+            let deferred = test_deferred_queue();
+            let context = CompactionContext {
+                catalog: &catalog,
+                data_dir: root.path(),
+                bitmap_registry: &bitmaps,
+                pk_index_registry: &pk,
+                provider_registry: &providers,
+                parquet_metadata_cache: &cache,
+                decoded_column_cache: None,
+                object_store_config: None,
+                shared_validity_store: None,
+                deferred_deletes: &deferred,
+                orphan_grace: ORPHAN_DIR_MIN_AGE,
+            };
+            FAIL_COMPACTION_ROLLBACK_FSYNC.with(|fail| fail.set(true));
+            let error = compact_segment(&context, "users", "seg-live").unwrap_err();
+            assert!(format!("{error:#}").contains("rollback directory fsync"));
+            std::fs::remove_dir(root.path().join("catalog.json.tmp")).unwrap();
+            let blocked = catalog.read().unwrap();
+            assert!(blocked.checkpoint_durability_pending().unwrap());
+            assert!(blocked.get_table("users").is_none());
+            assert!(blocked.save().is_err());
+            assert!(
+                blocked
+                    .preflight_local_seal("users", "other", 0, 99)
+                    .is_err()
+            );
+            drop(blocked);
+            assert!(
+                checkpoint_original_compaction_authority(&context, "users", "seg-live").is_err()
+            );
+            // Fresh startup resolves directories and exact authority, clearing
+            // the runtime fence only by reconstructing a verified storage view.
+            let restarted = Catalog::load(root.path()).unwrap();
+            let table = restarted.get_table("users").unwrap();
+            assert_eq!(table.segment("seg-live").unwrap().row_count, 5);
+            assert_eq!(
+                table.committed_validity()["seg-live"].data_identity,
+                crate::local_validity::data_identity(
+                    root.path(),
+                    "users",
+                    table.segment("seg-live").unwrap()
+                )
+                .unwrap()
+            );
+            restarted.save().unwrap();
+        });
+        assert_native_restart_query(root.path()).await;
+    }
+
+    struct M2CompactionFixture {
+        root: TempDir,
+        catalog: Arc<RwLock<Catalog>>,
+        bitmaps: BitmapRegistry,
+        pk: PkIndexRegistry,
+        providers: TableProviderRegistry,
+        cache: ParquetMetadataCache,
+        deferred: DeferredDeleteQueue,
+        shared: (Arc<ObjectStorageConfig>, Arc<str>),
+    }
+
+    impl M2CompactionFixture {
+        async fn new() -> Self {
+            let root = TempDir::new().unwrap();
+            let catalog = setup_compaction_fixture(root.path(), &[0, 2, 4], 2);
+            let shared = (
+                Arc::new(ObjectStorageConfig {
+                    endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+                    bucket: format!("m2-compact-{}", uuid::Uuid::new_v4()),
+                    access_key_id: String::new(),
+                    secret_access_key: String::new(),
+                    region: "us-east-1".to_owned(),
+                    allow_http: true,
+                }),
+                Arc::<str>::from("validity-only"),
+            );
+            let metadata = catalog
+                .read()
+                .unwrap()
+                .get_table("users")
+                .unwrap()
+                .segment("seg-live")
+                .unwrap()
+                .clone();
+            let bitmap: RoaringBitmap = [0, 2, 4].into_iter().collect();
+            let mut migration = crate::local_validity::StartupValidity::new(1, &None).unwrap();
+            migration
+                .stage(
+                    root.path(),
+                    "users",
+                    &metadata,
+                    &bitmap,
+                    Some(&shared),
+                    &None,
+                )
+                .await
+                .unwrap();
+            catalog
+                .write()
+                .unwrap()
+                .publish_native_validity_migration("users", migration)
+                .unwrap();
+            {
+                let mut catalog = catalog.write().unwrap();
+                let references = catalog
+                    .get_table("users")
+                    .unwrap()
+                    .committed_validity()
+                    .clone();
+                catalog
+                    .persist_sealed_segment_with_validity("users", metadata, references, 0, 17)
+                    .unwrap();
+                catalog.save().unwrap();
+            }
+            let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(&bitmaps, "users", "seg-live", bitmap.clone())
+                .unwrap();
+            let mut manager =
+                crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]).unwrap();
+            let (_, batches) =
+                read_parquet_batches(&root.path().join("tables/users/seg-live/data.parquet"))
+                    .unwrap();
+            manager
+                .index_segment_batches("seg-live", &batches, Some(&bitmap))
+                .unwrap();
+            let pk = crate::upsert::new_pk_index_registry();
+            pk.write()
+                .unwrap()
+                .insert("users".to_owned(), Arc::new(Mutex::new(manager)));
+            Self {
+                root,
+                catalog,
+                bitmaps,
+                pk,
+                providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+                cache: ParquetMetadataCache::new(0),
+                deferred: test_deferred_queue(),
+                shared,
+            }
+        }
+        fn context(&self) -> CompactionContext<'_> {
+            CompactionContext {
+                catalog: &self.catalog,
+                data_dir: self.root.path(),
+                bitmap_registry: &self.bitmaps,
+                pk_index_registry: &self.pk,
+                provider_registry: &self.providers,
+                parquet_metadata_cache: &self.cache,
+                decoded_column_cache: None,
+                object_store_config: None,
+                shared_validity_store: Some(&self.shared),
+                deferred_deletes: &self.deferred,
+                orphan_grace: ORPHAN_DIR_MIN_AGE,
+            }
+        }
+    }
+
+    async fn native_live_query_ids(
+        catalog: Arc<RwLock<Catalog>>,
+        registry: BitmapRegistry,
+    ) -> Vec<i64> {
+        let schema = test_schema();
+        let cache = Arc::new(ParquetMetadataCache::new(0));
+        let immutable = Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            Arc::clone(&cache),
+        ));
+        let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            schema,
+            immutable,
+            Arc::new(RwLock::new(vec![])),
+            cache,
+        )
+        .with_bitmap_registry(registry);
+        provider
+            .refresh_immutable_from_catalog(&catalog, "users")
+            .unwrap();
+        let context =
+            datafusion::prelude::SessionContext::new_with_config(crate::default_session_config());
+        context.register_table("users", Arc::new(provider)).unwrap();
+        let batches = context
+            .sql("SELECT id FROM users ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn m2_validity_upload_pause_allows_actual_query_before_publication() {
+        let fixture = Arc::new(M2CompactionFixture::new().await);
+        let pause = crate::shared_validity::pause_next_local_stage(&fixture.shared.0);
+        let worker = Arc::clone(&fixture);
+        let publication = tokio::task::spawn_blocking(move || {
+            compact_segment(&worker.context(), "users", "seg-live")
+        });
+        tokio::time::timeout(Duration::from_secs(10), pause.entered.notified())
+            .await
+            .unwrap();
+        let catalog_available = fixture.catalog.try_read().is_ok();
+        let bitmap_available = fixture.bitmaps.try_read().is_ok();
+        // Keep the supervising task separate: a regression blocking a query
+        // worker on a std lock must still release the paused writer after timeout.
+        let mut query = tokio::spawn(native_live_query_ids(
+            Arc::clone(&fixture.catalog),
+            Arc::clone(&fixture.bitmaps),
+        ));
+        let progress = tokio::time::timeout(Duration::from_secs(10), &mut query).await;
+        let before_release = progress.is_ok();
+        pause.release.notify_one();
+        publication.await.unwrap().unwrap();
+        let ids = match progress {
+            Ok(result) => result.unwrap(),
+            Err(_) => query.await.unwrap(),
+        };
+        assert!(
+            catalog_available && bitmap_available,
+            "upload must not hold metadata/bitmap locks"
+        );
+        assert!(
+            before_release,
+            "real query must finish while required shared upload is paused"
+        );
+        assert_eq!(ids, [1, 3, 5]);
+        let reopened = Catalog::load(fixture.root.path()).unwrap();
+        let table = reopened.get_table("users").unwrap();
+        let reference = &table.committed_validity()["seg-live"];
+        assert_eq!(
+            reference.shared.as_ref().unwrap().data_identity,
+            reference.data_identity
+        );
+        assert_eq!(table.segment("seg-live").unwrap().row_count, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configured_compaction_replacement_keeps_admitted_snapshot_policy() {
+        use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerMemoryKind};
+        let mut fixture = M2CompactionFixture::new().await;
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(32 << 20, 0, 4 << 20).unwrap());
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        crate::bitmap_registry::configure_memory(&registry, Arc::clone(&pool)).unwrap();
+        crate::bitmap_registry::register_durable_bitmap(
+            &registry,
+            "users",
+            "seg-live",
+            [0, 2, 4].into_iter().collect(),
+        )
+        .unwrap();
+        fixture.bitmaps = registry;
+        let old =
+            crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "seg-live").unwrap();
+        tokio::task::block_in_place(|| {
+            compact_segment(&fixture.context(), "users", "seg-live").unwrap();
+        });
+        let replacement =
+            crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "seg-live").unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        assert_eq!(replacement.read().unwrap().len(), 3);
+        let held = pool
+            .try_reserve(WorkerMemoryKind::QueryScratch, pool.available_bytes())
+            .unwrap();
+        let before = pool.snapshot().total_bytes;
+        assert!(
+            replacement.snapshot().is_err(),
+            "compacted query mask must retain worker policy"
+        );
+        assert_eq!(pool.snapshot().total_bytes, before);
+        drop(held);
+        assert_eq!(replacement.snapshot().unwrap().len(), 3);
+        assert_eq!(
+            native_live_query_ids(Arc::clone(&fixture.catalog), Arc::clone(&fixture.bitmaps)).await,
+            [1, 3, 5]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn required_m2_compaction_stage_failure_preserves_disk_manager_and_offsets() {
+        let fixture = M2CompactionFixture::new().await;
+        let previous = fixture
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("users")
+            .unwrap()
+            .committed_validity()["seg-live"]
+            .clone();
+        let offsets = fixture
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("users")
+            .unwrap()
+            .committed_offsets()
+            .clone();
+        assert_eq!(offsets.get(&0), Some(&17));
+        crate::shared_validity::fail_local_stage_after(&fixture.shared.0, 0);
+        tokio::task::block_in_place(|| {
+            assert!(compact_segment(&fixture.context(), "users", "seg-live").is_err());
+            assert!(
+                !fixture
+                    .root
+                    .path()
+                    .join("tables/users/seg-live.old")
+                    .exists()
+            );
+            let catalog = fixture.catalog.read().unwrap();
+            let table = catalog.get_table("users").unwrap();
+            assert_eq!(table.committed_offsets(), &offsets);
+            assert_eq!(table.committed_validity()["seg-live"], previous);
+            assert_eq!(table.segment("seg-live").unwrap().row_count, 5);
+            drop(catalog);
+            let manager = fixture.pk.read().unwrap().get("users").unwrap().clone();
+            let mutable = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+                test_schema(),
+                0,
+                0,
+            ));
+            let batch = RecordBatch::try_new(
+                test_schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![99])),
+                    Arc::new(StringArray::from(vec!["new"])),
+                ],
+            )
+            .unwrap();
+            manager
+                .lock()
+                .unwrap()
+                .prepare_append(&mutable, 0, &batch)
+                .unwrap();
+            assert_eq!(
+                manager
+                    .lock()
+                    .unwrap()
+                    .segment_valid_doc_ids("seg-live")
+                    .unwrap(),
+                [0, 2, 4].into_iter().collect()
+            );
+        });
+        assert_eq!(
+            native_live_query_ids(Arc::clone(&fixture.catalog), Arc::clone(&fixture.bitmaps)).await,
+            [1, 3, 5]
+        );
+        let recovered = Catalog::load(fixture.root.path()).unwrap();
+        assert_eq!(
+            recovered.get_table("users").unwrap().committed_validity()["seg-live"],
+            previous
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn remote_crash_recovery_uses_persisted_object_publication() {
         tokio::task::block_in_place(|| {
             for committed in [false, true] {
@@ -2734,9 +4369,17 @@ mod tests {
                             "users",
                             "remote",
                             &fixture.bitmaps,
-                            &prepared.staged()
+                            &prepared.staged(),
+                            prepare_compaction_publication(
+                                &fixture.context(),
+                                "users",
+                                "remote",
+                                &prepared.staged()
+                            )
+                            .unwrap(),
                         )
                         .expect("atomic publication")
+                        .0
                     );
                 } else {
                     crate::file_lifetime::with_local_mutation(|| {
@@ -2893,6 +4536,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3017,6 +4661,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: Some(&decoded_cache),
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3102,6 +4747,7 @@ mod tests {
             parquet_metadata_cache: &cache,
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3174,6 +4820,7 @@ mod tests {
             parquet_metadata_cache: &cache,
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3441,6 +5088,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3512,6 +5160,7 @@ mod tests {
             parquet_metadata_cache: &cache,
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3676,6 +5325,7 @@ mod tests {
             parquet_metadata_cache: &cache,
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -3871,6 +5521,7 @@ mod tests {
             parquet_metadata_cache: &cache,
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -4005,6 +5656,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -4048,6 +5700,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -4087,7 +5740,8 @@ mod tests {
 
         // Build the PK index exactly as ingestion startup does, and register
         // it so compaction can coordinate with it.
-        let mut mgr = crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]);
+        let mut mgr = crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()])
+            .expect("create primary-key store");
         mgr.rebuild_from_segments(&[("seg-live".to_owned(), seg_dir.clone())])
             .expect("rebuild PK index");
         let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
@@ -4108,6 +5762,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };
@@ -4135,16 +5790,11 @@ mod tests {
         )
         .expect("create upsert batch");
 
-        let mut mgr = mgr_arc.lock().expect("manager lock");
-        let pk_hash = mgr.hash_primary_key(&batch, 0).expect("hash PK");
+        let mgr = mgr_arc.lock().expect("manager lock");
+        let key = mgr.key(&batch, 0).expect("typed PK");
         let old = mgr
-            .add_record(
-                pk_hash,
-                crate::upsert::manager::SegmentRef::Immutable {
-                    segment_id: "seg-new".to_owned(),
-                },
-                0,
-            )
+            .lookup(&key)
+            .expect("authoritative lookup")
             .expect("PK id=5 must already be in the index");
         drop(mgr);
 
@@ -4232,6 +5882,7 @@ mod tests {
             parquet_metadata_cache: &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             decoded_column_cache: None,
             object_store_config: None,
+            shared_validity_store: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
         };

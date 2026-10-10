@@ -26,6 +26,7 @@ pub struct ObjectStoreParquetReader {
     path: object_store::path::Path,
     file_size: u64,
     metadata_size_hint: Option<usize>,
+    memory: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
 }
 
 impl ObjectStoreParquetReader {
@@ -35,7 +36,16 @@ impl ObjectStoreParquetReader {
             path,
             file_size: 0,
             metadata_size_hint: None,
+            memory: None,
         }
+    }
+
+    pub(crate) fn with_memory(
+        mut self,
+        memory: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Self {
+        self.memory = memory;
+        self
     }
 
     pub(crate) const fn with_file_size(mut self, file_size: u64) -> Self {
@@ -52,10 +62,58 @@ impl ObjectStoreParquetReader {
 impl AsyncFileReader for ObjectStoreParquetReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
         async move {
-            self.store
-                .get_range(&self.path, range)
-                .await
-                .map_err(ParquetError::from)
+            let Some(pool) = &self.memory else {
+                return self
+                    .store
+                    .get_range(&self.path, range)
+                    .await
+                    .map_err(ParquetError::from);
+            };
+            let length = range
+                .end
+                .checked_sub(range.start)
+                .ok_or_else(|| ParquetError::General("reversed Parquet byte range".into()))?;
+            if self.file_size != 0 && range.end > self.file_size {
+                return Err(ParquetError::General(
+                    "Parquet byte range exceeds physical file extent".into(),
+                ));
+            }
+            let mut allocation = crate::index_memory::IndexAllocation::new(Some(Arc::clone(pool)))
+                .map_err(|error| ParquetError::External(error.into()))?;
+            let owner_bytes = usize::try_from(length)?
+                .checked_add(std::mem::size_of::<crate::parquet_memory::AdmittedBytes>())
+                .and_then(|bytes| bytes.checked_add(self.path.as_ref().len()))
+                .and_then(|bytes| bytes.checked_add(std::mem::size_of::<usize>()))
+                .ok_or_else(|| {
+                    ParquetError::General("Parquet range ownership size overflow".into())
+                })?;
+            allocation
+                .charge(owner_bytes)
+                .map_err(|error| ParquetError::External(error.into()))?;
+            // A streamed response's chunks coexist with its final contiguous
+            // buffer. The sum of chunk bytes is bounded by the requested extent.
+            let collection = allocation
+                .temporary(usize::try_from(length)?)
+                .map_err(|error| ParquetError::External(error.into()))?;
+            let store = Arc::clone(&self.store);
+            let path = self.path.clone();
+            // Local store reads may spawn blocking IO internally. The owned
+            // job retains grants even if the caller cancels its join future.
+            tokio::spawn(async move {
+                let _collection = collection;
+                let bytes = store
+                    .get_range(&path, range)
+                    .await
+                    .map_err(ParquetError::from)?;
+                if u64::try_from(bytes.len())? != length {
+                    return Err(ParquetError::General(
+                        "Parquet byte range was truncated".into(),
+                    ));
+                }
+                Ok(crate::parquet_memory::AdmittedBytes::new(bytes, allocation).into_bytes())
+            })
+            .await
+            .map_err(|error| ParquetError::External(Box::new(error)))?
         }
         .boxed()
     }
@@ -65,10 +123,45 @@ impl AsyncFileReader for ObjectStoreParquetReader {
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
         async move {
-            self.store
-                .get_ranges(&self.path, &ranges)
-                .await
-                .map_err(ParquetError::from)
+            let Some(pool) = &self.memory else {
+                return self
+                    .store
+                    .get_ranges(&self.path, &ranges)
+                    .await
+                    .map_err(ParquetError::from);
+            };
+            let mut allocation = crate::index_memory::IndexAllocation::new(Some(Arc::clone(pool)))
+                .map_err(|error| ParquetError::External(error.into()))?;
+            let width = std::mem::size_of::<Bytes>()
+                + std::mem::size_of::<AdmittedRangeBytes>()
+                + std::mem::size_of::<usize>();
+            let owner_bytes = ranges
+                .len()
+                .checked_mul(width)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        std::mem::size_of::<crate::index_memory::IndexAllocation>()
+                            + 2 * std::mem::size_of::<usize>(),
+                    )
+                })
+                .ok_or_else(|| {
+                    ParquetError::General("Parquet range batch ownership overflow".into())
+                })?;
+            allocation
+                .charge(owner_bytes)
+                .map_err(|error| ParquetError::External(error.into()))?;
+            let allocation = Arc::new(allocation);
+            // Exact ranges avoid the object-store coalescer allocating an
+            // unplanned gap span. The output preserves requested range order.
+            let mut bytes = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let value = self.get_bytes(range).await?;
+                bytes.push(Bytes::from_owner(AdmittedRangeBytes {
+                    bytes: value,
+                    _allocation: Arc::clone(&allocation),
+                }));
+            }
+            Ok(bytes)
         }
         .boxed()
     }
@@ -78,6 +171,15 @@ impl AsyncFileReader for ObjectStoreParquetReader {
         options: Option<&'a ArrowReaderOptions>,
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
         async move {
+            if let Some(pool) = self.memory.clone() {
+                let options = options.cloned().unwrap_or_default();
+                let file_size = self.file_size;
+                return crate::parquet_memory::load_admitted_metadata(
+                    self, file_size, pool, &options,
+                )
+                .await
+                .map_err(|error| ParquetError::External(error.into()));
+            }
             let mut reader = ParquetMetaDataReader::new()
                 .with_metadata_options(options.map(|options| options.metadata_options().clone()))
                 .with_prefetch_hint(self.metadata_size_hint);
@@ -95,5 +197,68 @@ impl AsyncFileReader for ObjectStoreParquetReader {
             Ok(Arc::new(reader.load_and_finish(self, file_size).await?))
         }
         .boxed()
+    }
+}
+
+/// Byte-range reader for a pinned Iceberg data object. Startup PK migration
+/// streams projected Arrow batches instead of retaining an entire Parquet file.
+pub struct IcebergParquetReader {
+    reader: Box<dyn iceberg::io::FileRead>,
+    file_size: u64,
+}
+
+impl std::fmt::Debug for IcebergParquetReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IcebergParquetReader")
+            .field("file_size", &self.file_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IcebergParquetReader {
+    pub(crate) async fn open(table: &iceberg::table::Table, url: &str) -> anyhow::Result<Self> {
+        let input = table.file_io().new_input(url)?;
+        let file_size = input.metadata().await?.size;
+        Ok(Self {
+            reader: input.reader().await?,
+            file_size,
+        })
+    }
+}
+
+impl AsyncFileReader for IcebergParquetReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        async move {
+            self.reader
+                .read(range)
+                .await
+                .map_err(|error| ParquetError::External(Box::new(error)))
+        }
+        .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+        async move {
+            let reader = ParquetMetaDataReader::new()
+                .with_metadata_options(options.map(|options| options.metadata_options().clone()));
+            let file_size = self.file_size;
+            Ok(Arc::new(reader.load_and_finish(self, file_size).await?))
+        }
+        .boxed()
+    }
+}
+
+struct AdmittedRangeBytes {
+    bytes: Bytes,
+    _allocation: Arc<crate::index_memory::IndexAllocation>,
+}
+
+impl AsRef<[u8]> for AdmittedRangeBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }

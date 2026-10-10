@@ -20,18 +20,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use itertools::Itertools;
-use parquet::arrow::AsyncArrowWriter;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::async_writer::AsyncFileWriter as ArrowAsyncFileWriter;
+use parquet::arrow::{ArrowSchemaConverter, AsyncArrowWriter};
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::encryption::encrypt::FileEncryptionProperties;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use parquet::file::statistics::Statistics;
+use parquet::schema::types::SchemaDescriptor;
 
 use super::{FileWriter, FileWriterBuilder};
 use crate::arrow::{
@@ -50,6 +52,20 @@ use crate::transform::create_transform_function;
 use crate::writer::{CurrentFileStatus, DataFile};
 use crate::{Error, ErrorKind, Result};
 
+/// Caller-owned admission for metadata retained after row-group flush.
+///
+/// Retain the policy through consumption of returned data-file statistics.
+/// Returned working grants remain live through encoding and flush.
+pub trait ParquetMemoryBudget: std::fmt::Debug + Send + Sync {
+    /// Admit a write before column encoders or Bloom filters allocate.
+    fn admit(
+        &self,
+        batch: &RecordBatch,
+        properties: &WriterProperties,
+        schema: &SchemaDescriptor,
+    ) -> Result<Box<dyn std::fmt::Debug + Send + Sync>>;
+}
+
 /// ParquetWriterBuilder is used to builder a [`ParquetWriter`]
 #[derive(Clone, Debug)]
 pub struct ParquetWriterBuilder {
@@ -57,6 +73,8 @@ pub struct ParquetWriterBuilder {
     schema: SchemaRef,
     match_mode: FieldMatchMode,
     encryption_manager: Option<Arc<EncryptionManager>>,
+    memory_limit: Option<usize>,
+    memory_budget: Option<Arc<dyn ParquetMemoryBudget>>,
 }
 
 impl ParquetWriterBuilder {
@@ -81,6 +99,8 @@ impl ParquetWriterBuilder {
             schema,
             match_mode,
             encryption_manager: None,
+            memory_limit: None,
+            memory_budget: None,
         }
     }
 
@@ -124,6 +144,20 @@ impl ParquetWriterBuilder {
     /// Set the [`EncryptionManager`] used to encrypt written files.
     pub fn with_encryption_manager(mut self, encryption_manager: Arc<EncryptionManager>) -> Self {
         self.encryption_manager = Some(encryption_manager);
+        self
+    }
+
+    /// Attach caller-owned footer and page-index admission.
+    pub fn with_memory_budget(mut self, budget: Arc<dyn ParquetMemoryBudget>) -> Self {
+        self.memory_budget = Some(budget);
+        self
+    }
+
+    /// Set an admitted encoding quota and flush after each input batch.
+    /// The upstream Arrow writer observation is an estimate, not an allocator
+    /// limit. An observed overrun returns an error before a data-file commit.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = Some(bytes);
         self
     }
 }
@@ -172,7 +206,13 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             .map(|em| em.generate_key_metadata());
         let writer_properties =
             resolve_writer_properties(self.props.clone(), key_metadata.as_ref())?;
+        let arrow_schema: ArrowSchemaRef = Arc::new(self.schema.as_ref().try_into()?);
+        let budget_schema = ArrowSchemaConverter::new()
+            .with_coerce_types(writer_properties.coerce_types())
+            .convert(arrow_schema.as_ref())?;
         Ok(ParquetWriter {
+            budget_schema,
+            memory_budget: self.memory_budget.clone(),
             schema: self.schema.clone(),
             inner_writer: None,
             writer_properties,
@@ -180,6 +220,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             output_file,
             nan_value_count_visitor: NanValueCountVisitor::new_with_match_mode(self.match_mode),
             key_metadata,
+            memory_limit: self.memory_limit,
         })
     }
 }
@@ -311,6 +352,9 @@ impl SchemaVisitor for IndexByParquetPathName {
 
 /// `ParquetWriter`` is used to write arrow data into parquet file on storage.
 pub struct ParquetWriter {
+    budget_schema: SchemaDescriptor,
+    memory_budget: Option<Arc<dyn ParquetMemoryBudget>>,
+    memory_limit: Option<usize>,
     schema: SchemaRef,
     output_file: OutputFile,
     inner_writer: Option<AsyncArrowWriter<AsyncFileWriter>>,
@@ -617,14 +661,17 @@ fn resolve_writer_properties(
 }
 
 impl FileWriter for ParquetWriter {
-    async fn write(&mut self, batch: &arrow_array::RecordBatch) -> Result<()> {
+    async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         // Skip empty batch
         if batch.num_rows() == 0 {
             return Ok(());
         }
 
-        self.current_row_num += batch.num_rows();
-
+        let working_charge = self
+            .memory_budget
+            .as_ref()
+            .map(|budget| budget.admit(batch, &self.writer_properties, &self.budget_schema))
+            .transpose()?;
         let batch_c = batch.clone();
         self.nan_value_count_visitor
             .compute(self.schema.clone(), batch_c)?;
@@ -657,6 +704,30 @@ impl FileWriter for ParquetWriter {
             .with_source(err)
         })?;
 
+        if let Some(limit) = self.memory_limit {
+            let observed = writer.memory_size();
+            if observed > limit {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!(
+                        "Parquet encoder observation {observed} exceeds admitted memory quota {limit}"
+                    ),
+                ));
+            }
+            writer.flush().await.map_err(|error| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    "Failed to flush bounded Parquet row group",
+                )
+                .with_source(error)
+            })?;
+        }
+
+        self.current_row_num = self
+            .current_row_num
+            .checked_add(batch.num_rows())
+            .ok_or_else(|| Error::new(ErrorKind::DataInvalid, "Parquet row count overflow"))?;
+        drop(working_charge);
         Ok(())
     }
 
@@ -1045,9 +1116,10 @@ mod tests {
             )])),
         ]));
         let iceberg_schema: SchemaRef = Arc::new(arrow_schema.as_ref().try_into().unwrap());
-        let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(Int32Array::from(vec![
-            10, 20, 30,
-        ])) as ArrayRef])
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef],
+        )
         .unwrap();
 
         let output_file = file_io.new_output(
@@ -1266,9 +1338,10 @@ mod tests {
                 ordered,
             )
         }) as ArrayRef;
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![
-            col0, col1, col2, col3, col4, col5,
-        ])
+        let to_write = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![col0, col1, col2, col3, col4, col5],
+        )
         .unwrap();
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),
@@ -1455,10 +1528,13 @@ mod tests {
                 .with_precision_and_scale(38, 5)
                 .unwrap(),
         ) as ArrayRef;
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![
-            col0, col1, col2, col3, col4, col5, col6, col7, col8, col9, col10, col11, col12, col13,
-            col14, col15, col16,
-        ])
+        let to_write = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                col0, col1, col2, col3, col4, col5, col6, col7, col8, col9, col10, col11, col12,
+                col13, col14, col15, col16,
+            ],
+        )
         .unwrap();
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),
@@ -2051,10 +2127,10 @@ mod tests {
             None,
         )) as ArrayRef;
 
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![
-            struct_float_field_col,
-            struct_nested_float_field_col,
-        ])
+        let to_write = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![struct_float_field_col, struct_nested_float_field_col],
+        )
         .unwrap();
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),
@@ -2209,11 +2285,14 @@ mod tests {
             None,
         )) as ArrayRef;
 
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![
-            list_float_field_col,
-            struct_list_float_field_col,
-            // large_list_float_field_col,
-        ])
+        let to_write = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                list_float_field_col,
+                struct_list_float_field_col,
+                // large_list_float_field_col,
+            ],
+        )
         .expect("Could not form record batch");
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),
@@ -2391,10 +2470,10 @@ mod tests {
             None,
         )) as ArrayRef;
 
-        let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![
-            map_array,
-            struct_list_float_field_col,
-        ])
+        let to_write = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![map_array, struct_list_float_field_col],
+        )
         .expect("Could not form record batch");
         let output_file = file_io.new_output(
             location_gen.generate_location(None, &file_name_gen.generate_file_name()),

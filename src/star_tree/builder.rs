@@ -1,20 +1,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array,
-};
-use datafusion::arrow::compute::{SortColumn, SortOptions, lexsort_to_indices};
+use anyhow::{Context, Result, bail, ensure};
+use datafusion::arrow::array::{Array, AsArray, BinaryArray, Float64Array, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 
 use super::aggregate::{AggregatedResult, sort_and_aggregate};
+use super::build_memory;
 use super::config::{AggregationFunction, StarTreeConfig};
 use super::dictionary::DimensionDictionary;
 use super::dictionary::STAR_VALUE;
 use super::format::{bits_for_cardinality, unpack_bits};
+use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerMemoryReservation};
 use crate::hll::HyperLogLog;
+use crate::index_memory::{IndexAllocation, hash_slots, slots};
+use crate::ingestion::seal_resources::SealMemory;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -135,6 +136,13 @@ impl std::fmt::Debug for MetricStore {
 }
 
 impl MetricStore {
+    pub(crate) fn memory_pool(&self) -> Option<Arc<SharedCacheMemoryPool>> {
+        match self {
+            Self::File(reader) => reader.memory.clone(),
+            Self::InMemory(_) => None,
+        }
+    }
+
     /// Read an i64 metric value.
     pub fn read_i64(&self, col: usize, doc_id: usize) -> Result<i64> {
         match self {
@@ -184,10 +192,20 @@ impl MetricStore {
 
     /// Fetch a decompressed chunk by column and chunk index. For the
     /// `InMemory` variant, synthesizes a chunk from the in-memory data.
-    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<MetricChunk>> {
         match self {
             Self::File(r) => r.get_chunk(col, chunk_idx),
             Self::InMemory(m) => m.get_chunk(col, chunk_idx),
+        }
+    }
+
+    pub(crate) fn reclaim_cached_chunk(&self) -> bool {
+        match self {
+            Self::File(reader) => reader
+                .chunk_cache
+                .try_lock()
+                .is_ok_and(|mut cache| cache.reclaim_one()),
+            Self::InMemory(_) => false,
         }
     }
 
@@ -231,7 +249,7 @@ impl InMemoryMetrics {
     /// - Binary: indexed format with offset table (matching the on-disk v4
     ///   Binary chunk format)
     #[allow(clippy::cast_possible_truncation)]
-    fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+    fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<MetricChunk>> {
         let col_data = &self.columns[col];
         let start = chunk_idx * DOCS_PER_CHUNK;
         let end = (start + DOCS_PER_CHUNK).min(col_data.len());
@@ -253,7 +271,7 @@ impl InMemoryMetrics {
                     };
                     buf.extend_from_slice(&val.to_le_bytes());
                 }
-                Ok(buf.into())
+                Ok(Arc::new(MetricChunk::untracked(buf)))
             }
             MetricValue::Float64(_) => {
                 let mut buf = Vec::with_capacity(chunk_slice.len() * 8);
@@ -263,7 +281,7 @@ impl InMemoryMetrics {
                     };
                     buf.extend_from_slice(&val.to_le_bytes());
                 }
-                Ok(buf.into())
+                Ok(Arc::new(MetricChunk::untracked(buf)))
             }
             MetricValue::Binary(_) => {
                 // Build indexed Binary chunk: offset table + values area.
@@ -287,9 +305,32 @@ impl InMemoryMetrics {
                     buf.extend_from_slice(&off.to_le_bytes());
                 }
                 buf.extend_from_slice(&values_area);
-                Ok(buf.into())
+                Ok(Arc::new(MetricChunk::untracked(buf)))
             }
         }
+    }
+}
+
+/// Shared metric bytes whose admission survives reader/cache eviction.
+#[derive(Debug)]
+pub struct MetricChunk {
+    data: Vec<u8>,
+    _allocation: IndexAllocation,
+}
+
+impl MetricChunk {
+    fn untracked(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            _allocation: IndexAllocation::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for MetricChunk {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -300,15 +341,29 @@ pub struct FileMetricReader {
     file: std::fs::File,
     pub columns: Vec<MetricColumnMeta>,
     chunk_cache: Mutex<ChunkCache>,
+    memory: Option<Arc<SharedCacheMemoryPool>>,
 }
 
 impl FileMetricReader {
     /// Create a new file metric reader.
     pub fn new(file: std::fs::File, columns: Vec<MetricColumnMeta>) -> Self {
+        Self::new_with_memory(file, columns, None)
+    }
+
+    /// Create a reader whose decoded chunks retain storage-owned admission.
+    pub fn new_with_memory(
+        file: std::fs::File,
+        columns: Vec<MetricColumnMeta>,
+        memory: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Self {
         Self {
             file,
             columns,
-            chunk_cache: Mutex::new(ChunkCache::new(CHUNK_CACHE_MAX_BYTES)),
+            chunk_cache: Mutex::new(ChunkCache::new_with_memory(
+                CHUNK_CACHE_MAX_BYTES,
+                memory.clone(),
+            )),
+            memory,
         }
     }
 
@@ -378,17 +433,17 @@ impl FileMetricReader {
 
     /// Ensure the chunk containing `doc_id` for column `col` is in the
     /// cache, reading and decompressing from disk if necessary. Returns
-    /// an `Arc<[u8]>` — cheap to clone (refcount bump only).
+    /// an `Arc<MetricChunk>` — cheap to clone (refcount bump only).
     #[allow(clippy::significant_drop_tightening)]
-    fn ensure_chunk(&self, col: usize, doc_id: usize) -> Result<Arc<[u8]>> {
+    fn ensure_chunk(&self, col: usize, doc_id: usize) -> Result<Arc<MetricChunk>> {
         let chunk_idx = doc_id / DOCS_PER_CHUNK;
         self.ensure_chunk_by_idx(col, chunk_idx)
     }
 
     /// Ensure the chunk at `(col, chunk_idx)` is in the cache, reading and
-    /// decompressing from disk if necessary. Returns an `Arc<[u8]>`.
+    /// decompressing from disk if necessary. Returns an `Arc<MetricChunk>`.
     #[allow(clippy::significant_drop_tightening)]
-    fn ensure_chunk_by_idx(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+    fn ensure_chunk_by_idx(&self, col: usize, chunk_idx: usize) -> Result<Arc<MetricChunk>> {
         let key = (col, chunk_idx);
 
         // Check cache first.
@@ -403,7 +458,10 @@ impl FileMetricReader {
         }
 
         // Cache miss: read from file.
-        let meta = &self.columns[col];
+        let meta = self
+            .columns
+            .get(col)
+            .context("metric column outside directory")?;
         if chunk_idx >= meta.chunks.len() {
             bail!(
                 "chunk index {chunk_idx} out of bounds for col {col} \
@@ -412,15 +470,26 @@ impl FileMetricReader {
             );
         }
         let entry = &meta.chunks[chunk_idx];
-        let file_offset = meta.base_offset + u64::from(entry.compressed_offset);
+        let file_offset = meta
+            .base_offset
+            .checked_add(u64::from(entry.compressed_offset))
+            .context("metric file offset overflow")?;
         let compressed_len = entry.compressed_len as usize;
 
+        let mut allocation = IndexAllocation::new(self.memory.clone())?;
+        let _compressed_charge = allocation.temporary(compressed_len)?;
+        let decoded_len = entry.uncompressed_len as usize;
+        allocation.charge(
+            decoded_len
+                .checked_add(std::mem::size_of::<MetricChunk>() + 2 * std::mem::size_of::<usize>())
+                .context("metric chunk allocation overflow")?,
+        )?;
         let mut compressed = vec![0u8; compressed_len];
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
             self.file
-                .read_at(&mut compressed, file_offset)
+                .read_exact_at(&mut compressed, file_offset)
                 .with_context(|| {
                     format!(
                         "failed to read chunk data at offset {file_offset}, len {compressed_len}"
@@ -432,17 +501,23 @@ impl FileMetricReader {
             bail!("FileMetricReader requires Unix (read_at support)");
         }
 
-        let decompressed: Arc<[u8]> =
-            lz4_flex::decompress(&compressed, entry.uncompressed_len as usize)
-                .context("failed to LZ4-decompress metric chunk")?
-                .into();
+        let data = lz4_flex::decompress(&compressed, decoded_len)
+            .context("failed to LZ4-decompress metric chunk")?;
+        ensure!(data.len() == decoded_len, "metric decoded extent mismatch");
+        let decompressed = Arc::new(MetricChunk {
+            data,
+            _allocation: allocation,
+        });
 
         // Insert into cache.
         let mut cache = self
             .chunk_cache
             .lock()
             .map_err(|e| anyhow::anyhow!("chunk cache lock poisoned: {e}"))?;
-        cache.insert(key, Arc::clone(&decompressed));
+        if let Some(existing) = cache.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        cache.insert(key, Arc::clone(&decompressed))?;
 
         Ok(decompressed)
     }
@@ -454,15 +529,15 @@ impl FileMetricReader {
             .iter()
             .map(|c| c.chunks.len() * std::mem::size_of::<ChunkEntry>())
             .sum();
-        // Arc<[u8]> has 2×usize overhead (strong + weak count) per allocation.
+        // Arc<MetricChunk> has 2×usize overhead (strong + weak count) per allocation.
         dir_bytes + CHUNK_CACHE_MAX_BYTES
     }
 
     // ── Chunk-level batch-read methods ─────────────────────────────────
 
     /// Fetch a decompressed chunk by column and chunk index. Returns an
-    /// `Arc<[u8]>` — cheap to clone (refcount bump only).
-    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<[u8]>> {
+    /// `Arc<MetricChunk>` — cheap to clone (refcount bump only).
+    pub fn get_chunk(&self, col: usize, chunk_idx: usize) -> Result<Arc<MetricChunk>> {
         self.ensure_chunk_by_idx(col, chunk_idx)
     }
 
@@ -585,31 +660,33 @@ pub struct ChunkEntry {
 
 /// Bounded LRU cache for decompressed metric chunks.
 ///
-/// Stores `Arc<[u8]>` so callers get a cheap refcount bump instead of
+/// Stores `Arc<MetricChunk>` so callers get a cheap refcount bump instead of
 /// cloning the entire decompressed buffer on every access.
 #[derive(Debug)]
 struct ChunkCache {
-    entries: HashMap<(usize, usize), Arc<[u8]>>,
+    entries: HashMap<(usize, usize), Arc<MetricChunk>>,
     order: VecDeque<(usize, usize)>,
     current_bytes: usize,
     max_bytes: usize,
+    metadata: IndexAllocation,
 }
 
 impl ChunkCache {
-    fn new(max_bytes: usize) -> Self {
+    fn new_with_memory(max_bytes: usize, memory: Option<Arc<SharedCacheMemoryPool>>) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
             current_bytes: 0,
             max_bytes,
+            metadata: IndexAllocation::deferred(memory),
         }
     }
 
-    fn get(&self, key: &(usize, usize)) -> Option<&Arc<[u8]>> {
+    fn get(&self, key: &(usize, usize)) -> Option<&Arc<MetricChunk>> {
         self.entries.get(key)
     }
 
-    fn insert(&mut self, key: (usize, usize), data: Arc<[u8]>) {
+    fn insert(&mut self, key: (usize, usize), data: Arc<MetricChunk>) -> Result<()> {
         let data_len = data.len();
 
         // Evict LRU entries until there is room.
@@ -623,9 +700,58 @@ impl ChunkCache {
 
         // Only insert if it fits (single chunk may exceed budget).
         if self.current_bytes + data_len <= self.max_bytes {
+            let count = self
+                .entries
+                .len()
+                .checked_add(1)
+                .context("metric cache entry count overflow")?;
+            let map = hash_slots(
+                count,
+                std::mem::size_of::<((usize, usize), Arc<MetricChunk>)>(),
+            )?;
+            let deque = slots(
+                count
+                    .checked_next_power_of_two()
+                    .context("metric cache order overflow")?
+                    .max(4),
+                std::mem::size_of::<(usize, usize)>(),
+            )?;
+            let required = map
+                .checked_add(deque)
+                .context("metric cache metadata overflow")?;
+            let old = self.metadata.reserved_bytes();
+            let _replacement = if required > old {
+                self.metadata.temporary(old)?
+            } else {
+                None
+            };
+            self.metadata.resize(required.max(old))?;
+            self.entries.try_reserve(1)?;
+            self.order.try_reserve(1)?;
             self.current_bytes += data_len;
             self.order.push_back(key);
             self.entries.insert(key, data);
+        }
+        Ok(())
+    }
+
+    fn reclaim_one(&mut self) -> bool {
+        let candidate = self.order.iter().position(|key| {
+            self.entries
+                .get(key)
+                .is_some_and(|value| Arc::strong_count(value) == 1)
+        });
+        let Some(index) = candidate else {
+            return false;
+        };
+        let Some(key) = self.order.remove(index) else {
+            return false;
+        };
+        if let Some(data) = self.entries.remove(&key) {
+            self.current_bytes -= data.len();
+            true
+        } else {
+            false
         }
     }
 }
@@ -720,6 +846,8 @@ impl StarTreeIndex {
 ///    pre-computed aggregate row to each node.
 #[derive(Debug)]
 pub struct StarTreeBuilder {
+    memory: SealMemory,
+    reservations: Vec<WorkerMemoryReservation>,
     config: StarTreeConfig,
 
     /// The growing "document table": rows are appended as star nodes and
@@ -759,37 +887,19 @@ impl StarTreeBuilder {
     /// This is the main entry point. It runs all three construction phases
     /// and returns the finished index.
     pub fn build(batches: &[RecordBatch], config: &StarTreeConfig) -> Result<StarTreeIndex> {
+        Self::build_with_memory(batches, config, SealMemory::default()).map(|(index, _)| index)
+    }
+
+    pub(crate) fn build_with_memory(
+        batches: &[RecordBatch],
+        config: &StarTreeConfig,
+        memory: SealMemory,
+    ) -> Result<(StarTreeIndex, Vec<WorkerMemoryReservation>)> {
         if batches.is_empty() {
             bail!("batches must not be empty");
         }
 
-        // Phase 1: Sort and aggregate raw records.
-        let AggregatedResult {
-            batch,
-            dictionaries,
-        } = sort_and_aggregate(batches, config)?;
-
-        let schema = batch.schema();
-        let num_dimensions = config.dimensions_split_order.len();
-
-        // Derive metric specs from the schema (columns after dimensions).
-        let metric_specs = derive_metric_specs(&schema, num_dimensions, config)?;
-
-        // Decompose the initial batch into column-oriented Vecs for efficient
-        // row-level access and appending.
-        let (dim_columns, metric_columns) = decompose_batch(&batch, num_dimensions)?;
-
-        let mut builder = Self {
-            config: config.clone(),
-            dim_columns,
-            metric_columns,
-            num_dimensions,
-            nodes: Vec::new(),
-            dictionaries,
-            metric_specs,
-        };
-
-        let total_rows = batch.num_rows();
+        let (mut builder, total_rows) = Self::prepare_build(batches, config, memory)?;
 
         if total_rows > i32::MAX as usize {
             bail!(
@@ -811,6 +921,7 @@ impl StarTreeBuilder {
             first_child_id: -1,
             last_child_id: -1,
         };
+        builder.admit_nodes(1)?;
         builder.nodes.push(root);
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -820,12 +931,106 @@ impl StarTreeBuilder {
         // Phase 3: Create aggregated docs (bottom-up).
         builder.create_aggregated_docs(0)?;
 
+        let dim_columns = builder.pack_dimensions()?;
+
+        let num_docs = builder.dim_columns[0].len();
+
+        // Create in-memory metric store from the builder's metric columns.
+        let metric_store = MetricStore::InMemory(InMemoryMetrics {
+            columns: builder.metric_columns,
+        });
+
+        Ok((
+            StarTreeIndex {
+                nodes: builder.nodes,
+                dictionaries: builder.dictionaries,
+                metric_specs: builder.metric_specs,
+                dim_columns,
+                num_docs,
+                metric_store,
+            },
+            builder.reservations,
+        ))
+    }
+
+    fn prepare_build(
+        batches: &[RecordBatch],
+        config: &StarTreeConfig,
+        memory: SealMemory,
+    ) -> Result<(Self, usize)> {
+        let mut phase_one = memory.reserve(build_memory::initial_bytes(batches, config)?)?;
+
+        // Phase 1: Sort and aggregate raw records.
+        let AggregatedResult {
+            batch,
+            dictionaries,
+        } = sort_and_aggregate(batches, config)?;
+
+        let schema = batch.schema();
+        let num_dimensions = config.dimensions_split_order.len();
+
+        // Derive metric specs from the schema (columns after dimensions).
+        let metric_specs = derive_metric_specs(&schema, num_dimensions, config)?;
+
+        let mut decompose_bytes =
+            build_memory::document_bytes(num_dimensions, metric_specs.len(), batch.num_rows())?;
+        for array in batch.columns() {
+            if array.data_type() == &DataType::Binary {
+                let array = array.as_binary::<i32>();
+                for row in 0..array.len() {
+                    build_memory::add(&mut decompose_bytes, array.value(row).len())?;
+                }
+            }
+        }
+        let decompose = memory.reserve(decompose_bytes)?;
+
+        // Decompose the initial batch into column-oriented Vecs for efficient
+        // row-level access and appending.
+        let (dim_columns, metric_columns) = decompose_batch(&batch, num_dimensions)?;
+        let total_rows = batch.num_rows();
+        drop(batch);
+        if let Some(reservation) = &mut phase_one {
+            let bytes = dictionaries.iter().try_fold(0usize, |bytes, dictionary| {
+                bytes
+                    .checked_add(dictionary.allocation_bytes()?)
+                    .context("dictionary byte size overflow")
+            })?;
+            reservation.try_resize(bytes)?;
+        }
+
+        let builder = Self {
+            memory,
+            reservations: phase_one.into_iter().chain(decompose).collect(),
+            config: config.clone(),
+            dim_columns,
+            metric_columns,
+            num_dimensions,
+            nodes: Vec::new(),
+            dictionaries,
+            metric_specs,
+        };
+        Ok((builder, total_rows))
+    }
+
+    fn pack_dimensions(&mut self) -> Result<Vec<BitPackedColumn>> {
         // Build bit-packed dimension columns.
-        let dim_columns: Vec<BitPackedColumn> = (0..num_dimensions)
+        let mut packed_bytes = 0;
+        for (dictionary, column) in self.dictionaries.iter().zip(&self.dim_columns) {
+            build_memory::add(
+                &mut packed_bytes,
+                build_memory::slots(
+                    column.len(),
+                    usize::from(bits_for_cardinality(dictionary.len())),
+                )?
+                .div_ceil(8),
+            )?;
+        }
+        self.admit(packed_bytes)?;
+        let dim_columns: Vec<BitPackedColumn> = (0..self.num_dimensions)
             .map(|d| {
-                let cardinality = builder.dictionaries[d].len();
+                let cardinality = self.dictionaries[d].len();
                 let bit_width = bits_for_cardinality(cardinality);
-                let values = &builder.dim_columns[d];
+                let values = &self.dim_columns[d];
 
                 let num_values = values.len();
                 let total_bits = num_values * bit_width as usize;
@@ -848,22 +1053,102 @@ impl StarTreeBuilder {
                 }
             })
             .collect();
+        Ok(dim_columns)
+    }
 
-        let num_docs = builder.dim_columns[0].len();
+    fn admit(&mut self, bytes: usize) -> Result<()> {
+        if let Some(reservation) = self.memory.reserve(bytes)? {
+            self.reservations.push(reservation);
+        }
+        Ok(())
+    }
 
-        // Create in-memory metric store from the builder's metric columns.
-        let metric_store = MetricStore::InMemory(InMemoryMetrics {
-            columns: builder.metric_columns,
-        });
+    fn admit_nodes(&mut self, additional: usize) -> Result<()> {
+        let needed = self
+            .nodes
+            .len()
+            .checked_add(additional)
+            .context("star-tree node count overflow")?;
+        ensure!(
+            i32::try_from(needed).is_ok(),
+            "star-tree node count exceeds i32 address space"
+        );
+        if needed > self.nodes.capacity() {
+            let capacity = build_memory::capacity(self.nodes.capacity(), needed);
+            let _replacement = self.memory.reserve(build_memory::slots(
+                self.nodes.capacity(),
+                std::mem::size_of::<StarTreeNode>(),
+            )?)?;
+            self.admit(build_memory::slots(
+                capacity - self.nodes.capacity(),
+                std::mem::size_of::<StarTreeNode>(),
+            )?)?;
+            self.nodes
+                .try_reserve_exact(capacity - self.nodes.len())
+                .context("allocate admitted star-tree nodes")?;
+        }
+        Ok(())
+    }
 
-        Ok(StarTreeIndex {
-            nodes: builder.nodes,
-            dictionaries: builder.dictionaries,
-            metric_specs: builder.metric_specs,
-            dim_columns,
-            num_docs,
-            metric_store,
-        })
+    fn admit_documents(&mut self, additional: usize, binary_bytes: usize) -> Result<()> {
+        let mut bytes = binary_bytes;
+        let mut replacement_bytes = 0;
+        for column in &self.dim_columns {
+            let needed = column
+                .len()
+                .checked_add(additional)
+                .context("star-tree document count overflow")?;
+            ensure!(
+                i32::try_from(needed).is_ok(),
+                "star-tree document count exceeds i32 address space"
+            );
+            let capacity = build_memory::capacity(column.capacity(), needed);
+            if capacity > column.capacity() {
+                build_memory::add(
+                    &mut replacement_bytes,
+                    build_memory::slots(column.capacity(), std::mem::size_of::<i32>())?,
+                )?;
+            }
+            build_memory::add(
+                &mut bytes,
+                build_memory::slots(capacity - column.capacity(), std::mem::size_of::<i32>())?,
+            )?;
+        }
+        for column in &self.metric_columns {
+            let needed = column
+                .len()
+                .checked_add(additional)
+                .context("star-tree document count overflow")?;
+            let capacity = build_memory::capacity(column.capacity(), needed);
+            if capacity > column.capacity() {
+                build_memory::add(
+                    &mut replacement_bytes,
+                    build_memory::slots(column.capacity(), std::mem::size_of::<MetricValue>())?,
+                )?;
+            }
+            build_memory::add(
+                &mut bytes,
+                build_memory::slots(
+                    capacity - column.capacity(),
+                    std::mem::size_of::<MetricValue>(),
+                )?,
+            )?;
+        }
+        let _replacement = self.memory.reserve(replacement_bytes)?;
+        self.admit(bytes)?;
+        for column in &mut self.dim_columns {
+            let capacity = build_memory::capacity(column.capacity(), column.len() + additional);
+            column
+                .try_reserve_exact(capacity - column.len())
+                .context("allocate admitted dimension documents")?;
+        }
+        for column in &mut self.metric_columns {
+            let capacity = build_memory::capacity(column.capacity(), column.len() + additional);
+            column
+                .try_reserve_exact(capacity - column.len())
+                .context("allocate admitted metric documents")?;
+        }
+        Ok(())
     }
 
     /// Phase 2: Recursively build the tree by splitting on dimensions.
@@ -880,6 +1165,12 @@ impl StarTreeBuilder {
         }
 
         // Group records by the current dimension value.
+        let group_rows =
+            usize::try_from(end_doc - start_doc).context("invalid star-tree group range")?;
+        let _groups_reservation = self.memory.reserve(build_memory::slots(
+            group_rows,
+            std::mem::size_of::<(i32, i32, i32)>(),
+        )?)?;
         let groups = self.group_by_dimension(start_doc, end_doc, dimension_level);
 
         if groups.is_empty() {
@@ -888,6 +1179,7 @@ impl StarTreeBuilder {
 
         // Create one child node per distinct dimension value.
         let first_child_idx = self.nodes.len();
+        self.admit_nodes(groups.len() + usize::from(groups.len() > 1))?;
 
         for &(dim_value, group_start, group_end) in &groups {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -958,7 +1250,7 @@ impl StarTreeBuilder {
         dimension_level: usize,
     ) -> Vec<(i32, i32, i32)> {
         let dim_col = &self.dim_columns[dimension_level];
-        let mut groups = Vec::new();
+        let mut groups = Vec::with_capacity(end_doc.saturating_sub(start_doc) as usize);
 
         let start = start_doc as usize;
         let end = end_doc as usize;
@@ -1008,6 +1300,43 @@ impl StarTreeBuilder {
 
         // Copy the range of rows.
         let num_rows = end - start;
+        let copied_bytes =
+            build_memory::document_bytes(self.num_dimensions, self.metric_columns.len(), num_rows)?
+                .checked_add(build_memory::binary_bytes(
+                    &self.metric_columns,
+                    start,
+                    end,
+                )?)
+                .context("star node copy size overflow")?;
+        // Copies, reordered columns and aggregate output coexist. Each is
+        // bounded by this range, not by all previously generated documents.
+        let _copies = self.memory.reserve(copied_bytes)?;
+        let _reorder = self.memory.reserve(copied_bytes)?;
+        let _aggregate = self.memory.reserve(copied_bytes)?;
+        let maximum_sketch = self
+            .metric_columns
+            .iter()
+            .flat_map(|column| &column[start..end])
+            .filter_map(|value| match value {
+                MetricValue::Binary(value) => Some(value.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let _hll = self
+            .memory
+            .reserve(build_memory::slots(maximum_sketch, 2)?)?;
+        let index_bytes = build_memory::slots(
+            num_rows,
+            std::mem::size_of::<usize>() + std::mem::size_of::<u32>(),
+        )?;
+        let dimension_sort_bytes =
+            build_memory::slots(num_rows, self.num_dimensions * std::mem::size_of::<i32>())?;
+        let _sort = self.memory.reserve(
+            index_bytes
+                .checked_add(dimension_sort_bytes)
+                .context("star node sort size overflow")?,
+        )?;
         let mut copied_dims: Vec<Vec<i32>> = self
             .dim_columns
             .iter()
@@ -1025,7 +1354,7 @@ impl StarTreeBuilder {
         // Sort by remaining dimensions (all dimensions after the current one).
         // The current dimension is now all STAR_VALUE so it won't differentiate,
         // but we sort by all dimensions for correctness.
-        let sort_indices = sort_rows_by_dimensions(&copied_dims, num_rows)?;
+        let sort_indices = sort_rows_by_dimensions(&copied_dims, num_rows);
         apply_sort_order_dims(&mut copied_dims, &sort_indices);
         apply_sort_order_metrics(&mut copied_metrics, &sort_indices);
 
@@ -1035,6 +1364,10 @@ impl StarTreeBuilder {
             &copied_metrics,
             &self.metric_specs,
             self.num_dimensions,
+        )?;
+        self.admit_documents(
+            agg_dims[0].len(),
+            build_memory::binary_bytes(&agg_metrics, 0, agg_dims[0].len())?,
         )?;
 
         // Append the aggregated rows to the document table.
@@ -1075,6 +1408,10 @@ impl StarTreeBuilder {
 
         // Internal node: first recurse into all children.
         let child_range = first_child as usize..last_child as usize;
+        let _child_indices = self.memory.reserve(build_memory::slots(
+            child_range.len(),
+            std::mem::size_of::<usize>() + std::mem::size_of::<i32>(),
+        )?)?;
         let child_indices: Vec<usize> = child_range.collect();
 
         for &child_idx in &child_indices {
@@ -1115,6 +1452,27 @@ impl StarTreeBuilder {
         if start >= end {
             bail!("cannot aggregate empty range [{start_doc}..{end_doc})");
         }
+        let binary_bytes = self
+            .metric_columns
+            .iter()
+            .try_fold(0usize, |bytes, column| {
+                let payload = match &column[start] {
+                    MetricValue::Binary(value) => value.len(),
+                    _ => 0,
+                };
+                bytes
+                    .checked_add(payload)
+                    .context("star-tree aggregate payload overflow")
+            })?;
+        self.admit_documents(1, binary_bytes)?;
+        let temporary_bytes =
+            build_memory::document_bytes(self.num_dimensions, self.metric_specs.len(), 1)?;
+        let _aggregate = self.memory.reserve(
+            temporary_bytes
+                .checked_add(binary_bytes)
+                .and_then(|bytes| bytes.checked_add(binary_bytes))
+                .context("star-tree aggregate scratch overflow")?,
+        )?;
 
         // Dimension values: use STAR_VALUE for dimensions that vary, or the
         // single value if all rows agree. For the aggregated doc, we use the
@@ -1158,6 +1516,27 @@ impl StarTreeBuilder {
 
         // Dimension values from the first doc.
         let first = doc_ids[0] as usize;
+        let binary_bytes = self
+            .metric_columns
+            .iter()
+            .try_fold(0usize, |bytes, column| {
+                let payload = match &column[first] {
+                    MetricValue::Binary(value) => value.len(),
+                    _ => 0,
+                };
+                bytes
+                    .checked_add(payload)
+                    .context("star-tree aggregate payload overflow")
+            })?;
+        self.admit_documents(1, binary_bytes)?;
+        let temporary_bytes =
+            build_memory::document_bytes(self.num_dimensions, self.metric_specs.len(), 1)?;
+        let _aggregate = self.memory.reserve(
+            temporary_bytes
+                .checked_add(binary_bytes)
+                .and_then(|bytes| bytes.checked_add(binary_bytes))
+                .context("star-tree aggregate scratch overflow")?,
+        )?;
         let mut dim_values: Vec<i32> = Vec::with_capacity(self.num_dimensions);
         for d in 0..self.num_dimensions {
             dim_values.push(self.dim_columns[d][first]);
@@ -1308,34 +1687,16 @@ fn decompose_batch(batch: &RecordBatch, num_dimensions: usize) -> Result<ColumnS
 }
 
 /// Sort rows by all dimension columns (ascending). Returns the sort indices.
-fn sort_rows_by_dimensions(dim_columns: &[Vec<i32>], num_rows: usize) -> Result<Vec<usize>> {
-    if num_rows <= 1 {
-        return Ok((0..num_rows).collect());
-    }
-
-    // Build Arrow arrays for lexsort.
-    let sort_columns: Vec<SortColumn> = dim_columns
-        .iter()
-        .map(|col| {
-            let array: ArrayRef = Arc::new(Int32Array::from(col.clone()));
-            SortColumn {
-                values: array,
-                options: Some(SortOptions {
-                    descending: false,
-                    nulls_first: false,
-                }),
-            }
-        })
-        .collect();
-
-    let indices = lexsort_to_indices(&sort_columns, None)
-        .context("lexsort_to_indices failed during star node creation")?;
-
-    let mut result = Vec::with_capacity(num_rows);
-    for i in 0..indices.len() {
-        result.push(indices.value(i) as usize);
-    }
-    Ok(result)
+fn sort_rows_by_dimensions(dim_columns: &[Vec<i32>], num_rows: usize) -> Vec<usize> {
+    let mut result: Vec<usize> = (0..num_rows).collect();
+    result.sort_unstable_by(|left, right| {
+        dim_columns
+            .iter()
+            .map(|column| column[*left].cmp(&column[*right]))
+            .find(|ordering| *ordering != std::cmp::Ordering::Equal)
+            .unwrap_or_else(|| left.cmp(right))
+    });
+    result
 }
 
 /// Apply a sort permutation to dimension columns (in-place).
@@ -1366,8 +1727,12 @@ fn aggregate_consecutive_rows(
     let num_rows = dim_columns[0].len();
     let num_metrics = metric_columns.len();
 
-    let mut out_dims: Vec<Vec<i32>> = (0..num_dimensions).map(|_| Vec::new()).collect();
-    let mut out_metrics: Vec<Vec<MetricValue>> = (0..num_metrics).map(|_| Vec::new()).collect();
+    let mut out_dims: Vec<Vec<i32>> = (0..num_dimensions)
+        .map(|_| Vec::with_capacity(num_rows))
+        .collect();
+    let mut out_metrics: Vec<Vec<MetricValue>> = (0..num_metrics)
+        .map(|_| Vec::with_capacity(num_rows))
+        .collect();
 
     if num_rows == 0 {
         return Ok((out_dims, out_metrics));
@@ -1529,6 +1894,125 @@ mod tests {
     use super::*;
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     use crate::star_tree::dictionary::STAR_VALUE;
+
+    fn managed_metric_fixture(
+        pool: Arc<SharedCacheMemoryPool>,
+        claimed_decoded: u32,
+    ) -> (tempfile::NamedTempFile, FileMetricReader) {
+        use std::io::Write;
+        let raw = 42i64.to_le_bytes();
+        let compressed = lz4_flex::compress(&raw);
+        let mut file = tempfile::NamedTempFile::new().expect("metric file");
+        file.write_all(&compressed)
+            .expect("write compressed fixture");
+        let columns = vec![MetricColumnMeta {
+            tag: METRIC_TAG_INT64,
+            base_offset: 0,
+            chunks: vec![ChunkEntry {
+                compressed_offset: 0,
+                compressed_len: u32::try_from(compressed.len()).expect("fixture extent"),
+                uncompressed_len: claimed_decoded,
+            }],
+        }];
+        let reader = FileMetricReader::new_with_memory(
+            file.reopen().expect("immutable metric reader"),
+            columns,
+            Some(pool),
+        );
+        (file, reader)
+    }
+
+    #[test]
+    fn metric_chunk_charge_survives_reader_drop_and_idle_chunk_can_be_reclaimed() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024 * 1024));
+        let (_file, reader) = managed_metric_fixture(pool.clone(), 8);
+        let chunk = reader.get_chunk(0, 0).expect("admitted metric chunk");
+        let bytes = chunk._allocation.reserved_bytes();
+        assert!(bytes >= chunk.len());
+        assert_eq!(
+            FileMetricReader::read_i64_from_chunk(&chunk, 0).expect("metric value"),
+            42
+        );
+        assert!(!reader.chunk_cache.lock().expect("cache lock").reclaim_one());
+        drop(reader);
+        assert_eq!(pool.snapshot().metadata_bytes, bytes);
+        assert_eq!(
+            FileMetricReader::read_i64_from_chunk(&chunk, 0).expect("pinned metric value"),
+            42
+        );
+        drop(chunk);
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+
+        let (_file, reader) = managed_metric_fixture(pool.clone(), 8);
+        drop(reader.get_chunk(0, 0).expect("cache chunk"));
+        let before = pool.snapshot().metadata_bytes;
+        assert!(reader.chunk_cache.lock().expect("cache lock").reclaim_one());
+        assert!(pool.snapshot().metadata_bytes < before);
+        drop(reader);
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+    }
+
+    #[test]
+    fn oversized_metric_header_is_denied_before_decompression_and_releases_scratch() {
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024));
+        let (_file, reader) = managed_metric_fixture(pool.clone(), u32::MAX);
+        let error = reader.get_chunk(0, 0).expect_err("header admission denied");
+        assert!(error.chain().any(|cause| matches!(
+            cause.downcast_ref::<datafusion::common::DataFusionError>(),
+            Some(datafusion::common::DataFusionError::ResourcesExhausted(_))
+        )));
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn worker_budget_retains_index_allocations_and_releases_on_failure() {
+        use crate::cache_memory_pool::SharedCacheMemoryPool;
+        use crate::ingestion::seal_resources::SealLimiter;
+
+        let batch = make_batch(
+            &["US", "US", "CA", "CA"],
+            &["A", "B", "C", "D"],
+            &[1, 2, 3, 4],
+        );
+        let mut config = simple_config();
+        config.max_leaf_records = 1;
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024 * 1024));
+        let limiter = SealLimiter::with_memory(1, Arc::clone(&pool)).unwrap();
+        let (index, reservations) = limiter
+            .run("events", async {
+                StarTreeBuilder::build_with_memory(&[batch.clone()], &config, SealMemory::current())
+            })
+            .await
+            .unwrap();
+        assert!(
+            index.num_docs > batch.num_rows(),
+            "fixture must exercise recursive aggregate expansion"
+        );
+        assert!(
+            pool.snapshot().seal_scratch_bytes > 0,
+            "built index allocations stay admitted until their owner releases them"
+        );
+        drop(index);
+        drop(reservations);
+        assert_eq!(pool.snapshot().total_bytes, 0);
+
+        let denied_pool = Arc::new(SharedCacheMemoryPool::new(1));
+        let denied = SealLimiter::with_memory(1, Arc::clone(&denied_pool)).unwrap();
+        let result = denied
+            .run("events", async {
+                StarTreeBuilder::build_with_memory(&[batch], &config, SealMemory::current())
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "an indivisible build must fail admission before allocating"
+        );
+        assert_eq!(
+            denied_pool.snapshot().total_bytes,
+            0,
+            "error releases every grant"
+        );
+    }
 
     // ─── Test helpers ────────────────────────────────────────────────────
 

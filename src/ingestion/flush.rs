@@ -17,11 +17,15 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::concat_batches;
+
 use datafusion::arrow::datatypes::SchemaRef;
 
+use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::parquet::file::reader::FileReader;
 
+use super::seal_resources::{SealMemory, SealPhaseTimer, spawn_seal_blocking};
 use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+
 use crate::cube_index::CUBE_INDEX_FILENAME;
 use crate::cube_index::builder::CubeIndexBuilder;
 use crate::inverted_index;
@@ -45,6 +49,8 @@ pub struct IcebergSegmentWrite<'a> {
     pub watermark: &'a crate::iceberg_sink::OffsetWatermark,
     /// Parquet write tuning (bloom + sorted/no-dict encodings) for the copy.
     pub write_config: crate::iceberg_sink::SegmentWriteConfig<'a>,
+    /// Dirty validity blobs staged before the atomic data/watermark append.
+    pub validity: Option<&'a crate::shared_validity::StagedValidityDelta>,
 }
 
 impl std::fmt::Debug for IcebergSegmentWrite<'_> {
@@ -142,10 +148,6 @@ pub async fn flush_batches(
 }
 
 #[expect(
-    clippy::too_many_lines,
-    reason = "flush orchestration is inherently sequential; splitting would scatter related logic"
-)]
-#[expect(
     clippy::too_many_arguments,
     reason = "flush needs all these parameters; a config struct would add indirection for no benefit"
 )]
@@ -165,6 +167,53 @@ pub async fn flush_batches_with_cube(
     latest_offset: i64,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
     iceberg_write: Option<IcebergSegmentWrite<'_>>,
+) -> Result<Option<SegmentMetadata>> {
+    flush_batches_with_cube_and_plan(
+        batches,
+        table_name,
+        data_dir,
+        schema,
+        star_tree_config,
+        cube_index_config,
+        inverted_index_columns,
+        bloom_filter_columns,
+        range_index_columns,
+        sorted_column,
+        no_dictionary_columns,
+        partition,
+        latest_offset,
+        object_store_config,
+        iceberg_write,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "flush orchestration is inherently sequential; splitting would scatter related logic"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same explicit flush inputs plus retained prepaid plan"
+)]
+pub(crate) async fn flush_batches_with_cube_and_plan(
+    batches: Vec<RecordBatch>,
+    table_name: &str,
+    data_dir: &Path,
+    schema: SchemaRef,
+    star_tree_config: Option<&StarTreeConfig>,
+    cube_index_config: Option<&StarTreeConfig>,
+    inverted_index_columns: Option<&[String]>,
+    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
+    range_index_columns: Option<&[String]>,
+    sorted_column: Option<&str>,
+    no_dictionary_columns: Option<&[String]>,
+    partition: i32,
+    latest_offset: i64,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    iceberg_write: Option<IcebergSegmentWrite<'_>>,
+    registry: Option<super::pending_seal::RetainedRegistryPlan>,
 ) -> Result<Option<SegmentMetadata>> {
     // Fast path: nothing to write when all batches are empty.
     let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -253,13 +302,25 @@ pub async fn flush_batches_with_cube(
 
     // Merge all batches into a single RecordBatch, then drop the source
     // batches to free memory before sorting.
+    let concatenate_timer = SealPhaseTimer::start(table_name, "concatenate");
+    let memory = SealMemory::current().with_registry(registry);
+    let concatenate_bytes = batches.iter().try_fold(0usize, |bytes, batch| {
+        bytes
+            .checked_add(batch.get_array_memory_size())
+            .context("seal concatenation size overflow")
+    })?;
+    let mut concatenate_reservation = memory.reserve(concatenate_bytes)?;
     let merged = concat_batches(&schema, &batches)
         .context("failed to concatenate record batches for flush")?;
+    let merged = memory.claim_batch(merged, &mut concatenate_reservation)?;
+    drop(concatenate_reservation);
     drop(batches);
+    drop(concatenate_timer);
 
     // Sort by the configured column so Parquet row group stats enable pruning.
     let merged = if let Some(col_name) = sorted_column {
-        sort_batch_by_column(&merged, col_name)?
+        let _sort_timer = SealPhaseTimer::start(table_name, "sort");
+        sort_batch_by_column(&merged, col_name, &memory)?
     } else {
         merged
     };
@@ -269,28 +330,30 @@ pub async fn flush_batches_with_cube(
     // Three seal modes, distinguished by `iceberg_write` and `object_store_config`:
     //   M3 (Iceberg sink): write the data ONCE through the sink — no local file,
     //     no `tables/…` upload — and record the Iceberg data-file URL.
-    //   M2 (object store, no sink): serialize `merged` to a `Vec<u8>` in memory
-    //     and PUT it straight to S3 in the upload block below — NO local
-    //     `data.parquet` (or `.tmp`) is ever created. The in-memory `merged` batch
-    //     is the source for every index, so a local file serves no purpose.
-    //   M1 (local-only): write the local `data.parquet` via ArrowWriter (carrying
-    //     bloom props) as before.
+    //   M2 (object store, no sink): encode to an ephemeral spill, then upload in
+    //     admitted parts. No durable local data.parquet is retained. The merged
+    //     batch supplies every index; the spill exists only to bound upload RAM.
+    //   M1 (local-only): write local data.parquet with admitted row-group encoding.
     //
-    // `m2_parquet_bytes` carries the M2 buffer to the upload block; it is `None`
-    // for M1 (which wrote a local file) and M3 (which committed via the sink).
-    let mut m2_parquet_bytes: Option<Vec<u8>> = None;
+    // The optional spool owns and removes the temporary M2 file on error or
+    // cancellation. It is absent for local-only and Iceberg sink commits.
+    let encode_timer = SealPhaseTimer::start(table_name, "encode_and_commit");
+    let mut m2_parquet_spool: Option<tempfile::NamedTempFile> = None;
     let (size_bytes, single_write_location) = if let Some(iw) = &iceberg_write {
         let info = iw
             .sink
-            .commit_segment(crate::iceberg_sink::SegmentCommit {
-                table: table_name,
-                arrow_schema: schema.as_ref(),
-                batches: std::slice::from_ref(&merged),
-                segment_id: &segment_id,
-                watermark: iw.watermark,
-                schema_id: 0,
-                write_config: iw.write_config,
-            })
+            .commit_segment_with_validity(
+                crate::iceberg_sink::SegmentCommit {
+                    table: table_name,
+                    arrow_schema: schema.as_ref(),
+                    batches: std::slice::from_ref(&merged),
+                    segment_id: &segment_id,
+                    watermark: iw.watermark,
+                    schema_id: 0,
+                    write_config: iw.write_config,
+                },
+                iw.validity,
+            )
             .await
             .with_context(|| {
                 format!("single-copy: Iceberg commit failed for segment '{segment_id}'")
@@ -304,20 +367,17 @@ pub async fn flush_batches_with_cube(
         };
         (data_file.size_bytes, Some(data_file.url))
     } else if object_store_config.is_some() {
-        // M2 (object store configured, no Iceberg sink): serialize `merged`
-        // directly to an in-memory Parquet buffer — NO local file. The buffer is
-        // PUT straight to S3 in the upload block below. Built exactly like
-        // `crate::indexer::build_bloom_parquet_bytes` so the uploaded Parquet
-        // carries the same bloom/encoding properties the local writer used. The
-        // serialization is CPU-bound, so run it on a blocking thread to avoid
-        // starving the tokio runtime (mirrors the index builds below).
+        // Encode on a blocking worker into an ephemeral spill. Encoding and
+        // subsequent multipart uploads have separate admitted memory quotas.
         let schema_for_write = Arc::clone(&schema);
         let merged_for_write = merged.clone();
         let bloom = bloom_filter_columns.map(<[_]>::to_vec);
         let no_dict = no_dictionary_columns.map(<[_]>::to_vec);
         let sorted = sorted_column.map(str::to_owned);
-        let buf = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-            let mut buf = Vec::new();
+        let write_memory = memory.clone();
+        let spool = spawn_seal_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
+            let mut spool =
+                tempfile::NamedTempFile::new().context("create bounded seal encoding spill")?;
             let sorting =
                 crate::segment::resolve_sorting_columns(&schema_for_write, sorted.as_deref());
             let props = build_writer_properties(
@@ -327,26 +387,24 @@ pub async fn flush_batches_with_cube(
                 sorted.as_deref(),
                 no_dict.as_deref(),
             );
-            let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-                &mut buf,
-                Arc::clone(&schema_for_write),
-                Some(props),
-            )
-            .context("failed to create ArrowWriter for M2 in-memory flush")?;
-            writer
-                .write(&merged_for_write)
-                .context("failed to write merged batch to in-memory Parquet")?;
-            writer
-                .close()
-                .context("failed to close ArrowWriter for M2 in-memory flush")?;
-            Ok(buf)
+            super::parquet_seal::write_parquet(
+                spool.as_file_mut(),
+                &merged_for_write,
+                props,
+                &write_memory,
+            )?;
+            Ok(spool)
         })
         .await
-        .context("M2 in-memory Parquet serialization task panicked")?
-        .context("M2 in-memory Parquet serialization failed during flush")?;
+        .context("M2 spill Parquet serialization task panicked")?
+        .context("M2 spill Parquet serialization failed during flush")?;
 
-        let size_bytes = u64::try_from(buf.len()).context("M2 Parquet size exceeds u64")?;
-        m2_parquet_bytes = Some(buf);
+        let size_bytes = spool
+            .as_file()
+            .metadata()
+            .context("stat seal encoding spill")?
+            .len();
+        m2_parquet_spool = Some(spool);
         (size_bytes, None)
     } else {
         // M1 (local-only, no object store): write data.parquet into the segment
@@ -371,21 +429,16 @@ pub async fn flush_batches_with_cube(
                 sorted_column,
                 no_dictionary_columns,
             );
-            let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-                file,
-                Arc::clone(&schema),
-                Some(props),
-            )
-            .context("failed to create ArrowWriter for flush")?;
-            writer
-                .write(&merged)
-                .context("failed to write merged batch to Parquet")?;
-            writer
-                .close()
-                .context("failed to close ArrowWriter for flush")?;
-            file_for_sync
-                .sync_all()
-                .context("failed to fsync temp Parquet file")?;
+            let write_memory = memory.clone();
+            let write_batch = merged.clone();
+            spawn_seal_blocking(move || -> Result<()> {
+                super::parquet_seal::write_parquet(file, &write_batch, props, &write_memory)?;
+                file_for_sync
+                    .sync_all()
+                    .context("failed to fsync temp Parquet file")
+            })
+            .await
+            .context("local seal encoder task panicked")??;
             std::fs::rename(&tmp_parquet_path, &parquet_path).with_context(|| {
                 format!(
                     "failed to rename Parquet file: {} -> {}",
@@ -406,6 +459,8 @@ pub async fn flush_batches_with_cube(
             .len();
         (size_bytes, None)
     };
+
+    drop(encode_timer);
 
     // Record the bloom filter config hash whenever bloom filters were written
     // into the Parquet above (via build_writer_properties). Without this,
@@ -436,18 +491,24 @@ pub async fn flush_batches_with_cube(
     // Build star-tree index inline if the table has a star-tree config.
     // The build is CPU-intensive, so run it on a blocking thread to avoid
     // starving the tokio async runtime.
+    let index_timer = SealPhaseTimer::start(table_name, "index_build");
     let (index_config_hash, index_size_bytes, indexed_at) = if let Some(config) = star_tree_config {
+        let index_memory = memory.clone();
         let config_clone = config.clone();
         let seg_dir = segment_dir.clone();
         let (idx_size, config_hash) =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, String)> {
-                let index = StarTreeBuilder::build(&[merged], &config_clone)
-                    .context("failed to build star-tree index during flush")?;
+            spawn_seal_blocking(move || -> anyhow::Result<(u64, String)> {
+                let (index, _index_reservations) = StarTreeBuilder::build_with_memory(
+                    &[merged],
+                    &config_clone,
+                    index_memory.clone(),
+                )
+                .context("failed to build star-tree index during flush")?;
 
                 let tmp_path = seg_dir.join(format!("{STAR_TREE_INDEX_FILENAME}.tmp"));
                 let final_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
                 index
-                    .write_to(&tmp_path)
+                    .write_to_with_memory(&tmp_path, &index_memory)
                     .context("failed to write star-tree index temp file")?;
                 std::fs::File::open(&tmp_path)
                     .and_then(|f| f.sync_all())
@@ -481,10 +542,18 @@ pub async fn flush_batches_with_cube(
 
     // Build cube index if configured.
     if let Some((cube_config, cube_batch)) = cube_build_input {
+        let cube_memory = memory.clone();
         let seg_dir = segment_dir.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let cube_batch = CubeIndexBuilder::build(&[cube_batch], &cube_config)
-                .context("failed to build cube index during flush")?;
+        spawn_seal_blocking(move || -> anyhow::Result<()> {
+            let schema = CubeIndexBuilder::output_schema(&cube_batch, &cube_config);
+            let level_count = CubeIndexBuilder::level_count(&cube_config)?;
+            let levels = (0..level_count).map(|mask| {
+                let mut charge =
+                    super::index_memory::cube_charge(&cube_batch, &cube_config, &cube_memory)?;
+                let level = CubeIndexBuilder::build_level(&cube_batch, &cube_config, mask)
+                    .context("failed to build cube rollup during flush")?;
+                cube_memory.claim_batch(level, &mut charge)
+            });
 
             let cube_final = seg_dir.join(CUBE_INDEX_FILENAME);
             let cube_tmp = seg_dir.join(format!("{CUBE_INDEX_FILENAME}.tmp"));
@@ -494,15 +563,14 @@ pub async fn flush_batches_with_cube(
             let file_for_sync = file
                 .try_clone()
                 .context("failed to clone file handle for cube fsync")?;
-            let mut writer =
-                datafusion::parquet::arrow::ArrowWriter::try_new(file, cube_batch.schema(), None)
-                    .context("failed to create ArrowWriter for cube index")?;
-            writer
-                .write(&cube_batch)
-                .context("failed to write cube index to parquet")?;
-            writer
-                .close()
-                .context("failed to close ArrowWriter for cube index")?;
+            super::parquet_seal::write_parquet_batches(
+                file,
+                schema,
+                WriterProperties::default(),
+                levels,
+                &cube_memory,
+            )
+            .context("failed to write admitted cube rollups")?;
             file_for_sync
                 .sync_all()
                 .context("failed to fsync temp cube parquet")?;
@@ -524,9 +592,12 @@ pub async fn flush_batches_with_cube(
     // recovery recognizes the on-disk inverted.idx as valid and skips a needless
     // rebuild on restart (FLA-122).
     let inverted_index_hash = if let Some((inv_cols, batch)) = inv_build_input {
+        let inverted_memory = memory.clone();
         let seg_dir = segment_dir.clone();
         let hash = crate::catalog::compute_inverted_index_hash(&inv_cols);
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        spawn_seal_blocking(move || -> anyhow::Result<()> {
+            let _index_charge =
+                super::index_memory::inverted_charge(&batch, &inv_cols, &inverted_memory)?;
             inverted_index::build_and_write(&seg_dir, &[batch], &inv_cols)
         })
         .await
@@ -540,15 +611,17 @@ pub async fn flush_batches_with_cube(
     // Build range index if columns are configured (from the in-memory batch —
     // see `range_build_input` above).
     if let Some((ri_cols, batch)) = range_build_input {
+        let range_memory = memory.clone();
         let seg_dir = segment_dir.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            build_range_indexes_from_batches(&[batch], &seg_dir, &ri_cols)
+        spawn_seal_blocking(move || -> anyhow::Result<()> {
+            build_range_indexes_with_memory(&[batch], &seg_dir, &ri_cols, &range_memory)
         })
         .await
         .context("range index build task panicked")?
         .context("range index build failed during flush")?;
     }
 
+    drop(index_timer);
     let mut meta = SegmentMetadata {
         id: segment_id,
         row_count,
@@ -566,19 +639,20 @@ pub async fn flush_batches_with_cube(
         parquet_location: single_write_location,
     };
 
-    // M2 (S3 without an Iceberg sink): PUT the in-memory Parquet buffer to
+    // M2 (S3 without an Iceberg sink): upload the ephemeral Parquet spill to
     // `tables/…` and record its remote location. NO local `data.parquet` was ever
     // written on this path, so there is nothing to read from disk and nothing to
     // remove later. Skipped for M3 (`parquet_location` already points at the
     // Iceberg copy) and M1 (no object store — the local file is the durable copy).
     // No fallback: if the PUT fails we return an error and the segment is not
     // registered.
-    if let Some(buf) = m2_parquet_bytes {
+    if let Some(spool) = m2_parquet_spool {
+        let _upload_timer = SealPhaseTimer::start(table_name, "upload");
         let config = object_store_config
-            .context("M2 produced an in-memory Parquet buffer but no object_store_config")?;
+            .context("M2 produced a Parquet spill but no object_store_config")?;
         let key = config.segment_key(table_name, &meta.id);
         let s3_url = config.segment_url(table_name, &meta.id);
-        crate::object_storage::put_object_bytes(config, &key, buf)
+        super::parquet_seal::upload_spool(config, &key, spool, &memory)
             .await
             .with_context(|| {
                 format!(
@@ -745,22 +819,50 @@ fn clean_tmp_files_in_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sort_batch_by_column(batch: &RecordBatch, column_name: &str) -> Result<RecordBatch> {
+fn sort_batch_by_column(
+    batch: &RecordBatch,
+    column_name: &str,
+    memory: &SealMemory,
+) -> Result<RecordBatch> {
     let col_idx = batch
         .schema()
         .index_of(column_name)
         .with_context(|| format!("sorted column '{column_name}' not found in batch schema"))?;
-    let sort_col = batch.column(col_idx);
-    let indices = datafusion::arrow::compute::sort_to_indices(sort_col, None, None)
-        .context("failed to compute sort indices")?;
+    // Index-only unstable sorting uses constant stack scratch. Break ties by
+    // source position to preserve row order without a second merge buffer.
+    let index_bytes = batch
+        .num_rows()
+        .checked_mul(std::mem::size_of::<u32>())
+        .context("seal sort index size overflow")?;
+    let _indices_reservation = memory.reserve(index_bytes)?;
+    let mut output_reservation = memory.reserve(batch.get_array_memory_size())?;
+    let row_count =
+        u32::try_from(batch.num_rows()).context("seal sort exceeds u32 row address space")?;
+    let sort_column = datafusion::arrow::compute::SortColumn {
+        values: Arc::clone(batch.column(col_idx)),
+        options: None,
+    };
+    let comparator =
+        datafusion::arrow::compute::kernels::sort::LexicographicalComparator::try_new(&[
+            sort_column,
+        ])
+        .context("construct seal sort comparator")?;
+    let mut positions: Vec<u32> = (0..row_count).collect();
+    positions.sort_unstable_by(|left, right| {
+        comparator
+            .compare(*left as usize, *right as usize)
+            .then_with(|| left.cmp(right))
+    });
+    let indices = datafusion::arrow::array::UInt32Array::from(positions);
     let sorted_columns: Vec<Arc<dyn datafusion::arrow::array::Array>> = batch
         .columns()
         .iter()
         .map(|col| datafusion::arrow::compute::take(col.as_ref(), &indices, None))
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("failed to reorder columns by sort indices")?;
-    RecordBatch::try_new(batch.schema(), sorted_columns)
-        .context("failed to construct sorted RecordBatch")
+    let sorted = RecordBatch::try_new(batch.schema(), sorted_columns)
+        .context("failed to construct sorted RecordBatch")?;
+    memory.claim_batch(sorted, &mut output_reservation)
 }
 
 /// Build range indexes for the specified columns from a Parquet file.
@@ -806,6 +908,15 @@ pub fn build_range_indexes_from_batches(
     segment_dir: &std::path::Path,
     columns: &[String],
 ) -> Result<()> {
+    build_range_indexes_with_memory(all_batches, segment_dir, columns, &SealMemory::current())
+}
+
+fn build_range_indexes_with_memory(
+    all_batches: &[RecordBatch],
+    segment_dir: &std::path::Path,
+    columns: &[String],
+    memory: &SealMemory,
+) -> Result<()> {
     use datafusion::arrow::array::{Array, Int64Array};
     use std::io::Write as _;
 
@@ -837,6 +948,12 @@ pub fn build_range_indexes_from_batches(
             }
         }
 
+        let rows = all_batches.iter().try_fold(0usize, |rows, batch| {
+            rows.checked_add(batch.num_rows())
+                .context("range index row count overflow")
+        })?;
+        let _index_charge =
+            super::index_memory::range_charge(rows, 64 - max_value.leading_zeros(), memory)?;
         // Build the range bitmap.
         let mut builder = RangeBitmapBuilder::new(max_value);
         for batch in all_batches {
@@ -1670,6 +1787,7 @@ mod tests {
         let batch = make_batch(&schema, &[1, 2, 3], &["a", "b", "c"], &[1.0, 2.0, 3.0]);
         let watermark = crate::iceberg_sink::OffsetWatermark::new("events", vec![(0, 30)]);
         let iceberg_write = IcebergSegmentWrite {
+            validity: None,
             sink: &sink,
             watermark: &watermark,
             write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
@@ -1877,7 +1995,7 @@ mod tests {
     }
 
     /// M2 seal (object store configured, NO Iceberg sink): the merged Parquet is
-    /// serialized in memory and PUT straight to object storage. NO local
+    /// encoded through an ephemeral spill and uploaded to object storage. NO durable local
     /// `data.parquet` (or `.tmp`) is ever written, `parquet_location` is the
     /// s3:// URL, and `size_bytes` equals the uploaded object's byte length.
     #[tokio::test]
@@ -2158,11 +2276,12 @@ mod tests {
             .await
             .expect("stream uploaded segment for PK rebuild");
 
-        let mut mgr = PartitionUpsertManager::new(pk_cols.clone());
+        let mut mgr =
+            PartitionUpsertManager::new(pk_cols.clone()).expect("create primary-key store");
         mgr.rebuild_segment_index_from_batches(&meta.id, &batches, None)
             .expect("PK index rebuild from streamed batches should succeed");
         assert_eq!(
-            mgr.len(),
+            mgr.len().expect("read primary-key cardinality"),
             3,
             "PK index must contain one entry per row after the S3-streaming rebuild"
         );

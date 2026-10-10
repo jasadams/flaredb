@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -287,6 +288,14 @@ impl SchemaDef {
 struct TableMetadataDef {
     schema: SchemaDef,
     segments: Vec<SegmentMetadata>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    committed_validity: HashMap<String, CommittedValidityReference>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    committed_offsets: HashMap<i32, i64>,
+    #[serde(default = "local_authority_default")]
+    local_validity_authority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_validity_migration: Option<NativeValidityMigration>,
     /// Optional star-tree index config. Uses `#[serde(default)]` so that
     /// existing catalog files without this field deserialize as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,11 +392,25 @@ pub struct SegmentMetadata {
     pub parquet_location: Option<String>,
 }
 
+/// A startup migration checkpoint, distinct from mutable/compatibility masks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeValidityMigration {
+    pub protocol: u32,
+    pub selected_segments: u64,
+}
+
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
+    segment_positions: HashMap<String, usize>,
+    committed_validity: HashMap<String, CommittedValidityReference>,
+    committed_offsets: HashMap<i32, i64>,
+    local_validity_authority: bool,
+    native_validity_migration: Option<NativeValidityMigration>,
+    // After reference map: cloned catalogs keep the same lifetime charge.
+    migration_memory: Option<Arc<crate::local_validity::StartupValidityMemory>>,
     pub star_tree_config: Option<StarTreeConfig>,
     ingestion_config: Option<IngestionConfig>,
     transform_configs: Option<Vec<TransformConfig>>,
@@ -401,6 +424,40 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
+    pub const fn native_validity_migration(&self) -> Option<&NativeValidityMigration> {
+        self.native_validity_migration.as_ref()
+    }
+
+    pub const fn local_validity_authority(&self) -> bool {
+        self.local_validity_authority
+    }
+    pub const fn committed_validity(&self) -> &HashMap<String, CommittedValidityReference> {
+        &self.committed_validity
+    }
+    pub const fn committed_offsets(&self) -> &HashMap<i32, i64> {
+        &self.committed_offsets
+    }
+    fn reindex_segments(&mut self) {
+        self.segment_positions = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(position, segment)| (segment.id.clone(), position))
+            .collect();
+    }
+
+    /// Direct lookup of one immutable segment; independent of table history.
+    pub fn segment(&self, id: &str) -> Option<&SegmentMetadata> {
+        self.segment_positions
+            .get(id)
+            .and_then(|position| self.segments.get(*position))
+    }
+
+    fn segment_mut(&mut self, id: &str) -> Option<&mut SegmentMetadata> {
+        let position = *self.segment_positions.get(id)?;
+        self.segments.get_mut(position)
+    }
+
     /// The full runtime schema for this table, including any derived columns
     /// from transform configs.
     pub const fn schema(&self) -> &SchemaRef {
@@ -497,11 +554,60 @@ impl TableMetadata {
     }
 }
 
+const fn local_authority_default() -> bool {
+    true
+}
+
 /// On-disk catalog format: version marker plus tables map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CatalogFile {
     version: u32,
+    #[serde(default)]
+    checkpoint_generation: String,
+    #[serde(default)]
+    descriptor_sequence: u64,
     tables: HashMap<String, TableMetadataDef>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SegmentDescriptor {
+    checkpoint_generation: String,
+    #[serde(default)]
+    sequence: u64,
+    #[serde(default)]
+    data_identity: Option<String>,
+    #[serde(default)]
+    changed_validity: HashMap<String, CommittedValidityReference>,
+    #[serde(default)]
+    offset: Option<(i32, i64)>,
+    #[serde(default)]
+    local_validity_authority: Option<bool>,
+    segment: SegmentMetadata,
+}
+
+/// Immutable local validity version, bound to exact data-file row positions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedValidityReference {
+    pub data_identity: String,
+    pub bitmap_relative_path: String,
+    pub generation: u64,
+    #[serde(default)]
+    pub shared: Option<CommittedSharedValidityReference>,
+}
+
+/// Durable immutable shared version required by a local/M2 descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedSharedValidityReference {
+    pub store_identity: String,
+    pub bitmap_key: String,
+    pub data_identity: String,
+    pub generation: u64,
+}
+
+#[derive(Debug)]
+struct PendingDescriptor {
+    table: String,
+    descriptor: SegmentDescriptor,
 }
 
 /// Compute the base schema for a table by stripping any derived columns
@@ -528,6 +634,175 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
     )
 }
 
+#[derive(Serialize)]
+struct TableCheckpoint<'a> {
+    schema: SchemaDef,
+    segments: &'a [SegmentMetadata],
+    #[serde(skip_serializing_if = "CheckpointReferences::is_empty")]
+    committed_validity: CheckpointReferences<'a>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    committed_offsets: &'a HashMap<i32, i64>,
+    #[serde(default = "local_authority_default")]
+    local_validity_authority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_validity_migration: &'a Option<NativeValidityMigration>,
+    /// Optional star-tree index config. Uses `#[serde(default)]` so that
+    /// existing catalog files without this field deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    star_tree_config: &'a Option<StarTreeConfig>,
+    /// Optional ingestion config, persisted so that ingestion can auto-resume
+    /// on startup. Uses `#[serde(default)]` for backward compatibility with
+    /// catalog files created before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ingestion_config: Option<IngestionConfigDef>,
+    /// Optional ingestion transform configs that derive new columns from
+    /// existing columns during ingestion. Uses `#[serde(default)]` for
+    /// backward compatibility with catalog files created before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transform_configs: &'a Option<Vec<TransformConfig>>,
+    /// Optional data retention period in seconds. Segments older than this
+    /// are automatically deleted by the background retention task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_period_secs: Option<u64>,
+    /// Optional list of columns on which to build inverted (bitmap) indexes
+    /// for fast equality filtering during Parquet scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inverted_index_columns: &'a Option<Vec<String>>,
+    /// Optional per-column bloom filter configs for Parquet-native SBBF indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bloom_filter_columns: &'a Option<Vec<BloomFilterColumnConfig>>,
+    /// Optional upsert config for primary-key deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upsert_config: &'a Option<UpsertConfig>,
+    /// Optional column name to sort by when flushing to Parquet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sorted_column: &'a Option<String>,
+    /// Optional list of columns that should NOT use dictionary encoding.
+    /// These columns get delta-based encodings instead, which is better for
+    /// high-cardinality strings (e.g., UUIDs, URLs) and already-sorted
+    /// integer columns where dictionary overhead exceeds the benefit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_dictionary_columns: &'a Option<Vec<String>>,
+    /// Optional list of columns on which to build range (bit-sliced) indexes
+    /// for fast range filtering during Parquet scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    range_index_columns: &'a Option<Vec<String>>,
+}
+
+struct CheckpointReferences<'a> {
+    root: &'a Path,
+    table: &'a str,
+    metadata: &'a TableMetadata,
+    selected: usize,
+}
+impl<'a> CheckpointReferences<'a> {
+    fn new(root: &'a Path, table: &'a str, metadata: &'a TableMetadata) -> Result<Self> {
+        let mut selected = 0;
+        for (id, reference) in &metadata.committed_validity {
+            if crate::local_validity::checkpoint_reference_matches(
+                root, table, metadata, id, reference,
+            )? {
+                selected += 1;
+            }
+        }
+        Ok(Self {
+            root,
+            table,
+            metadata,
+            selected,
+        })
+    }
+    const fn is_empty(&self) -> bool {
+        self.selected == 0
+    }
+}
+impl Serialize for CheckpointReferences<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        let mut map = serializer.serialize_map(Some(self.selected))?;
+        for (id, reference) in &self.metadata.committed_validity {
+            if crate::local_validity::checkpoint_reference_matches(
+                self.root,
+                self.table,
+                self.metadata,
+                id,
+                reference,
+            )
+            .map_err(S::Error::custom)?
+            {
+                map.serialize_entry(id, reference)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct CheckpointTables<'a>(&'a Catalog);
+impl Serialize for CheckpointTables<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        let mut tables = serializer.serialize_map(Some(self.0.tables.len()))?;
+        for (name, metadata) in &self.0.tables {
+            let checkpoint = TableCheckpoint::new(self.0.data_dir(), name, metadata)
+                .map_err(S::Error::custom)?;
+            tables.serialize_entry(name, &checkpoint)?;
+        }
+        tables.end()
+    }
+}
+
+#[derive(Serialize)]
+struct CatalogCheckpoint<'a> {
+    version: u32,
+    checkpoint_generation: &'a str,
+    descriptor_sequence: u64,
+    tables: CheckpointTables<'a>,
+}
+
+impl<'a> TableCheckpoint<'a> {
+    fn new(root: &'a Path, name: &'a str, meta: &'a TableMetadata) -> Result<Self> {
+        let schema_to_save = base_schema_for(meta);
+        let retention_period_secs = meta
+            .retention_period
+            .map(|duration| {
+                u64::try_from(duration.num_seconds()).with_context(|| {
+                    format!(
+                        "retention_period for table '{name}' has negative seconds ({})",
+                        duration.num_seconds()
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            schema: SchemaDef::from_arrow_schema(&schema_to_save),
+            segments: &meta.segments,
+            committed_validity: CheckpointReferences::new(root, name, meta)?,
+            committed_offsets: &meta.committed_offsets,
+            local_validity_authority: meta.local_validity_authority,
+            native_validity_migration: &meta.native_validity_migration,
+            star_tree_config: &meta.star_tree_config,
+            ingestion_config: meta
+                .ingestion_config
+                .as_ref()
+                .map(IngestionConfigDef::from_config),
+            transform_configs: &meta.transform_configs,
+            retention_period_secs,
+            inverted_index_columns: &meta.inverted_index_columns,
+            bloom_filter_columns: &meta.bloom_filter_columns,
+            upsert_config: &meta.upsert_config,
+            sorted_column: &meta.sorted_column,
+            no_dictionary_columns: &meta.no_dictionary_columns,
+            range_index_columns: &meta.range_index_columns,
+        })
+    }
+}
+
 /// In-memory catalog that tracks all tables and their segments.
 ///
 /// Persisted as `catalog.json` in the data directory. All mutations must be
@@ -536,9 +811,60 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
 pub struct Catalog {
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
+    checkpoint_generation: Mutex<CheckpointGeneration>,
+    descriptor_sequence: u64,
+    pending_descriptor: Option<PendingDescriptor>,
+    compaction_repair_required: bool,
+    #[cfg(test)]
+    fail_checkpoint_syncs: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    fail_descriptor_syncs: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct DescriptorPublication {
+    data_identity: Option<String>,
+    changed_validity: HashMap<String, CommittedValidityReference>,
+    offset: Option<(i32, i64)>,
+    authority: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+struct CheckpointGeneration {
+    generation: String,
+    pending_durability: bool,
+}
+
+#[derive(Debug)]
+struct CheckpointRenamed;
+
+impl std::fmt::Display for CheckpointRenamed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("catalog checkpoint renamed but directory durability failed")
+    }
+}
+
+impl std::error::Error for CheckpointRenamed {}
+
+fn persisted_retention_period(secs: Option<u64>, name: &str) -> Result<Option<chrono::Duration>> {
+    secs.map(|secs| {
+        let seconds = i64::try_from(secs).with_context(|| {
+            format!("retention_period_secs {secs} overflows i64 for table '{name}'")
+        })?;
+        chrono::Duration::try_seconds(seconds).with_context(|| {
+            format!("retention_period_secs {secs} overflows chrono::Duration for table '{name}'")
+        })
+    })
+    .transpose()
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub(crate) fn fail_next_descriptor_sync(&self) {
+        self.fail_descriptor_syncs
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Load the catalog from `{data_dir}/catalog.json`.
     ///
     /// If the file does not exist, returns an empty catalog.
@@ -550,13 +876,20 @@ impl Catalog {
             return Ok(Self {
                 tables: HashMap::new(),
                 data_dir: data_dir.to_path_buf(),
+                checkpoint_generation: Mutex::new(CheckpointGeneration::default()),
+                descriptor_sequence: 0,
+                pending_descriptor: None,
+                compaction_repair_required: false,
+                #[cfg(test)]
+                fail_checkpoint_syncs: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                fail_descriptor_syncs: std::sync::atomic::AtomicUsize::new(0),
             });
         }
 
-        let contents = std::fs::read_to_string(&catalog_path)
-            .with_context(|| format!("failed to read catalog file: {}", catalog_path.display()))?;
-
-        let catalog_file: CatalogFile = serde_json::from_str(&contents)
+        let file = std::fs::File::open(&catalog_path)
+            .with_context(|| format!("failed to open catalog file: {}", catalog_path.display()))?;
+        let catalog_file: CatalogFile = serde_json::from_reader(std::io::BufReader::new(file))
             .with_context(|| format!("failed to parse catalog file: {}", catalog_path.display()))?;
 
         let mut tables = HashMap::with_capacity(catalog_file.tables.len());
@@ -582,27 +915,19 @@ impl Catalog {
                 schema
             };
 
-            let retention_period = def
-                .retention_period_secs
-                .map(|secs| {
-                    let secs_i64 = i64::try_from(secs).with_context(|| {
-                        format!(
-                            "retention_period_secs {secs} overflows i64 for table '{name}'"
-                        )
-                    })?;
-                    chrono::Duration::try_seconds(secs_i64).with_context(|| {
-                        format!(
-                            "retention_period_secs {secs} overflows chrono::Duration for table '{name}'"
-                        )
-                    })
-                })
-                .transpose()?;
+            let retention_period = persisted_retention_period(def.retention_period_secs, &name)?;
 
             tables.insert(
                 name,
                 TableMetadata {
                     schema: runtime_schema,
                     segments: def.segments,
+                    segment_positions: HashMap::new(),
+                    committed_validity: def.committed_validity,
+                    committed_offsets: def.committed_offsets,
+                    local_validity_authority: def.local_validity_authority,
+                    native_validity_migration: def.native_validity_migration,
+                    migration_memory: None,
                     star_tree_config: def.star_tree_config,
                     ingestion_config,
                     transform_configs: def.transform_configs,
@@ -617,18 +942,27 @@ impl Catalog {
             );
         }
 
-        let tables_dir = data_dir.join("tables");
-        Self::cleanup_tmp_files(&tables_dir);
-        // Recover incomplete compactions BEFORE validating segments, so that
-        // segments in `.old`/`.compacting` state are restored to their normal
-        // directory names and won't be incorrectly quarantined.
-        crate::compaction::recover_incomplete_compactions(data_dir);
-        Self::validate_segments(&tables_dir, &mut tables);
-        let corrections = Self::reconcile_invalid_row_counts(data_dir, &mut tables);
+        let (descriptor_sequence, corrections) = Self::recover_storage(
+            data_dir,
+            &mut tables,
+            &catalog_file.checkpoint_generation,
+            catalog_file.descriptor_sequence,
+        )?;
 
         let catalog = Self {
             tables,
             data_dir: data_dir.to_path_buf(),
+            checkpoint_generation: Mutex::new(CheckpointGeneration {
+                generation: catalog_file.checkpoint_generation,
+                pending_durability: false,
+            }),
+            descriptor_sequence,
+            pending_descriptor: None,
+            compaction_repair_required: false,
+            #[cfg(test)]
+            fail_checkpoint_syncs: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_descriptor_syncs: std::sync::atomic::AtomicUsize::new(0),
         };
 
         if corrections > 0
@@ -638,6 +972,378 @@ impl Catalog {
         }
 
         Ok(catalog)
+    }
+
+    /// Recover normal-seal descriptors belonging to the last atomic checkpoint.
+    /// Checkpoints fence removals: stale descriptors from earlier generations
+    /// never resurrect segments or tables after retention/drop.
+    fn recover_storage(
+        data_dir: &Path,
+        tables: &mut HashMap<String, TableMetadata>,
+        checkpoint_generation: &str,
+        checkpoint_sequence: u64,
+    ) -> Result<(u64, u32)> {
+        let tables_dir = data_dir.join("tables");
+        Self::cleanup_tmp_files(&tables_dir);
+        // Recover incomplete compactions BEFORE validating segments, so that
+        // segments in `.old`/`.compacting` state are restored to their normal
+        // directory names and won't be incorrectly quarantined.
+        crate::compaction::recover_incomplete_compactions_with_authority(
+            data_dir,
+            &|table, segment| {
+                Ok(tables
+                    .get(table)
+                    .and_then(|metadata| metadata.committed_validity().get(segment))
+                    .map(|reference| reference.data_identity.as_str()))
+            },
+        );
+        let descriptor_sequence =
+            Self::load_segment_descriptors(&tables_dir, checkpoint_generation, tables)?
+                .max(checkpoint_sequence);
+        for table in tables.values_mut() {
+            table.reindex_segments();
+        }
+        crate::local_validity::restore_committed(data_dir, tables)?;
+        Self::validate_segments(&tables_dir, tables);
+        for table in tables.values_mut() {
+            table.reindex_segments();
+        }
+        let corrections = Self::reconcile_invalid_row_counts(data_dir, tables);
+
+        Ok((descriptor_sequence, corrections))
+    }
+
+    fn load_segment_descriptors(
+        tables_dir: &Path,
+        generation: &str,
+        tables: &mut HashMap<String, TableMetadata>,
+    ) -> Result<u64> {
+        let mut sequence = 0;
+        for (name, table) in tables.iter_mut() {
+            let directory = tables_dir.join(name);
+            if !directory.exists() {
+                continue;
+            }
+            let mut descriptors = Vec::new();
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let path = entry.path().join("catalog-segment.json");
+                if !path.exists() {
+                    continue;
+                }
+                let descriptor: SegmentDescriptor = serde_json::from_slice(&std::fs::read(&path)?)
+                    .with_context(|| format!("invalid segment descriptor {}", path.display()))?;
+                if descriptor.checkpoint_generation != generation {
+                    continue;
+                }
+                anyhow::ensure!(
+                    entry.file_name().to_str() == Some(descriptor.segment.id.as_str()),
+                    "segment descriptor directory identity mismatch: {}",
+                    path.display()
+                );
+                if let Some(identity) = &descriptor.data_identity {
+                    anyhow::ensure!(
+                        *identity
+                            == crate::local_validity::data_identity(
+                                tables_dir
+                                    .parent()
+                                    .context("tables directory root missing")?,
+                                name,
+                                &descriptor.segment
+                            )?,
+                        "committed segment data identity changed: {}",
+                        path.display()
+                    );
+                }
+                // A visible renamed descriptor after an ambiguous directory sync
+                // must finish its durability barrier before recovered offsets run.
+                std::fs::File::open(entry.path())?.sync_all()?;
+                std::fs::File::open(&directory)?.sync_all()?;
+                descriptors.push(descriptor);
+            }
+            descriptors.sort_by_key(|descriptor| descriptor.sequence);
+            let mut known: HashSet<String> = table
+                .segments
+                .iter()
+                .map(|segment| segment.id.clone())
+                .collect();
+            for descriptor in descriptors {
+                sequence = sequence.max(descriptor.sequence);
+                if known.insert(descriptor.segment.id.clone()) {
+                    table.segments.push(descriptor.segment);
+                }
+                if let Some(local) = descriptor.local_validity_authority {
+                    table.local_validity_authority = local;
+                    if !local {
+                        table.committed_validity.clear();
+                        table.committed_offsets.clear();
+                    }
+                }
+                table.committed_validity.extend(descriptor.changed_validity);
+                if let Some((partition, offset)) = descriptor.offset {
+                    table
+                        .committed_offsets
+                        .entry(partition)
+                        .and_modify(|value| *value = (*value).max(offset))
+                        .or_insert(offset);
+                }
+            }
+        }
+        Ok(sequence)
+    }
+
+    /// Legacy adapter append, retained for existing metadata-only callers.
+    pub fn persist_sealed_segment(&mut self, table: &str, segment: SegmentMetadata) -> Result<()> {
+        self.persist_descriptor(table, segment, DescriptorPublication::default())
+    }
+
+    /// Explicit Iceberg adapter hint. Snapshot authority supersedes local refs
+    /// and offsets; generic metadata-only appends do not change authority.
+    pub(crate) fn persist_snapshot_adapter_segment(
+        &mut self,
+        table: &str,
+        segment: SegmentMetadata,
+    ) -> Result<()> {
+        self.persist_descriptor(
+            table,
+            segment,
+            DescriptorPublication {
+                authority: Some(false),
+                ..DescriptorPublication::default()
+            },
+        )
+    }
+
+    /// One durable descriptor atomically binds replacement data, changed
+    /// immutable validity versions and the owning partition's resume offset.
+    pub(crate) fn persist_sealed_segment_with_validity(
+        &mut self,
+        table: &str,
+        segment: SegmentMetadata,
+        changed: HashMap<String, CommittedValidityReference>,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        self.preflight_local_seal(table, &segment.id, partition, offset)?;
+        if segment.parquet_location.is_none() {
+            std::fs::File::open(
+                self.data_dir
+                    .join("tables")
+                    .join(table)
+                    .join(&segment.id)
+                    .join("data.parquet"),
+            )?
+            .sync_all()?;
+        }
+        let identity = crate::local_validity::data_identity(&self.data_dir, table, &segment)?;
+        self.persist_descriptor(
+            table,
+            segment,
+            DescriptorPublication {
+                data_identity: Some(identity),
+                changed_validity: changed,
+                offset: Some((partition, offset)),
+                authority: Some(true),
+            },
+        )
+    }
+
+    /// Exceptional retry repair. Select only the original seal's changed IDs,
+    /// but restore their latest committed references so another completed seal
+    /// cannot be rolled back by this compatibility retry. Checkpoint cleanup
+    /// may remove the descriptor; that rare recovery uses checkpoint authority.
+    pub(crate) fn restore_seal_compatibility(&self, table: &str, segment: &str) -> Result<()> {
+        let metadata = self.tables.get(table).context("retry table missing")?;
+        let path = self
+            .data_dir
+            .join("tables")
+            .join(table)
+            .join(segment)
+            .join("catalog-segment.json");
+        let descriptor = match std::fs::File::open(path) {
+            Ok(file) => Some(serde_json::from_reader::<_, SegmentDescriptor>(file)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(descriptor) = descriptor {
+            for id in descriptor.changed_validity.keys() {
+                if let Some(reference) = metadata.committed_validity().get(id) {
+                    crate::local_validity::restore_reference(
+                        &self.data_dir,
+                        table,
+                        metadata,
+                        id,
+                        reference,
+                    )?;
+                }
+            }
+        } else {
+            for (id, reference) in metadata.committed_validity() {
+                crate::local_validity::restore_reference(
+                    &self.data_dir,
+                    table,
+                    metadata,
+                    id,
+                    reference,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An ambiguous renamed descriptor fences other publication until the same
+    /// captured source retries. Resolving its fsync alone is insufficient: its
+    /// validity baseline must be acknowledged under this catalog publication
+    /// barrier before another partition captures against that baseline.
+    pub(crate) fn preflight_local_seal(
+        &self,
+        table: &str,
+        segment: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        self.ensure_storage_ready()?;
+        if let Some(pending) = &self.pending_descriptor {
+            anyhow::ensure!(
+                pending.table == table
+                    && pending.descriptor.segment.id == segment
+                    && pending.descriptor.offset == Some((partition, offset)),
+                "retry original pending local seal before publishing another captured source"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_local_retry(
+        &mut self,
+        table: &str,
+        segment: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<bool> {
+        self.preflight_local_seal(table, segment, partition, offset)?;
+        let pending = self.pending_descriptor.is_some();
+        if pending {
+            self.finish_pending_descriptor()?;
+        }
+        Ok(pending)
+    }
+
+    fn persist_descriptor(
+        &mut self,
+        table: &str,
+        segment: SegmentMetadata,
+        publication: DescriptorPublication,
+    ) -> Result<()> {
+        self.ensure_storage_ready()?;
+        let DescriptorPublication {
+            data_identity,
+            changed_validity,
+            offset,
+            authority,
+        } = publication;
+        anyhow::ensure!(
+            self.pending_descriptor.is_none(),
+            "resolve original pending local seal and acknowledge its baseline before another descriptor append"
+        );
+        anyhow::ensure!(self.tables.contains_key(table), "table '{table}' not found");
+        let generation = {
+            let mut checkpoint = self
+                .checkpoint_generation
+                .lock()
+                .map_err(|e| anyhow::anyhow!("catalog generation lock poisoned: {e}"))?;
+            if checkpoint.pending_durability {
+                self.sync_checkpoint_directory()?;
+                checkpoint.pending_durability = false;
+            }
+            checkpoint.generation.clone()
+        };
+        let sequence = self
+            .descriptor_sequence
+            .checked_add(1)
+            .context("catalog descriptor sequence overflow")?;
+        let directory = self.data_dir.join("tables").join(table).join(&segment.id);
+        std::fs::create_dir_all(&directory)?;
+        let descriptor = SegmentDescriptor {
+            checkpoint_generation: generation,
+            sequence,
+            data_identity,
+            changed_validity,
+            offset,
+            local_validity_authority: authority,
+            segment,
+        };
+        let temporary = directory.join("catalog-segment.json.tmp");
+        let mut file = std::fs::File::create(&temporary)?;
+        serde_json::to_writer(&mut file, &descriptor)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, directory.join("catalog-segment.json"))?;
+        self.descriptor_sequence = sequence;
+        self.pending_descriptor = Some(PendingDescriptor {
+            table: table.to_owned(),
+            descriptor,
+        });
+        self.finish_pending_descriptor()
+    }
+
+    fn finish_pending_descriptor(&mut self) -> Result<()> {
+        let Some(pending) = self.pending_descriptor.as_ref() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if self
+            .fail_descriptor_syncs
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
+            anyhow::bail!("injected descriptor directory sync failure");
+        }
+        let directory = self
+            .data_dir
+            .join("tables")
+            .join(&pending.table)
+            .join(&pending.descriptor.segment.id);
+        std::fs::File::open(&directory)?.sync_all()?;
+        std::fs::File::open(
+            directory
+                .parent()
+                .context("segment directory parent missing")?,
+        )?
+        .sync_all()?;
+        let pending = self
+            .pending_descriptor
+            .take()
+            .context("pending descriptor disappeared")?;
+        self.add_segment(&pending.table, pending.descriptor.segment)?;
+        let table = self
+            .tables
+            .get_mut(&pending.table)
+            .context("pending descriptor table disappeared")?;
+        if let Some(local) = pending.descriptor.local_validity_authority {
+            table.local_validity_authority = local;
+            if !local {
+                table.committed_validity.clear();
+                table.committed_offsets.clear();
+            }
+        }
+        table
+            .committed_validity
+            .extend(pending.descriptor.changed_validity);
+        if let Some((partition, offset)) = pending.descriptor.offset {
+            table
+                .committed_offsets
+                .entry(partition)
+                .and_modify(|value| *value = (*value).max(offset))
+                .or_insert(offset);
+        }
+        metrics::counter!("flaredb_seal_metadata_entries_visited_total").increment(1);
+        Ok(())
     }
 
     /// Clean up leftover `.tmp` files from incomplete flushes after a crash.
@@ -796,33 +1502,24 @@ impl Catalog {
                     continue;
                 }
 
-                // Load bitmap and compute actual invalid count.
-                let bitmap = match std::fs::File::open(&bitmap_path) {
-                    Ok(file) => {
-                        let reader = std::io::BufReader::new(file);
-                        match roaring::RoaringBitmap::deserialize_from(reader) {
-                            Ok(bm) => bm,
-                            Err(e) => {
-                                tracing::warn!(
-                                    table = %table_name,
-                                    segment_id = %segment.id,
-                                    "failed to deserialize bitmap: {e}"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            table = %table_name,
-                            segment_id = %segment.id,
-                            "failed to open bitmap file: {e}"
-                        );
+                // Legacy upsert masks may describe uncommitted replacements.
+                // Startup projected PK migration, not the sidecar, selects rows.
+                if table_meta.upsert_config.is_some()
+                    && !table_meta.committed_validity.contains_key(&segment.id)
+                {
+                    continue;
+                }
+                let valid_rows = match crate::local_validity::serialized_cardinality(
+                    &bitmap_path,
+                    segment.row_count,
+                ) {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tracing::warn!(table = %table_name, segment_id = %segment.id,
+                            "failed to inspect bitmap cardinality: {error}");
                         continue;
                     }
                 };
-
-                let valid_rows = usize::try_from(bitmap.len()).unwrap_or(usize::MAX);
                 let invalid_count = segment.row_count.saturating_sub(valid_rows);
                 let catalog_count = segment.invalid_row_count.unwrap_or(0);
 
@@ -854,67 +1551,118 @@ impl Catalog {
         corrections
     }
 
+    /// Publish a complete startup-native authority generation without advancing
+    /// offsets. Recovery remains fenced until this checkpoint and provider install.
+    pub fn publish_native_validity_migration(
+        &mut self,
+        table: &str,
+        startup: crate::local_validity::StartupValidity,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.pending_descriptor.is_none(),
+            "resolve pending seal before native validity migration"
+        );
+        {
+            let mut checkpoint = self
+                .checkpoint_generation
+                .lock()
+                .map_err(|e| anyhow::anyhow!("migration checkpoint lock poisoned: {e}"))?;
+            if checkpoint.pending_durability {
+                self.sync_checkpoint_directory()?;
+                checkpoint.pending_durability = false;
+            }
+        }
+        let metadata = self.tables.get(table).context("migration table missing")?;
+        anyhow::ensure!(
+            metadata.local_validity_authority,
+            "native migration cannot replace Iceberg snapshot authority"
+        );
+        anyhow::ensure!(
+            startup.references.len() == metadata.segments.len(),
+            "migration does not cover the selected physical generation"
+        );
+        for segment in &metadata.segments {
+            let reference = startup
+                .references
+                .get(&segment.id)
+                .context("migration selected segment missing")?;
+            anyhow::ensure!(
+                crate::local_validity::data_identity(&self.data_dir, table, segment)?
+                    == reference.data_identity,
+                "migration selected physical identity changed"
+            );
+        }
+        let metadata = self
+            .tables
+            .get_mut(table)
+            .context("migration table disappeared")?;
+        let marker = Some(NativeValidityMigration {
+            protocol: 1,
+            selected_segments: u64::try_from(startup.references.len())?,
+        });
+        // Move ownership instead of deep-cloning retained history for rollback.
+        let previous_marker = std::mem::replace(&mut metadata.native_validity_migration, marker);
+        let previous_refs = std::mem::replace(&mut metadata.committed_validity, startup.references);
+        let previous_memory = metadata.migration_memory.replace(startup.memory);
+        let publication = self.save();
+        if publication
+            .as_ref()
+            .is_err_and(|error| !Self::checkpoint_visible_after_failure(error))
+        {
+            let metadata = self
+                .tables
+                .get_mut(table)
+                .context("migration table disappeared during rollback")?;
+            metadata.native_validity_migration = previous_marker;
+            metadata.committed_validity = previous_refs;
+            // Drop the rejected reference payloads before their allocation owner.
+            metadata.migration_memory = previous_memory;
+        } else {
+            // Retired payloads must be freed before their admission owner.
+            drop(previous_refs);
+            drop(previous_memory);
+        }
+        // A renamed checkpoint may already be visible. Keep its refs and fence
+        // through ambiguous directory durability, never restore older authority.
+        publication
+    }
+
     /// Save the catalog to `{data_dir}/catalog.json` atomically.
     ///
     /// Writes to a temporary file in the same directory, then renames it into
     /// place. This ensures readers always see a complete file.
     pub fn save(&self) -> Result<()> {
+        self.ensure_storage_ready()?;
+        anyhow::ensure!(
+            self.pending_descriptor.is_none(),
+            "retry pending descriptor durability before checkpoint"
+        );
         let catalog_path = self.data_dir.join("catalog.json");
         let temp_path = self.data_dir.join("catalog.json.tmp");
 
-        let mut table_defs = HashMap::with_capacity(self.tables.len());
-        for (name, meta) in &self.tables {
-            // Persist the base schema (without derived columns) so that the
-            // on-disk format is always backward-compatible.  The full schema is
-            // recomputed from base + transform_configs at load time.
-            let schema_to_save = base_schema_for(meta);
-
-            let retention_period_secs = meta
-                .retention_period
-                .map(|d| {
-                    u64::try_from(d.num_seconds()).with_context(|| {
-                        format!(
-                            "retention_period for table '{name}' has negative seconds ({})",
-                            d.num_seconds()
-                        )
-                    })
-                })
-                .transpose()?;
-
-            table_defs.insert(
-                name.clone(),
-                TableMetadataDef {
-                    schema: SchemaDef::from_arrow_schema(&schema_to_save),
-                    segments: meta.segments.clone(),
-                    star_tree_config: meta.star_tree_config.clone(),
-                    ingestion_config: meta
-                        .ingestion_config
-                        .as_ref()
-                        .map(IngestionConfigDef::from_config),
-                    transform_configs: meta.transform_configs.clone(),
-                    retention_period_secs,
-                    inverted_index_columns: meta.inverted_index_columns.clone(),
-                    bloom_filter_columns: meta.bloom_filter_columns.clone(),
-                    upsert_config: meta.upsert_config.clone(),
-                    sorted_column: meta.sorted_column.clone(),
-                    no_dictionary_columns: meta.no_dictionary_columns.clone(),
-                    range_index_columns: meta.range_index_columns.clone(),
-                },
-            );
-        }
-
-        let catalog_file = CatalogFile {
+        // Borrow immutable history and stream it to the temporary file. Only
+        // one table's small schema/config representation is materialized at once.
+        let generation = uuid::Uuid::new_v4().to_string();
+        let catalog_file = CatalogCheckpoint {
             version: 1,
-            tables: table_defs,
+            checkpoint_generation: &generation,
+            descriptor_sequence: self.descriptor_sequence,
+            tables: CheckpointTables(self),
         };
+        let mut file = std::fs::File::create(&temp_path)?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer_pretty(&mut writer, &catalog_file)
+                .context("failed to serialize catalog")?;
+            writer.flush()?;
+        }
+        file.sync_all()?;
+        drop(file);
 
-        let json =
-            serde_json::to_string_pretty(&catalog_file).context("failed to serialize catalog")?;
-
-        std::fs::write(&temp_path, &json).with_context(|| {
-            format!("failed to write temp catalog file: {}", temp_path.display())
-        })?;
-
+        let mut checkpoint = self
+            .checkpoint_generation
+            .lock()
+            .map_err(|e| anyhow::anyhow!("catalog generation lock poisoned: {e}"))?;
         std::fs::rename(&temp_path, &catalog_path).with_context(|| {
             format!(
                 "failed to rename temp catalog file {} -> {}",
@@ -923,6 +1671,87 @@ impl Catalog {
             )
         })?;
 
+        // Rename may already be visible even if directory fsync fails. Fence
+        // every subsequent descriptor append behind this durability barrier.
+        checkpoint.generation = generation;
+        checkpoint.pending_durability = true;
+        self.sync_checkpoint_directory()
+            .context(CheckpointRenamed)?;
+        checkpoint.pending_durability = false;
+        drop(checkpoint);
+        // The new checkpoint contains every retained descriptor. Once its
+        // directory entry is durable, older-generation descriptors cannot replay.
+        for (name, table) in &self.tables {
+            for segment in &table.segments {
+                let path = self
+                    .data_dir
+                    .join("tables")
+                    .join(name)
+                    .join(&segment.id)
+                    .join("catalog-segment.json");
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "failed to clean checkpointed segment descriptor");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_visible_after_failure(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<CheckpointRenamed>().is_some()
+    }
+
+    fn ensure_storage_ready(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.compaction_repair_required,
+            "compaction rollback durability unresolved; recover storage before catalog publication"
+        );
+        Ok(())
+    }
+
+    pub(crate) const fn fence_compaction_repair(&mut self) {
+        self.compaction_repair_required = true;
+    }
+
+    pub(crate) const fn finish_compaction_repair(&mut self) {
+        self.compaction_repair_required = false;
+    }
+
+    pub(crate) fn checkpoint_durability_pending(&self) -> Result<bool> {
+        if self.compaction_repair_required || self.pending_descriptor.is_some() {
+            return Ok(true);
+        }
+        Ok(self
+            .checkpoint_generation
+            .lock()
+            .map_err(|e| anyhow::anyhow!("catalog generation lock poisoned: {e}"))?
+            .pending_durability)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_checkpoint_syncs(&self, failures: usize) {
+        self.fail_checkpoint_syncs
+            .store(failures, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn sync_checkpoint_directory(&self) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_checkpoint_syncs
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
+            anyhow::bail!("injected checkpoint directory sync failure");
+        }
+        std::fs::File::open(&self.data_dir)?.sync_all()?;
         Ok(())
     }
 
@@ -976,6 +1805,12 @@ impl Catalog {
             TableMetadata {
                 schema,
                 segments: Vec::new(),
+                segment_positions: HashMap::new(),
+                committed_validity: HashMap::new(),
+                committed_offsets: HashMap::new(),
+                local_validity_authority: true,
+                native_validity_migration: None,
+                migration_memory: None,
                 star_tree_config,
                 ingestion_config: None,
                 transform_configs: None,
@@ -989,6 +1824,25 @@ impl Catalog {
             },
         );
 
+        Ok(())
+    }
+
+    /// Replace local adapter hints from one authoritative storage snapshot.
+    /// Coordination selects the snapshot; this method only updates metadata.
+    pub fn replace_adapter_segments(
+        &mut self,
+        table: &str,
+        segments: Vec<SegmentMetadata>,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table)
+            .context("adapter table missing")?;
+        table.segments = segments;
+        table.reindex_segments();
+        table.committed_validity.clear();
+        table.committed_offsets.clear();
+        table.local_validity_authority = false;
         Ok(())
     }
 
@@ -1006,7 +1860,7 @@ impl Catalog {
             .get_mut(table_name)
             .with_context(|| format!("table '{table_name}' not found"))?;
 
-        if table.segments.iter().any(|s| s.id == segment.id) {
+        if table.segment_positions.contains_key(&segment.id) {
             tracing::info!(
                 table = table_name,
                 segment_id = segment.id,
@@ -1015,6 +1869,9 @@ impl Catalog {
             return Ok(());
         }
 
+        table
+            .segment_positions
+            .insert(segment.id.clone(), table.segments.len());
         table.segments.push(segment);
         Ok(())
     }
@@ -1036,7 +1893,11 @@ impl Catalog {
     }
 
     /// Get a reference to the metadata for a specific table, if it exists.
+    /// Returns none while interrupted compaction rollback requires storage recovery.
     pub fn get_table(&self, name: &str) -> Option<&TableMetadata> {
+        if self.compaction_repair_required {
+            return None;
+        }
         self.tables.get(name)
     }
 
@@ -1263,9 +2124,7 @@ impl Catalog {
             .with_context(|| format!("table '{table_name}' not found"))?;
 
         let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
+            .segment_mut(segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.index_config_hash = Some(config_hash.to_owned());
@@ -1290,9 +2149,7 @@ impl Catalog {
             .with_context(|| format!("table '{table_name}' not found"))?;
 
         let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
+            .segment_mut(segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.invalid_row_count = Some(invalid_count);
@@ -1311,9 +2168,7 @@ impl Catalog {
             .with_context(|| format!("table '{table_name}' not found"))?;
 
         let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
+            .segment_mut(segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.index_config_hash = None;
@@ -1338,9 +2193,7 @@ impl Catalog {
             .with_context(|| format!("table '{table_name}' not found"))?;
 
         let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
+            .segment_mut(segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.inverted_index_hash = Some(hash.to_owned());
@@ -1363,9 +2216,7 @@ impl Catalog {
             .with_context(|| format!("table '{table_name}' not found"))?;
 
         let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
+            .segment_mut(segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.bloom_filter_hash = Some(hash.to_owned());
@@ -1388,9 +2239,7 @@ impl Catalog {
             .with_context(|| format!("table '{table_name}' not found"))?;
 
         let segment = table
-            .segments
-            .iter_mut()
-            .find(|s| s.id == segment_id)
+            .segment_mut(segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
 
         segment.range_index_hash = Some(hash.to_owned());
@@ -1410,6 +2259,32 @@ impl Catalog {
         Ok(())
     }
 
+    /// Install a rewrite's exact visibility authority without advancing offsets.
+    /// The caller checkpoints segment metadata and this reference together.
+    pub(crate) fn replace_committed_validity(
+        &mut self,
+        table_name: &str,
+        segment_id: &str,
+        reference: CommittedValidityReference,
+    ) -> Result<()> {
+        let metadata = self
+            .tables
+            .get_mut(table_name)
+            .context("validity table missing")?;
+        let segment = metadata
+            .segment(segment_id)
+            .context("validity segment missing")?;
+        anyhow::ensure!(
+            crate::local_validity::data_identity(&self.data_dir, table_name, segment)?
+                == reference.data_identity,
+            "rewrite validity identity differs from selected data"
+        );
+        metadata
+            .committed_validity
+            .insert(segment_id.to_owned(), reference);
+        Ok(())
+    }
+
     /// Remove a segment by ID from a table's segment list.
     ///
     /// Does NOT delete segment files on disk — the caller is responsible for
@@ -1425,6 +2300,8 @@ impl Catalog {
             .position(|s| s.id == segment_id)
             .with_context(|| format!("segment '{segment_id}' not found in table '{table_name}'"))?;
         table.segments.remove(pos);
+        table.committed_validity.remove(segment_id);
+        table.reindex_segments();
         Ok(())
     }
 
@@ -1673,6 +2550,50 @@ mod tests {
     }
 
     // -- FieldDef / SchemaDef round-trip tests --
+
+    #[test]
+    fn streamed_checkpoint_discards_non_authoritative_missing_local_references() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog
+            .add_segment("events", test_segment("missing-local"))
+            .unwrap();
+        let table = catalog.tables.get_mut("events").unwrap();
+        table.local_validity_authority = false;
+        table.committed_validity.insert(
+            "missing-local".to_owned(),
+            CommittedValidityReference {
+                data_identity: "local:stale-generation".to_owned(),
+                bitmap_relative_path: "tables/events/missing-local/validity-stale.bitmap"
+                    .to_owned(),
+                generation: 1,
+                shared: None,
+            },
+        );
+        catalog.save().unwrap();
+        let path = directory.path().join("catalog.json");
+        let previous = std::fs::read(&path).unwrap();
+        let checkpoint: serde_json::Value = serde_json::from_slice(&previous).unwrap();
+        assert_eq!(
+            checkpoint["tables"]["events"]["local_validity_authority"],
+            false
+        );
+        assert!(
+            checkpoint["tables"]["events"]
+                .get("committed_validity")
+                .is_none()
+        );
+        // Required local authority must still fail closed. A partial streamed
+        // temporary file cannot replace the previously durable checkpoint.
+        catalog
+            .tables
+            .get_mut("events")
+            .unwrap()
+            .local_validity_authority = true;
+        assert!(catalog.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+    }
 
     #[test]
     fn field_def_round_trips_simple_types() {
@@ -5349,6 +6270,195 @@ mod tests {
         assert_eq!(
             mtime_before, mtime_after,
             "catalog.json should not be re-saved when no corrections were needed"
+        );
+    }
+    #[test]
+    fn incremental_descriptor_recovers_without_rewriting_checkpoint() {
+        let temporary = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(temporary.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog.save().unwrap();
+        let checkpoint = std::fs::read(temporary.path().join("catalog.json")).unwrap();
+        let mut segment = test_segment("new-segment");
+        segment.parquet_location = Some("s3://test/new-segment".to_owned());
+        catalog.persist_sealed_segment("events", segment).unwrap();
+        assert_eq!(
+            checkpoint,
+            std::fs::read(temporary.path().join("catalog.json")).unwrap()
+        );
+        let recovered = Catalog::load(temporary.path()).unwrap();
+        assert!(
+            recovered
+                .get_table("events")
+                .unwrap()
+                .segment("new-segment")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ambiguous_descriptor_requires_original_prefix_before_offset_progress() {
+        let temporary = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(temporary.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog.save().unwrap();
+        let mut segment = test_segment("original");
+        segment.parquet_location = Some("s3://test/original".to_owned());
+        catalog
+            .fail_descriptor_syncs
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            catalog
+                .persist_sealed_segment_with_validity("events", segment, HashMap::new(), 1, 10,)
+                .is_err()
+        );
+        assert!(
+            temporary
+                .path()
+                .join("tables/events/original/catalog-segment.json")
+                .exists()
+        );
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .committed_offsets()
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .preflight_local_seal("events", "other", 2, 20)
+                .is_err()
+        );
+        assert!(
+            catalog
+                .preflight_local_seal("events", "original", 1, 11)
+                .is_err()
+        );
+        assert!(catalog.save().is_err());
+        assert!(
+            catalog
+                .resolve_local_retry("events", "original", 1, 10)
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .committed_offsets()
+                .get(&1),
+            Some(&10)
+        );
+        let mut next = test_segment("next");
+        next.parquet_location = Some("s3://test/next".to_owned());
+        catalog
+            .persist_sealed_segment_with_validity("events", next, HashMap::new(), 2, 20)
+            .unwrap();
+        let recovered = Catalog::load(temporary.path()).unwrap();
+        let table = recovered.get_table("events").unwrap();
+        assert!(table.segment("original").is_some());
+        assert!(table.segment("next").is_some());
+        assert_eq!(table.committed_offsets().get(&1), Some(&10));
+        assert_eq!(table.committed_offsets().get(&2), Some(&20));
+    }
+
+    #[test]
+    fn failed_checkpoint_directory_sync_fences_next_descriptor_until_durable() {
+        let temporary = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(temporary.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog.save().unwrap();
+        let prior = std::fs::read(temporary.path().join("catalog.json")).unwrap();
+        catalog
+            .fail_checkpoint_syncs
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        assert!(catalog.save().is_err());
+        assert_ne!(
+            prior,
+            std::fs::read(temporary.path().join("catalog.json")).unwrap()
+        );
+        let mut segment = test_segment("after-ambiguous-checkpoint");
+        segment.parquet_location = Some("s3://test/after-ambiguous-checkpoint".to_owned());
+        assert!(
+            catalog
+                .persist_sealed_segment("events", segment.clone())
+                .is_err()
+        );
+        assert!(
+            !temporary
+                .path()
+                .join("tables/events/after-ambiguous-checkpoint/catalog-segment.json")
+                .exists()
+        );
+        assert!(
+            catalog
+                .get_table("events")
+                .unwrap()
+                .segment(&segment.id)
+                .is_none()
+        );
+        catalog.persist_sealed_segment("events", segment).unwrap();
+        let recovered = Catalog::load(temporary.path()).unwrap();
+        assert!(
+            recovered
+                .get_table("events")
+                .unwrap()
+                .segment("after-ambiguous-checkpoint")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn checkpoint_generation_fences_removed_descriptor_after_crash() {
+        let temporary = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(temporary.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog.save().unwrap();
+        let mut segment = test_segment("removed");
+        segment.parquet_location = Some("s3://test/removed".to_owned());
+        catalog.persist_sealed_segment("events", segment).unwrap();
+        // Checkpoint removal leaves the removed directory/descriptor behind.
+        catalog.remove_segment("events", "removed").unwrap();
+        catalog.save().unwrap();
+        assert!(
+            temporary
+                .path()
+                .join("tables/events/removed/catalog-segment.json")
+                .exists()
+        );
+        let recovered = Catalog::load(temporary.path()).unwrap();
+        assert!(
+            recovered
+                .get_table("events")
+                .unwrap()
+                .segment("removed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn checkpoint_contains_retained_descriptors_before_cleanup() {
+        let temporary = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(temporary.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog.save().unwrap();
+        let mut segment = test_segment("retained");
+        segment.parquet_location = Some("s3://test/retained".to_owned());
+        catalog.persist_sealed_segment("events", segment).unwrap();
+        catalog.save().unwrap();
+        assert!(
+            !temporary
+                .path()
+                .join("tables/events/retained/catalog-segment.json")
+                .exists()
+        );
+        assert!(
+            Catalog::load(temporary.path())
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segment("retained")
+                .is_some()
         );
     }
 }

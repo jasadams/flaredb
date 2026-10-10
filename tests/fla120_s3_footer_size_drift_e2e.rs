@@ -451,9 +451,9 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
             .expect("create profiles");
         cat.save().expect("save");
     }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new(vec!["user_id".to_owned()]).expect("create primary-key store"),
+    ));
 
     let segment_id = flush_segment_to_s3(
         profiles_batch(0, TOTAL),

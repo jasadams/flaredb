@@ -244,6 +244,7 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
         100,
         Some(&s3), // S3 IS configured — yet M3 must not upload tables/…
         Some(IcebergSegmentWrite {
+            validity: None,
             sink: &sink,
             watermark: &watermark,
             write_config: SegmentWriteConfig::default(),

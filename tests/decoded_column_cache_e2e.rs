@@ -66,14 +66,14 @@ fn write_file(directory: &Path, start: i64) -> u64 {
 
 fn local_segment(
     directory: &Path,
-    bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
+    bitmap: Option<rust_olap::bitmap_registry::BitmapHandle>,
 ) -> Arc<ParquetSegment> {
     local_segment_with_rows(directory, bitmap, 3)
 }
 
 fn local_segment_with_rows(
     directory: &Path,
-    bitmap: Option<Arc<RwLock<RoaringBitmap>>>,
+    bitmap: Option<rust_olap::bitmap_registry::BitmapHandle>,
     row_count: usize,
 ) -> Arc<ParquetSegment> {
     Arc::new(ParquetSegment::with_index_cache(
@@ -559,7 +559,9 @@ async fn legacy_segment_validity_selection_bypasses_warm_raw_columns() {
         vec![vec!["33".to_owned()]]
     );
     assert_eq!(cache.stats().misses, 1);
-    let bitmap = Arc::new(RwLock::new((0u32..3).collect::<RoaringBitmap>()));
+    let bitmap = Arc::new(rust_olap::bitmap_registry::OwnedBitmap::new(
+        (0u32..3).collect::<RoaringBitmap>(),
+    ));
     let validity_segment = ParquetSegment::with_index_cache(
         tmp.path().to_owned(),
         schema(),
@@ -802,7 +804,9 @@ async fn separate_projection_fills_preserve_alignment_across_physical_row_groups
 async fn warm_raw_columns_do_not_hide_new_upsert_invalidations() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1);
-    let bitmap = Arc::new(RwLock::new((0u32..3).collect::<RoaringBitmap>()));
+    let bitmap = Arc::new(rust_olap::bitmap_registry::OwnedBitmap::new(
+        (0u32..3).collect::<RoaringBitmap>(),
+    ));
     let cache = Arc::new(DecodedColumnCache::new(1 << 20));
     let raw = context(vec![local_segment(tmp.path(), None)], &cache);
     assert_eq!(rows(&raw, "SELECT id FROM events").await.len(), 3);
@@ -1507,7 +1511,7 @@ fn optimized_retirement_context(
     row_count: usize,
     cache: &Arc<DecodedColumnCache>,
     base: &SessionContext,
-) -> (SessionContext, Arc<RwLock<RoaringBitmap>>) {
+) -> (SessionContext, rust_olap::bitmap_registry::BitmapHandle) {
     use datafusion::execution::SessionStateBuilder;
     use rust_olap::query_exec::SegmentQueryPlanner;
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};

@@ -137,12 +137,14 @@ impl WorkerIcebergReadHooks {
                     .unwrap_or_else(|| self.execution.config.batch_size()),
             );
         let source: Arc<dyn FileSource> = source;
-        let source: Arc<dyn FileSource> =
-            Arc::new(crate::cached_parquet_source::CachedParquetSource::new(
+        let source: Arc<dyn FileSource> = Arc::new(
+            crate::cached_parquet_source::CachedParquetSource::new(
                 source,
                 Arc::clone(&self.decoded),
                 url.as_str().to_owned(),
-            ));
+            )
+            .with_preloaded_metadata(Arc::clone(&scan.metadata)),
+        );
         let projection = (0..scan.resolved_schema.fields().len())
             .filter(|index| scan.projection.leaf_included(*index))
             .collect();

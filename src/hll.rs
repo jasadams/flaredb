@@ -210,6 +210,25 @@ impl HyperLogLog {
         Ok(())
     }
 
+    /// Merge a serialized sketch without allocating a temporary register vector.
+    ///
+    /// # Errors
+    /// Rejects malformed sketches and sketches with different precision.
+    pub(crate) fn merge_serialized(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            bytes.first() == Some(&self.log2m),
+            "HLL sketch precision mismatch"
+        );
+        ensure!(
+            bytes.len() == self.serialized_size(),
+            "HLL sketch byte length mismatch"
+        );
+        for (register, &value) in self.registers.iter_mut().zip(&bytes[1..]) {
+            *register = (*register).max(value);
+        }
+        Ok(())
+    }
+
     /// Estimate the cardinality (distinct count) using the HLL algorithm
     /// with bias correction for small and large ranges.
     #[allow(
@@ -423,6 +442,27 @@ pub fn value_at_as_string(array: &dyn Array, row: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn serialized_merge_matches_decoded_merge_and_rejects_bad_input_without_mutation() {
+        let mut left = super::HyperLogLog::new(super::DEFAULT_LOG2M);
+        let mut right = super::HyperLogLog::new(super::DEFAULT_LOG2M);
+        for value in 0..1000_u64 {
+            left.insert_hash(value.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            right.insert_hash(value.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        }
+        let mut expected = left.clone();
+        expected.merge(&right).unwrap();
+        left.merge_serialized(&right.serialize()).unwrap();
+        assert_eq!(left.serialize(), expected.serialize());
+        let before = left.serialize();
+        assert!(left.merge_serialized(&[]).is_err());
+        assert!(left.merge_serialized(&before[..before.len() - 1]).is_err());
+        assert!(
+            left.merge_serialized(&super::HyperLogLog::new(super::DEFAULT_LOG2M + 1).serialize())
+                .is_err()
+        );
+        assert_eq!(left.serialize(), before);
+    }
     use super::*;
 
     // ─── Basic construction ─────────────────────────────────────────────

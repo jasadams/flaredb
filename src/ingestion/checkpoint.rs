@@ -13,7 +13,9 @@
 //! `&Path`.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -46,7 +48,10 @@ impl OffsetCheckpoint {
 
     /// Record (or update) the offset for a partition.
     pub fn update(&mut self, partition: i32, offset: i64) {
-        self.partitions.insert(partition, offset);
+        self.partitions
+            .entry(partition)
+            .and_modify(|previous| *previous = (*previous).max(offset))
+            .or_insert(offset);
         self.last_updated = Utc::now();
     }
 
@@ -66,13 +71,12 @@ impl OffsetCheckpoint {
         let json =
             serde_json::to_string_pretty(self).context("failed to serialize offset checkpoint")?;
 
-        std::fs::write(&temp_path, &json).with_context(|| {
-            format!(
-                "failed to write temp checkpoint file: {}",
-                temp_path.display()
-            )
-        })?;
-
+        let mut file = std::fs::File::create(&temp_path)
+            .with_context(|| format!("create checkpoint temporary file {}", temp_path.display()))?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()
+            .context("persist checkpoint contents before rename")?;
+        drop(file);
         std::fs::rename(&temp_path, path).with_context(|| {
             format!(
                 "failed to rename temp checkpoint file {} -> {}",
@@ -81,9 +85,26 @@ impl OffsetCheckpoint {
             )
         })?;
 
+        let parent = path
+            .parent()
+            .context("checkpoint path has no parent directory")?;
+        std::fs::File::open(parent)?
+            .sync_all()
+            .context("persist checkpoint directory rename")?;
         Ok(())
     }
 
+    /// Serialize the complete read/update/persist operation so concurrent
+    /// source partitions cannot overwrite each other's committed prefix.
+    pub fn update_and_save(path: &Path, topic: &str, partition: i32, offset: i64) -> Result<()> {
+        static CHECKPOINT_WRITES: Mutex<()> = Mutex::new(());
+        let _writer = CHECKPOINT_WRITES
+            .lock()
+            .map_err(|error| anyhow::anyhow!("checkpoint write gate poisoned: {error}"))?;
+        let mut checkpoint = Self::load(path, topic)?;
+        checkpoint.update(partition, offset);
+        checkpoint.save(path)
+    }
     /// Load a checkpoint from disk.
     ///
     /// If the file does not exist, returns an empty checkpoint for the given
@@ -122,6 +143,40 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn concurrent_partition_updates_preserve_both_prefixes_without_regression() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("offsets.json");
+        std::thread::scope(|scope| {
+            for partition in 0..4 {
+                let path = &path;
+                scope.spawn(move || {
+                    for offset in [10, 30, 20] {
+                        OffsetCheckpoint::update_and_save(path, "events", partition, offset)
+                            .expect("atomic update");
+                    }
+                });
+            }
+        });
+        let checkpoint = OffsetCheckpoint::load(&path, "events").expect("load");
+        for partition in 0..4 {
+            assert_eq!(checkpoint.get(partition), Some(30));
+        }
+    }
+    #[test]
+    fn failed_checkpoint_write_preserves_previously_published_prefix() {
+        let directory = TempDir::new().expect("directory");
+        let path = directory.path().join("offsets.json");
+        OffsetCheckpoint::update_and_save(&path, "events", 0, 10).expect("published checkpoint");
+        std::fs::create_dir(path.with_extension("json.tmp")).expect("inject temp-file failure");
+        assert!(OffsetCheckpoint::update_and_save(&path, "events", 0, 20).is_err());
+        assert_eq!(
+            OffsetCheckpoint::load(&path, "events")
+                .expect("old file intact")
+                .get(0),
+            Some(10)
+        );
+    }
     #[test]
     fn save_load_round_trip_preserves_all_data() {
         let tmp = TempDir::new().expect("should create temp dir");

@@ -1,4 +1,6 @@
+pub mod identity;
 pub mod manager;
+pub mod store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,10 +38,9 @@ pub struct UpsertConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_column: Option<String>,
 
-    /// Optional cap on the number of entries in the PK index. When the index
-    /// exceeds this limit after a flush, entries for the oldest segments are
-    /// evicted (LRU-style by segment creation order). When `None`, no cap is
-    /// applied (backward compatible — index grows without bound).
+    /// Optional compatibility limit on resident hot-cache entries. Evicting
+    /// a cached copy never deletes the authoritative disk identity or location.
+    /// The hot cache is also independently bounded by its configured byte quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_entries: Option<usize>,
 }
@@ -80,8 +81,14 @@ impl UpsertConfig {
         }
 
         for pk_col in &self.primary_key_columns {
-            if schema.field_with_name(pk_col).is_err() {
-                bail!("primary key column '{pk_col}' does not exist in the table schema");
+            let field = schema.field_with_name(pk_col).map_err(|_| {
+                anyhow::anyhow!("primary key column '{pk_col}' does not exist in the table schema")
+            })?;
+            if !identity::is_supported_key_type(field.data_type()) {
+                bail!(
+                    "primary key column '{pk_col}' has unsupported type {}",
+                    field.data_type()
+                );
             }
         }
 

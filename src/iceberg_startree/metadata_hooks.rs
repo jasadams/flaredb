@@ -276,6 +276,20 @@ fn wrap_metadata_reader(
     context: ParquetReadContext,
     reader: Box<dyn AsyncFileReader>,
 ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
+    let reader = if let Some(pool) = cache.memory_pool().map_err(iceberg_error)? {
+        Box::new(
+            crate::parquet_admitted_reader::AdmittedParquetReader::new(
+                reader,
+                pool,
+                context.file_size,
+                parquet::file::metadata::PageIndexPolicy::from(context.preload_column_index),
+                parquet::file::metadata::PageIndexPolicy::from(context.preload_offset_index),
+            )
+            .map_err(iceberg_error)?,
+        ) as Box<dyn AsyncFileReader>
+    } else {
+        reader
+    };
     if context.encrypted {
         return Ok(reader);
     }
@@ -390,10 +404,17 @@ impl AsyncFileReader for CachedIcebergReader {
         }
         // ArrowReaderOptions has private schema/virtual-column fields. Its complete
         // Debug representation includes them plus metadata decoding/index policy.
-        // Hash it only after encryption bypass; never store or log this string.
+        // Hash it only after encryption bypass, directly through a formatting
+        // sink so a large schema never creates a temporary string.
         let mut hash = Sha256::new();
         hash.update(self.identity.as_bytes());
-        hash.update(format!("{options:?}").as_bytes());
+        if crate::parquet_memory::hash_debug(&mut hash, &options).is_err() {
+            return Box::pin(async {
+                Err(parquet::errors::ParquetError::General(
+                    "hash reader metadata options".into(),
+                ))
+            });
+        }
         let key = format!("{:x}", hash.finalize());
         let cache = &self.cache;
         let reader = &mut self.reader;

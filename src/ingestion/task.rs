@@ -29,22 +29,27 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use futures::FutureExt;
 use rdkafka::Message;
 use rdkafka::TopicPartitionList;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
+use rdkafka::message::BorrowedMessage;
 use rdkafka::topic_partition_list::Offset;
 use tokio::task::JoinHandle;
 
 use super::checkpoint::OffsetCheckpoint;
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
+use super::deserialize::json_decode_allocation_bound;
 use super::mutable_segment::MutableSegment;
+use super::seal_resources::{SealLimiter, SealMemory, SealPhaseTimer};
 use super::transform::{TransformConfig, apply_transforms};
+use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerMemoryKind, WorkerMemoryReservation};
 use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
-use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
+use crate::upsert::manager::{PartitionUpsertManager, SegmentRef, SourcePosition};
 
 /// Check whether a mutable segment is the largest across all registered
 /// segments. Used during memory pressure to flush the segment that will
@@ -91,6 +96,22 @@ const MAX_CONSUMER_BACKOFF: Duration = Duration::from_mins(1);
 /// panics (followed by successful iterations) do not count toward this
 /// limit — only uninterrupted streaks of panics trigger termination.
 const MAX_CONSECUTIVE_PANICS: u32 = 5;
+type FlushReply = std::result::Result<(), String>;
+type FlushRequest = tokio::sync::oneshot::Sender<FlushReply>;
+
+/// Owns admission granted before the disk primary-key transaction begins.
+#[derive(Debug, Default)]
+struct PreparedUpsert {
+    invalidations: Vec<crate::bitmap_registry::InvalidationPreflight>,
+    working_grants: Vec<crate::bitmap_journal::Grant>,
+    activation_scratch: Option<WorkerMemoryReservation>,
+}
+
+struct UpsertBatch<'a> {
+    batch: &'a RecordBatch,
+    start_row: u32,
+    source: SourcePosition,
+}
 
 /// Tracks ingestion statistics for monitoring and diagnostics.
 #[derive(Debug)]
@@ -141,7 +162,8 @@ impl IngestionStats {
 /// The table's index/write config read from the catalog at flush time (star-tree,
 /// inverted, bloom, sorted, no-dictionary). Bundled so `flush_segment` reads it in
 /// one helper call.
-struct FlushIndexConfig {
+#[derive(Debug)]
+pub(crate) struct FlushIndexConfig {
     star_tree_config: Option<crate::star_tree::StarTreeConfig>,
     inverted_index_columns: Option<Vec<String>>,
     bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
@@ -149,7 +171,23 @@ struct FlushIndexConfig {
     no_dictionary_columns: Option<Vec<String>>,
 }
 
+struct AppendMutation {
+    _segment: tokio::sync::OwnedMutexGuard<()>,
+    _table: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[derive(Debug)]
 struct LoopContext {
+    pending_seal: tokio::sync::Mutex<Option<super::pending_seal::PendingSeal>>,
+    loop_running: AtomicBool,
+    loop_stopped: tokio::sync::Notify,
+    mutation_coordinator: Arc<super::mutation_coordination::TableMutationCoordinator>,
+    flush_requests: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<FlushRequest>>,
+    worker_memory_pool: Option<Arc<SharedCacheMemoryPool>>,
+    /// Admit the configured native prefetch/fetch quotas separately from Rust
+    /// decode buffers. Native allocator overhead remains explicit headroom.
+    _kafka_prefetch_grant: Option<WorkerMemoryReservation>,
+    seal_limiter: Arc<SealLimiter>,
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
@@ -169,11 +207,8 @@ struct LoopContext {
     /// Shared health registry for reporting ingestion status to the
     /// `/health` endpoint.
     health_registry: HealthRegistry,
-    /// Shared pressure level set by [`super::memory_pressure::MemoryPressureMonitor`]
-    /// when process RSS approaches the memory limit. When
-    /// [`PressureLevel::Critical`], the ingestion loop triggers an emergency
-    /// flush and pauses consumption. When [`PressureLevel::Throttle`], a
-    /// delay is inserted to slow consumption.
+    /// RSS pressure observation included in admission diagnostics. Managed
+    /// capacity drives admission; RSS thresholds do not impose per-row sleeps.
     memory_pressure: Arc<AtomicU8>,
     /// Shared registry of all mutable segments across tables. Available for
     /// future use by the memory pressure subsystem (e.g. coordinating which
@@ -238,6 +273,8 @@ pub fn fetch_partition_count(config: &IngestionConfig) -> Result<i32> {
 #[derive(Debug)]
 #[allow(dead_code)] // Fields intentionally retained: task owns these Arcs to keep them alive.
 pub struct IngestionTask {
+    context: Arc<LoopContext>,
+    flush_requests: tokio::sync::mpsc::Sender<FlushRequest>,
     config: IngestionConfig,
     schema: SchemaRef,
     mutable_segment: Arc<MutableSegment>,
@@ -248,7 +285,26 @@ pub struct IngestionTask {
     handle: Option<JoinHandle<()>>,
 }
 
+impl Drop for IngestionTask {
+    fn drop(&mut self) {
+        // Failed multi-partition startup must not detach a live consumer. The
+        // running loop observes this flag and preserves its normal seal cleanup.
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
 impl IngestionTask {
+    /// Declared native queue plus one normal and one over-quota fetch. Native
+    /// compression/allocator overhead is separately measured in the envelope.
+    pub fn native_quota(config: &IngestionConfig) -> Result<usize> {
+        config
+            .kafka_queue_kib
+            .checked_mul(1024)
+            .and_then(|bytes| config.max_record_bytes.checked_mul(2)?.checked_add(bytes))
+            .and_then(|bytes| bytes.checked_add(1024))
+            .context("Kafka native quota overflow")
+    }
+
     /// Create and start an ingestion task for a single Kafka partition.
     ///
     /// Builds a `StreamConsumer`, assigns it to `partition`, seeks to the
@@ -264,6 +320,10 @@ impl IngestionTask {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         config: IngestionConfig,
+        seal_limiter: Arc<SealLimiter>,
+        worker_memory_pool: Option<Arc<SharedCacheMemoryPool>>,
+        admitted_native: Option<WorkerMemoryReservation>,
+        mutation_coordinator: Arc<super::mutation_coordination::TableMutationCoordinator>,
         schema: SchemaRef,
         mutable_segment: Arc<MutableSegment>,
         catalog: Arc<std::sync::RwLock<Catalog>>,
@@ -286,7 +346,13 @@ impl IngestionTask {
     ) -> Result<Self> {
         let start_offset = checkpoint
             .get(partition)
-            .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
+            .map(|offset| {
+                offset
+                    .checked_add(1)
+                    .context("source checkpoint offset exceeds i64")
+            })
+            .transpose()?
+            .map_or(Offset::Beginning, Offset::Offset);
 
         // Reconcile orphaned segments from prior crashes before starting consumption.
         {
@@ -296,32 +362,41 @@ impl IngestionTask {
             super::flush::reconcile_orphaned_segments(&data_dir, &config.table_name, &cat)?;
         }
 
-        let consumer =
-            Self::create_consumer_with_retry(&config, partition, start_offset, &health_registry)?;
+        // The stable table gate must exist before any ingress can fill the
+        // ordinary lane, including append-only partitions without bitmap installs.
+        crate::bitmap_registry::publication_lock(&bitmap_registry, &config.table_name)?;
+        if shared_upsert_manager.is_some() && worker_memory_pool.is_some() {
+            mutable_segment
+                .configure_validity_registry(Arc::clone(&bitmap_registry), &config.table_name)?;
+        }
+        let kafka_prefetch_grant =
+            Self::admit_native_startup(&config, worker_memory_pool.as_ref(), admitted_native)?;
+        let consumer = Arc::new(Self::create_consumer_with_retry(
+            &config,
+            partition,
+            start_offset,
+            &health_registry,
+        )?);
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(IngestionStats::new());
 
-        let deser_schema = transforms.as_ref().map_or_else(
-            || Arc::clone(&schema),
-            |tcs| {
-                let derived: std::collections::HashSet<&str> =
-                    tcs.iter().map(|tc| tc.derived_column.as_str()).collect();
-                let base: Vec<Arc<datafusion::arrow::datatypes::Field>> = schema
-                    .fields()
-                    .iter()
-                    .filter(|f| !derived.contains(f.name().as_str()))
-                    .cloned()
-                    .collect();
-                Arc::new(datafusion::arrow::datatypes::Schema::new(base))
-            },
-        );
+        let deser_schema = Self::deserialization_schema(&schema, transforms.as_deref());
 
         let health_for_watchdog = Arc::clone(&health_registry);
         let table_name_for_watchdog = config.table_name.clone();
         let partition_for_watchdog = partition;
 
-        let ctx = LoopContext {
+        let (flush_requests, flush_receiver) = tokio::sync::mpsc::channel(1);
+        let ctx = Arc::new(LoopContext {
+            pending_seal: tokio::sync::Mutex::new(None),
+            loop_running: AtomicBool::new(true),
+            loop_stopped: tokio::sync::Notify::new(),
+            mutation_coordinator,
+            flush_requests: tokio::sync::Mutex::new(flush_receiver),
+            worker_memory_pool,
+            _kafka_prefetch_grant: kafka_prefetch_grant,
+            seal_limiter,
             shutdown: Arc::clone(&shutdown),
             stats: Arc::clone(&stats),
             config: config.clone(),
@@ -341,9 +416,13 @@ impl IngestionTask {
             object_store_config,
             iceberg_sink,
             validity_store,
-        };
+        });
 
-        let inner_handle = tokio::spawn(Self::ingestion_loop(ctx, consumer));
+        let inner_handle = tokio::spawn(Self::ingestion_loop(
+            Arc::clone(&ctx),
+            consumer,
+            start_offset,
+        ));
 
         // Watchdog: monitors the ingestion task and logs if it panics or is
         // cancelled. Without this, a panic inside tokio::spawn is silently
@@ -368,6 +447,8 @@ impl IngestionTask {
         });
 
         Ok(Self {
+            context: ctx,
+            flush_requests,
             config,
             schema,
             mutable_segment,
@@ -391,6 +472,99 @@ impl IngestionTask {
         Ok(())
     }
 
+    /// Serialize manual flush with this partition's append/upsert transaction.
+    /// The bounded mailbox is also serviced during admission waits.
+    pub async fn flush_now(&self) -> Result<()> {
+        let mut stopped = Box::pin(self.context.loop_stopped.notified());
+        stopped.as_mut().enable();
+        if !self.context.loop_running.load(Ordering::Acquire) {
+            return Self::flush_segment(&self.context).await;
+        }
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            sent = self.flush_requests.send(reply) => {
+                if sent.is_err() { return Self::flush_segment(&self.context).await; }
+            }
+            () = &mut stopped => return Self::flush_segment(&self.context).await,
+        }
+        tokio::select! {
+            result = response => {
+                match result {
+                    Ok(reply) => reply.map_err(anyhow::Error::msg),
+                    Err(_) if !self.context.loop_running.load(Ordering::Acquire) => Self::flush_segment(&self.context).await,
+                    Err(error) => Err(error).context("ingestion flush request canceled"),
+                }
+            }
+            () = &mut stopped => Self::flush_segment(&self.context).await,
+        }
+    }
+
+    async fn next_flush_request(ctx: &LoopContext) -> FlushRequest {
+        if let Some(request) = ctx.flush_requests.lock().await.recv().await {
+            return request;
+        }
+        std::future::pending().await
+    }
+
+    async fn execute_flush_request<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+        request: FlushRequest,
+    ) -> Result<()> {
+        if request.is_closed() {
+            return Ok(());
+        }
+        let result = Self::flush_live_segment(ctx, consumer, pending_control).await;
+        if matches!(&result, Ok(false)) {
+            let _ = request.send(Err(
+                "manual seal interrupted by shutdown; final durable seal is pending".to_owned(),
+            ));
+            return Ok(());
+        }
+        let result = result.map(|_| ());
+        if let Err(error) = &result {
+            ctx.stats.flush_failed.store(true, Ordering::Relaxed);
+            Self::update_health(ctx, |health| {
+                "error".clone_into(&mut health.status);
+                health.error = Some(format!("manual seal failed: {error:#}"));
+            });
+        }
+        let reply = result
+            .as_ref()
+            .copied()
+            .map_err(|error| format!("{error:#}"));
+        let _ = request.send(reply);
+        result
+    }
+
+    fn admit_native_startup(
+        config: &IngestionConfig,
+        worker_memory_pool: Option<&Arc<SharedCacheMemoryPool>>,
+        admitted_native: Option<WorkerMemoryReservation>,
+    ) -> Result<Option<WorkerMemoryReservation>> {
+        let native_quota = Self::native_quota(config)?;
+        if let Some(grant) = admitted_native {
+            anyhow::ensure!(
+                grant.size() == native_quota,
+                "Kafka startup native grant size disagrees with configured quota"
+            );
+            Ok(Some(grant))
+        } else {
+            worker_memory_pool
+                .map(|pool| -> Result<_> {
+                    let total = native_quota
+                        .checked_add(config.max_record_bytes)
+                        .context("native/raw startup quota overflow")?;
+                    let mut grant = pool.try_reserve(WorkerMemoryKind::NativeIngress, total)?;
+                    grant.shrink(config.max_record_bytes);
+                    Ok(grant)
+                })
+                .transpose()
+                .context("configured Kafka native queues cannot fit worker memory")
+        }
+    }
+
     /// Read-only access to ingestion statistics.
     pub fn stats(&self) -> &IngestionStats {
         &self.stats
@@ -408,6 +582,49 @@ impl IngestionTask {
     /// connectivity) and `consumer.assign()` (which can fail if the topic/
     /// partition metadata is temporarily unavailable). Health status is updated
     /// on each retry so the `/health` endpoint reflects the "connecting" state.
+    fn deserialization_schema(
+        schema: &SchemaRef,
+        transforms: Option<&[TransformConfig]>,
+    ) -> SchemaRef {
+        transforms.map_or_else(
+            || Arc::clone(schema),
+            |tcs| {
+                let derived: std::collections::HashSet<&str> =
+                    tcs.iter().map(|tc| tc.derived_column.as_str()).collect();
+                let base: Vec<Arc<datafusion::arrow::datatypes::Field>> = schema
+                    .fields()
+                    .iter()
+                    .filter(|f| !derived.contains(f.name().as_str()))
+                    .cloned()
+                    .collect();
+                Arc::new(datafusion::arrow::datatypes::Schema::new(base))
+            },
+        )
+    }
+
+    fn create_consumer(config: &IngestionConfig) -> Result<StreamConsumer, KafkaError> {
+        ClientConfig::new()
+            .set("bootstrap.servers", &config.kafka_brokers)
+            .set("group.id", &config.group_id)
+            .set("enable.auto.commit", "false")
+            .set("enable.auto.offset.store", "false")
+            .set("auto.offset.reset", "earliest")
+            .set(
+                "queued.max.messages.kbytes",
+                config.kafka_queue_kib.to_string(),
+            )
+            .set(
+                "fetch.message.max.bytes",
+                config.max_record_bytes.to_string(),
+            )
+            .set("fetch.max.bytes", config.max_record_bytes.to_string())
+            .set(
+                "receive.message.max.bytes",
+                (config.max_record_bytes + 512).max(1000).to_string(),
+            )
+            .create()
+    }
+
     fn create_consumer_with_retry(
         config: &IngestionConfig,
         partition: i32,
@@ -420,12 +637,7 @@ impl IngestionTask {
         loop {
             attempt += 1;
 
-            let consumer_result: Result<StreamConsumer, KafkaError> = ClientConfig::new()
-                .set("bootstrap.servers", &config.kafka_brokers)
-                .set("group.id", &config.group_id)
-                .set("enable.auto.commit", "false")
-                .set("auto.offset.reset", "earliest")
-                .create();
+            let consumer_result = Self::create_consumer(config);
 
             let consumer = match consumer_result {
                 Ok(c) => c,
@@ -576,18 +788,521 @@ impl IngestionTask {
         segment_is_largest(&ctx.mutable_segment, &ctx.segments_registry)
     }
 
+    /// Admit work before decoding. Keep the current message borrowed while
+    /// waiting, so capacity denial cannot skip an offset. No storage locks are
+    /// held across this wait. Small segments are sealed only for configured
+    /// thresholds/shutdown, not repeatedly to respond to historical pressure.
+    async fn admit_ingress<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+        bytes: usize,
+        held_record_bytes: usize,
+    ) -> Result<Option<WorkerMemoryReservation>> {
+        let Some(pool) = &ctx.worker_memory_pool else {
+            return Ok(None);
+        };
+        let unavoidable = pool
+            .snapshot()
+            .native_ingress_bytes
+            .checked_add(held_record_bytes)
+            .and_then(|held| held.checked_add(bytes))
+            .context("record admission size overflow")?;
+        if unavoidable > pool.normal_limit_bytes() {
+            anyhow::bail!(
+                "oversized record: decode requires {bytes} bytes plus {held_record_bytes} held record bytes and {} permanent native bytes, exceeding worker normal capacity {}",
+                pool.snapshot().native_ingress_bytes,
+                pool.normal_limit_bytes()
+            );
+        }
+        if let Ok(grant) = pool.try_reserve(WorkerMemoryKind::IngestionBuffers, bytes) {
+            return Ok(Some(grant));
+        }
+        let mut partition = TopicPartitionList::new();
+        partition.add_partition(&ctx.config.topic, ctx.partition);
+        consumer
+            .pause(&partition)
+            .context("pause consumer for worker admission")?;
+        Self::update_health(ctx, |health| {
+            "waiting_for_capacity".clone_into(&mut health.status);
+            health.error = Some(format!(
+                "waiting for {bytes} bytes of worker capacity; RSS pressure level {}",
+                ctx.memory_pressure.load(Ordering::Relaxed)
+            ));
+        });
+        let minimum_seal = (ctx.config.max_segment_bytes.unwrap_or(4 * 1024 * 1024) / 4).max(1);
+        if ctx.mutable_segment.num_rows() > 0
+            && ctx.mutable_segment.estimate_builder_memory() >= minimum_seal
+            && Self::is_largest_segment(ctx)
+            && !Self::flush_live_segment(ctx, consumer, pending_control).await?
+        {
+            return Ok(None);
+        }
+        let waiting = pool.reserve(WorkerMemoryKind::IngestionBuffers, bytes);
+        tokio::pin!(waiting);
+        let mut service = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                grant = &mut waiting => {
+                    let grant = grant?;
+                    // Capacity, rather than a successful seal, permits resume.
+                    consumer.resume(&partition).context("resume admitted consumer")?;
+                    Self::update_health(ctx, |health| {
+                        "consuming".clone_into(&mut health.status);
+                        health.error = None;
+                    });
+                    return Ok(Some(grant));
+                }
+                _ = service.tick() => {
+                    if ctx.shutdown.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                }
+                event = consumer.recv() => {
+                    match event {
+                        Ok(message) => { Self::retain_control_record(pending_control, message)?; }
+                        Err(error) => Self::update_health(ctx, |health| { health.error = Some(format!("Kafka event while waiting: {error}")); }),
+                    }
+                }
+                request = Self::next_flush_request(ctx) => {
+                    Self::execute_flush_request(ctx, consumer, pending_control, request).await?;
+                }
+            }
+        }
+    }
+
+    fn check_record_append_peak(
+        ctx: &LoopContext,
+        batch: &RecordBatch,
+        offset: i64,
+        held_raw_bytes: usize,
+        required: usize,
+    ) -> Result<()> {
+        if let Some(pool) = &ctx.worker_memory_pool {
+            let decoded = batch.columns().iter().try_fold(0usize, |bytes, array| {
+                bytes
+                    .checked_add(pool.array_memory_size(array.as_ref()))
+                    .context("decoded record size overflow")
+            })?;
+            let peak = pool
+                .snapshot()
+                .native_ingress_bytes
+                .checked_add(held_raw_bytes)
+                .and_then(|bytes| bytes.checked_add(decoded))
+                .and_then(|bytes| bytes.checked_add(required))
+                .context("record append peak overflow")?;
+            anyhow::ensure!(
+                peak <= pool.normal_limit_bytes(),
+                "oversized record at offset {offset}: native queues, held record and append growth require {peak} bytes, normal capacity {}",
+                pool.normal_limit_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    async fn wait_append_capacity<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+        changed: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<()> {
+        tokio::pin!(changed);
+        tokio::select! {
+            () = &mut changed => {}
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            event = consumer.recv() => {
+                if let Ok(message) = event { Self::retain_control_record(pending_control, message)?; }
+            }
+            request = Self::next_flush_request(ctx) => {
+                Self::execute_flush_request(ctx, consumer, pending_control, request).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn acquire_append_mutation<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+        offset: i64,
+    ) -> Result<Option<AppendMutation>> {
+        loop {
+            let waiting_mutation = ctx.mutable_segment.mutation_guard();
+            tokio::pin!(waiting_mutation);
+            let mutation = loop {
+                tokio::select! {
+                    guard = &mut waiting_mutation => break guard,
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if ctx.shutdown.load(Ordering::Relaxed) { return Ok(None); }
+                    }
+                    event = consumer.recv() => {
+                        if let Ok(message) = event { Self::retain_control_record(pending_control, message)?; }
+                    }
+                }
+            };
+            // The table gate makes predecessor mutation and capture start
+            // atomic. While a capture is active, release both gates before
+            // waiting so the seal can complete and control work can progress.
+            let capture_changed = ctx.mutation_coordinator.capacity_changed();
+            let table_mutation = ctx.mutation_coordinator.gate().await;
+            if !ctx.mutation_coordinator.can_append()? {
+                drop(table_mutation);
+                drop(mutation);
+                Self::update_health(ctx, |health| {
+                    "waiting_for_seal_retirement".clone_into(&mut health.status);
+                    health.error = Some(format!(
+                        "offset {offset} waits for captured table rows to retire"
+                    ));
+                });
+                tokio::select! {
+                    () = capture_changed => {}
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    event = consumer.recv() => {
+                        if let Ok(message) = event { Self::retain_control_record(pending_control, message)?; }
+                    }
+                    request = Self::next_flush_request(ctx) => {
+                        Self::execute_flush_request(ctx, consumer, pending_control, request).await?;
+                    }
+                }
+                continue;
+            }
+            return Ok(Some(AppendMutation {
+                _segment: mutation,
+                _table: table_mutation,
+            }));
+        }
+    }
+
+    async fn append_candidate(
+        ctx: &LoopContext,
+        batch: &RecordBatch,
+        offset: i64,
+    ) -> Result<(u32, PreparedUpsert)> {
+        let mut prepared = if let Some(manager) = &ctx.upsert_manager {
+            Self::validate_upsert_batch(
+                Arc::clone(manager),
+                Arc::clone(&ctx.mutable_segment),
+                ctx.partition,
+                batch.clone(),
+                Arc::clone(&ctx.bitmap_registry),
+                ctx.config.table_name.clone(),
+            )
+            .await?
+        } else {
+            PreparedUpsert::default()
+        };
+        let row = if ctx.upsert_manager.is_some() {
+            let (row, activation) = ctx.mutable_segment.append_unpublished(batch, offset)?;
+            prepared.activation_scratch = activation;
+            row
+        } else {
+            ctx.mutable_segment.append(batch.clone(), offset)?
+        };
+        Ok((row, prepared))
+    }
+
+    fn pause_for_capacity(
+        ctx: &LoopContext,
+        consumer: &StreamConsumer,
+        status: &str,
+        message: String,
+    ) -> Result<()> {
+        let mut partition = TopicPartitionList::new();
+        partition.add_partition(&ctx.config.topic, ctx.partition);
+        consumer.pause(&partition)?;
+        Self::update_health(ctx, |health| {
+            status.clone_into(&mut health.status);
+            health.error = Some(message);
+        });
+        Ok(())
+    }
+
+    fn resume_consumer(ctx: &LoopContext, consumer: &StreamConsumer) -> Result<()> {
+        let mut partition = TopicPartitionList::new();
+        partition.add_partition(&ctx.config.topic, ctx.partition);
+        consumer.resume(&partition)?;
+        Self::validate_partition_operation(&partition, &ctx.config.topic, ctx.partition)
+    }
+
+    async fn append_admitted<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+        batch: &RecordBatch,
+        offset: i64,
+        held_raw_bytes: usize,
+    ) -> Result<Option<(u32, AppendMutation, PreparedUpsert)>> {
+        use super::mutable_segment::MutableMemoryAdmission;
+        let mut pressure_sealed = false;
+        let mut paused = false;
+        loop {
+            if ctx.shutdown.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let Some(mutation) =
+                Self::acquire_append_mutation(ctx, consumer, pending_control, offset).await?
+            else {
+                return Ok(None);
+            };
+            // Register before attempting admission: a release concurrent with
+            // the failed attempt cannot be lost between attempt and wait.
+            let changed = ctx
+                .worker_memory_pool
+                .as_ref()
+                .map(|pool| pool.capacity_available());
+            let result = Self::append_candidate(ctx, batch, offset).await;
+            match result {
+                Ok((row, prepared)) => {
+                    if paused {
+                        Self::resume_consumer(ctx, consumer)?;
+                    }
+                    return Ok(Some((row, mutation, prepared)));
+                }
+                Err(error) => {
+                    // A denied append owns no new rows. Release mutation
+                    // exclusion before waiting/sealing, allowing progress.
+                    drop(mutation);
+                    match error.downcast_ref::<MutableMemoryAdmission>() {
+                        Some(MutableMemoryAdmission::SegmentLimit { empty: false, .. }) => {
+                            if !Self::flush_live_segment(ctx, consumer, pending_control).await? {
+                                return Ok(None);
+                            }
+                        }
+                        Some(MutableMemoryAdmission::SegmentLimit { empty: true, .. }) => {
+                            return Err(error);
+                        }
+                        Some(MutableMemoryAdmission::WorkerCapacity { required, .. }) => {
+                            Self::check_record_append_peak(
+                                ctx,
+                                batch,
+                                offset,
+                                held_raw_bytes,
+                                *required,
+                            )?;
+                            Self::pause_for_capacity(
+                                ctx,
+                                consumer,
+                                "waiting_for_capacity",
+                                format!(
+                                    "append requires {required} additional bytes; offset {offset} remains pending"
+                                ),
+                            )?;
+                            paused = true;
+                            let minimum =
+                                ctx.config.max_segment_bytes.unwrap_or(4 * 1024 * 1024) / 4;
+                            if !pressure_sealed
+                                && ctx.mutable_segment.num_rows() > 0
+                                && ctx.mutable_segment.estimate_builder_memory() >= minimum
+                                && Self::is_largest_segment(ctx)
+                            {
+                                pressure_sealed = true;
+                                if !Self::flush_live_segment(ctx, consumer, pending_control).await?
+                                {
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                            if let Some(changed) = changed {
+                                Self::wait_append_capacity(ctx, consumer, pending_control, changed)
+                                    .await?;
+                            } else {
+                                return Err(error);
+                            }
+                            // Resume happens only after append succeeds, below.
+                        }
+                        None if matches!(
+                            error.downcast_ref::<datafusion::common::DataFusionError>(),
+                            Some(datafusion::common::DataFusionError::ResourcesExhausted(_))
+                        ) =>
+                        {
+                            Self::pause_for_capacity(
+                                ctx,
+                                consumer,
+                                "waiting_for_metadata_capacity",
+                                format!("{error:#}; offset {offset} remains pending"),
+                            )?;
+                            paused = true;
+                            if let Some(changed) = changed {
+                                Self::wait_append_capacity(ctx, consumer, pending_control, changed)
+                                    .await?;
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                        None => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drain records that were queued before partition splitting before reading
+    /// the dedicated queue. One borrowed pending record cannot be overwritten.
+    async fn receive_next<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        partition_queue: &'a rdkafka::consumer::stream_consumer::StreamPartitionQueue<
+            rdkafka::consumer::DefaultConsumerContext,
+        >,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+    ) -> std::result::Result<
+        std::result::Result<BorrowedMessage<'a>, KafkaError>,
+        tokio::time::error::Elapsed,
+    > {
+        if let Some(message) = pending_control.take() {
+            Ok(Ok(message))
+        } else if let Some(message) = consumer.recv().now_or_never() {
+            // Pre-split buffered records precede records in the dedicated
+            // queue. Drain them first to retain per-partition offset order.
+            Ok(message)
+        } else {
+            // Timeout applies only to receiving. A manual request owns its
+            // response through the complete serviced seal, beyond this window.
+            let received = tokio::time::timeout(Duration::from_millis(100), async {
+                tokio::select! {
+                    message = partition_queue.recv() => Ok(message),
+                    event = consumer.recv() => Ok(event),
+                    request = Self::next_flush_request(ctx) => Err(request),
+                }
+            })
+            .await?;
+            match received {
+                Ok(message) => Ok(message),
+                Err(request) => {
+                    let _ =
+                        Self::execute_flush_request(ctx, consumer, pending_control, request).await;
+                    Ok(Err(KafkaError::PartitionEOF(ctx.partition)))
+                }
+            }
+        }
+    }
+
+    /// Split data/control queues without leaving pre-split records in the main
+    /// queue. A successful bounded seek purges already fetched deliveries and
+    /// preserves the exact checkpoint-derived offset; failure leaves paused.
+    fn fence_partition_queue(
+        consumer: &Arc<StreamConsumer>,
+        topic: &str,
+        partition: i32,
+        start_offset: Offset,
+    ) -> Result<
+        rdkafka::consumer::stream_consumer::StreamPartitionQueue<
+            rdkafka::consumer::DefaultConsumerContext,
+        >,
+    > {
+        let mut assignment = TopicPartitionList::new();
+        assignment.add_partition(topic, partition);
+        consumer
+            .pause(&assignment)
+            .context("pause Kafka queue initialization")?;
+        Self::validate_partition_operation(&assignment, topic, partition)?;
+        let queue = consumer
+            .split_partition_queue(topic, partition)
+            .context("split Kafka data/control queues")?;
+        // Assignment starts asynchronously. Retry only its known readiness
+        // error; a timed-out seek has unknown state and must fail closed.
+        let mut attempts = 0;
+        loop {
+            let mut seek = TopicPartitionList::new();
+            seek.add_partition_offset(topic, partition, start_offset)?;
+            let result = consumer
+                .seek_partitions(seek, Duration::from_secs(1))
+                .context("fence Kafka queue at recovery offset")?;
+            let partition_result = result
+                .find_partition(topic, partition)
+                .context("Kafka seek lost assigned partition")?
+                .error();
+            match partition_result {
+                Ok(()) => break,
+                Err(KafkaError::OffsetFetch(rdkafka::error::RDKafkaErrorCode::State))
+                    if attempts < MAX_CONSUMER_RETRIES =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => {
+                    return Err(error).context("fence Kafka partition at recovery offset");
+                }
+            }
+        }
+        consumer
+            .resume(&assignment)
+            .context("resume initialized Kafka queue")?;
+        Self::validate_partition_operation(&assignment, topic, partition)?;
+        Ok(queue)
+    }
+
+    fn validate_partition_operation(
+        assignment: &TopicPartitionList,
+        topic: &str,
+        partition: i32,
+    ) -> Result<()> {
+        assignment
+            .find_partition(topic, partition)
+            .context("Kafka operation lost assigned partition")?
+            .error()
+            .context("Kafka partition operation failed")
+    }
+
+    fn retain_control_record<'a>(
+        pending: &mut Option<BorrowedMessage<'a>>,
+        message: BorrowedMessage<'a>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            pending.is_none(),
+            "unexpected Kafka data in fenced control queue while pending record is retained; restart from durable offset"
+        );
+        *pending = Some(message);
+        Ok(())
+    }
+
     /// The ingestion loop that runs inside `tokio::spawn`.
     ///
     /// Continuously polls Kafka, deserializes messages, appends to the mutable
     /// segment, and flushes when thresholds are exceeded. On shutdown, performs
     /// a final flush of any remaining data.
     #[allow(clippy::too_many_lines)]
-    async fn ingestion_loop(ctx: LoopContext, consumer: StreamConsumer) {
-        use super::memory_pressure::PressureLevel;
-
-        // Whether the consumer is currently paused due to a flush failure.
-        // Used for backpressure: pause on failure, resume after success.
-        let mut consumer_paused = false;
+    async fn ingestion_loop(
+        ctx: Arc<LoopContext>,
+        consumer: Arc<StreamConsumer>,
+        start_offset: Offset,
+    ) {
+        struct RunningGuard(Arc<LoopContext>);
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                self.0.loop_running.store(false, Ordering::Release);
+                self.0.loop_stopped.notify_waiters();
+            }
+        }
+        let _running = RunningGuard(Arc::clone(&ctx));
+        let initialization_consumer = Arc::clone(&consumer);
+        let initialization_topic = ctx.config.topic.clone();
+        let partition = ctx.partition;
+        let queue = tokio::task::spawn_blocking(move || {
+            Self::fence_partition_queue(
+                &initialization_consumer,
+                &initialization_topic,
+                partition,
+                start_offset,
+            )
+        })
+        .await
+        .context("Kafka queue initialization job failed")
+        .and_then(std::convert::identity);
+        let partition_queue = match queue {
+            Ok(queue) => queue,
+            Err(error) => {
+                Self::update_health(&ctx, |health| {
+                    "error".clone_into(&mut health.status);
+                    health.error = Some(format!("Kafka queue initialization failed: {error:#}"));
+                });
+                return;
+            }
+        };
+        // Startup paused, split and synchronously sought the exact recovery
+        // offset before resuming. The main queue now carries control events;
+        // records fetched before splitting were purged and will be replayed.
+        let mut pending_control = None;
 
         // Set initial health status to "consuming".
         Self::update_health(&ctx, |h| {
@@ -607,8 +1322,31 @@ impl IngestionTask {
         // counter reaches MAX_CONSECUTIVE_PANICS the loop exits and the
         // consumer is marked dead.
         let mut consecutive_panics: u32 = 0;
+        let mut fatal_upsert_failure = false;
 
         loop {
+            if ctx.shutdown.load(Ordering::Relaxed) || ctx.stats.flush_failed() {
+                break;
+            }
+
+            let raw_grant = match Self::admit_ingress(
+                &ctx,
+                &consumer,
+                &mut pending_control,
+                ctx.config.max_record_bytes,
+                0,
+            )
+            .await
+            {
+                Ok(grant) => grant,
+                Err(error) => {
+                    Self::update_health(&ctx, |health| {
+                        "error".clone_into(&mut health.status);
+                        health.error = Some(format!("{error:#}"));
+                    });
+                    break;
+                }
+            };
             if ctx.shutdown.load(Ordering::Relaxed) {
                 break;
             }
@@ -617,7 +1355,7 @@ impl IngestionTask {
             // tokio::time::timeout wraps the async recv() so we don't block
             // indefinitely.
             let recv_result =
-                tokio::time::timeout(Duration::from_millis(100), consumer.recv()).await;
+                Self::receive_next(&ctx, &consumer, &partition_queue, &mut pending_control).await;
 
             let msg = match recv_result {
                 Ok(Ok(msg)) => msg,
@@ -640,6 +1378,60 @@ impl IngestionTask {
             };
 
             let msg_offset = msg.offset();
+            let payload = msg.payload().unwrap_or_default();
+            if payload.len() > ctx.config.max_record_bytes {
+                Self::update_health(&ctx, |health| {
+                    "error".clone_into(&mut health.status);
+                    health.error = Some(format!(
+                        "oversized record at offset {msg_offset}: {} bytes exceeds {}",
+                        payload.len(),
+                        ctx.config.max_record_bytes
+                    ));
+                });
+                break;
+            }
+            let mut raw_grant = raw_grant;
+            if let Some(grant) = &mut raw_grant {
+                grant.shrink(grant.size().saturating_sub(payload.len()));
+            }
+            let decode_bytes = match json_decode_allocation_bound(payload, &ctx.deser_schema)
+                .and_then(|bytes| {
+                    let transforms = ctx.transforms.as_deref().map_or(Ok(0), |transforms| {
+                        super::transform::streaming_allocation_bound(payload.len(), transforms)
+                    })?;
+                    bytes
+                        .checked_add(transforms)
+                        .context("decode/transform allocation overflow")
+                }) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    Self::update_health(&ctx, |health| {
+                        health.error = Some(format!("{error:#}"));
+                    });
+                    break;
+                }
+            };
+            let mut decode_grant = match Self::admit_ingress(
+                &ctx,
+                &consumer,
+                &mut pending_control,
+                decode_bytes,
+                payload.len(),
+            )
+            .await
+            {
+                Ok(grant) => grant,
+                Err(error) => {
+                    Self::update_health(&ctx, |health| {
+                        "error".clone_into(&mut health.status);
+                        health.error = Some(format!("record at offset {msg_offset}: {error:#}"));
+                    });
+                    break;
+                }
+            };
+            if ctx.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
             Self::update_health(&ctx, |h| {
                 h.latest_offset = Some(msg_offset);
             });
@@ -655,149 +1447,144 @@ impl IngestionTask {
             // The closure returns `true` when at least one row was successfully
             // processed, `false` when the message was skipped or errored
             // through normal error handling (not a panic).
-            let processing_result = std::panic::catch_unwind(AssertUnwindSafe(|| -> bool {
-                let payload = msg.payload().unwrap_or_default();
-                let messages = &[payload];
-
-                match deserialize_json_batch(messages, &ctx.deser_schema) {
-                    Ok((batch, error_count)) => {
-                        if error_count > 0 {
-                            // error_count is at most messages.len() which fits in u64.
-                            ctx.stats
-                                .errors
-                                .fetch_add(error_count as u64, Ordering::Relaxed);
-                            metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
-                                    .increment(error_count as u64);
-                        }
-                        let row_count = batch.num_rows();
-                        if row_count == 0 {
-                            return false;
-                        }
-                        // Apply transforms to derive columns before appending.
-                        let batch = if let Some(ref transforms) = ctx.transforms {
-                            match apply_transforms(&batch, transforms) {
-                                Ok(transformed) => transformed,
-                                Err(e) => {
-                                    tracing::error!(
-                                        table = %ctx.config.table_name,
-                                        partition = ctx.partition,
-                                        "transform error: {e:#}",
-                                    );
-                                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                                    metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
-                                            .increment(1);
-                                    return false;
-                                }
-                            }
-                        } else {
-                            batch
-                        };
-                        // Append the entire batch first, then process upserts.
-                        let start_row = match ctx.mutable_segment.append(batch.clone(), msg_offset)
-                        {
-                            Ok(row) => row,
-                            Err(e) => {
-                                tracing::error!(
-                                    table = %ctx.config.table_name,
-                                    partition = ctx.partition,
-                                    "failed to append batch to mutable segment: {e:#}",
-                                );
-                                return false;
-                            }
-                        };
-                        // For upsert tables: iterate each row, hash its PK,
-                        // and invalidate any old row with the same key.
-                        if let Some(ref upsert_mutex) = ctx.upsert_manager
-                            && let Err(e) = Self::process_upsert_batch(
-                                upsert_mutex,
-                                &batch,
-                                start_row,
-                                &ctx.mutable_segment,
-                                &ctx.bitmap_registry,
-                                &ctx.config.table_name,
-                            )
-                        {
-                            tracing::error!(
-                                table = %ctx.config.table_name,
-                                partition = ctx.partition,
-                                "upsert processing error: {e:#}",
-                            );
-                            ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ctx.stats
-                            .rows_ingested
-                            .fetch_add(row_count as u64, Ordering::Relaxed);
-                        metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone())
-                                .increment(row_count as u64);
-                        true
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            table = %ctx.config.table_name,
-                            partition = ctx.partition,
-                            "deserialization error: {e:#}",
-                        );
-                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        metrics::counter!("flaredb_ingestion_errors_total", "table" => ctx.config.table_name.clone())
-                                .increment(1);
-                        false
-                    }
-                }
-            }));
-
-            match processing_result {
-                Ok(had_rows) => {
-                    // Normal completion (no panic). Reset the consecutive panic
-                    // counter only when rows were actually ingested — skipped/
-                    // errored messages don't prove the pipeline is healthy.
-                    if had_rows {
-                        consecutive_panics = 0;
-                    }
-                }
-                Err(panic_payload) => {
-                    consecutive_panics += 1;
-
-                    let panic_msg = panic_payload
-                        .downcast_ref::<&str>()
-                        .map(|s| (*s).to_owned())
-                        .or_else(|| panic_payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".to_owned());
-
-                    tracing::error!(
-                        table = %ctx.config.table_name,
-                        partition = ctx.partition,
-                        consecutive_panics,
-                        "ingestion loop caught panic: {panic_msg}",
-                    );
-
-                    metrics::counter!("flaredb_ingestion_panics_total", "table" => ctx.config.table_name.clone())
-                        .increment(1);
-
-                    Self::update_health(&ctx, |h| {
-                        h.error = Some(format!("panic #{consecutive_panics}: {panic_msg}"));
-                    });
-
-                    if consecutive_panics >= MAX_CONSECUTIVE_PANICS {
-                        tracing::error!(
-                            table = %ctx.config.table_name,
-                            partition = ctx.partition,
-                            "ingestion loop exceeded max consecutive panics ({MAX_CONSECUTIVE_PANICS}), stopping",
-                        );
-                        Self::update_health(&ctx, |h| {
-                            "dead".clone_into(&mut h.status);
-                            h.error = Some(format!(
-                                "stopped after {MAX_CONSECUTIVE_PANICS} consecutive panics, last: {panic_msg}"
+            let processing_result =
+                std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<(RecordBatch, usize)> {
+                    let (batch, errors) = deserialize_json_batch(&[payload], &ctx.deser_schema)?;
+                    let batch = if let Some(transforms) = &ctx.transforms {
+                        apply_transforms(&batch, transforms)?
+                    } else {
+                        batch
+                    };
+                    Ok((batch, errors))
+                }));
+            let (batch, errors) = match processing_result {
+                Ok(Ok(decoded)) => decoded,
+                Ok(Err(error)) => {
+                    tracing::error!(table = %ctx.config.table_name, partition = ctx.partition, "decode/transform error: {error:#}");
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    if ctx.upsert_manager.is_some() {
+                        fatal_upsert_failure = true;
+                        Self::update_health(&ctx, |health| {
+                            "error".clone_into(&mut health.status);
+                            health.error = Some(format!(
+                                "invalid primary-key source record at offset {msg_offset}: {error:#}"
                             ));
                         });
                         break;
                     }
-
-                    // Exponential backoff before retrying: 2s, 4s, 8s, 16s
-                    // (capped at 2^4 = 16s).
-                    tokio::time::sleep(Duration::from_secs(1 << consecutive_panics.min(4))).await;
                     continue;
                 }
+                Err(_) => {
+                    if ctx.upsert_manager.is_some() {
+                        fatal_upsert_failure = true;
+                        Self::update_health(&ctx, |health| {
+                            "error".clone_into(&mut health.status);
+                            health.error =
+                                Some(format!("primary-key decode panic at offset {msg_offset}"));
+                        });
+                        break;
+                    }
+                    consecutive_panics += 1;
+                    ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    if consecutive_panics >= MAX_CONSECUTIVE_PANICS {
+                        Self::update_health(&ctx, |health| {
+                            "dead".clone_into(&mut health.status);
+                            health.error = Some("repeated ingestion decode panic".to_owned());
+                        });
+                        break;
+                    }
+                    continue;
+                }
+            };
+            ctx.stats.errors.fetch_add(errors as u64, Ordering::Relaxed);
+            if ctx.upsert_manager.is_some() && (errors > 0 || batch.num_rows() == 0) {
+                fatal_upsert_failure = true;
+                Self::update_health(&ctx, |health| {
+                    "error".clone_into(&mut health.status);
+                    health.error = Some(format!(
+                        "primary-key record at offset {msg_offset} produced invalid or empty rows"
+                    ));
+                });
+                break;
             }
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let batch =
+                if let (Some(pool), Some(grant)) = (&ctx.worker_memory_pool, &mut decode_grant) {
+                    match pool.claim_batch_with_reservation(batch, grant) {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            Self::update_health(&ctx, |health| {
+                                "error".clone_into(&mut health.status);
+                                health.error = Some(format!(
+                                    "decoded buffer lease failed at offset {msg_offset}: {error:#}"
+                                ));
+                            });
+                            break;
+                        }
+                    }
+                } else {
+                    batch
+                };
+            drop(decode_grant);
+            let (start_row, mutation, prepared) = match Self::append_admitted(
+                &ctx,
+                &consumer,
+                &mut pending_control,
+                &batch,
+                msg_offset,
+                payload.len(),
+            )
+            .await
+            {
+                Ok(Some(admitted)) => admitted,
+                Ok(None) => break,
+                Err(error) => {
+                    Self::update_health(&ctx, |health| {
+                        "error".clone_into(&mut health.status);
+                        health.error = Some(format!("append at offset {msg_offset}: {error:#}"));
+                    });
+                    fatal_upsert_failure = ctx.upsert_manager.is_some();
+                    break;
+                }
+            };
+            if let Some(upsert) = &ctx.upsert_manager
+                && let Err(error) = Self::process_upsert_batch(
+                    upsert,
+                    UpsertBatch {
+                        batch: &batch,
+                        start_row,
+                        source: SourcePosition {
+                            partition: ctx.partition,
+                            offset: msg_offset,
+                            row: 0,
+                        },
+                    },
+                    &ctx.mutable_segment,
+                    &ctx.bitmap_registry,
+                    &ctx.config.table_name,
+                    prepared,
+                    Arc::clone(&ctx.table_provider),
+                )
+                .await
+            {
+                fatal_upsert_failure = true;
+                // Never consume another offset after a failed upsert mutation.
+                Self::update_health(&ctx, |health| {
+                    "error".clone_into(&mut health.status);
+                    health.error = Some(format!("upsert at offset {msg_offset}: {error:#}"));
+                });
+                break;
+            }
+            consecutive_panics = 0;
+            drop(mutation);
+            ctx.stats
+                .rows_ingested
+                .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+            metrics::counter!("flaredb_ingestion_rows_total", "table" => ctx.config.table_name.clone()).increment(batch.num_rows() as u64);
+            drop(batch);
+            drop(raw_grant);
 
             // Update mutable segment rows gauge after processing this message.
             // Precision loss is acceptable: Prometheus gauges use f64, and
@@ -826,107 +1613,17 @@ impl IngestionTask {
                 }
             });
 
-            let mut should_flush = ctx.mutable_segment.num_rows()
-                >= ctx.config.max_rows_per_segment
+            let should_flush = ctx.mutable_segment.num_rows() >= ctx.config.max_rows_per_segment
                 || ctx
                     .config
                     .max_segment_duration
                     .is_some_and(|d| ctx.mutable_segment.created_at().elapsed() >= d)
                 || should_flush_bytes;
 
-            // Check memory pressure — graduated response based on pressure
-            // level. Critical: pause consumer and emergency-flush all
-            // segments with rows. Throttle: resume if paused, insert a
-            // delay to slow consumption. None: resume if paused, consume
-            // normally.
-
-            let pressure = PressureLevel::from_u8(ctx.memory_pressure.load(Ordering::Relaxed));
-
-            match pressure {
-                PressureLevel::Critical => {
-                    if !consumer_paused {
-                        let mut pause_tpl = TopicPartitionList::new();
-                        pause_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                        if let Err(e) = consumer.pause(&pause_tpl) {
-                            tracing::warn!(
-                                table = ctx.config.table_name,
-                                partition = ctx.partition,
-                                "failed to pause consumer for memory pressure: {e}",
-                            );
-                        } else {
-                            consumer_paused = true;
-                            tracing::info!(
-                                table = ctx.config.table_name,
-                                partition = ctx.partition,
-                                "paused Kafka consumer due to critical memory pressure",
-                            );
-                            Self::update_health(&ctx, |h| {
-                                "memory_pressure".clone_into(&mut h.status);
-                            });
-                        }
-                    }
-
-                    if !should_flush && ctx.mutable_segment.num_rows() > 0 {
-                        should_flush = true;
-                        tracing::warn!(
-                            table = ctx.config.table_name,
-                            rows = ctx.mutable_segment.num_rows(),
-                            "critical memory pressure: emergency flush triggered",
-                        );
-                    }
-                }
-                PressureLevel::Throttle => {
-                    if consumer_paused {
-                        let mut resume_tpl = TopicPartitionList::new();
-                        resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                        if let Err(e) = consumer.resume(&resume_tpl) {
-                            tracing::warn!(
-                                table = ctx.config.table_name,
-                                partition = ctx.partition,
-                                "failed to resume consumer after throttle: {e}",
-                            );
-                        } else {
-                            consumer_paused = false;
-                            tracing::info!(
-                                table = ctx.config.table_name,
-                                partition = ctx.partition,
-                                "resumed Kafka consumer (throttle mode)",
-                            );
-                            Self::update_health(&ctx, |h| {
-                                "throttled".clone_into(&mut h.status);
-                            });
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                PressureLevel::None => {
-                    if consumer_paused {
-                        let mut resume_tpl = TopicPartitionList::new();
-                        resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                        if let Err(e) = consumer.resume(&resume_tpl) {
-                            tracing::warn!(
-                                table = ctx.config.table_name,
-                                partition = ctx.partition,
-                                "failed to resume consumer after pressure cleared: {e}",
-                            );
-                        } else {
-                            consumer_paused = false;
-                            tracing::info!(
-                                table = ctx.config.table_name,
-                                partition = ctx.partition,
-                                "resumed Kafka consumer after pressure cleared",
-                            );
-                            Self::update_health(&ctx, |h| {
-                                "consuming".clone_into(&mut h.status);
-                            });
-                        }
-                    }
-                }
-            }
-
             if should_flush {
-                match Self::flush_segment(&ctx).await {
-                    Ok(()) => {
+                match Self::flush_live_segment(&ctx, &consumer, &mut pending_control).await {
+                    Ok(false) => break,
+                    Ok(true) => {
                         // Update health: record successful flush.
                         Self::update_health(&ctx, |h| {
                             h.last_flush_at = Some(Utc::now());
@@ -934,33 +1631,6 @@ impl IngestionTask {
                             // Clear any previous error on successful flush.
                             h.error = None;
                         });
-
-                        // After a successful flush, resume the consumer if it
-                        // was paused. The next loop iteration will re-enter
-                        // the appropriate pressure level branch (Critical will
-                        // flush again, Throttle will add a 50ms delay, None
-                        // will resume normally).
-                        if consumer_paused {
-                            let mut resume_tpl = TopicPartitionList::new();
-                            resume_tpl.add_partition(&ctx.config.topic, ctx.partition);
-                            if let Err(e) = consumer.resume(&resume_tpl) {
-                                tracing::warn!(
-                                    table = ctx.config.table_name,
-                                    partition = ctx.partition,
-                                    "failed to resume consumer after flush: {e}",
-                                );
-                            } else {
-                                consumer_paused = false;
-                                tracing::info!(
-                                    table = ctx.config.table_name,
-                                    partition = ctx.partition,
-                                    "resumed Kafka consumer after flush",
-                                );
-                                Self::update_health(&ctx, |h| {
-                                    "consuming".clone_into(&mut h.status);
-                                });
-                            }
-                        }
                     }
                     Err(e) => {
                         // Flush failed after retries — pause the consumer to
@@ -1009,7 +1679,7 @@ impl IngestionTask {
         );
 
         // Final flush on shutdown: persist any remaining buffered data.
-        if ctx.mutable_segment.num_rows() > 0 {
+        if !fatal_upsert_failure && ctx.mutable_segment.num_rows() > 0 {
             match Self::flush_segment(&ctx).await {
                 Ok(()) => {
                     Self::update_health(&ctx, |h| {
@@ -1056,50 +1726,174 @@ impl IngestionTask {
     /// space can be applied after the lock is released. Applying as we go
     /// also means a PK index entry is never repointed without its old row
     /// being invalidated (a mid-batch error previously left such duplicates).
-    fn process_upsert_batch(
-        upsert_mutex: &std::sync::Mutex<PartitionUpsertManager>,
-        batch: &datafusion::arrow::array::RecordBatch,
-        start_row: u32,
+    async fn process_upsert_batch(
+        upsert_mutex: &Arc<std::sync::Mutex<PartitionUpsertManager>>,
+        mutation: UpsertBatch<'_>,
         mutable_segment: &Arc<MutableSegment>,
         bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
         table_name: &str,
+        prepared: PreparedUpsert,
+        provider: Arc<super::mutable_table_provider::MutableTableProvider>,
     ) -> Result<()> {
-        let mut mgr = upsert_mutex
-            .lock()
-            .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
-
-        for row_offset in 0..batch.num_rows() {
-            let pk_hash = mgr
-                .hash_primary_key(batch, row_offset)
-                .with_context(|| format!("failed to hash PK for row {row_offset}"))?;
-
-            let doc_id = start_row + u32::try_from(row_offset).context("row offset overflow")?;
-
-            let old = mgr.add_record(
-                pk_hash,
-                SegmentRef::Mutable(Arc::clone(mutable_segment)),
-                doc_id,
-            );
-
-            if let Some(old_location) = old {
-                match &old_location.segment_ref {
-                    SegmentRef::Mutable(old_seg) => {
-                        old_seg.invalidate_row(old_location.doc_id)?;
-                    }
-                    SegmentRef::Immutable { segment_id } => {
-                        Self::invalidate_immutable_row(
-                            bitmap_registry,
-                            table_name,
-                            segment_id,
-                            old_location.doc_id,
+        let manager = Arc::clone(upsert_mutex);
+        let batch = mutation.batch.clone();
+        let start_row = mutation.start_row;
+        let source = mutation.source;
+        let mutable = Arc::clone(mutable_segment);
+        let registry = Arc::clone(bitmap_registry);
+        let table = table_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // Move the complete admission owner into blocking work so cancellation
+            // cannot release its vector grants while callbacks still use them.
+            let mut prepared = prepared;
+            let mut mgr = manager
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
+            provider.with_upsert_visibility(
+                super::mutable_table_provider::VisibilityOwner {
+                    partition: source.partition,
+                    offset: source.offset,
+                },
+                || {
+                    for row in 0..batch.num_rows() {
+                        let row_id = u32::try_from(row).context("upsert row offset overflow")?;
+                        let doc_id = start_row
+                            .checked_add(row_id)
+                            .context("upsert doc ID overflow")?;
+                        mgr.apply_row(
+                            &batch,
+                            row,
+                            &mutable,
+                            doc_id,
+                            SourcePosition {
+                                row: row_id,
+                                ..source
+                            },
+                            |old| match &old.segment_ref {
+                                SegmentRef::Mutable(segment) => segment.invalidate_row(old.doc_id),
+                                SegmentRef::Immutable { segment_id } => {
+                                    let result = Self::invalidate_immutable_row(
+                                        &registry,
+                                        &table,
+                                        segment_id,
+                                        old.doc_id,
+                                        mutable.partition(),
+                                    );
+                                    if result.is_err() {
+                                        for token in &mut prepared.invalidations {
+                                            if token.segment_id() == segment_id
+                                                && token.owner_partition() == mutable.partition()
+                                            {
+                                                token.preserve_for_retry();
+                                            }
+                                        }
+                                    }
+                                    result
+                                }
+                            },
                         )?;
                     }
-                }
-            }
-        }
+                    Ok(())
+                },
+            )?;
+            mgr.publish_metrics(&table)?;
+            drop(mgr);
+            Ok(())
+        })
+        .await
+        .context("primary-key update task failed")?
+    }
 
-        drop(mgr);
-        Ok(())
+    async fn validate_upsert_batch(
+        manager: Arc<std::sync::Mutex<PartitionUpsertManager>>,
+        segment: Arc<MutableSegment>,
+        partition: i32,
+        batch: RecordBatch,
+        registry: crate::bitmap_registry::BitmapRegistry,
+        table: String,
+    ) -> Result<PreparedUpsert> {
+        tokio::task::spawn_blocking(move || {
+            anyhow::ensure!(
+                partition == segment.partition(),
+                "primary-key source partition differs from mutable segment owner"
+            );
+            let mut manager = manager
+                .lock()
+                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned: {e}"))?;
+            manager.prepare_append(&segment, partition, &batch)?;
+            let prepared =
+                Self::prepare_immutable_updates(&manager, &batch, &registry, &table, partition);
+            drop(manager);
+            prepared
+        })
+        .await
+        .context("primary-key validation task failed")?
+    }
+
+    /// Fund the exact prospective cold rows before append or durable PK intent.
+    fn prepare_immutable_updates(
+        manager: &PartitionUpsertManager,
+        batch: &RecordBatch,
+        registry: &crate::bitmap_registry::BitmapRegistry,
+        table: &str,
+        partition: i32,
+    ) -> Result<PreparedUpsert> {
+        use crate::bitmap_journal::reserve_transient;
+        let policy = crate::bitmap_registry::allocator(registry)?;
+        let rows = batch.num_rows();
+        let slots = std::mem::size_of::<(String, u32)>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<crate::bitmap_registry::InvalidationPreflight>()
+            + std::mem::size_of::<crate::bitmap_journal::Grant>();
+        let bytes = rows
+            .checked_mul(slots)
+            .and_then(|bytes| {
+                bytes.checked_add(std::mem::size_of::<crate::bitmap_journal::Grant>())
+            })
+            .context("upsert invalidation plan extent overflow")?;
+        let working = reserve_transient(&policy, bytes)?;
+        let mut prepared = PreparedUpsert {
+            invalidations: Vec::with_capacity(rows),
+            working_grants: Vec::with_capacity(
+                rows.checked_add(1).context("upsert grant count overflow")?,
+            ),
+            activation_scratch: None,
+        };
+        prepared.working_grants.push(working);
+        let mut predecessors = Vec::with_capacity(rows);
+        manager.visit_immutable_predecessors(batch, |location| {
+            if let SegmentRef::Immutable { segment_id } = &location.segment_ref {
+                anyhow::ensure!(
+                    predecessors.len() < rows,
+                    "predecessor plan exceeds admitted row count"
+                );
+                prepared
+                    .working_grants
+                    .push(reserve_transient(&policy, segment_id.len())?);
+                predecessors.push((segment_id.clone(), location.doc_id));
+            }
+            Ok(())
+        })?;
+        predecessors.sort_unstable();
+        predecessors.dedup();
+        let mut docs = Vec::with_capacity(predecessors.len());
+        let mut first = 0;
+        while first < predecessors.len() {
+            let segment = &predecessors[first].0;
+            docs.clear();
+            let mut end = first;
+            while end < predecessors.len() && &predecessors[end].0 == segment {
+                docs.push(predecessors[end].1);
+                end += 1;
+            }
+            prepared
+                .invalidations
+                .push(crate::bitmap_registry::preflight_segment_invalidations(
+                    registry, table, segment, &docs, partition,
+                )?);
+            first = end;
+        }
+        Ok(prepared)
     }
 
     /// Invalidate a single row in an immutable (Parquet) segment by flipping
@@ -1112,22 +1906,37 @@ impl IngestionTask {
         table_name: &str,
         segment_id: &str,
         doc_id: u32,
+        partition: i32,
     ) -> Result<()> {
-        let bitmap_lock =
-            crate::bitmap_registry::get_bitmap(bitmap_registry, table_name, segment_id)
-                .with_context(|| {
-                    format!(
-                        "no bitmap in registry for segment '{segment_id}' \
+        let registered = bitmap_registry
+            .read()
+            .map_err(|e| anyhow::anyhow!("bitmap registry lock poisoned: {e}"))?;
+        let bitmap_lock = registered
+            .get(table_name)
+            .and_then(|table| table.get(segment_id))
+            .with_context(|| {
+                format!(
+                    "no bitmap in registry for segment '{segment_id}' \
                          in table '{table_name}' — bitmap should have been \
                          registered when the segment was flushed or loaded"
-                    )
-                })?;
+                )
+            })?;
 
-        bitmap_lock
+        let mut bitmap = bitmap_lock
             .write()
-            .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?
-            .remove(doc_id);
+            .map_err(|e| anyhow::anyhow!("bitmap lock poisoned for segment '{segment_id}': {e}"))?;
+        crate::bitmap_registry::invalidate_for_partition(
+            bitmap_registry,
+            table_name,
+            segment_id,
+            bitmap_lock,
+            &mut bitmap,
+            doc_id,
+            partition,
+        )?;
 
+        drop(bitmap);
+        drop(registered);
         Ok(())
     }
 
@@ -1151,153 +1960,544 @@ impl IngestionTask {
         Ok(cfg)
     }
 
+    async fn prepare_pk_capture(ctx: &LoopContext, empty: bool, offset: i64) -> Result<()> {
+        let Some(manager) = &ctx.upsert_manager else {
+            return Ok(());
+        };
+        let manager = Arc::clone(manager);
+        let source = Arc::clone(&ctx.mutable_segment);
+        let segment_id = format!("{}__p{}__o{offset}", ctx.config.table_name, ctx.partition);
+        super::seal_resources::spawn_seal_blocking(move || {
+            let mut manager = manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("primary-key capture lock: {error}"))?;
+            if empty {
+                manager.discard_unowned_window(&source)
+            } else {
+                manager.begin_seal(&source, &segment_id)
+            }
+        })
+        .await
+        .context("prepare primary-key capture metadata")?
+    }
+
+    /// Retire a fully superseded capture without publishing data or offsets.
+    async fn retire_empty_capture(ctx: &LoopContext) -> Result<()> {
+        let Some(manager) = &ctx.upsert_manager else {
+            return Ok(());
+        };
+        let manager = Arc::clone(manager);
+        let source = Arc::clone(&ctx.mutable_segment);
+        #[cfg(test)]
+        let pause = incremental_seal_tests::take_empty_retirement_pause(&source);
+        super::seal_resources::spawn_seal_blocking(move || {
+            let mut manager = manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("empty capture cleanup lock: {error}"))?;
+            if manager.is_sealing(&source) {
+                manager.abort_seal_before_publication(&source)?;
+            }
+            manager.discard_unowned_window(&source)?;
+            drop(manager);
+            #[cfg(test)]
+            if let Some((started, release)) = pause {
+                let _ = started.send(());
+                release.recv().context("empty retirement test release")?;
+            }
+            Ok(())
+        })
+        .await
+        .context("retire empty primary-key capture")?
+    }
+
+    /// Service source control while awaiting a queued or active live seal.
+    /// Shutdown cancels this attempt; retained `PendingSeal` and blocking-job
+    /// ownership let the final durable flush resume the exact same window.
+    async fn flush_live_segment<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+    ) -> Result<bool> {
+        Self::service_live_seal(ctx, consumer, pending_control, Self::flush_segment(ctx)).await
+    }
+
+    async fn service_live_seal<'a>(
+        ctx: &LoopContext,
+        consumer: &'a StreamConsumer,
+        pending_control: &mut Option<BorrowedMessage<'a>>,
+        seal: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<bool> {
+        tokio::pin!(seal);
+        let mut service = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                result = &mut seal => return result.map(|()| true),
+                _ = service.tick() => {
+                    if ctx.shutdown.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                }
+                event = consumer.recv() => {
+                    match event {
+                        Ok(message) => Self::retain_control_record(pending_control, message)?,
+                        Err(error) => Self::update_health(ctx, |health| {
+                            health.error = Some(format!("Kafka event while sealing: {error}"));
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
     /// Freeze the mutable segment, flush to Parquet, update the catalog, and
     /// write the offset checkpoint.
     async fn flush_segment(ctx: &LoopContext) -> Result<()> {
-        // Capture estimated bytes before drop_flushed zeroes the counter.
-        let estimated_bytes = ctx.mutable_segment.estimated_bytes();
+        let mut slot = ctx.pending_seal.lock().await;
+        if let Some(pending) = slot.as_ref() {
+            pending.work.wait_idle().await;
+        }
+        let result = ctx
+            .seal_limiter
+            .run(
+                &ctx.config.table_name,
+                Box::pin(Self::flush_segment_inner(ctx, &mut slot)),
+            )
+            .await;
+        drop(slot);
+        result
+    }
 
-        // FLA-118: capture the rows for the durable write WITHOUT dropping them
-        // from the queryable snapshot. They stay countable through the Parquet
-        // write + catalog commit + immutable refresh; `drop_flushed` clears them
-        // only AFTER the new immutable segment is visible (see
-        // `post_flush_updates`). On a flush failure we never drop, so the rows
-        // remain in the mutable buffer for the retry.
-        let (frozen, latest_offset) = ctx
-            .mutable_segment
-            .freeze_capture()
-            .context("failed to capture mutable segment for flush")?;
+    async fn flush_segment_inner(
+        ctx: &LoopContext,
+        slot: &mut Option<super::pending_seal::PendingSeal>,
+    ) -> Result<()> {
+        let _mutation = ctx.mutable_segment.mutation_guard().await;
+        let gate =
+            crate::bitmap_registry::publication_lock(&ctx.bitmap_registry, &ctx.config.table_name)?;
+        let _publication = gate.lock().await;
+        if slot.is_none() {
+            let table_mutation = ctx.mutation_coordinator.gate().await;
+            let had_rows = ctx.mutable_segment.num_rows() != 0;
+            let offset = ctx.mutable_segment.latest_offset();
+            let fence = ctx.mutation_coordinator.begin_capture(ctx.partition)?;
+            *slot = Some(super::pending_seal::PendingSeal::new(
+                offset, had_rows, fence, None,
+            ));
+            drop(table_mutation);
+        }
+        let pending = slot
+            .as_mut()
+            .context("pending seal missing after initialization")?;
+        let work = Arc::clone(&pending.work);
+        let result = Box::pin(super::seal_resources::with_seal_work(
+            work,
+            Self::advance_pending_seal(ctx, pending),
+        ))
+        .await;
+        if result.is_ok() {
+            if let Some(fence) = pending.fence.take() {
+                fence.complete();
+            }
+            *slot = None;
+        }
+        result
+    }
 
-        if frozen.is_empty() {
+    async fn capture_pending_seal(
+        ctx: &LoopContext,
+        pending: &mut super::pending_seal::PendingSeal,
+    ) -> Result<()> {
+        if pending.captured.is_some() {
             return Ok(());
         }
-
-        let flush_rows: usize = frozen.iter().map(RecordBatch::num_rows).sum();
-        tracing::info!(
-            table = ctx.config.table_name,
-            rows = flush_rows,
-            estimated_bytes,
-            estimated_mb = estimated_bytes / (1024 * 1024),
-            "flushing segment",
-        );
-
-        // Look up the table's index/write config from the catalog so we can build
-        // indexes inline + tune the Parquet during the flush.
-        let FlushIndexConfig {
-            star_tree_config,
-            inverted_index_columns,
-            bloom_filter_columns,
-            sorted_column,
-            no_dictionary_columns,
-        } = Self::read_flush_index_config(ctx)?;
-
-        // Single-copy (M3): when an Iceberg sink is configured, write the sealed
-        // data ONCE through the sink inside the flush (no local `data.parquet`, no
-        // `tables/…` copy), recording the Iceberg data-file URL as
-        // `parquet_location`. Applies to append-only AND upsert tables — the
-        // upsert PK-index rebuild re-reads the PK columns from the Iceberg copy
-        // (`post_flush_updates`). M1/M2 (no sink) keep the local-write path.
-        let is_single_write = ctx.iceberg_sink.is_some();
-        let write_config = crate::iceberg_sink::SegmentWriteConfig {
-            bloom_filter_columns: bloom_filter_columns.as_deref(),
-            sorted_column: sorted_column.as_deref(),
-            no_dictionary_columns: no_dictionary_columns.as_deref(),
+        let _capture_timer = SealPhaseTimer::start(&ctx.config.table_name, "capture");
+        let table_mutation = ctx.mutation_coordinator.gate().await;
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::RegistryTaken)
+        {
+            if pending.install.is_none() {
+                pending.install = ctx.mutable_segment.take_seal_registry_install_plan()?;
+            }
+            pending.registry = ctx
+                .mutable_segment
+                .take_seal_buffer_registry_plan()?
+                .map(|plan| Arc::new(std::sync::Mutex::new(plan)));
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::RegistryTaken);
+        }
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::PkPrepared)
+        {
+            Self::prepare_pk_capture(ctx, !pending.had_rows, pending.offset).await?;
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::PkPrepared);
+        }
+        let mut scratch =
+            SealMemory::current().reserve(ctx.mutable_segment.seal_capture_scratch_bytes()?)?;
+        let (frozen, offset) = match (&ctx.worker_memory_pool, &mut scratch, &pending.registry) {
+            (Some(pool), Some(grant), Some(registry)) => {
+                let mut plan = registry
+                    .lock()
+                    .map_err(|error| anyhow::anyhow!("pending capture plan poisoned: {error}"))?;
+                ctx.mutable_segment
+                    .freeze_capture_with_reservation_and_plan(pool, grant, &mut plan)?
+            }
+            (Some(pool), Some(grant), None) => ctx
+                .mutable_segment
+                .freeze_capture_with_reservation(pool, grant)?,
+            _ => ctx.mutable_segment.freeze_capture()?,
         };
+        anyhow::ensure!(
+            offset == pending.offset,
+            "mutable source offset changed during pending capture"
+        );
+        pending.captured = Some(frozen);
+        drop(table_mutation);
+        Ok(())
+    }
+
+    async fn advance_pending_seal(
+        ctx: &LoopContext,
+        pending: &mut super::pending_seal::PendingSeal,
+    ) -> Result<()> {
+        Self::capture_pending_seal(ctx, pending).await?;
+        if pending.captured.as_ref().is_some_and(Vec::is_empty) {
+            if pending.had_rows {
+                Self::retire_empty_capture(ctx).await?;
+            }
+            return Ok(());
+        }
+        if pending.config.is_none() {
+            pending.config = Some(Self::read_flush_index_config(ctx)?);
+        }
+        if pending.metadata.is_none() {
+            Self::write_pending_seal(ctx, pending).await?;
+        }
+        let _finalization = SealPhaseTimer::start(&ctx.config.table_name, "finalization");
+        Self::finalize_pending_seal(ctx, pending).await
+    }
+
+    async fn write_pending_seal(
+        ctx: &LoopContext,
+        pending: &mut super::pending_seal::PendingSeal,
+    ) -> Result<()> {
+        let frozen = pending.captured.as_ref().context("seal capture missing")?;
+        let rows = frozen.iter().map(RecordBatch::num_rows).sum();
+        if pending.snapshot_validity.is_none() {
+            pending.snapshot_validity = Self::prepare_snapshot_validity(
+                ctx,
+                ctx.iceberg_sink.is_some(),
+                pending.offset,
+                rows,
+            )
+            .await?;
+        }
+        let config = pending.config.as_ref().context("seal config missing")?;
         let watermark = crate::iceberg_sink::OffsetWatermark::new(
             ctx.config.topic.clone(),
-            vec![(ctx.partition, latest_offset)],
+            vec![(ctx.partition, pending.offset)],
         );
-        let iceberg_write = if is_single_write {
+        let write_config = crate::iceberg_sink::SegmentWriteConfig {
+            bloom_filter_columns: config.bloom_filter_columns.as_deref(),
+            sorted_column: config.sorted_column.as_deref(),
+            no_dictionary_columns: config.no_dictionary_columns.as_deref(),
+        };
+        let iceberg_write =
             ctx.iceberg_sink
                 .as_deref()
                 .map(|sink| super::flush::IcebergSegmentWrite {
                     sink,
                     watermark: &watermark,
                     write_config,
-                })
-        } else {
-            None
-        };
-
-        let flush_start = std::time::Instant::now();
-        let segment_meta = Self::flush_batches_with_retry(
-            &frozen,
+                    validity: pending.snapshot_validity.as_ref().map(|(_, delta)| delta),
+                });
+        let started = std::time::Instant::now();
+        let result = Self::flush_batches_with_retry(
+            frozen,
             &ctx.config.table_name,
             &ctx.data_dir,
             Arc::clone(&ctx.schema),
-            star_tree_config.as_ref(),
-            inverted_index_columns.as_deref(),
-            bloom_filter_columns.as_deref(),
-            sorted_column.as_deref(),
-            no_dictionary_columns.as_deref(),
+            config.star_tree_config.as_ref(),
+            config.inverted_index_columns.as_deref(),
+            config.bloom_filter_columns.as_deref(),
+            config.sorted_column.as_deref(),
+            config.no_dictionary_columns.as_deref(),
             ctx.partition,
-            latest_offset,
+            pending.offset,
             ctx.object_store_config.as_deref(),
             iceberg_write,
+            pending.registry.clone(),
         )
         .await;
-        let flush_elapsed = flush_start.elapsed().as_secs_f64();
+        Self::record_flush_duration(ctx, started.elapsed().as_secs_f64());
+        pending.metadata = Self::check_flush_result(ctx, result)?;
+        anyhow::ensure!(
+            pending.metadata.is_some(),
+            "nonempty pending seal produced no metadata"
+        );
+        Ok(())
+    }
 
-        metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
-            .record(flush_elapsed);
-
-        let segment_meta = match segment_meta {
-            Ok(meta) => {
-                metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "success")
-                    .increment(1);
-                meta
+    async fn finalize_pending_seal(
+        ctx: &LoopContext,
+        pending: &mut super::pending_seal::PendingSeal,
+    ) -> Result<()> {
+        let meta = pending
+            .metadata
+            .as_ref()
+            .context("published seal metadata missing")?;
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::SnapshotValidity)
+        {
+            if let Some((captured, _)) = &pending.snapshot_validity {
+                Self::complete_snapshot_validity(ctx, &meta.id, captured).await?;
             }
-            Err(e) => {
-                metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => "failure")
-                    .increment(1);
-                ctx.stats.flush_failed.store(true, Ordering::Relaxed);
-                return Err(e);
-            }
-        };
-
-        if let Some(meta) = segment_meta {
-            Self::finalize_after_flush(
+            pending.target = pending
+                .snapshot_validity
+                .take()
+                .map(|(_, delta)| delta.into_new_bitmap());
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::SnapshotValidity);
+        }
+        if pending.adapter_validity.is_none() {
+            pending.adapter_validity = Some(tokio::task::block_in_place(|| {
+                Self::post_flush_updates_with_install(
+                    ctx,
+                    meta.clone(),
+                    pending.offset,
+                    pending.target.take(),
+                    &mut pending.install,
+                )
+            })?);
+        }
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::SharedPublication)
+        {
+            Self::maybe_publish_shared_validity(
                 ctx,
-                is_single_write,
-                &frozen,
-                meta,
-                latest_offset,
-                star_tree_config.as_ref(),
-                write_config,
+                pending
+                    .adapter_validity
+                    .as_deref()
+                    .context("adapter validity missing")?,
             )
             .await?;
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::SharedPublication);
         }
-
+        Self::retire_published_seal(ctx, pending)?;
+        Self::publish_pending_config(ctx, pending).await;
+        ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         Self::record_segment_count_gauge(ctx);
         Ok(())
     }
 
-    /// Dispatch post-flush finalization: single-copy (M3 append-only) committed
-    /// the data inside the flush, so just do local bookkeeping; otherwise the
-    /// dual-write path does bookkeeping + the best-effort Iceberg commit.
-    #[allow(clippy::too_many_arguments)]
-    async fn finalize_after_flush(
+    fn retire_published_seal(
         ctx: &LoopContext,
-        is_single_write: bool,
-        frozen: &[RecordBatch],
-        meta: crate::catalog::SegmentMetadata,
-        latest_offset: i64,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
+        pending: &mut super::pending_seal::PendingSeal,
     ) -> Result<()> {
-        if is_single_write {
-            Self::finalize_committed_segment(ctx, meta, latest_offset, star_tree_config).await
-        } else {
-            Self::finalize_sealed_segment(
-                ctx,
-                frozen,
-                meta,
-                latest_offset,
-                star_tree_config,
-                write_config,
-            )
-            .await
+        let meta = pending
+            .metadata
+            .as_ref()
+            .context("published seal metadata missing")?;
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::ProviderPublication)
+        {
+            ctx.table_provider.publish_sealed_segment(
+                &ctx.catalog,
+                &ctx.config.table_name,
+                &meta.id,
+                &ctx.mutable_segment,
+            )?;
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::ProviderPublication);
         }
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::Coverage)
+        {
+            if let Some(manager) = &ctx.upsert_manager {
+                manager
+                    .lock()
+                    .map_err(|error| anyhow::anyhow!("coverage lock poisoned: {error}"))?
+                    .commit_coverage(ctx.partition, pending.offset)?;
+            }
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::Coverage);
+        }
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::Checkpoint)
+        {
+            Self::checkpoint_seal(ctx, pending.offset)?;
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::Checkpoint);
+        }
+        if !pending
+            .progress
+            .contains(super::pending_seal::SealStep::PkCompleted)
+        {
+            if let Some(manager) = &ctx.upsert_manager {
+                manager
+                    .lock()
+                    .map_err(|error| anyhow::anyhow!("seal completion lock poisoned: {error}"))?
+                    .complete_seal(&ctx.mutable_segment, &meta.id)?;
+            }
+            pending
+                .progress
+                .complete(super::pending_seal::SealStep::PkCompleted);
+        }
+        Ok(())
+    }
+
+    async fn publish_pending_config(ctx: &LoopContext, pending: &super::pending_seal::PendingSeal) {
+        if let Some(sink) = &ctx.iceberg_sink
+            && let Some(config) = pending
+                .config
+                .as_ref()
+                .and_then(|config| config.star_tree_config.as_ref())
+            && let Err(error) = sink
+                .set_table_star_tree_config(&ctx.config.table_name, config)
+                .await
+        {
+            tracing::warn!("sealed star-tree configuration publication failed: {error:#}");
+        }
+        Self::maybe_publish_upsert_config(ctx).await;
+    }
+
+    async fn complete_snapshot_validity(
+        ctx: &LoopContext,
+        segment_id: &str,
+        captured: &[crate::bitmap_registry::ValiditySnapshot],
+    ) -> Result<()> {
+        // The snapshot is authoritative already. Advance the baseline
+        // before fallible compatibility publication or another seal
+        // could resurrect rows from a preceding successful commit.
+        crate::bitmap_registry::acknowledge_validity(
+            &ctx.bitmap_registry,
+            &ctx.config.table_name,
+            captured,
+        )?;
+        crate::local_validity::activate_compatibility(
+            &ctx.data_dir,
+            &ctx.config.table_name,
+            captured,
+        )?;
+        Self::maybe_publish_shared_validity(ctx, captured).await?;
+        if let Some(sink) = &ctx.iceberg_sink {
+            sink.acknowledge_validity_seal(&ctx.config.table_name, segment_id)?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_snapshot_validity(
+        ctx: &LoopContext,
+        single_write: bool,
+        latest_offset: i64,
+        rows: usize,
+    ) -> Result<
+        Option<(
+            Arc<Vec<crate::bitmap_registry::ValiditySnapshot>>,
+            crate::shared_validity::StagedValidityDelta,
+        )>,
+    > {
+        let _timer = super::seal_metrics::SealTimer::new(
+            &ctx.config.table_name,
+            "snapshot_validity_staging",
+        );
+        if !single_write || rows == 0 || ctx.upsert_manager.is_none() {
+            return Ok(None);
+        }
+        let Some((config, prefix)) = &ctx.validity_store else {
+            return Ok(None);
+        };
+        let id = format!(
+            "{}__p{}__o{latest_offset}",
+            ctx.config.table_name, ctx.partition
+        );
+        if let Some(sink) = &ctx.iceberg_sink {
+            sink.preflight_validity_seal(&ctx.config.table_name, &id)?;
+        }
+        let retained = ctx
+            .iceberg_sink
+            .as_ref()
+            .map(|sink| sink.retained_validity_capture(&ctx.config.table_name, &id))
+            .transpose()?
+            .flatten();
+        let captured = if let Some(retained) = retained {
+            retained
+        } else {
+            Arc::new(tokio::task::block_in_place(|| {
+                crate::bitmap_registry::capture_validity(
+                    &ctx.bitmap_registry,
+                    &ctx.config.table_name,
+                    None,
+                    Some(ctx.partition),
+                )
+            })?)
+        };
+        let target_grant = ctx
+            .mutable_segment
+            .seal_validity_reservation(rows)?
+            .map(|grant| Box::new(grant) as Box<dyn std::fmt::Debug + Send + Sync>);
+        let target = crate::local_validity::seal_target_bitmap(
+            &ctx.bitmap_registry,
+            &ctx.config.table_name,
+            &id,
+            rows,
+            target_grant,
+        )?;
+        let delta = crate::shared_validity::stage_snapshot_validity_with_bitmap(
+            Arc::clone(config),
+            Arc::clone(prefix),
+            &ctx.config.table_name,
+            &captured,
+            &ctx.catalog,
+            &id,
+            crate::shared_validity::SnapshotValidityTarget {
+                bitmap: target,
+                allocator: crate::bitmap_registry::allocator(&ctx.bitmap_registry)?,
+            },
+        )
+        .await?;
+        if let Some(sink) = &ctx.iceberg_sink {
+            sink.retain_validity_capture(
+                &ctx.config.table_name,
+                &id,
+                Arc::clone(&captured),
+                &crate::bitmap_registry::allocator(&ctx.bitmap_registry)?,
+            )?;
+        }
+        Ok(Some((captured, delta)))
+    }
+
+    fn check_flush_result(
+        ctx: &LoopContext,
+        result: Result<Option<crate::catalog::SegmentMetadata>>,
+    ) -> Result<Option<crate::catalog::SegmentMetadata>> {
+        let label = if result.is_ok() { "success" } else { "failure" };
+        metrics::counter!("flaredb_flush_total", "table" => ctx.config.table_name.clone(), "result" => label)
+            .increment(1);
+        if result.is_err() {
+            ctx.stats.flush_failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn record_flush_duration(ctx: &LoopContext, elapsed: f64) {
+        metrics::histogram!("flaredb_flush_duration_seconds", "table" => ctx.config.table_name.clone())
+            .record(elapsed);
     }
 
     /// Update the segment-count gauge after a successful flush.
@@ -1318,14 +2518,41 @@ impl IngestionTask {
     /// Iceberg data-file URL); here we only apply the local catalog/bookkeeping and
     /// publish the star-tree config to Iceberg (5a) so a replica can learn it.
     /// There is NO second Iceberg commit (vs `finalize_sealed_segment`).
+    #[cfg(test)]
     async fn finalize_committed_segment(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         latest_offset: i64,
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
+        new_bitmap: Option<Arc<crate::bitmap_journal::JournalBitmap>>,
     ) -> Result<()> {
-        let flushed_validity = Self::post_flush_updates(ctx, meta, latest_offset)?;
+        let _timer = super::seal_metrics::SealTimer::new(&ctx.config.table_name, "finalization");
+        let segment_id = meta.id.clone();
+        let flushed_validity = tokio::task::block_in_place(|| {
+            Self::post_flush_updates_with_bitmap(ctx, meta, latest_offset, new_bitmap)
+        })?;
         Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
+        ctx.table_provider
+            .publish_sealed_segment(
+                &ctx.catalog,
+                &ctx.config.table_name,
+                &segment_id,
+                &ctx.mutable_segment,
+            )
+            .context("failed to atomically publish sealed provider generation")?;
+        if let Some(manager) = &ctx.upsert_manager {
+            manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("primary-key coverage lock: {error}"))?
+                .commit_coverage(ctx.partition, latest_offset)?;
+        }
+        Self::checkpoint_seal(ctx, latest_offset)?;
+        if let Some(manager) = &ctx.upsert_manager {
+            manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("primary-key seal completion lock: {error}"))?
+                .complete_seal(&ctx.mutable_segment, &segment_id)?;
+        }
         // Publish the star-tree config so a stateless replica learns it (5a). The
         // data is already in Iceberg (the single write happened in the flush), so
         // unlike `maybe_commit_to_iceberg` there is no segment commit here.
@@ -1343,40 +2570,7 @@ impl IngestionTask {
         }
         // Publish the upsert config too (so a replica's append-only gate works).
         Self::maybe_publish_upsert_config(ctx).await;
-        Ok(())
-    }
-
-    /// Post-seal finalization: apply local catalog updates + shared validity, then
-    /// commit the sealed segment to the owned Iceberg sink. Extracted from
-    /// `flush_segment` so each stays a cohesive unit.
-    async fn finalize_sealed_segment(
-        ctx: &LoopContext,
-        frozen: &[RecordBatch],
-        meta: crate::catalog::SegmentMetadata,
-        latest_offset: i64,
-        star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
-    ) -> Result<()> {
-        let segment_id = meta.id.clone();
-        let flushed_validity = Self::post_flush_updates(ctx, meta, latest_offset)?;
-        Self::maybe_publish_shared_validity(ctx, &flushed_validity).await?;
-        // Phase 3: after the local catalog commit, commit the sealed segment to
-        // the owned Iceberg sink (best-effort — never fails the seal).
-        let watermark = crate::iceberg_sink::OffsetWatermark::new(
-            ctx.config.topic.clone(),
-            vec![(ctx.partition, latest_offset)],
-        );
-        Self::maybe_commit_to_iceberg(
-            ctx.iceberg_sink.as_deref(),
-            &ctx.config.table_name,
-            &segment_id,
-            frozen,
-            &watermark,
-            star_tree_config,
-            write_config,
-        )
-        .await;
-        Self::maybe_publish_upsert_config(ctx).await;
+        ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1415,6 +2609,7 @@ impl IngestionTask {
     ///
     /// Takes its inputs explicitly (rather than a `LoopContext`) so the seal→sink
     /// path is directly testable without standing up a full ingestion loop.
+    #[cfg(test)]
     async fn maybe_commit_to_iceberg(
         sink: Option<&crate::iceberg_sink::IcebergSink>,
         table_name: &str,
@@ -1489,32 +2684,282 @@ impl IngestionTask {
     /// invalidation never silently resurrects deleted rows.
     async fn maybe_publish_shared_validity(
         ctx: &LoopContext,
-        flushed_validity: &[(String, roaring::RoaringBitmap)],
+        flushed_validity: &[crate::bitmap_registry::ValiditySnapshot],
     ) -> Result<()> {
+        let _timer = super::seal_metrics::SealTimer::new(
+            &ctx.config.table_name,
+            "compatibility_validity_publication",
+        );
         let Some((store_cfg, prefix)) = ctx.validity_store.as_ref() else {
-            return Ok(());
+            return crate::bitmap_registry::acknowledge_durable_validity(
+                &ctx.bitmap_registry,
+                &ctx.data_dir,
+                &ctx.config.table_name,
+                flushed_validity,
+            );
         };
         if flushed_validity.is_empty() {
             return Ok(());
         }
-        crate::shared_validity::publish_flushed(
+        crate::shared_validity::publish_snapshots(
             store_cfg,
             prefix,
             &ctx.config.table_name,
             flushed_validity,
         )
         .await
-        .context("failed to publish shared validity versions")
+        .context("failed to publish shared validity versions")?;
+        crate::bitmap_registry::acknowledge_durable_validity(
+            &ctx.bitmap_registry,
+            &ctx.data_dir,
+            &ctx.config.table_name,
+            flushed_validity,
+        )
     }
 
     /// Update catalog, upsert index, offset checkpoint, and table provider
     /// after a successful flush.
     #[allow(clippy::too_many_lines)]
-    fn post_flush_updates(
+    fn checkpoint_seal(ctx: &LoopContext, latest_offset: i64) -> Result<()> {
+        let _timer = super::seal_metrics::SealTimer::new(&ctx.config.table_name, "checkpoint");
+        // Write offset checkpoint.
+        let checkpoint_path = ctx
+            .data_dir
+            .join("tables")
+            .join(&ctx.config.table_name)
+            .join("offsets.json");
+        OffsetCheckpoint::update_and_save(
+            &checkpoint_path,
+            &ctx.config.topic,
+            ctx.partition,
+            latest_offset,
+        )
+        .context("persist published source prefix")?;
+
+        Ok(())
+    }
+
+    fn rebuild_sealed_pk(
+        ctx: &LoopContext,
+        upsert_mutex: &Arc<std::sync::Mutex<PartitionUpsertManager>>,
+        new_segment_id: &str,
+        segment_dir: &std::path::Path,
+        parquet_location: Option<&str>,
+    ) -> Result<()> {
+        // Read the PK index cap + PK columns before taking the manager lock to
+        // avoid holding catalog + manager locks simultaneously.
+        let pk_max_entries = {
+            let cat = ctx
+                .catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            let uc = cat
+                .get_table(&ctx.config.table_name)
+                .and_then(|t| t.upsert_config());
+            let resolved = uc.and_then(|uc| uc.max_entries);
+            drop(cat);
+            resolved
+        };
+
+        let mut mgr = upsert_mutex
+            .lock()
+            .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
+        mgr.remap_segment(&ctx.mutable_segment, new_segment_id)?;
+
+        // Rebuild the PK index for the newly flushed segment to correct
+        // doc_id values that became stale when freeze() compacted out
+        // invalidated rows. M1 reads the local data.parquet; the object-store
+        // seals (M2 `tables/…` and M3 Iceberg) have no local file, so re-read
+        // the PK columns from the object-store copy (the sealed source of
+        // truth, in committed order — design path #3). The sealed rows are
+        // post-compaction all-valid, so no bitmap filtering is needed at index
+        // time.
+        let local_parquet = segment_dir.join("data.parquet");
+        if local_parquet.exists() {
+            mgr.rebuild_segment_index(new_segment_id, segment_dir)
+                .with_context(|| {
+                    format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
+                })?;
+        } else {
+            let url = parquet_location.with_context(|| {
+                format!(
+                    "upsert segment '{new_segment_id}' has no local Parquet and no \
+                 parquet_location for PK index rebuild"
+                )
+            })?;
+            let columns = mgr.projected_columns();
+            drop(mgr);
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    let stream = if let Some(sink) = &ctx.iceberg_sink {
+                        sink.projected_record_batches(&ctx.config.table_name, url, &columns)
+                            .await?
+                    } else {
+                        let config = ctx
+                            .object_store_config
+                            .as_ref()
+                            .context("object-store-backed PK rebuild has no storage config")?;
+                        crate::object_storage::stream_record_batches(config, url, Some(&columns))
+                            .await?
+                            .1
+                    };
+                    PartitionUpsertManager::index_stream(
+                        Arc::clone(upsert_mutex),
+                        new_segment_id.to_owned(),
+                        stream,
+                    )
+                    .await
+                })
+            })?;
+            mgr = upsert_mutex
+                .lock()
+                .map_err(|error| anyhow::anyhow!("primary-key post-remap lock: {error}"))?;
+        }
+
+        // Evict PK index entries for the oldest segments if the index
+        // exceeds the configured cap.
+        if let Some(max_entries) = pk_max_entries {
+            let evicted = mgr.evict_if_over_cap(max_entries, &ctx.config.table_name)?;
+            if evicted > 0 {
+                tracing::info!(
+                    table = ctx.config.table_name,
+                    evicted,
+                    remaining = mgr.len()?,
+                    max_entries,
+                    "evicted PK index entries for oldest segments",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_local_adapter(
         ctx: &LoopContext,
         meta: crate::catalog::SegmentMetadata,
         latest_offset: i64,
-    ) -> Result<Vec<(String, roaring::RoaringBitmap)>> {
+        staged: &mut Option<crate::local_validity::StagedLocalValidity>,
+    ) -> Result<()> {
+        let new_segment_id = meta.id.clone();
+        let local_atomic = ctx.iceberg_sink.is_none();
+        {
+            let _timer =
+                super::seal_metrics::SealTimer::new(&ctx.config.table_name, "catalog_descriptor");
+            let mut cat = ctx
+                .catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            if local_atomic {
+                let references = staged
+                    .as_mut()
+                    .map_or_else(std::collections::HashMap::new, |staged| {
+                        std::mem::take(&mut staged.references)
+                    });
+                let resumed = cat.resolve_local_retry(
+                    &ctx.config.table_name,
+                    &new_segment_id,
+                    ctx.partition,
+                    latest_offset,
+                )?;
+                if !resumed {
+                    cat.persist_sealed_segment_with_validity(
+                        &ctx.config.table_name,
+                        meta,
+                        references,
+                        ctx.partition,
+                        latest_offset,
+                    )
+                    .context("commit local data/validity descriptor")?;
+                }
+                // Descriptor durability is the local authority. Advance the
+                // committed baseline before another partition can capture, even
+                // if later compatibility publication or provider handoff fails.
+                if let Some(staged) = staged.as_ref() {
+                    crate::bitmap_registry::acknowledge_validity(
+                        &ctx.bitmap_registry,
+                        &ctx.config.table_name,
+                        &staged.captured,
+                    )?;
+                }
+            } else {
+                // M3: local descriptors remain adapter hints. The pinned Iceberg
+                // snapshot already binds data and validity before this call.
+                cat.persist_snapshot_adapter_segment(&ctx.config.table_name, meta)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_local_validity(
+        ctx: &LoopContext,
+        meta: &crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+    ) -> Result<Option<crate::local_validity::StagedLocalValidity>> {
+        let new_segment_id = meta.id.as_str();
+        let local_atomic = ctx.iceberg_sink.is_none();
+        let staged = if local_atomic && ctx.upsert_manager.is_some() {
+            let cat = ctx
+                .catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.preflight_local_seal(
+                &ctx.config.table_name,
+                new_segment_id,
+                ctx.partition,
+                latest_offset,
+            )?;
+            if cat
+                .get_table(&ctx.config.table_name)
+                .is_some_and(|table| table.segment(new_segment_id).is_some())
+            {
+                cat.restore_seal_compatibility(&ctx.config.table_name, new_segment_id)?;
+            }
+            let staged = crate::local_validity::stage_with_charge(
+                &ctx.bitmap_registry,
+                &cat,
+                &ctx.data_dir,
+                &ctx.config.table_name,
+                meta,
+                ctx.partition,
+                ctx.mutable_segment
+                    .seal_validity_reservation(meta.row_count)?
+                    .map(|grant| Box::new(grant) as Box<dyn std::fmt::Debug + Send + Sync>),
+            )?;
+            drop(cat);
+            Some(staged)
+        } else {
+            None
+        };
+        let mut staged = staged;
+        if let (Some(staged), Some((config, prefix))) = (&mut staged, &ctx.validity_store) {
+            tokio::runtime::Handle::current().block_on(crate::local_validity::stage_shared(
+                staged,
+                &ctx.bitmap_registry,
+                config,
+                prefix,
+                &ctx.config.table_name,
+                new_segment_id,
+            ))?;
+        }
+        Ok(staged)
+    }
+
+    #[cfg(test)]
+    fn post_flush_updates_with_bitmap(
+        ctx: &LoopContext,
+        meta: crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+        new_bitmap: Option<Arc<crate::bitmap_journal::JournalBitmap>>,
+    ) -> Result<Vec<crate::bitmap_registry::ValiditySnapshot>> {
+        Self::post_flush_updates_with_install(ctx, meta, latest_offset, new_bitmap, &mut None)
+    }
+
+    fn post_flush_updates_with_install(
+        ctx: &LoopContext,
+        meta: crate::catalog::SegmentMetadata,
+        latest_offset: i64,
+        new_bitmap: Option<Arc<crate::bitmap_journal::JournalBitmap>>,
+        install: &mut Option<crate::bitmap_registry::RegistryInstallPlan>,
+    ) -> Result<Vec<crate::bitmap_registry::ValiditySnapshot>> {
         let new_segment_id = meta.id.clone();
         let flushed_row_count = meta.row_count;
         // Whether this segment's Parquet lives in object storage (M2 `tables/…`
@@ -1527,202 +2972,128 @@ impl IngestionTask {
         // PK columns from here (no local Parquet exists on either path).
         let parquet_location = meta.parquet_location.clone();
 
-        // Update catalog under a write lock.
-        {
-            let mut cat = ctx
-                .catalog
-                .write()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            cat.add_segment(&ctx.config.table_name, meta)
-                .context("failed to add segment to catalog")?;
-            cat.save().context("failed to save catalog")?;
-        }
-
-        // For upsert tables: write an initial all-valid bitmap for the new
-        // segment so later upserts can invalidate individual rows, then remap
-        // PK index entries from the mutable segment to the new immutable one.
+        let mut staged = Self::stage_local_validity(ctx, &meta, latest_offset)?;
+        Self::commit_local_adapter(ctx, meta, latest_offset, &mut staged)?;
+        let mut flushed_validity = Vec::new();
         if let Some(ref upsert_mutex) = ctx.upsert_manager {
+            let _timer =
+                super::seal_metrics::SealTimer::new(&ctx.config.table_name, "pk_remap_rebuild");
             let segment_dir = ctx
                 .data_dir
                 .join("tables")
                 .join(&ctx.config.table_name)
                 .join(&new_segment_id);
-            let mut bitmap = roaring::RoaringBitmap::new();
-            let flushed_u32 = u32::try_from(flushed_row_count)
-                .context("segment row count exceeds u32::MAX for validity bitmap")?;
-            bitmap.insert_range(0..flushed_u32);
-            let bitmap_path = segment_dir.join("valid_docs.bitmap");
-            let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
-            let mut writer = std::io::BufWriter::new(
-                std::fs::File::create(&tmp_path)
-                    .with_context(|| format!("failed to create bitmap: {}", tmp_path.display()))?,
-            );
-            bitmap
-                .serialize_into(&mut writer)
-                .context("failed to serialize initial validity bitmap")?;
-            drop(writer);
-            std::fs::rename(&tmp_path, &bitmap_path)
-                .context("failed to rename initial validity bitmap")?;
-
-            // Register the all-valid bitmap in the in-memory registry so
-            // subsequent upsert invalidations use in-memory bit flips.
-            crate::bitmap_registry::register_bitmap(
-                &ctx.bitmap_registry,
-                &ctx.config.table_name,
-                &new_segment_id,
-                bitmap,
-            )?;
-
-            // Read the PK index cap + PK columns before taking the manager lock to
-            // avoid holding catalog + manager locks simultaneously.
-            let (pk_max_entries, pk_cols) = {
-                let cat = ctx
-                    .catalog
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-                let uc = cat
-                    .get_table(&ctx.config.table_name)
-                    .and_then(|t| t.upsert_config());
-                let resolved = (
-                    uc.and_then(|uc| uc.max_entries),
-                    uc.map(|uc| uc.primary_key_columns.clone())
-                        .unwrap_or_default(),
-                );
-                drop(cat);
-                resolved
-            };
-
-            let mut mgr = upsert_mutex
-                .lock()
-                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
-            mgr.remap_mutable_to_immutable(&new_segment_id);
-
-            // Rebuild the PK index for the newly flushed segment to correct
-            // doc_id values that became stale when freeze() compacted out
-            // invalidated rows. M1 reads the local data.parquet; the object-store
-            // seals (M2 `tables/…` and M3 Iceberg) have no local file, so re-read
-            // the PK columns from the object-store copy (the sealed source of
-            // truth, in committed order — design path #3). The sealed rows are
-            // post-compaction all-valid, so no bitmap filtering is needed at index
-            // time.
-            let local_parquet = segment_dir.join("data.parquet");
-            if local_parquet.exists() {
-                mgr.rebuild_segment_index(&new_segment_id, &segment_dir)
-                    .with_context(|| {
-                        format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
-                    })?;
-            } else {
-                let url = parquet_location.as_ref().with_context(|| {
-                    format!(
-                        "upsert segment '{new_segment_id}' has no local Parquet and no \
-                         parquet_location for PK index rebuild"
-                    )
-                })?;
-                let s3 = ctx.object_store_config.as_ref().with_context(|| {
-                    format!(
-                        "upsert segment '{new_segment_id}' is object-store-backed ({url}) but no \
-                         object storage config is available for PK index rebuild"
-                    )
-                })?;
-                let (_, batches) = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        crate::object_storage::read_record_batches(s3, url, Some(&pk_cols)),
-                    )
-                })
-                .with_context(|| {
-                    format!("failed to stream Iceberg segment '{new_segment_id}' for PK rebuild")
-                })?;
-                mgr.rebuild_segment_index_from_batches(&new_segment_id, &batches, None)
-                    .with_context(|| {
-                        format!("failed to rebuild PK index for flushed segment '{new_segment_id}'")
-                    })?;
-            }
-
-            // Evict PK index entries for the oldest segments if the index
-            // exceeds the configured cap.
-            if let Some(max_entries) = pk_max_entries {
-                let evicted = mgr.evict_if_over_cap(max_entries, &ctx.config.table_name);
-                if evicted > 0 {
-                    tracing::info!(
-                        table = ctx.config.table_name,
-                        evicted,
-                        remaining = mgr.len(),
-                        max_entries,
-                        "evicted PK index entries for oldest segments",
-                    );
+            if let Some(staged) = staged {
+                crate::local_validity::write_compatibility(&segment_dir, &staged.new_bitmap)?;
+                crate::bitmap_registry::record_bitmap_write(&ctx.bitmap_registry);
+                if crate::bitmap_registry::get_bitmap(
+                    &ctx.bitmap_registry,
+                    &ctx.config.table_name,
+                    &new_segment_id,
+                )
+                .is_none()
+                {
+                    Self::register_seal_bitmap(ctx, &new_segment_id, staged.new_bitmap, install)?;
                 }
+                crate::local_validity::activate_compatibility(
+                    &ctx.data_dir,
+                    &ctx.config.table_name,
+                    &staged.captured,
+                )?;
+                for _ in &staged.captured {
+                    crate::bitmap_registry::record_bitmap_write(&ctx.bitmap_registry);
+                }
+                flushed_validity = staged.captured;
+            } else {
+                if crate::bitmap_registry::get_bitmap(
+                    &ctx.bitmap_registry,
+                    &ctx.config.table_name,
+                    &new_segment_id,
+                )
+                .is_none()
+                {
+                    let bitmap = if let Some(bitmap) = new_bitmap {
+                        bitmap
+                    } else {
+                        let grant = ctx
+                            .mutable_segment
+                            .seal_validity_reservation(flushed_row_count)?
+                            .map(|grant| Box::new(grant) as Box<dyn std::fmt::Debug + Send + Sync>);
+                        crate::local_validity::seal_target_bitmap(
+                            &ctx.bitmap_registry,
+                            &ctx.config.table_name,
+                            &new_segment_id,
+                            flushed_row_count,
+                            grant,
+                        )?
+                    };
+                    Self::register_seal_bitmap(ctx, &new_segment_id, bitmap, install)?;
+                }
+                flushed_validity = crate::bitmap_registry::flush_selected_bitmaps(
+                    &ctx.bitmap_registry,
+                    &ctx.catalog,
+                    &ctx.data_dir,
+                    &ctx.config.table_name,
+                    Some(new_segment_id.as_str()),
+                    Some(ctx.partition),
+                )?;
             }
+            Self::rebuild_sealed_pk(
+                ctx,
+                upsert_mutex,
+                &new_segment_id,
+                &segment_dir,
+                parquet_location.as_deref(),
+            )?;
         }
 
-        // Write offset checkpoint.
-        let checkpoint_path = ctx
+        if is_s3_backed {
+            Self::remove_uploaded_local_copy(ctx, &new_segment_id);
+        }
+
+        Ok(flushed_validity)
+    }
+
+    fn register_seal_bitmap(
+        ctx: &LoopContext,
+        segment: &str,
+        bitmap: Arc<crate::bitmap_journal::JournalBitmap>,
+        install: &mut Option<crate::bitmap_registry::RegistryInstallPlan>,
+    ) -> Result<()> {
+        if let Some(plan) = install {
+            crate::bitmap_registry::register_local_snapshot_with_plan(plan, segment, bitmap)
+        } else {
+            anyhow::ensure!(
+                ctx.worker_memory_pool.is_none(),
+                "configured seal is missing its prepaid registry install plan"
+            );
+            crate::bitmap_registry::register_local_snapshot(
+                &ctx.bitmap_registry,
+                &ctx.config.table_name,
+                segment,
+                bitmap,
+            )
+        }
+    }
+
+    /// Remove a pre-FLA-125 leftover local copy after object-store publication.
+    fn remove_uploaded_local_copy(ctx: &LoopContext, new_segment_id: &str) {
+        let parquet_path = ctx
             .data_dir
             .join("tables")
             .join(&ctx.config.table_name)
-            .join("offsets.json");
-        let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &ctx.config.topic)
-            .context("failed to load offset checkpoint during flush")?;
-        checkpoint.update(ctx.partition, latest_offset);
-        checkpoint
-            .save(&checkpoint_path)
-            .context("failed to save offset checkpoint")?;
-
-        let flushed_validity = if ctx.upsert_manager.is_some() {
-            crate::bitmap_registry::flush_dirty_bitmaps(
-                &ctx.bitmap_registry,
-                &ctx.catalog,
-                &ctx.data_dir,
-                &ctx.config.table_name,
-            )?
-        } else {
-            Vec::new()
-        };
-
-        // Rebuild the immutable SegmentTable from the updated catalog so
-        // queries see the newly flushed segment.
-        ctx.table_provider
-            .refresh_immutable_from_catalog(&ctx.catalog, &ctx.config.table_name)
-            .context("failed to refresh table provider after flush")?;
-
-        // FLA-118 durability invariant: only NOW — after the Parquet is durably
-        // written, the catalog committed, and the immutable provider refreshed
-        // the new segment in — do we drop the captured rows from the mutable
-        // snapshot. Because ingestion is single-threaded per table, no rows were
-        // appended between freeze_capture and here, so this clears exactly the
-        // captured rows. A reader can never observe committed-only: the new
-        // segment is visible before the mutable rows leave the snapshot.
-        ctx.mutable_segment
-            .drop_flushed()
-            .context("failed to drop flushed rows from mutable segment")?;
-
-        // Object-store seals (M2 `tables/…` and M3 Iceberg) write NO local
-        // data.parquet — the data is PUT/committed straight to object storage and
-        // every index builds from the in-memory batch. There is therefore nothing
-        // to remove here. This guarded cleanup remains as a defensive sweep for a
-        // pre-FLA-125 leftover (e.g. a segment dir staged by an older binary);
-        // best-effort — a leftover local file only wastes disk and must never halt
-        // ingestion.
-        if is_s3_backed {
-            let parquet_path = ctx
-                .data_dir
-                .join("tables")
-                .join(&ctx.config.table_name)
-                .join(&new_segment_id)
-                .join("data.parquet");
-            if parquet_path.exists()
-                && let Err(e) = std::fs::remove_file(&parquet_path)
-            {
-                tracing::warn!(
-                    table = ctx.config.table_name,
-                    segment_id = %new_segment_id,
-                    "uploaded segment to S3 but failed to remove stale local copy {}: {e}",
-                    parquet_path.display(),
-                );
-            }
+            .join(new_segment_id)
+            .join("data.parquet");
+        if parquet_path.exists()
+            && let Err(e) = std::fs::remove_file(&parquet_path)
+        {
+            tracing::warn!(
+                table = ctx.config.table_name,
+                segment_id = %new_segment_id,
+                "uploaded segment to S3 but failed to remove stale local copy {}: {e}",
+                parquet_path.display(),
+            );
         }
-
-        ctx.stats.flushes.fetch_add(1, Ordering::Relaxed);
-        Ok(flushed_validity)
     }
 
     /// Attempt to flush frozen batches with exponential backoff.
@@ -1746,6 +3117,7 @@ impl IngestionTask {
         latest_offset: i64,
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
         iceberg_write: Option<super::flush::IcebergSegmentWrite<'_>>,
+        registry: Option<super::pending_seal::RetainedRegistryPlan>,
     ) -> Result<Option<crate::catalog::SegmentMetadata>> {
         let mut last_error = None;
 
@@ -1753,7 +3125,7 @@ impl IngestionTask {
             // Call `flush_batches_with_cube` directly (not the `flush_batches`
             // wrapper) so we can thread the single-copy `iceberg_write` through;
             // `cube`/`range` stay `None` exactly as the wrapper passed them.
-            match super::flush::flush_batches_with_cube(
+            match super::flush::flush_batches_with_cube_and_plan(
                 frozen.to_vec(),
                 table_name,
                 data_dir,
@@ -1769,6 +3141,7 @@ impl IngestionTask {
                 latest_offset,
                 object_store_config,
                 iceberg_write,
+                registry.clone(),
             )
             .await
             {
@@ -1809,6 +3182,627 @@ impl IngestionTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn admission_fixture(
+        directory: &std::path::Path,
+        pool: Arc<SharedCacheMemoryPool>,
+    ) -> (LoopContext, StreamConsumer) {
+        let schema = test_schema();
+        let mutable = Arc::new(
+            MutableSegment::new(Arc::clone(&schema), 0, 0)
+                .with_worker_memory(Arc::clone(&pool), 16 * 1024)
+                .unwrap(),
+        );
+        let segments = Arc::new(std::sync::RwLock::new(vec![Arc::clone(&mutable)]));
+        let metadata = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let provider = super::super::mutable_table_provider::MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(crate::table_provider::SegmentTable::new(
+                Arc::clone(&schema),
+                Vec::new(),
+                Arc::clone(&metadata),
+            )),
+            Arc::clone(&segments),
+            metadata,
+        );
+        let config = IngestionConfig::new(
+            "localhost:1".to_owned(),
+            "admission-test".to_owned(),
+            "events".to_owned(),
+            "admission-test".to_owned(),
+        );
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", "localhost:1")
+            .set("group.id", "admission-test")
+            .set("enable.auto.commit", "false")
+            .create()
+            .unwrap();
+        let mut assignment = TopicPartitionList::new();
+        assignment.add_partition(&config.topic, 0);
+        consumer.assign(&assignment).unwrap();
+        let registry = Arc::new(std::sync::RwLock::new(std::collections::HashMap::from([(
+            "events".to_owned(),
+            segments,
+        )])));
+        let bitmap_registry =
+            crate::bitmap_registry::new_bitmap_registry_with_memory(Arc::clone(&pool)).unwrap();
+        crate::bitmap_registry::publication_lock(&bitmap_registry, &config.table_name).unwrap();
+        let ctx = LoopContext {
+            pending_seal: tokio::sync::Mutex::new(None),
+            loop_running: AtomicBool::new(false),
+            loop_stopped: tokio::sync::Notify::new(),
+            mutation_coordinator:
+                super::super::mutation_coordination::TableMutationCoordinator::new(1, None).unwrap(),
+            flush_requests: tokio::sync::Mutex::new(tokio::sync::mpsc::channel(1).1),
+            worker_memory_pool: Some(Arc::clone(&pool)),
+            _kafka_prefetch_grant: None,
+            seal_limiter: Arc::new(SealLimiter::with_memory(1, pool).unwrap()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(IngestionStats::new()),
+            config,
+            schema: Arc::clone(&schema),
+            deser_schema: schema,
+            mutable_segment: mutable,
+            catalog: Arc::new(std::sync::RwLock::new(Catalog::load(directory).unwrap())),
+            data_dir: directory.to_path_buf(),
+            partition: 0,
+            table_provider: Arc::new(provider),
+            transforms: None,
+            upsert_manager: None,
+            health_registry: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            memory_pressure: Arc::new(AtomicU8::new(0)),
+            segments_registry: registry,
+            bitmap_registry,
+            object_store_config: None,
+            iceberg_sink: None,
+            validity_store: None,
+        };
+        (ctx, consumer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_live_seal_shutdown_preserves_window_and_releases_waiter() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(8 << 20, 0, 1 << 20).unwrap());
+        let (ctx, consumer) = admission_fixture(directory.path(), Arc::clone(&pool));
+        ctx.catalog
+            .write()
+            .unwrap()
+            .create_table("events", Arc::clone(&ctx.schema))
+            .unwrap();
+        ctx.mutable_segment
+            .append(make_test_batch(&ctx.schema, 3), 7)
+            .unwrap();
+        let before = pool.snapshot().total_bytes;
+        let limiter = Arc::clone(&ctx.seal_limiter);
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            limiter
+                .run("other", async move {
+                    entered.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        ready.await.unwrap();
+        let mut pending = None;
+        let mut seal = Box::pin(IngestionTask::flush_live_segment(
+            &ctx,
+            &consumer,
+            &mut pending,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), seal.as_mut())
+                .await
+                .is_err()
+        );
+        ctx.shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(250), seal)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(ctx.mutable_segment.num_rows(), 3);
+        assert_eq!(ctx.mutable_segment.latest_offset(), 7);
+        assert!(ctx.pending_seal.lock().await.is_none());
+        assert_eq!(pool.snapshot().total_bytes, before);
+        release.send(()).unwrap();
+        owner.await.unwrap();
+        // Final shutdown flush resumes durable publication after admission frees.
+        IngestionTask::flush_segment(&ctx).await.unwrap();
+        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert_eq!(ctx.stats.flushes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_request_outlives_receive_timeout_and_keeps_reply_owner() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("manual", 1, 1).unwrap();
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", "manual-request-test")
+            .set("enable.auto.commit", "false")
+            .create()
+            .unwrap();
+        let mut assignment = TopicPartitionList::new();
+        assignment
+            .add_partition_offset("manual", 0, Offset::Beginning)
+            .unwrap();
+        consumer.assign(&assignment).unwrap();
+        let consumer = Arc::new(consumer);
+        let queue = IngestionTask::fence_partition_queue(&consumer, "manual", 0, Offset::Beginning)
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(8 << 20, 0, 1 << 20).unwrap());
+        let (mut ctx, _) = admission_fixture(directory.path(), pool);
+        let (mailbox, requests) = tokio::sync::mpsc::channel(1);
+        ctx.flush_requests = tokio::sync::Mutex::new(requests);
+        let limiter = Arc::clone(&ctx.seal_limiter);
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            limiter
+                .run("other", async move {
+                    entered.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        ready.await.unwrap();
+        let (request, mut response) = tokio::sync::oneshot::channel();
+        mailbox.send(request).await.unwrap();
+        let mut pending = None;
+        let mut receive = Box::pin(IngestionTask::receive_next(
+            &ctx,
+            &consumer,
+            &queue,
+            &mut pending,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), receive.as_mut())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            response.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        owner.await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), receive)
+            .await
+            .unwrap()
+            .unwrap();
+        response.await.unwrap().unwrap();
+        assert!(!ctx.stats.flush_failed());
+    }
+
+    #[tokio::test]
+    async fn manual_live_seal_shutdown_replies_without_false_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(8 << 20, 0, 1 << 20).unwrap());
+        let (ctx, consumer) = admission_fixture(directory.path(), pool);
+        ctx.shutdown.store(true, Ordering::Relaxed);
+        let (request, response) = tokio::sync::oneshot::channel();
+        let mut pending = None;
+        IngestionTask::execute_flush_request(&ctx, &consumer, &mut pending, request)
+            .await
+            .unwrap();
+        // A zero-work seal may finish before shutdown wins the select. Either
+        // completion is durable or interruption is explicitly reported.
+        let response = response.await.unwrap();
+        assert!(response.is_ok() || response.unwrap_err().contains("interrupted by shutdown"));
+        assert!(!ctx.stats.flush_failed());
+    }
+
+    #[tokio::test]
+    async fn native_startup_fence_replays_buffered_rows_at_exact_recovery_offset() {
+        use rdkafka::producer::{FutureProducer, FutureRecord};
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("fenced", 1, 1).unwrap();
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .create()
+            .unwrap();
+        for row in 0..10 {
+            producer
+                .send(
+                    FutureRecord::to("fenced")
+                        .partition(0)
+                        .key("key")
+                        .payload(&row.to_string()),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+        }
+        for (start_offset, first_offset) in [(Offset::Beginning, 0), (Offset::Offset(3), 3)] {
+            let consumer: StreamConsumer = ClientConfig::new()
+                .set("bootstrap.servers", cluster.bootstrap_servers())
+                .set("group.id", "startup-fence-test")
+                .set("enable.auto.commit", "false")
+                .set("enable.auto.offset.store", "false")
+                .set("fetch.wait.max.ms", "10")
+                .create()
+                .unwrap();
+            let mut assignment = TopicPartitionList::new();
+            assignment
+                .add_partition_offset("fenced", 0, Offset::Beginning)
+                .unwrap();
+            consumer.assign(&assignment).unwrap();
+            let consumer = Arc::new(consumer);
+            // Establish real pre-split fetched deliveries, then rewind exactly
+            // as an initial queued fetch preceding the startup fence would.
+            let first = tokio::time::timeout(Duration::from_secs(5), consumer.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.offset(), 0);
+            drop(first);
+            let queue =
+                IngestionTask::fence_partition_queue(&consumer, "fenced", 0, start_offset).unwrap();
+            let mut rows = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while rows.len() < usize::try_from(10 - first_offset).unwrap() {
+                    tokio::select! {
+                        message = queue.recv() => rows.push(message.unwrap().offset()),
+                        event = consumer.recv() => assert!(event.is_err(), "main queue retained pre-split data"),
+                    }
+                }
+            }).await.unwrap();
+            assert_eq!(rows, (first_offset..10).collect::<Vec<_>>());
+            // A held record must not prevent main-queue control polling while
+            // a live seal waits and ordinary memory is pinned.
+            consumer
+                .seek("fenced", 0, Offset::Offset(3), Duration::from_secs(1))
+                .unwrap();
+            let held = tokio::time::timeout(Duration::from_secs(5), queue.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let pool = Arc::new(SharedCacheMemoryPool::with_policy(8 << 20, 0, 1 << 20).unwrap());
+            let (ctx, _) = admission_fixture(directory.path(), Arc::clone(&pool));
+            let pinned = pool
+                .try_reserve(WorkerMemoryKind::QueryScratch, pool.available_bytes())
+                .unwrap();
+            let mut pending = Some(held);
+            let mut waiting = Box::pin(IngestionTask::service_live_seal(
+                &ctx,
+                &consumer,
+                &mut pending,
+                std::future::pending::<Result<()>>(),
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), waiting.as_mut())
+                    .await
+                    .is_err()
+            );
+            ctx.shutdown.store(true, Ordering::Relaxed);
+            assert!(
+                !tokio::time::timeout(Duration::from_millis(250), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            assert_eq!(pending.as_ref().unwrap().offset(), 3);
+            assert_eq!(ctx.mutable_segment.latest_offset(), 0);
+            drop((pending, pinned));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_receive_preserves_multiple_pre_split_records_before_new_queue() {
+        use rdkafka::producer::{FutureProducer, FutureRecord};
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("admission-test", 1, 1).unwrap();
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .create()
+            .unwrap();
+        let consumer: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", cluster.bootstrap_servers())
+            .set("group.id", "native-fifo-test")
+            .set("enable.auto.commit", "false")
+            .set("fetch.wait.max.ms", "10")
+            .create()
+            .unwrap();
+        for offset in 0..6 {
+            let payload = offset.to_string();
+            producer
+                .send(
+                    FutureRecord::to("admission-test")
+                        .partition(0)
+                        .key("key")
+                        .payload(&payload),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+        }
+        let mut assignment = TopicPartitionList::new();
+        assignment
+            .add_partition_offset("admission-test", 0, Offset::Beginning)
+            .unwrap();
+        consumer.assign(&assignment).unwrap();
+        let consumer = Arc::new(consumer);
+        let first = tokio::time::timeout(Duration::from_secs(5), consumer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.offset(), 0);
+        let queue = consumer.split_partition_queue("admission-test", 0).unwrap();
+        for offset in 6..10 {
+            let payload = offset.to_string();
+            producer
+                .send(
+                    FutureRecord::to("admission-test")
+                        .partition(0)
+                        .key("key")
+                        .payload(&payload),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(512 * 1024, 0, 128 * 1024).unwrap());
+        let (ctx, _unused) = admission_fixture(directory.path(), pool);
+        let mut pending = Some(first);
+        let mut offsets = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while offsets.len() < 10 {
+                if let Ok(Ok(message)) =
+                    IngestionTask::receive_next(&ctx, &consumer, &queue, &mut pending).await
+                {
+                    offsets.push(message.offset());
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(offsets, (0..10).collect::<Vec<i64>>());
+    }
+
+    #[tokio::test]
+    async fn live_append_wait_preserves_rows_and_offset_then_resumes_on_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(512 * 1024, 0, 128 * 1024).unwrap());
+        let (ctx, consumer) = admission_fixture(directory.path(), Arc::clone(&pool));
+        let batch = pool.claim_batch(make_test_batch(&ctx.schema, 20)).unwrap();
+        let occupied = pool
+            .try_reserve(WorkerMemoryKind::IngestionBuffers, pool.available_bytes())
+            .unwrap();
+        let mut pending = None;
+        let mut append = Box::pin(IngestionTask::append_admitted(
+            &ctx,
+            &consumer,
+            &mut pending,
+            &batch,
+            7,
+            0,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), append.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert!(!directory.path().join("tables/events/offsets.json").exists());
+        drop(occupied);
+        let (start, mutation, _prepared) = tokio::time::timeout(Duration::from_secs(1), append)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(start, 0);
+        drop(mutation);
+        assert_eq!(ctx.mutable_segment.num_rows(), 20);
+    }
+
+    #[tokio::test]
+    async fn live_ingress_capacity_wait_services_manual_flush_mailbox() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(512 * 1024, 0, 128 * 1024).unwrap());
+        let (mut ctx, consumer) = admission_fixture(directory.path(), Arc::clone(&pool));
+        let (requests, receiver) = tokio::sync::mpsc::channel(1);
+        ctx.flush_requests = tokio::sync::Mutex::new(receiver);
+        let _occupied = pool
+            .try_reserve(WorkerMemoryKind::IngestionBuffers, pool.available_bytes())
+            .unwrap();
+        let mut pending = None;
+        let mut admission = Box::pin(IngestionTask::admit_ingress(
+            &ctx,
+            &consumer,
+            &mut pending,
+            1024,
+            0,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), admission.as_mut())
+                .await
+                .is_err()
+        );
+        let (reply, completed) = tokio::sync::oneshot::channel();
+        requests.send(reply).await.unwrap();
+        tokio::select! {
+            result = admission.as_mut() => panic!("admission unexpectedly finished before capacity: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(1), completed) => assert!(result.unwrap().unwrap().is_ok()),
+        }
+        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert!(!directory.path().join("tables/events/offsets.json").exists());
+        ctx.shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), admission)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_ingress_capacity_wait_services_shutdown_without_grant_leak() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(512 * 1024, 0, 128 * 1024).unwrap());
+        let (ctx, consumer) = admission_fixture(directory.path(), Arc::clone(&pool));
+        let occupied = pool
+            .try_reserve(WorkerMemoryKind::IngestionBuffers, pool.available_bytes())
+            .unwrap();
+        let before = pool.snapshot().total_bytes;
+        let mut pending = None;
+        let mut admission = Box::pin(IngestionTask::admit_ingress(
+            &ctx,
+            &consumer,
+            &mut pending,
+            1024,
+            0,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), admission.as_mut())
+                .await
+                .is_err()
+        );
+        ctx.shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), admission)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pool.snapshot().total_bytes, before);
+        drop(occupied);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_provider_install_does_not_advance_recoverable_offset() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(512 * 1024, 0, 128 * 1024).unwrap());
+        let (ctx, _consumer) = admission_fixture(directory.path(), pool);
+        ctx.mutable_segment
+            .append(make_test_batch(&ctx.schema, 2), 7)
+            .unwrap();
+        // This fixture deliberately has no catalog table to install.
+        let meta = crate::catalog::SegmentMetadata {
+            id: "events__p0__o7".to_owned(),
+            row_count: 2,
+            size_bytes: 0,
+            created_at: Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+            range_index_hash: None,
+            parquet_location: None,
+        };
+        assert!(
+            IngestionTask::finalize_committed_segment(&ctx, meta, 7, None, None)
+                .await
+                .is_err()
+        );
+        assert!(!directory.path().join("tables/events/offsets.json").exists());
+        assert_eq!(ctx.mutable_segment.num_rows(), 2);
+    }
+
+    fn stopped_task(ctx: Arc<LoopContext>) -> IngestionTask {
+        IngestionTask {
+            flush_requests: tokio::sync::mpsc::channel(1).0,
+            config: ctx.config.clone(),
+            schema: Arc::clone(&ctx.schema),
+            mutable_segment: Arc::clone(&ctx.mutable_segment),
+            catalog: Arc::clone(&ctx.catalog),
+            data_dir: ctx.data_dir.clone(),
+            shutdown: Arc::clone(&ctx.shutdown),
+            stats: Arc::clone(&ctx.stats),
+            context: ctx,
+            handle: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_sorted_seal_reuses_accepted_registry_plan_at_full_normal() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = Arc::new(
+            SharedCacheMemoryPool::with_policy(8 * 1024 * 1024, 0, 2 * 1024 * 1024).unwrap(),
+        );
+        let (ctx, _consumer) = admission_fixture(directory.path(), Arc::clone(&pool));
+        let ctx = Arc::new(ctx);
+        let task = stopped_task(Arc::clone(&ctx));
+        {
+            let mut catalog = ctx.catalog.write().unwrap();
+            catalog
+                .create_table("events", Arc::clone(&ctx.schema))
+                .unwrap();
+            catalog
+                .set_sorted_column("events", "id".to_owned())
+                .unwrap();
+        }
+        ctx.mutable_segment
+            .append(make_test_batch(&ctx.schema, 20), 7)
+            .unwrap();
+        let occupied = pool
+            .try_reserve(WorkerMemoryKind::QueryScratch, pool.available_bytes())
+            .unwrap();
+        let temporary_file = directory
+            .path()
+            .join("tables/events/events__p0__o7/data.parquet.tmp");
+        std::fs::create_dir_all(&temporary_file).unwrap();
+        assert!(task.flush_now().await.is_err());
+        let original_plan = {
+            let pending = ctx.pending_seal.lock().await;
+            let pending = pending.as_ref().unwrap();
+            assert!(pending.metadata.is_none());
+            assert_eq!(
+                pending
+                    .captured
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>(),
+                20
+            );
+            Arc::clone(pending.registry.as_ref().unwrap())
+        };
+        let alias = ctx
+            .pending_seal
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .captured
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        std::fs::remove_dir(&temporary_file).unwrap();
+        task.flush_now().await.unwrap();
+        assert!(ctx.pending_seal.lock().await.is_none());
+        assert_eq!(ctx.mutable_segment.num_rows(), 0);
+        assert_eq!(alias.num_rows(), 20);
+        assert!(Arc::strong_count(&original_plan) >= 1);
+        assert_eq!(
+            OffsetCheckpoint::load(
+                &directory.path().join("tables/events/offsets.json"),
+                &ctx.config.topic
+            )
+            .unwrap()
+            .get(0),
+            Some(7)
+        );
+        assert_eq!(ctx.stats.flushes.load(Ordering::Relaxed), 1);
+        drop(alias);
+        drop(original_plan);
+        drop(occupied);
+    }
 
     #[test]
     fn shutdown_flag_default_is_false() {
@@ -2371,3 +4365,7 @@ mod tests {
         assert_eq!(rows, 3, "all sealed rows must be readable from Iceberg");
     }
 }
+
+#[cfg(test)]
+#[path = "incremental_seal_tests.rs"]
+mod incremental_seal_tests;

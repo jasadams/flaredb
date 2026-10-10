@@ -43,6 +43,8 @@ use sha2::{Digest, Sha256};
 use crate::cache_memory_pool::is_cache_admission_denied;
 use crate::column_cache::DecodedColumnCache;
 
+mod prefetch_reader;
+
 struct SchemaHasher(Sha256);
 
 impl Hasher for SchemaHasher {
@@ -79,6 +81,9 @@ pub struct CachedParquetSource {
     cache: Arc<DecodedColumnCache>,
     store_authority: String,
     scan_policy: DecodedScanPolicy,
+    retain_decoded: bool,
+    admitted_original_metadata: bool,
+    preloaded_metadata: Option<Arc<parquet::file::metadata::ParquetMetaData>>,
     metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
 }
 
@@ -103,8 +108,25 @@ impl CachedParquetSource {
             cache,
             store_authority,
             scan_policy: DecodedScanPolicy::Selective,
+            retain_decoded: true,
+            admitted_original_metadata: false,
+            preloaded_metadata: None,
             metadata_cache: None,
         }
+    }
+
+    /// Assert that the known storage factory already admits metadata allocations.
+    pub(crate) const fn with_admitted_metadata_reader(mut self) -> Self {
+        self.admitted_original_metadata = true;
+        self
+    }
+
+    pub(crate) fn with_preloaded_metadata(
+        mut self,
+        metadata: Arc<parquet::file::metadata::ParquetMetaData>,
+    ) -> Self {
+        self.preloaded_metadata = Some(metadata);
+        self
     }
 
     pub(crate) const fn with_scan_policy(mut self, policy: DecodedScanPolicy) -> Self {
@@ -120,12 +142,100 @@ impl CachedParquetSource {
         self
     }
 
+    fn prefetch_selective_indexes(
+        &self,
+        inner: Arc<dyn FileSource>,
+    ) -> Result<Arc<dyn FileSource>> {
+        if self.admitted_original_metadata
+            && let Some(parquet) = inner.downcast_ref::<ParquetSource>()
+            && parquet.filter().is_some()
+            && parquet.table_parquet_options().global.enable_page_index
+            && let Some(factory) = parquet.parquet_file_reader_factory()
+        {
+            // Preserve the known cache factory's identity and byte reader;
+            // late predicates must upgrade its retained metadata coverage.
+            let factory = prefetch_reader::PrefetchReaderFactory::new(
+                Arc::clone(factory),
+                self.cache.worker_memory_pool(),
+            )?;
+            return Ok(Arc::new(
+                parquet
+                    .clone()
+                    .with_parquet_file_reader_factory(Arc::new(factory)),
+            ));
+        }
+        Ok(inner)
+    }
+
     fn wrap(&self, inner: Arc<dyn FileSource>) -> Arc<dyn FileSource> {
         let mut source = Self::new(inner, Arc::clone(&self.cache), self.store_authority.clone())
             .with_scan_policy(self.scan_policy);
         source.metadata_cache.clone_from(&self.metadata_cache);
+        source.retain_decoded = self.retain_decoded;
+        source.admitted_original_metadata = self.admitted_original_metadata;
+        source
+            .preloaded_metadata
+            .clone_from(&self.preloaded_metadata);
         Arc::new(source)
     }
+}
+
+fn decode_schema(source: &Arc<dyn FileSource>) -> Result<datafusion::arrow::datatypes::SchemaRef> {
+    fn referenced_columns(expression: &Arc<dyn PhysicalExpr>, selected: &mut [bool]) -> Result<()> {
+        if let Some(column) = expression.downcast_ref::<Column>() {
+            let slot = selected.get_mut(column.index()).ok_or_else(|| {
+                DataFusionError::Plan("decode expression column outside table schema".into())
+            })?;
+            *slot = true;
+        }
+        for child in expression.children() {
+            referenced_columns(child, selected)?;
+        }
+        Ok(())
+    }
+
+    let schema = source.table_schema().table_schema();
+    if source.projection().is_none() {
+        return Ok(Arc::clone(schema));
+    }
+    // Pushed-down predicates decode columns that need not appear in output.
+    // Visit expression trees so computed projections do not force reading unrelated fields.
+    let mut selected = vec![false; schema.fields().len()];
+    source.apply_expressions(&mut |expression| {
+        referenced_columns(expression, &mut selected)?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let indices = selected
+        .iter()
+        .enumerate()
+        .filter_map(|(index, selected)| selected.then_some(index))
+        .collect::<Vec<_>>();
+    Ok(Arc::new(schema.project(&indices)?))
+}
+
+fn admitted_morselizer(
+    source: crate::parquet_admitted_decode::DecodeSource,
+    store: Arc<dyn ObjectStore>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    authority: String,
+    metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    cache: &DecodedColumnCache,
+) -> Result<Box<dyn Morselizer>> {
+    let Some(pool) = cache.worker_memory_pool() else {
+        return source
+            .source
+            .create_morselizer(store, &source.config, source.partition);
+    };
+    Ok(Box::new(
+        crate::parquet_admitted_decode::AdmittedMorselizer {
+            source,
+            store,
+            schema,
+            authority,
+            metadata_cache,
+            pool,
+        },
+    ))
 }
 
 impl FileSource for CachedParquetSource {
@@ -151,8 +261,10 @@ impl FileSource for CachedParquetSource {
         // plan-time predicate. Complete decoded reads keep footer-only coverage.
         let mut inner = Arc::clone(&self.inner);
         if !self.store_authority.starts_with("file:")
+            && self.cache.worker_memory_pool().is_none()
             && let Some(cache) = self.metadata_cache.as_ref()
             && let Some(parquet) = inner.downcast_ref::<ParquetSource>()
+            && parquet.parquet_file_reader_factory().is_none()
         {
             let factory =
                 crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
@@ -170,10 +282,31 @@ impl FileSource for CachedParquetSource {
                     .with_parquet_file_reader_factory(Arc::new(factory)),
             );
         }
-        let original = inner.create_morselizer(Arc::clone(&store), config, partition)?;
+        inner = self.prefetch_selective_indexes(inner)?;
+        if self.cache.worker_memory_pool().is_some() {
+            inner = inner.with_batch_size(crate::parquet_decode_memory::DECODE_BATCH_ROWS);
+        }
+        let original = admitted_morselizer(
+            crate::parquet_admitted_decode::DecodeSource {
+                source: Arc::clone(&inner),
+                config: config.clone(),
+                partition,
+                admitted_original_metadata: self.admitted_original_metadata,
+                preloaded_metadata: self.preloaded_metadata.clone(),
+                builtin_reader: inner
+                    .downcast_ref::<ParquetSource>()
+                    .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
+            },
+            Arc::clone(&store),
+            decode_schema(&inner)?,
+            self.store_authority.clone(),
+            self.metadata_cache.clone(),
+            &self.cache,
+        )?;
         // Caching a filtered or truncated stream would corrupt physical row
         // positions. Keep the original selective reader unchanged.
-        if self.cache.budget_bytes() == 0
+        if !self.retain_decoded
+            || self.cache.budget_bytes() == 0
             || self.inner.filter().is_some()
             || config.limit.is_some()
             || !config.table_partition_cols().is_empty()
@@ -212,6 +345,8 @@ impl FileSource for CachedParquetSource {
                 store_authority: self.store_authority.clone(),
                 schema_fingerprint: schema_fingerprint(&schema),
                 metadata_cache: self.metadata_cache.clone(),
+                admitted_original_metadata: self.admitted_original_metadata,
+                preloaded_metadata: self.preloaded_metadata.clone(),
             }),
         }))
     }
@@ -248,7 +383,16 @@ impl FileSource for CachedParquetSource {
         // A negotiated Parquet source may reorder or reverse physical rows.
         // Return that source directly so sorting retains its existing reader
         // optimizations and never populates the normal physical column cache.
-        self.inner.try_pushdown_sort(order, properties)
+        self.inner
+            .try_pushdown_sort(order, properties)
+            .map(|result| {
+                result.map(|source| {
+                    let mut admitted = self.clone();
+                    admitted.inner = source;
+                    admitted.retain_decoded = false;
+                    Arc::new(admitted) as Arc<dyn FileSource>
+                })
+            })
     }
     fn repartitioned(
         &self,
@@ -257,7 +401,8 @@ impl FileSource for CachedParquetSource {
         output_ordering: Option<LexOrdering>,
         config: &FileScanConfig,
     ) -> Result<Option<FileScanConfig>> {
-        let eligible = self.cache.budget_bytes() != 0
+        let eligible = self.retain_decoded
+            && self.cache.budget_bytes() != 0
             && self.inner.filter().is_none()
             && config.limit.is_none()
             && output_ordering.is_none()
@@ -368,6 +513,8 @@ impl Morselizer for CachedMorselizer {
 }
 
 struct CachedScan {
+    admitted_original_metadata: bool,
+    preloaded_metadata: Option<Arc<parquet::file::metadata::ParquetMetaData>>,
     source: Arc<dyn FileSource>,
     cache: Arc<DecodedColumnCache>,
     store: Arc<dyn ObjectStore>,
@@ -521,6 +668,40 @@ impl CachedScan {
         let rows = if let Some(rows) = self.cache.cached_row_count(&key, &self.projection)? {
             rows
         } else {
+            if let Some(pool) = self.cache.worker_memory_pool() {
+                let source = self.raw_source(&self.projection, &file)?;
+                let mut config = self.config.clone();
+                config.file_source = Arc::clone(&source);
+                config.limit = None;
+                config.preserve_order = true;
+                let admitted = crate::parquet_admitted_decode::AdmittedMorselizer {
+                    schema: decode_schema(&source)?,
+                    source: crate::parquet_admitted_decode::DecodeSource {
+                        builtin_reader: source
+                            .downcast_ref::<ParquetSource>()
+                            .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
+                        source,
+                        config,
+                        partition: self.partition,
+                        admitted_original_metadata: self.admitted_original_metadata,
+                        preloaded_metadata: self.preloaded_metadata.clone(),
+                    },
+                    store: Arc::clone(&self.store),
+                    authority: self.store_authority.clone(),
+                    metadata_cache: self.metadata_cache.clone(),
+                    pool: Arc::clone(&pool),
+                };
+                let (prepared, plan) = admitted.prepare_file(file.clone()).await?;
+                drop(prepared);
+                if plan.retained_output > self.cache.budget_bytes()
+                    || plan
+                        .retained_output
+                        .checked_add(plan.workspace)
+                        .is_none_or(|bytes| bytes > pool.normal_limit_bytes())
+                {
+                    return Ok(None);
+                }
+            }
             let scan = Arc::clone(&self);
             let raw_file = file.clone();
             let batches = self
@@ -624,7 +805,12 @@ impl CachedScan {
             .ok_or_else(|| {
                 DataFusionError::Execution("Parquet reader rejected cache projection".into())
             })?;
-        if self.store_authority.starts_with("file:") {
+        let raw_source = if self.cache.worker_memory_pool().is_some() {
+            raw_source.with_batch_size(crate::parquet_decode_memory::DECODE_BATCH_ROWS)
+        } else {
+            raw_source
+        };
+        if self.store_authority.starts_with("file:") || self.cache.memory_pool().is_some() {
             return Ok(raw_source);
         }
         // Never pair new object identity with URL-only cached footer offsets.
@@ -667,9 +853,24 @@ impl CachedScan {
         let mut config = self.config.clone();
         config.file_source = Arc::clone(&source);
         config.preserve_order = true;
-        source
-            .create_morselizer(Arc::clone(&self.store), &config, self.partition)?
-            .plan_file(file)
+        admitted_morselizer(
+            crate::parquet_admitted_decode::DecodeSource {
+                source: Arc::clone(&source),
+                config,
+                partition: self.partition,
+                admitted_original_metadata: self.admitted_original_metadata,
+                preloaded_metadata: self.preloaded_metadata.clone(),
+                builtin_reader: source
+                    .downcast_ref::<ParquetSource>()
+                    .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
+            },
+            Arc::clone(&self.store),
+            decode_schema(&source)?,
+            self.store_authority.clone(),
+            self.metadata_cache.clone(),
+            &self.cache,
+        )?
+        .plan_file(file)
     }
 
     async fn load_missing(
@@ -683,8 +884,23 @@ impl CachedScan {
         raw_config.limit = None;
         // Separate fills must share physical row order.
         raw_config.preserve_order = true;
-        let morselizer =
-            raw_source.create_morselizer(Arc::clone(&self.store), &raw_config, self.partition)?;
+        let morselizer = admitted_morselizer(
+            crate::parquet_admitted_decode::DecodeSource {
+                source: Arc::clone(&raw_source),
+                config: raw_config.clone(),
+                partition: self.partition,
+                admitted_original_metadata: self.admitted_original_metadata,
+                preloaded_metadata: self.preloaded_metadata.clone(),
+                builtin_reader: raw_source
+                    .downcast_ref::<ParquetSource>()
+                    .is_some_and(|source| source.parquet_file_reader_factory().is_none()),
+            },
+            Arc::clone(&self.store),
+            decode_schema(&raw_source)?,
+            self.store_authority.clone(),
+            self.metadata_cache.clone(),
+            &self.cache,
+        )?;
         collect_ordered_morsels(morselizer.plan_file(file)?, Some(&self.cache)).await
     }
 }
@@ -787,6 +1003,163 @@ mod tests {
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::execution::object_store::ObjectStoreUrl;
 
+    #[test]
+    fn decode_schema_includes_filter_and_computed_projection_columns_only() {
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+        use datafusion::physical_expr::projection::ProjectionExpr;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("output", DataType::Int64, false),
+            Field::new("filter", DataType::Utf8, false),
+            Field::new("unused_wide", DataType::Utf8, false),
+        ]));
+        let source: Arc<dyn FileSource> = Arc::new(ParquetSource::new(schema).with_predicate(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("filter", 1)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("selected".into())))),
+            )),
+        ));
+        let projection = ProjectionExprs::new([ProjectionExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("output", 0)),
+                Operator::Plus,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+            )),
+            "computed",
+        )]);
+        let source = source
+            .try_pushdown_projection(&projection)
+            .unwrap()
+            .unwrap();
+        let admitted = decode_schema(&source).unwrap();
+        assert_eq!(admitted.fields().len(), 2);
+        assert_eq!(admitted.field(0).name(), "output");
+        assert_eq!(admitted.field(1).name(), "filter");
+    }
+
+    #[tokio::test]
+    async fn worker_denial_cannot_fall_back_to_legacy_streaming() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::datasource::source::DataSourceExec;
+        use parquet::arrow::ArrowWriter;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("worker-denial.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let pool = Arc::new(
+            crate::cache_memory_pool::SharedCacheMemoryPool::with_policy(1, 0, 0).unwrap(),
+        );
+        let cache = crate::column_cache::DecodedColumnCache::with_memory_pool(
+            0,
+            Arc::clone(&pool),
+            std::num::NonZeroUsize::MIN,
+        );
+        let source: Arc<dyn FileSource> = Arc::new(CachedParquetSource::new(
+            Arc::new(ParquetSource::new(schema)),
+            cache,
+            "file://".into(),
+        ));
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file(PartitionedFile::new(
+                path.to_str().unwrap(),
+                std::fs::metadata(&path).unwrap().len(),
+            ))
+            .build();
+        let context = datafusion::prelude::SessionContext::new();
+        let error = datafusion::physical_plan::collect(
+            DataSourceExec::from_data_source(config),
+            context.task_ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        assert_eq!(pool.snapshot().total_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn disabled_retention_still_admits_decode_and_pinned_output_lifetime() {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::datasource::source::DataSourceExec;
+        use parquet::arrow::ArrowWriter;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("managed.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        let value = "λ".repeat(128);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from_iter_values(
+                std::iter::repeat_n(value.as_str(), 100),
+            ))],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let pool = Arc::new(
+            crate::cache_memory_pool::SharedCacheMemoryPool::with_policy(2 * 1024 * 1024, 0, 0)
+                .unwrap(),
+        );
+        let cache = crate::column_cache::DecodedColumnCache::with_memory_pool(
+            0,
+            Arc::clone(&pool),
+            std::num::NonZeroUsize::MIN,
+        );
+        let source: Arc<dyn FileSource> = Arc::new(CachedParquetSource::new(
+            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            cache,
+            "file://".into(),
+        ));
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file(PartitionedFile::new(
+                path.to_str().unwrap(),
+                std::fs::metadata(&path).unwrap().len(),
+            ))
+            .build();
+        let context = datafusion::prelude::SessionContext::new();
+        let result = datafusion::physical_plan::collect(
+            DataSourceExec::from_data_source(config),
+            context.task_ctx(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 100);
+        assert!(pool.snapshot().cache_bytes >= 100 * value.len());
+        assert_eq!(
+            pool.snapshot().query_bytes,
+            0,
+            "decoder scratch is gone while output stays pinned"
+        );
+        drop(result);
+        assert_eq!(pool.snapshot().cache_bytes, 0);
+        assert!(pool.snapshot().peak_bytes <= 2 * 1024 * 1024);
+    }
+
     #[tokio::test]
     async fn sort_pushdown_preserves_reverse_row_groups_and_bypasses_cache() {
         use datafusion::arrow::array::Int64Array;
@@ -838,8 +1211,9 @@ mod tests {
         else {
             panic!("expected supported descending row-group ordering");
         };
-        let parquet = inner.downcast_ref::<ParquetSource>().unwrap();
-        assert!(!inner.is::<CachedParquetSource>());
+        let admitted = inner.downcast_ref::<CachedParquetSource>().unwrap();
+        assert!(!admitted.retain_decoded);
+        let parquet = admitted.inner.downcast_ref::<ParquetSource>().unwrap();
         assert!(!parquet.table_parquet_options().global.bloom_filter_on_read);
         assert!(parquet.table_parquet_options().global.pushdown_filters);
         assert!(parquet.table_parquet_options().global.reorder_filters);

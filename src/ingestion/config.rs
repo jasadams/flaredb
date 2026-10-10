@@ -52,6 +52,11 @@ pub struct IngestionConfig {
     pub max_segment_bytes: Option<u64>,
     /// Deserialization format for Kafka message payloads.
     pub format: MessageFormat,
+    /// Maximum raw record size accepted by live ingestion. Larger records stop
+    /// the partition with a diagnostic before decoding or offset advancement.
+    pub max_record_bytes: usize,
+    /// Native Kafka prefetch quota per partition, separate from Arrow buffers.
+    pub kafka_queue_kib: usize,
 }
 
 impl IngestionConfig {
@@ -71,6 +76,8 @@ impl IngestionConfig {
             max_segment_duration: DEFAULT_MAX_SEGMENT_DURATION,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             format: MessageFormat::Json,
+            max_record_bytes: 1024 * 1024,
+            kafka_queue_kib: 1024,
         }
     }
 
@@ -91,13 +98,26 @@ impl IngestionConfig {
         max_bytes: Option<u64>,
         max_duration_secs: Option<u64>,
     ) -> Self {
-        self.apply_overrides(
+        let mut config = self.apply_overrides(
             max_rows,
             max_bytes,
             max_duration_secs,
             std::env::var("FLAREDB_MAX_ROWS_PER_SEGMENT").ok(),
             std::env::var("FLAREDB_MAX_SEGMENT_BYTES").ok(),
-        )
+        );
+        if let Some(bytes) = std::env::var("FLAREDB_MAX_RECORD_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            config.max_record_bytes = bytes;
+        }
+        if let Some(kib) = std::env::var("FLAREDB_KAFKA_QUEUE_KIB")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            config.kafka_queue_kib = kib;
+        }
+        config
     }
 
     /// Pure resolution logic: per-table > env var string > default.
@@ -161,6 +181,12 @@ impl IngestionConfig {
     /// - `topic`: must not be empty
     /// - `group_id`: must not be empty
     pub fn validate(&self) -> Result<()> {
+        if self.max_record_bytes == 0 || self.max_record_bytes > 1024 * 1024 * 1024 {
+            anyhow::bail!("max_record_bytes must be between 1 and 1 GiB");
+        }
+        if self.kafka_queue_kib == 0 {
+            anyhow::bail!("kafka_queue_kib must be positive");
+        }
         // max_rows_per_segment: 1,000 to 10,000,000
         if self.max_rows_per_segment < 1_000 {
             anyhow::bail!(

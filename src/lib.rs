@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+mod bitmap_journal;
 pub mod bitmap_registry;
 pub mod bloom_filter;
 pub mod cache_memory_pool;
@@ -11,6 +12,7 @@ pub mod catalog;
 pub mod column_cache;
 pub mod compaction;
 pub mod cube_index;
+mod directory_generation;
 pub mod file_lifetime;
 pub mod health;
 pub mod hll;
@@ -21,12 +23,26 @@ pub mod iceberg_startree;
 pub mod index_cache;
 pub mod index_catalog;
 pub mod index_filter;
+pub mod index_memory;
 pub mod indexer;
 pub mod ingestion;
 pub mod inverted_index;
+pub(crate) mod local_validity;
+
+pub use bitmap_journal::Allocator as BitmapAllocationPolicy;
+pub use local_validity::{
+    RecoveryBitmap, RecoveryReference, RecoverySegment, StartupValidity,
+    load_committed as load_committed_validity,
+};
 pub mod object_storage;
+pub(crate) mod parquet_admitted_decode;
+pub(crate) mod parquet_admitted_reader;
+pub(crate) mod parquet_decode_lengths;
+pub(crate) mod parquet_decode_memory;
+pub(crate) mod parquet_memory;
 pub mod parquet_metadata_cache;
 pub(crate) mod parquet_object_reader;
+mod parquet_page_budget;
 pub mod parquet_segment;
 pub mod query_exec;
 pub mod query_path;

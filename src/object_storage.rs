@@ -220,6 +220,50 @@ fn build_amazon_s3(config: &ObjectStorageConfig) -> Result<Arc<dyn ObjectStore>>
 /// Parquet segments are typically well under a few hundred MB, but very large
 /// segments would buffer the whole file in memory.
 ///
+/// Download an index artifact through fixed-size admitted ranges. Storage owns
+/// the transfer; the caller atomically publishes the completed local file.
+pub(crate) async fn download_index_admitted(
+    config: &ObjectStorageConfig,
+    key: &str,
+    destination: &Path,
+    pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+) -> Result<()> {
+    let store = build_object_store(config)?;
+    let path = ObjPath::from(key);
+    let size = store.head(&path).await?.size;
+    let output = std::fs::File::create(destination)?;
+    let mut offset = 0u64;
+    while offset < size {
+        let end = offset.saturating_add(256 * 1024).min(size);
+        let length = usize::try_from(end - offset)?;
+        let charge = pool
+            .as_ref()
+            .map(|pool| {
+                pool.try_reserve(
+                    crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                    length,
+                )
+            })
+            .transpose()?;
+        let bytes = store.get_range(&path, offset..end).await?;
+        anyhow::ensure!(bytes.len() == length, "truncated index artifact range");
+        let mut file = output.try_clone()?;
+        // The blocking job owns both bytes and charge if its async waiter is
+        // canceled; std write_all borrows Bytes without Tokio's extra copy.
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write as _;
+            file.write_all(&bytes)?;
+            drop(bytes);
+            drop(charge);
+            Ok(())
+        })
+        .await
+        .context("index artifact writer task failed")??;
+        offset = end;
+    }
+    Ok(())
+}
+
 /// TODO(FLA-116): use multipart upload for large segments to avoid buffering
 /// the whole object in memory.
 ///
@@ -283,6 +327,36 @@ pub async fn get_object_bytes(config: &ObjectStorageConfig, key: &str) -> Result
         .await
         .with_context(|| format!("failed to read body for S3 key '{key}'"))?;
     Ok(bytes.to_vec())
+}
+
+/// Download into a caller-admitted, bounded allocation.
+///
+/// # Errors
+/// Download failure or a body larger than the declared capacity.
+pub async fn get_object_bytes_bounded(
+    config: &ObjectStorageConfig,
+    key: &str,
+    capacity: usize,
+) -> Result<Vec<u8>> {
+    use futures::TryStreamExt;
+
+    let store = build_object_store(config)?;
+    let result = store.get(&ObjPath::from(key)).await?;
+    anyhow::ensure!(
+        result.meta.size <= capacity as u64,
+        "object '{key}' exceeds admitted {capacity} byte capacity"
+    );
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity)?;
+    let mut stream = result.into_stream();
+    while let Some(chunk) = stream.try_next().await? {
+        anyhow::ensure!(
+            chunk.len() <= capacity - bytes.len(),
+            "object '{key}' grew beyond admitted {capacity} byte capacity"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Whether an object exists at the given key.
@@ -460,13 +534,18 @@ pub async fn load_parquet_metadata(
 /// file is ever written. Used by the background indexer (full read to rebuild an
 /// index) and startup PK-index recovery (PK-column projection). Returns the
 /// (possibly projected) Arrow schema alongside the batches.
-pub async fn read_record_batches(
+pub type ProjectedBatchStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<datafusion::arrow::array::RecordBatch>> + Send>,
+>;
+
+/// Keep one projected Arrow batch live at a time during durable PK rebuild.
+pub async fn stream_record_batches(
     config: &ObjectStorageConfig,
     parquet_location: &str,
     projection: Option<&[String]>,
 ) -> Result<(
     datafusion::arrow::datatypes::SchemaRef,
-    Vec<datafusion::arrow::array::RecordBatch>,
+    ProjectedBatchStream,
 )> {
     use crate::parquet_object_reader::ObjectStoreParquetReader;
     use futures::StreamExt as _;
@@ -501,21 +580,29 @@ pub async fn read_record_batches(
         builder = builder.with_projection(mask);
     }
 
-    let mut stream = builder
+    let stream = builder
+        .with_batch_size(1024)
         .build()
         .with_context(|| format!("failed to build Parquet stream for {parquet_location}"))?;
 
-    let mut batches = Vec::new();
-    while let Some(batch) = stream.next().await {
-        batches
-            .push(batch.with_context(|| format!("failed to read batch from {parquet_location}"))?);
-    }
+    let schema = stream.schema().clone();
+    Ok((
+        schema,
+        Box::pin(stream.map(|batch| batch.map_err(Into::into))),
+    ))
+}
 
-    let schema = batches.first().map_or_else(
-        || stream.schema().clone(),
-        datafusion::arrow::array::RecordBatch::schema,
-    );
-    Ok((schema, batches))
+pub async fn read_record_batches(
+    config: &ObjectStorageConfig,
+    parquet_location: &str,
+    projection: Option<&[String]>,
+) -> Result<(
+    datafusion::arrow::datatypes::SchemaRef,
+    Vec<datafusion::arrow::array::RecordBatch>,
+)> {
+    use futures::TryStreamExt;
+    let (schema, stream) = stream_record_batches(config, parquet_location, projection).await?;
+    Ok((schema, stream.try_collect().await?))
 }
 
 /// Extract the object store key from an S3 URL.

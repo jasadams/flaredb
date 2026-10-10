@@ -19,7 +19,103 @@ use datafusion::arrow::array::{
     new_empty_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
+use serde::Deserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
+
+struct KnownFields<'a>(&'a SchemaRef);
+
+impl<'de> Visitor<'de> for KnownFields<'_> {
+    type Value = serde_json::Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<Self::Value, M::Error> {
+        let mut values = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if self.0.fields().iter().any(|field| field.name() == &key) {
+                values.insert(key, map.next_value()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(values)
+    }
+}
+
+fn parse_known_fields(
+    payload: &[u8],
+    schema: &SchemaRef,
+) -> serde_json::Result<serde_json::Map<String, Value>> {
+    let mut decoder = serde_json::Deserializer::from_slice(payload);
+    let values = decoder.deserialize_map(KnownFields(schema))?;
+    decoder.end()?;
+    Ok(values)
+}
+
+/// A syntax-derived upper bound for one JSON decode, including the parser's
+/// escape scratch, owned JSON tree, Arrow builders and allocation alignment.
+///
+/// This bounds the allocation-producing decoder before it runs; it does not
+/// infer a seal peak from Arrow input size.
+pub fn json_decode_allocation_bound(payload: &[u8], schema: &SchemaRef) -> Result<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut entries = 0usize;
+    let mut arrays = 0usize;
+    let mut nodes = 1usize;
+    for &byte in payload {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b':' => {
+                    entries += 1;
+                    nodes += 1;
+                }
+                b',' | b'{' => nodes += 1,
+                b'[' => {
+                    arrays += 1;
+                    nodes += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    // A std BTreeMap node holds at most 11 (String, Value) payloads plus
+    // 12 child pointers and node headers. Charging this complete bound per
+    // entry also covers transient splitting nodes. JSON arrays use geometric
+    // Vec growth (old/new reallocation peak is at most three times the final elements plus four minimum slots).
+    let map_node = 11 * (std::mem::size_of::<String>() + std::mem::size_of::<Value>())
+        + 12 * std::mem::size_of::<usize>()
+        + 128;
+    let tree = entries.checked_mul(map_node).and_then(|bytes| {
+        nodes
+            .checked_add(arrays.checked_mul(4)?)?
+            .checked_mul(3 * std::mem::size_of::<Value>())?
+            .checked_add(bytes)
+    });
+    // Strings in parser scratch, tree and Arrow builders may coexist; each
+    // has a precharged old/new growth peak of at most three times the encoded input bytes. Fixed builders/null buffers
+    // and array headers have a per-schema-column bound; list values/offsets
+    // use the syntax-derived element count rather than a row-size multiplier.
+    tree.and_then(|bytes| payload.len().checked_mul(9)?.checked_add(bytes))
+        .and_then(|bytes| schema.fields().len().checked_mul(1024)?.checked_add(bytes))
+        .and_then(|bytes| nodes.checked_mul(32)?.checked_add(bytes))
+        .context("JSON decode allocation bound overflow")
+}
 
 /// Deserialize a batch of raw JSON messages into an Arrow `RecordBatch`.
 ///
@@ -40,7 +136,7 @@ pub fn deserialize_json_batch(
     let mut error_count: usize = 0;
 
     for msg in messages {
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(msg) {
+        if let Ok(map) = parse_known_fields(msg, schema) {
             parsed_rows.push(Some(map));
         } else {
             parsed_rows.push(None);
@@ -621,6 +717,55 @@ fn build_list_typed<B: datafusion::arrow::array::ArrayBuilder>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_decode_preserves_wide_lists_and_skips_unknown_nested_fields() {
+        let schema = make_schema(&[
+            ("text", DataType::Utf8, false),
+            (
+                "values",
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                false,
+            ),
+        ]);
+        let text = "escaped \\\" : , [] {} π".repeat(2048);
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "text": text,
+            "values": [1, null, 3],
+            "ignored": {"deep": [[{"unneeded": "large"}]]},
+        }))
+        .unwrap();
+        let bound = json_decode_allocation_bound(&payload, &schema).unwrap();
+        let pool = Arc::new(crate::cache_memory_pool::SharedCacheMemoryPool::new(
+            bound + payload.len(),
+        ));
+        let mut grant = pool
+            .try_reserve(
+                crate::cache_memory_pool::WorkerMemoryKind::IngestionBuffers,
+                bound,
+            )
+            .unwrap();
+        let (batch, errors) = deserialize_json_batch(&[&payload], &schema).unwrap();
+        assert_eq!(errors, 0);
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .unwrap()
+                .value(0),
+            text
+        );
+        assert!(batch.get_array_memory_size() <= bound);
+        let leased = pool
+            .claim_batch_with_reservation(batch, &mut grant)
+            .unwrap();
+        drop(grant);
+        assert!(pool.snapshot().total_bytes > 0);
+        drop(leased);
+        assert_eq!(pool.snapshot().total_bytes, 0);
+    }
     use datafusion::arrow::array::{
         Array, AsArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
         Int32Array, Int64Array, LargeStringArray, StringArray, UInt8Array, UInt16Array,

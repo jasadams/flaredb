@@ -58,6 +58,8 @@ pub struct ReadReplicaConfig {
     pub column_cache_bytes: usize,
     /// Shared query and decoded-column limit in bytes (0 = unbounded without caching).
     pub memory_limit_bytes: usize,
+    /// Explicit unmanaged headroom, or the shared finite-budget default.
+    pub memory_headroom_bytes: Option<usize>,
     /// Prefix for the **shared** star-tree index store.
     ///
     /// MUST match the writer's prefix (`FLAREDB_ICEBERG_INDEX_PREFIX`) or the
@@ -88,6 +90,18 @@ impl std::fmt::Debug for ReadReplicaEngine {
     }
 }
 
+#[derive(Debug)]
+struct ReplicaWorkerResources {
+    monitor: crate::ingestion::memory_pressure::MemoryPressureMonitor,
+    _gate: Arc<crate::ingestion::memory_pressure::ObservedMemoryGuard>,
+}
+
+impl Drop for ReplicaWorkerResources {
+    fn drop(&mut self) {
+        self.monitor.shutdown();
+    }
+}
+
 impl ReadReplicaConfig {
     fn memory_resources(&self) -> Result<(Arc<DecodedColumnCache>, Arc<SharedCacheMemoryPool>)> {
         ensure!(
@@ -98,13 +112,18 @@ impl ReadReplicaConfig {
             self.column_cache_bytes <= self.memory_limit_bytes,
             "read-replica: column cache ceiling exceeds the shared memory limit"
         );
-        let memory_pool = Arc::new(SharedCacheMemoryPool::new(
+        let headroom = self
+            .memory_headroom_bytes
+            .unwrap_or_else(|| (self.memory_limit_bytes / 8).min(256 * 1024 * 1024));
+        let memory_pool = Arc::new(SharedCacheMemoryPool::with_policy(
             if self.memory_limit_bytes == 0 {
                 usize::MAX
             } else {
                 self.memory_limit_bytes
             },
-        ));
+            headroom,
+            0,
+        )?);
         let column_cache = DecodedColumnCache::with_memory_pool(
             self.column_cache_bytes,
             Arc::clone(&memory_pool),
@@ -112,6 +131,48 @@ impl ReadReplicaConfig {
         );
         Ok((column_cache, memory_pool))
     }
+}
+
+async fn start_worker_observations(
+    config: &ReadReplicaConfig,
+    memory_pool: &Arc<SharedCacheMemoryPool>,
+    bitmap_registry: &crate::bitmap_registry::BitmapRegistry,
+) -> Option<Arc<ReplicaWorkerResources>> {
+    if config.memory_limit_bytes > 0 {
+        use crate::ingestion::memory_pressure::{MemoryObservationSources, MemoryPressureMonitor};
+        let mut monitor = MemoryPressureMonitor::new(config.memory_limit_bytes).with_observations(
+            MemoryObservationSources {
+                pool: Arc::clone(memory_pool),
+                mutable_segments: Arc::new(RwLock::new(std::collections::HashMap::new())),
+                primary_keys: Arc::new(RwLock::new(std::collections::HashMap::new())),
+                validity: Arc::clone(bitmap_registry),
+            },
+        );
+        let gate = monitor.admission_guard();
+        monitor.start();
+        monitor.wait_initial_sample().await;
+        Some(Arc::new(ReplicaWorkerResources {
+            monitor,
+            _gate: gate,
+        }))
+    } else {
+        None
+    }
+}
+
+fn build_runtime(
+    config: &ReadReplicaConfig,
+    memory_pool: Arc<SharedCacheMemoryPool>,
+) -> Result<Arc<datafusion::execution::runtime_env::RuntimeEnv>> {
+    let runtime_builder = RuntimeEnvBuilder::new();
+    let runtime_builder = if config.memory_limit_bytes > 0 {
+        runtime_builder.with_memory_pool(memory_pool)
+    } else {
+        runtime_builder
+    };
+    runtime_builder
+        .build_arc()
+        .context("read-replica: build DataFusion RuntimeEnv")
 }
 
 /// Build a stateless cold read-replica engine from a connected Iceberg sink.
@@ -154,6 +215,9 @@ pub async fn build_engine(
     // this registry so the replica excludes dead rows on both the native-scan and
     // aggregation paths.
     let bitmap_registry = crate::bitmap_registry::new_bitmap_registry();
+    crate::bitmap_registry::configure_memory(&bitmap_registry, Arc::clone(&memory_pool))?;
+    let worker_resources = start_worker_observations(config, &memory_pool, &bitmap_registry).await;
+
     let catalog = Arc::new(RwLock::new(
         sink.hydrate_replica_catalog(&registry, &bitmap_registry, data_dir)
             .await
@@ -164,9 +228,14 @@ pub async fn build_engine(
     let inverted_cache = Arc::new(InvertedIndexCache::new(config.inverted_cache_bytes));
     let bloom_cache = Arc::new(BloomFilterCache::new(config.bloom_cache_bytes));
     let range_cache = Arc::new(RangeIndexCache::new(config.range_cache_bytes));
+    index_cache.configure_memory(Arc::clone(&memory_pool))?;
+    inverted_cache.configure_memory(Arc::clone(&memory_pool))?;
+    bloom_cache.configure_memory(Arc::clone(&memory_pool))?;
+    range_cache.configure_memory(Arc::clone(&memory_pool))?;
     let parquet_metadata_cache = Arc::new(
         crate::parquet_metadata_cache::ParquetMetadataCache::new(1024),
     );
+    parquet_metadata_cache.configure_memory(Arc::clone(&memory_pool))?;
 
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog),
@@ -208,15 +277,15 @@ pub async fn build_engine(
         .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
-    let runtime_builder = RuntimeEnvBuilder::new();
-    let runtime_builder = if config.memory_limit_bytes > 0 {
-        runtime_builder.with_memory_pool(memory_pool)
+    // The session owns the sampler and gate even when callers move or clone
+    // `ctx` out of ReadReplicaEngine. Dropping the last session stops sampling.
+    let session_config = if let Some(resources) = worker_resources {
+        session_config.with_extension(resources)
     } else {
-        runtime_builder
+        session_config
     };
-    let runtime_env = runtime_builder
-        .build_arc()
-        .context("read-replica: build DataFusion RuntimeEnv")?;
+
+    let runtime_env = build_runtime(config, memory_pool)?;
     let session_config = session_config.with_extension(
         crate::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
             Arc::clone(&parquet_metadata_cache),

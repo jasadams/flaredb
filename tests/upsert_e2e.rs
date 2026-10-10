@@ -739,7 +739,8 @@ async fn bitmap_registry_invalidation_across_segments() {
 
     // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
     let bitmap_registry = bitmap_registry::new_bitmap_registry();
-    let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
+    let mut upsert_mgr =
+        PartitionUpsertManager::new(vec!["id".to_owned()]).expect("create primary-key store");
 
     // ── Step 3: Ingest batch 1 into a MutableSegment ─────────────────
     let seg1 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
@@ -792,7 +793,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         .expect("rebuild from segments should succeed");
 
     assert_eq!(
-        upsert_mgr.len(),
+        upsert_mgr.len().expect("read cardinality"),
         3,
         "PK index should contain 3 entries after rebuild"
     );
@@ -800,8 +801,11 @@ async fn bitmap_registry_invalidation_across_segments() {
     // ── Step 7: Detect PK collision for id=2 (bob) ───────────────────
     // Use the same hashing as the upsert manager to look up bob's existing
     // location. hash_pk_bytes uses the same xxhash64 algorithm as the manager.
-    let bob_pk_hash = rust_olap::upsert::manager::hash_pk_bytes(&[&2_i64.to_le_bytes()]);
-    let old_location = upsert_mgr.lookup(bob_pk_hash);
+    let bob_key = rust_olap::upsert::identity::PrimaryKey::from_scalars(&[
+        datafusion::common::ScalarValue::Int64(Some(2)),
+    ])
+    .expect("typed key");
+    let old_location = upsert_mgr.lookup(&bob_key).expect("authoritative lookup");
 
     assert!(
         old_location.is_some(),
@@ -822,7 +826,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
         Arc::clone(
             table_bitmaps
-                .get(&seg1_id)
+                .get(seg1_id.as_str())
                 .expect("segment bitmap should exist in registry"),
         )
     };
@@ -911,7 +915,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
         Arc::clone(
             table_bitmaps
-                .get(&seg2_id)
+                .get(seg2_id.as_str())
                 .expect("segment 2 bitmap should exist in registry"),
         )
     };
@@ -1058,7 +1062,8 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
 
     // ── Step 2: Create a BitmapRegistry and PartitionUpsertManager ───
     let bitmap_registry = bitmap_registry::new_bitmap_registry();
-    let mut upsert_mgr = PartitionUpsertManager::new(vec!["id".to_owned()]);
+    let mut upsert_mgr =
+        PartitionUpsertManager::new(vec!["id".to_owned()]).expect("create primary-key store");
 
     // ── Step 3: Ingest batch 1 — three rows with two distinct names ──
     let seg1 = Arc::new(MutableSegment::new_with_upsert(Arc::clone(&schema), 0, 0));
@@ -1159,7 +1164,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         let table_bitmaps = reg.get(table_name).expect("table should exist in registry");
         Arc::clone(
             table_bitmaps
-                .get(&seg1_id)
+                .get(seg1_id.as_str())
                 .expect("segment bitmap should exist in registry"),
         )
     };

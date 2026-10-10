@@ -108,17 +108,50 @@ async fn sliced_buffers_remain_charged_after_cache_retirement() {
 fn repeated_and_sliced_claims_charge_one_backing_allocation() {
     let (pool, cache) = cache(1 << 20);
     let original = batch();
+    let backing_bytes = original.column(0).to_data().buffers()[0].capacity();
     let first = cache.claim_batch(original.clone()).unwrap();
-    let bytes = pool.reserved();
-    let second = cache.claim_batch(original.slice(2, 1)).unwrap();
-    drop(original);
+    let first_charge = pool.snapshot();
+    assert_eq!(first_charge.cache_bytes, backing_bytes);
     assert_eq!(
-        pool.reserved(),
-        bytes,
-        "slicing must not double-charge buffers"
+        first_charge.total_bytes,
+        backing_bytes + first_charge.metadata_bytes
+    );
+    let slice = original.slice(2, 1);
+    assert_eq!(pool.unclaimed_batch_bytes(&slice), 0);
+    let second = cache.claim_batch(slice).unwrap();
+    drop(original);
+    let both_charge = pool.snapshot();
+    assert_eq!(
+        both_charge.cache_bytes, backing_bytes,
+        "one canonical backing reservation"
+    );
+    assert_eq!(
+        both_charge.total_bytes,
+        backing_bytes + both_charge.metadata_bytes
+    );
+    assert!(
+        both_charge.metadata_bytes > first_charge.metadata_bytes,
+        "independent wrapper/layout and alias storage are admitted separately"
+    );
+    assert_eq!(
+        both_charge.total_bytes - first_charge.total_bytes,
+        both_charge.metadata_bytes - first_charge.metadata_bytes,
+        "the second claim adds ownership metadata, not decoded backing bytes"
     );
     drop(first);
-    assert_eq!(pool.reserved(), bytes);
+    let slice_charge = pool.snapshot();
+    assert_eq!(
+        slice_charge.cache_bytes, backing_bytes,
+        "slice pins the original allocation"
+    );
+    assert_eq!(
+        slice_charge.total_bytes,
+        backing_bytes + slice_charge.metadata_bytes
+    );
+    assert!(
+        slice_charge.metadata_bytes < both_charge.metadata_bytes,
+        "dropping an independent wrapper releases its header liability"
+    );
     drop(second);
     assert_eq!(pool.reserved(), 0);
 }

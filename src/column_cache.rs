@@ -200,6 +200,8 @@ impl DecodedColumnCache {
         cache.memory_pool = Some(Arc::clone(&pool));
         let cache = Arc::new(cache);
         pool.attach_cache(Arc::downgrade(&cache));
+        let reclaimer: Arc<dyn crate::cache_memory_pool::WorkerCacheReclaimer> = cache.clone();
+        pool.register_cache_reclaimer(Arc::downgrade(&reclaimer));
         drop(pool);
         cache
     }
@@ -209,6 +211,17 @@ impl DecodedColumnCache {
     #[must_use]
     pub fn memory_pool(&self) -> Option<Arc<SharedCacheMemoryPool>> {
         self.memory_pool.as_ref().map(Arc::clone)
+    }
+
+    /// Return the attached pool only when worker allocation policy was enabled
+    /// explicitly. Automatic storage/ingestion admission uses this accessor;
+    /// [`memory_pool`](Self::memory_pool) retains legacy query/cache ownership.
+    #[must_use]
+    pub fn worker_memory_pool(&self) -> Option<Arc<SharedCacheMemoryPool>> {
+        self.memory_pool
+            .as_ref()
+            .filter(|pool| pool.has_worker_policy())
+            .map(Arc::clone)
     }
 
     /// Account a decoded batch before retaining it. Concrete Arrow array types
@@ -227,10 +240,11 @@ impl DecodedColumnCache {
     /// Remove one LRU entry. Actual memory is released only when its buffers
     /// have no remaining query references; the pool must retry its reservation.
     pub(crate) fn reclaim_one(&self) -> bool {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
         let Some((_, key)) = inner.lru.first().cloned() else {
             return false;
         };
@@ -721,6 +735,12 @@ fn assemble(schema: &SchemaRef, columns: &[Arc<Column>]) -> Result<Vec<RecordBat
         remaining -= batch_rows;
     }
     Ok(batches)
+}
+
+impl crate::cache_memory_pool::WorkerCacheReclaimer for DecodedColumnCache {
+    fn reclaim_one(&self) -> bool {
+        Self::reclaim_one(self)
+    }
 }
 
 #[cfg(test)]

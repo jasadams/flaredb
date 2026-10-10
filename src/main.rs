@@ -124,13 +124,36 @@ async fn main() -> Result<()> {
 
     let memory_limit_bytes = resolve_memory_limit(cli.memory_limit.as_deref())?;
     let column_cache_bytes = resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?;
-    let memory_pool = Arc::new(rust_olap::cache_memory_pool::SharedCacheMemoryPool::new(
-        if memory_limit_bytes == 0 {
-            usize::MAX
-        } else {
-            memory_limit_bytes
-        },
-    ));
+    let memory_headroom = cli
+        .memory_headroom
+        .as_deref()
+        .map(parse_memory_size)
+        .transpose()
+        .context("invalid --memory-headroom")?
+        .unwrap_or_else(|| (memory_limit_bytes / 8).min(256 * 1024 * 1024));
+    let seal_headroom = cli
+        .seal_headroom
+        .as_deref()
+        .map(parse_memory_size)
+        .transpose()
+        .context("invalid --seal-headroom")?
+        .unwrap_or_else(|| (memory_limit_bytes / 4).min(256 * 1024 * 1024));
+    let memory_pool = Arc::new(
+        rust_olap::cache_memory_pool::SharedCacheMemoryPool::with_policy(
+            if memory_limit_bytes == 0 {
+                usize::MAX
+            } else {
+                memory_limit_bytes
+            },
+            memory_headroom,
+            seal_headroom,
+        )?,
+    );
+    if memory_limit_bytes > 0 {
+        inverted_cache.configure_memory(Arc::clone(&memory_pool))?;
+        bloom_cache.configure_memory(Arc::clone(&memory_pool))?;
+        range_cache.configure_memory(Arc::clone(&memory_pool))?;
+    }
     let column_cache = rust_olap::column_cache::DecodedColumnCache::with_memory_pool(
         column_cache_bytes,
         Arc::clone(&memory_pool),
@@ -144,6 +167,9 @@ async fn main() -> Result<()> {
 
     let parquet_metadata_cache =
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(1024));
+    if memory_limit_bytes > 0 {
+        parquet_metadata_cache.configure_memory(Arc::clone(&memory_pool))?;
+    }
 
     let olap_schema = OlapSchema::new(
         Arc::clone(&catalog_arc),
@@ -184,6 +210,26 @@ async fn main() -> Result<()> {
         },
     );
 
+    if memory_limit_bytes > 0 {
+        repl_state
+            .star_tree_cache
+            .configure_memory(Arc::clone(&memory_pool))?;
+    }
+    repl_state.worker_memory_pool = (memory_limit_bytes > 0).then(|| Arc::clone(&memory_pool));
+    if memory_limit_bytes > 0 {
+        rust_olap::bitmap_registry::configure_memory(
+            &repl_state.bitmap_registry,
+            Arc::clone(&memory_pool),
+        )?;
+    }
+    repl_state.seal_limiter = Arc::new(if memory_limit_bytes > 0 {
+        rust_olap::ingestion::seal_resources::SealLimiter::with_memory(
+            cli.max_concurrent_seals,
+            Arc::clone(&memory_pool),
+        )?
+    } else {
+        rust_olap::ingestion::seal_resources::SealLimiter::new(cli.max_concurrent_seals)?
+    });
     if column_cache_bytes > 0 {
         repl_state.set_decoded_column_cache(Arc::clone(&column_cache));
     }
@@ -250,6 +296,10 @@ async fn main() -> Result<()> {
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
         index_cache_bytes,
     ));
+    if memory_limit_bytes > 0 {
+        index_cache.configure_memory(Arc::clone(&memory_pool))?;
+    }
+
     tracing::info!(
         index_cache_mb = index_cache_bytes / (1024 * 1024),
         "Star-tree index LRU cache configured"
@@ -286,6 +336,7 @@ async fn main() -> Result<()> {
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
+    .with_table_providers(Arc::clone(&repl_state.table_provider_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source));
     if let Some(ref s3_config) = object_store_config {
@@ -310,7 +361,9 @@ async fn main() -> Result<()> {
             memory_limit_mb = memory_limit_bytes / (1024 * 1024),
             "Shared query and decoded-column memory pool configured"
         );
-        runtime_builder.with_memory_pool(memory_pool)
+        runtime_builder.with_memory_pool(
+            Arc::clone(&memory_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>
+        )
     } else {
         runtime_builder
     };
@@ -361,6 +414,9 @@ async fn main() -> Result<()> {
     // delete-commits; correctness is unaffected (the validity bitmap keeps dead
     // upsert rows masked) — only space reclamation waits. See project memory
     // "retention/compaction segment-removal is dep-blocked".
+    repl_state
+        .compaction_task
+        .set_shared_validity_store(repl_state.iceberg_startree_registry.shared_index_store())?;
     if repl_state.iceberg_sink.is_some() {
         tracing::warn!(
             "Iceberg sink configured (single-copy M3): retention + compaction are \
@@ -385,9 +441,19 @@ async fn main() -> Result<()> {
 
     if memory_limit_bytes > 0 {
         let mut monitor =
-            rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(memory_limit_bytes);
+            rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(memory_limit_bytes)
+                .with_observations(
+                    rust_olap::ingestion::memory_pressure::MemoryObservationSources {
+                        pool: Arc::clone(&memory_pool),
+                        mutable_segments: Arc::clone(&repl_state.mutable_segments_registry),
+                        primary_keys: Arc::clone(&repl_state.pk_index_registry),
+                        validity: Arc::clone(&repl_state.bitmap_registry),
+                    },
+                );
         repl_state.memory_pressure_flag = monitor.pressure_level();
+        repl_state.memory_admission_guard = Some(monitor.admission_guard());
         monitor.start();
+        monitor.wait_initial_sample().await;
         if let Some(h) = monitor.take_handle() {
             spawn_task_monitor("memory_pressure", h, &task_health);
         }
@@ -826,6 +892,12 @@ fn build_replica_config(cli: &Cli) -> Result<rust_olap::read_replica::ReadReplic
         column_cache_bytes: resolve_column_cache_size(&cli.column_cache_size, memory_limit_bytes)?,
         range_cache_bytes: 256 * 1024 * 1024,
         memory_limit_bytes,
+        memory_headroom_bytes: cli
+            .memory_headroom
+            .as_deref()
+            .map(parse_memory_size)
+            .transpose()
+            .context("invalid --memory-headroom")?,
         index_prefix,
     })
 }

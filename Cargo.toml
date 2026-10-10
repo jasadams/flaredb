@@ -33,6 +33,8 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 prost = "0.14"
 rand = "0.9"
+# 4.2 uses std file locking on our supported hosts; 4.3 adds libc locks.
+redb = "=4.2.0"
 rayon = "1"
 rdkafka = { version = "0.39", features = ["cmake-build"] }
 roaring = "0.11"
@@ -95,3 +97,7 @@ missing_panics_doc = "allow"
 iceberg = { path = "vendor/iceberg-rust/crates/iceberg" }
 iceberg-datafusion = { path = "vendor/iceberg-rust/crates/integrations/datafusion" }
 iceberg-property-macro = { path = "vendor/iceberg-rust/crates/property-macro" }
+
+# FLA-147: cap codec output at the declared, admitted page extent.
+[patch.crates-io]
+parquet = { path = "vendor/parquet" }

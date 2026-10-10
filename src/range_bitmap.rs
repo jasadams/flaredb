@@ -15,6 +15,7 @@
 
 use std::io::{Read, Write};
 
+use crate::index_memory::{IndexAllocation, slots};
 use anyhow::{Context, Result, bail};
 use roaring::RoaringBitmap;
 
@@ -432,12 +433,19 @@ impl RangeBitmap {
 
     /// Deserialize a bitmap from the given reader.
     pub fn deserialize<R: Read>(reader: &mut R) -> Result<Self> {
+        Self::deserialize_admitted(reader, &mut IndexAllocation::default())
+    }
+
+    pub(crate) fn deserialize_admitted<R: Read>(
+        reader: &mut R,
+        allocation: &mut IndexAllocation,
+    ) -> Result<Self> {
         let mut magic = [0u8; 4];
         reader
             .read_exact(&mut magic)
             .context("failed to read range bitmap magic")?;
         if magic == *b"RBM\x01" {
-            return Self::deserialize_v1(reader);
+            return Self::deserialize_v1(reader, allocation);
         }
         if magic != *RANGE_BITMAP_MAGIC {
             bail!("invalid range bitmap magic: expected {RANGE_BITMAP_MAGIC:?}, got {magic:?}");
@@ -450,7 +458,19 @@ impl RangeBitmap {
         let null_bitmap_len = read_u32_le(reader).context("failed to read null_bitmap_len")?;
         let _pad = read_u32_le(reader).context("failed to read padding")?;
 
+        anyhow::ensure!(
+            slice_count <= 64 && non_null_rows <= total_rows,
+            "invalid range bitmap shape"
+        );
         let words_per_slice = non_null_rows.div_ceil(64) as usize;
+        allocation.charge(slots(
+            slice_count as usize,
+            std::mem::size_of::<Vec<u64>>(),
+        )?)?;
+        allocation.charge(slots(
+            slots(slice_count as usize, words_per_slice)?,
+            std::mem::size_of::<u64>(),
+        )?)?;
         let mut slices = Vec::with_capacity(slice_count as usize);
 
         for _ in 0..slice_count {
@@ -462,23 +482,40 @@ impl RangeBitmap {
         }
 
         let null_bitmap = if null_bitmap_len > 0 {
+            let _wire = allocation.temporary(null_bitmap_len as usize)?;
             let mut null_buf = vec![0u8; null_bitmap_len as usize];
             reader
                 .read_exact(&mut null_buf)
                 .context("failed to read null bitmap data")?;
-            RoaringBitmap::deserialize_from(&null_buf[..])
-                .context("failed to deserialize null bitmap")?
+            let bound = crate::bitmap_registry::validate_bitmap_header(
+                &mut std::io::Cursor::new(&null_buf),
+                total_rows as usize,
+            )?;
+            let charge = allocation.temporary(bound)?;
+            let bitmap = RoaringBitmap::deserialize_from(&null_buf[..])
+                .context("failed to deserialize null bitmap")?;
+            allocation.retain(charge, crate::bitmap_registry::bitmap_clone_bytes(&bitmap)?)?;
+            anyhow::ensure!(
+                bitmap.max().is_none_or(|row| row < total_rows),
+                "null bitmap exceeds row extent"
+            );
+            bitmap
         } else {
             RoaringBitmap::new()
         };
 
+        anyhow::ensure!(
+            u64::from(non_null_rows) + null_bitmap.len() == u64::from(total_rows),
+            "range null count differs from row extent"
+        );
         // Rebuild row_map from null_bitmap (complement).
         let row_map = if null_bitmap.is_empty() {
             Vec::new()
         } else {
-            (0..total_rows)
-                .filter(|i| !null_bitmap.contains(*i))
-                .collect()
+            allocation.charge(slots(non_null_rows as usize, std::mem::size_of::<u32>())?)?;
+            let mut map = Vec::with_capacity(non_null_rows as usize);
+            map.extend((0..total_rows).filter(|i| !null_bitmap.contains(*i)));
+            map
         };
 
         Ok(Self {
@@ -493,13 +530,22 @@ impl RangeBitmap {
     }
 
     /// Deserialize a v1 format bitmap (no null support).
-    fn deserialize_v1<R: Read>(reader: &mut R) -> Result<Self> {
+    fn deserialize_v1<R: Read>(reader: &mut R, allocation: &mut IndexAllocation) -> Result<Self> {
         let slice_count = read_u32_le(reader).context("failed to read slice_count")?;
         let max_row = read_u32_le(reader).context("failed to read max_row")?;
         let _pad = read_u32_le(reader).context("failed to read padding")?;
         let mask = read_u64_le(reader).context("failed to read mask")?;
 
+        anyhow::ensure!(slice_count <= 64, "invalid legacy range slice count");
         let words_per_slice = max_row.div_ceil(64) as usize;
+        allocation.charge(slots(
+            slice_count as usize,
+            std::mem::size_of::<Vec<u64>>(),
+        )?)?;
+        allocation.charge(slots(
+            slots(slice_count as usize, words_per_slice)?,
+            std::mem::size_of::<u64>(),
+        )?)?;
         let mut slices = Vec::with_capacity(slice_count as usize);
 
         for _ in 0..slice_count {

@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use datafusion::arrow::array::{ArrayRef, BinaryArray, Float64Array, Int64Array, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, BinaryBuilder, Float64Array, Int64Array, StringArray, StringBuilder,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -13,7 +16,9 @@ use super::builder::{
 use super::config::AggregationFunction;
 use super::dictionary::STAR_VALUE;
 use super::format::metric_column_name_for_spec;
+use super::query_memory::QueryMemory;
 use crate::hll::HyperLogLog;
+use crate::index_memory::{hash_slots, slots};
 
 // ─── Public types ────────────────────────────────────────────────────────
 
@@ -71,6 +76,100 @@ impl<'a> StarTreeQuerier<'a> {
         Self { index }
     }
 
+    fn admit_resolution(
+        &self,
+        memory: &QueryMemory,
+        predicates: &[DimensionPredicate],
+        ranges: &[DimensionRangePredicate],
+        exclusions: &[DimensionExclusionPredicate],
+        group_by: &[String],
+        metrics: &[(String, AggregationFunction)],
+    ) -> Result<()> {
+        memory.charge(slots(predicates.len(), size_of::<ResolvedPredicate>())?)?;
+        memory.charge(slots(ranges.len(), size_of::<ResolvedRangePredicate>())?)?;
+        memory.charge(slots(self.index.dictionaries.len(), size_of::<i32>())?)?;
+        memory.charge(slots(group_by.len(), size_of::<usize>())?)?;
+        memory.charge(slots(
+            metrics
+                .len()
+                .max(4)
+                .checked_next_power_of_two()
+                .context("star-tree metric count overflow")?,
+            size_of::<ResolvedMetric>(),
+        )?)?;
+        for (name, _) in metrics {
+            memory.charge(name.len())?;
+        }
+        if !exclusions.is_empty() {
+            memory.charge(hash_slots(
+                exclusions.len(),
+                size_of::<(usize, HashSet<i32>)>(),
+            )?)?;
+            memory.charge(slots(
+                exclusions
+                    .len()
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .context("star-tree exclusion count overflow")?,
+                size_of::<ResolvedExclusionPredicate>(),
+            )?)?;
+        }
+        for exclusion in exclusions {
+            let dimension =
+                self.find_dimension_index(&exclusion.dimension, self.index.dictionaries.len())?;
+            memory.charge(hash_slots(exclusion.values.len(), size_of::<i32>())?)?;
+            // Complement and intersection replacement can coexist with the old set.
+            for _ in 0..2 {
+                memory.charge(hash_slots(
+                    self.index.dictionaries[dimension].len(),
+                    size_of::<i32>(),
+                )?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_output_headers(
+        &self,
+        memory: &QueryMemory,
+        dimensions: &[usize],
+        metrics: &[ResolvedMetric],
+    ) -> Result<()> {
+        let columns = dimensions
+            .len()
+            .checked_add(metrics.len())
+            .context("output column count overflow")?;
+        // Field vector, Arc<Field> vector, output array vector and array headers.
+        memory.charge(slots(
+            columns,
+            size_of::<Field>()
+                + size_of::<Arc<Field>>()
+                + size_of::<ArrayRef>()
+                + size_of::<StringArray>()
+                + size_of::<usize>() * 4,
+        )?)?;
+        memory.charge(size_of::<Schema>() + size_of::<RecordBatch>() + size_of::<usize>() * 2)?;
+        for &dimension in dimensions {
+            memory.charge(self.index.dictionaries[dimension].column_name().len())?;
+        }
+        for metric in metrics {
+            let suffix = match metric.function {
+                AggregationFunction::Sum | AggregationFunction::Min | AggregationFunction::Max => 3,
+                AggregationFunction::Count => 5,
+                AggregationFunction::DistinctCountHll => 15,
+            };
+            let name_bytes = metric
+                .col_name
+                .len()
+                .checked_add(suffix + 1)
+                .context("output field name size overflow")?;
+            // Formatted temporary and owned Field name coexist.
+            memory.charge(name_bytes)?;
+            memory.charge(name_bytes)?;
+        }
+        Ok(())
+    }
+
     /// Execute a query against the star-tree index.
     ///
     /// # Arguments
@@ -108,15 +207,24 @@ impl<'a> StarTreeQuerier<'a> {
     ) -> Result<RecordBatch> {
         let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
+        let memory = QueryMemory::new(self.index.metric_store.memory_pool())?;
+        self.admit_resolution(
+            &memory,
+            predicates,
+            range_predicates,
+            exclusion_predicates,
+            group_by,
+            agg_funcs,
+        )?;
 
         let Some(resolved_predicates) = self.resolve_predicates(predicates, num_dimensions)? else {
-            return self.empty_result(group_by, agg_funcs);
+            return self.empty_result(group_by, agg_funcs, &memory);
         };
 
         let resolved_ranges = self.resolve_range_predicates(range_predicates, num_dimensions)?;
         // If resolve returned empty vec for a non-empty input, range is unsatisfiable.
         if !range_predicates.is_empty() && resolved_ranges.is_empty() {
-            return self.empty_result(group_by, agg_funcs);
+            return self.empty_result(group_by, agg_funcs, &memory);
         }
 
         let resolved_exclusions =
@@ -127,7 +235,7 @@ impl<'a> StarTreeQuerier<'a> {
             .iter()
             .any(|ep| ep.matching_dict_ids.is_empty())
         {
-            return self.empty_result(group_by, agg_funcs);
+            return self.empty_result(group_by, agg_funcs, &memory);
         }
 
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
@@ -142,6 +250,7 @@ impl<'a> StarTreeQuerier<'a> {
             range_predicates: &resolved_ranges,
             exclusion_predicates: &resolved_exclusions,
             group_by_dims: &resolved_group_by,
+            memory: &memory,
         };
         let mut collected = Vec::new();
         self.traverse_node(
@@ -327,11 +436,12 @@ impl<'a> StarTreeQuerier<'a> {
         &self,
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
+        memory: &QueryMemory,
     ) -> Result<RecordBatch> {
         let num_dimensions = self.index.dictionaries.len();
         let resolved_group_by = self.resolve_group_by(group_by, num_dimensions)?;
         let resolved_metrics = self.resolve_metrics(agg_funcs)?;
-        self.build_single_row_output(&[], &resolved_group_by, &resolved_metrics)
+        self.build_single_row_output(&[], &resolved_group_by, &resolved_metrics, memory)
     }
 
     fn resolve_group_by(&self, group_by: &[String], num_dimensions: usize) -> Result<Vec<usize>> {
@@ -492,6 +602,8 @@ impl<'a> StarTreeQuerier<'a> {
                     .iter()
                     .any(|ep| ep.dimension_idx >= next_dim);
 
+            ctx.memory
+                .prepare_push(collected, slots(dim_values_so_far.len(), size_of::<i32>())?)?;
             if has_remaining {
                 collected.push(CollectedItem::LeafRange {
                     start: node.start_doc_id,
@@ -534,6 +646,8 @@ impl<'a> StarTreeQuerier<'a> {
                 .iter()
                 .all(|ep| ep.dimension_idx < child_dim_level);
         if all_resolved {
+            ctx.memory
+                .prepare_push(collected, slots(dim_values_so_far.len(), size_of::<i32>())?)?;
             collected.push(CollectedItem::PreAggregated {
                 row_id: node.aggregated_doc_id,
                 group_key: dim_values_so_far.clone(),
@@ -684,7 +798,12 @@ impl<'a> StarTreeQuerier<'a> {
         resolved_metrics: &[ResolvedMetric],
     ) -> Result<RecordBatch> {
         if collected.is_empty() {
-            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
+            return self.build_single_row_output(
+                &[],
+                resolved_group_by,
+                resolved_metrics,
+                ctx.memory,
+            );
         }
 
         // Fast path: all items are pre-aggregated with unique keys.
@@ -693,6 +812,9 @@ impl<'a> StarTreeQuerier<'a> {
             .any(|item| matches!(item, CollectedItem::LeafRange { .. }));
 
         if !has_leaf_ranges {
+            let _pre_agg_memory = ctx
+                .memory
+                .temporary(slots(collected.len(), size_of::<(i32, &[i32])>())?)?;
             let pre_agg: Vec<(i32, &[i32])> = collected
                 .iter()
                 .map(|item| match item {
@@ -706,7 +828,12 @@ impl<'a> StarTreeQuerier<'a> {
             let all_unique = pre_agg.len() <= 1 || pre_agg.windows(2).all(|w| w[0].1 != w[1].1);
 
             if all_unique {
-                return self.build_output_from_rows(&pre_agg, resolved_group_by, resolved_metrics);
+                return self.build_output_from_rows(
+                    &pre_agg,
+                    resolved_group_by,
+                    resolved_metrics,
+                    ctx.memory,
+                );
             }
         }
 
@@ -717,6 +844,9 @@ impl<'a> StarTreeQuerier<'a> {
         // chunk index and metric chunks are fetched once per chunk, then
         // values read directly from the buffer. This turns N per-item
         // Mutex acquisitions into ~N/DOCS_PER_CHUNK chunk fetches.
+        let _metric_headers = ctx
+            .memory
+            .temporary(metric_scratch_bytes(resolved_metrics.len())?)?;
         let metric_tags: Vec<u8> = resolved_metrics
             .iter()
             .map(|rm| self.index.metric_store.metric_tag(rm.metric_col_idx))
@@ -725,13 +855,14 @@ impl<'a> StarTreeQuerier<'a> {
         let mut groups: HashMap<u128, GroupAccumulator> = HashMap::new();
 
         // Separate pre-aggregated items from leaf ranges.
-        let mut pre_agg_items: Vec<(i32, Vec<i32>)> = Vec::new();
-        let mut leaf_ranges: Vec<(i32, i32, Vec<i32>, usize)> = Vec::new();
+        let mut pre_agg_items: Vec<(i32, &[i32])> = Vec::new();
+        let mut leaf_ranges: Vec<(i32, i32, &[i32], usize)> = Vec::new();
 
         for item in collected {
             match item {
                 CollectedItem::PreAggregated { row_id, group_key } => {
-                    pre_agg_items.push((*row_id, group_key.clone()));
+                    ctx.memory.prepare_push(&mut pre_agg_items, 0)?;
+                    pre_agg_items.push((*row_id, group_key.as_slice()));
                 }
                 CollectedItem::LeafRange {
                     start,
@@ -739,7 +870,8 @@ impl<'a> StarTreeQuerier<'a> {
                     key_prefix,
                     next_dim,
                 } => {
-                    leaf_ranges.push((*start, *end, key_prefix.clone(), *next_dim));
+                    ctx.memory.prepare_push(&mut leaf_ranges, 0)?;
+                    leaf_ranges.push((*start, *end, key_prefix.as_slice(), *next_dim));
                 }
             }
         }
@@ -747,40 +879,13 @@ impl<'a> StarTreeQuerier<'a> {
         // Process pre-aggregated items with chunk-sweep: sort by row_id so
         // items in the same chunk are adjacent, then fetch each chunk once.
         if !pre_agg_items.is_empty() {
-            pre_agg_items.sort_unstable_by_key(|(row_id, _)| *row_id);
-
-            let mut chunk_idx = usize::MAX;
-            let mut metric_chunks: Vec<Arc<[u8]>> = Vec::new();
-
-            for (row_id, group_key) in &pre_agg_items {
-                #[allow(clippy::cast_sign_loss)]
-                let doc = *row_id as usize;
-                let this_chunk = doc / DOCS_PER_CHUNK;
-
-                if this_chunk != chunk_idx {
-                    chunk_idx = this_chunk;
-                    metric_chunks = resolved_metrics
-                        .iter()
-                        .map(|rm| {
-                            self.index
-                                .metric_store
-                                .get_chunk(rm.metric_col_idx, chunk_idx)
-                        })
-                        .collect::<Result<_>>()?;
-                }
-
-                let packed = pack_key(group_key);
-                let acc = groups.entry(packed).or_insert_with(|| {
-                    GroupAccumulator::new(group_key.clone(), resolved_metrics.len())
-                });
-                let doc_in_chunk = doc % DOCS_PER_CHUNK;
-                acc.add_row_from_chunks(
-                    doc_in_chunk,
-                    &metric_chunks,
-                    &metric_tags,
-                    resolved_metrics,
-                )?;
-            }
+            self.aggregate_precomputed_rows(
+                &mut pre_agg_items,
+                resolved_metrics,
+                &metric_tags,
+                &mut groups,
+                ctx.memory,
+            )?;
         }
 
         // Process leaf ranges (already chunk-sweep optimized).
@@ -797,7 +902,65 @@ impl<'a> StarTreeQuerier<'a> {
             )?;
         }
 
-        self.build_output_from_accumulators(&groups, resolved_group_by, resolved_metrics)
+        self.build_output_from_accumulators(
+            &groups,
+            resolved_group_by,
+            resolved_metrics,
+            ctx.memory,
+        )
+    }
+
+    fn aggregate_precomputed_rows(
+        &self,
+        pre_agg_items: &mut [(i32, &[i32])],
+        resolved_metrics: &[ResolvedMetric],
+        metric_tags: &[u8],
+        groups: &mut HashMap<u128, GroupAccumulator>,
+        memory: &QueryMemory,
+    ) -> Result<()> {
+        pre_agg_items.sort_unstable_by_key(|(row_id, _)| *row_id);
+
+        let mut chunk_idx = usize::MAX;
+        let mut metric_chunks: Vec<Arc<super::builder::MetricChunk>> = Vec::new();
+
+        for (row_id, group_key) in pre_agg_items.iter() {
+            #[allow(clippy::cast_sign_loss)]
+            let doc = *row_id as usize;
+            let this_chunk = doc / DOCS_PER_CHUNK;
+
+            if this_chunk != chunk_idx {
+                chunk_idx = this_chunk;
+                metric_chunks = resolved_metrics
+                    .iter()
+                    .map(|rm| {
+                        self.index
+                            .metric_store
+                            .get_chunk(rm.metric_col_idx, chunk_idx)
+                    })
+                    .collect::<Result<_>>()?;
+            }
+
+            let packed = pack_key(group_key);
+            if !groups.contains_key(&packed) {
+                memory.prepare_group(
+                    groups,
+                    group_bytes(group_key.len(), resolved_metrics.len())?,
+                )?;
+            }
+            let acc = groups.entry(packed).or_insert_with(|| {
+                GroupAccumulator::new(group_key.to_vec(), resolved_metrics.len())
+            });
+            let doc_in_chunk = doc % DOCS_PER_CHUNK;
+            acc.add_row_from_chunks(
+                doc_in_chunk,
+                &metric_chunks,
+                metric_tags,
+                resolved_metrics,
+                memory,
+            )?;
+        }
+
+        Ok(())
     }
 
     /// Process a single `LeafRange` item by sweeping docs chunk-by-chunk.
@@ -818,6 +981,11 @@ impl<'a> StarTreeQuerier<'a> {
         resolved_metrics: &[ResolvedMetric],
         groups: &mut HashMap<u128, GroupAccumulator>,
     ) -> Result<()> {
+        let _scratch = ctx.memory.temporary(leaf_scratch_bytes(
+            ctx,
+            resolved_group_by.len(),
+            resolved_metrics.len(),
+        )?)?;
         let remaining_preds: Vec<&ResolvedPredicate> = ctx
             .predicates
             .iter()
@@ -864,7 +1032,7 @@ impl<'a> StarTreeQuerier<'a> {
 
         for chunk_idx in first_chunk..=last_chunk {
             // Fetch each metric column's chunk once.
-            let metric_chunks: Vec<Arc<[u8]>> = resolved_metrics
+            let metric_chunks: Vec<Arc<super::builder::MetricChunk>> = resolved_metrics
                 .iter()
                 .map(|rm| {
                     self.index
@@ -880,25 +1048,12 @@ impl<'a> StarTreeQuerier<'a> {
             let scan_end = range_end.min(chunk_end);
 
             for row in scan_start..scan_end {
-                // Check equality predicates using dim_columns.
-                if remaining_preds
-                    .iter()
-                    .any(|p| self.index.dim_columns[p.dimension_idx].value(row) != p.encoded_value)
-                {
-                    continue;
-                }
-                // Check range predicates.
-                if remaining_ranges.iter().any(|rp| {
-                    let v = self.index.dim_columns[rp.dimension_idx].value(row);
-                    v < rp.start_dict_id || v >= rp.end_dict_id
-                }) {
-                    continue;
-                }
-                // Check exclusion predicates.
-                if remaining_exclusions.iter().any(|ep| {
-                    let v = self.index.dim_columns[ep.dimension_idx].value(row);
-                    !ep.matching_dict_ids.contains(&v)
-                }) {
+                if !self.leaf_row_matches(
+                    row,
+                    &remaining_preds,
+                    &remaining_ranges,
+                    &remaining_exclusions,
+                ) {
                     continue;
                 }
 
@@ -911,6 +1066,12 @@ impl<'a> StarTreeQuerier<'a> {
                     &self.index.dim_columns,
                 );
 
+                if !groups.contains_key(&packed) {
+                    ctx.memory.prepare_group(
+                        groups,
+                        group_bytes(resolved_group_by.len(), resolved_metrics.len())?,
+                    )?;
+                }
                 let acc = groups.entry(packed).or_insert_with(|| {
                     let mut key = Vec::with_capacity(resolved_group_by.len());
                     key.extend_from_slice(&key_prefix[..prefix_gb_count]);
@@ -927,10 +1088,29 @@ impl<'a> StarTreeQuerier<'a> {
                     &metric_chunks,
                     &metric_tags,
                     resolved_metrics,
+                    ctx.memory,
                 )?;
             }
         }
         Ok(())
+    }
+
+    fn leaf_row_matches(
+        &self,
+        row: usize,
+        predicates: &[&ResolvedPredicate],
+        ranges: &[&ResolvedRangePredicate],
+        exclusions: &[&ResolvedExclusionPredicate],
+    ) -> bool {
+        predicates.iter().all(|predicate| {
+            self.index.dim_columns[predicate.dimension_idx].value(row) == predicate.encoded_value
+        }) && ranges.iter().all(|range| {
+            let value = self.index.dim_columns[range.dimension_idx].value(row);
+            value >= range.start_dict_id && value < range.end_dict_id
+        }) && exclusions.iter().all(|exclusion| {
+            let value = self.index.dim_columns[exclusion.dimension_idx].value(row);
+            exclusion.matching_dict_ids.contains(&value)
+        })
     }
 
     /// Build output `RecordBatch` from accumulated groups.
@@ -940,25 +1120,40 @@ impl<'a> StarTreeQuerier<'a> {
         groups: &HashMap<u128, GroupAccumulator>,
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
+        memory: &QueryMemory,
     ) -> Result<RecordBatch> {
         if groups.is_empty() {
-            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics);
+            return self.build_single_row_output(&[], resolved_group_by, resolved_metrics, memory);
         }
 
+        let _sorted = memory.temporary(slots(groups.len(), size_of::<&GroupAccumulator>())?)?;
         let mut sorted_groups: Vec<&GroupAccumulator> = groups.values().collect();
-        sorted_groups.sort_by(|a, b| a.dim_key.cmp(&b.dim_key));
+        sorted_groups.sort_unstable_by(|a, b| a.dim_key.cmp(&b.dim_key));
 
         let num_output = sorted_groups.len();
+        self.admit_output_headers(memory, resolved_group_by, resolved_metrics)?;
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
-            let dim_name = self.index.dictionaries[dim_idx].column_name();
+            let dictionary = &self.index.dictionaries[dim_idx];
+            let payload = sorted_groups.iter().try_fold(0usize, |total, acc| {
+                total
+                    .checked_add(
+                        dictionary
+                            .decode(acc.dim_key[key_pos])
+                            .context("invalid output dimension ID")?
+                            .len(),
+                    )
+                    .context("star-tree output string size overflow")
+            })?;
+            admit_binary_output(memory, num_output, payload, size_of::<String>())?;
+            let dim_name = dictionary.column_name();
             fields.push(Field::new(dim_name, DataType::Utf8, false));
 
-            let mut values: Vec<String> = Vec::with_capacity(num_output);
+            let mut values = StringBuilder::with_capacity(num_output, payload);
             for acc in &sorted_groups {
                 let decoded = self.index.dictionaries[dim_idx]
                     .decode(acc.dim_key[key_pos])
@@ -968,51 +1163,24 @@ impl<'a> StarTreeQuerier<'a> {
                             acc.dim_key[key_pos]
                         )
                     })?;
-                values.push(decoded.to_owned());
+                values.append_value(decoded);
             }
-            columns.push(Arc::new(StringArray::from(values)));
+            columns.push(Arc::new(values.finish()));
         }
 
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
             let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
             fields.push(Field::new(&field_name, rm.data_type.clone(), false));
 
-            let array: ArrayRef = match rm.data_type {
-                DataType::Int64 => {
-                    let values: Vec<i64> = sorted_groups
-                        .iter()
-                        .map(|acc| acc.i64_values[m_idx])
-                        .collect();
-                    Arc::new(Int64Array::from(values))
-                }
-                DataType::Float64 => {
-                    let values: Vec<f64> = sorted_groups
-                        .iter()
-                        .map(|acc| acc.f64_values[m_idx])
-                        .collect();
-                    Arc::new(Float64Array::from(values))
-                }
-                DataType::Binary => {
-                    let values: Vec<Vec<u8>> = sorted_groups
-                        .iter()
-                        .map(|acc| {
-                            acc.hll_values[m_idx].as_ref().map_or_else(
-                                || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
-                                HyperLogLog::serialize,
-                            )
-                        })
-                        .collect();
-                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-                    Arc::new(BinaryArray::from(refs))
-                }
-                ref other => bail!("unexpected metric data type: {other}"),
-            };
+            let array = Self::metric_output_from_groups(memory, &sorted_groups, m_idx, rm)?;
             columns.push(array);
         }
 
         let schema = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, columns)
-            .context("failed to construct query output RecordBatch")
+        memory.claim_output(
+            RecordBatch::try_new(schema, columns)
+                .context("failed to construct query output RecordBatch")?,
+        )
     }
 
     /// Build output directly from a list of `(row_id, group_key)` pairs
@@ -1023,18 +1191,32 @@ impl<'a> StarTreeQuerier<'a> {
         rows: &[(i32, &[i32])],
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
+        memory: &QueryMemory,
     ) -> Result<RecordBatch> {
         let num_rows = rows.len();
+        self.admit_output_headers(memory, resolved_group_by, resolved_metrics)?;
         let mut fields: Vec<Field> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
         let mut columns: Vec<ArrayRef> =
             Vec::with_capacity(resolved_group_by.len() + resolved_metrics.len());
 
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
-            let dim_name = self.index.dictionaries[dim_idx].column_name();
+            let dictionary = &self.index.dictionaries[dim_idx];
+            let payload = rows.iter().try_fold(0usize, |total, (_, key)| {
+                total
+                    .checked_add(
+                        dictionary
+                            .decode(key[key_pos])
+                            .context("invalid output dimension ID")?
+                            .len(),
+                    )
+                    .context("star-tree output string size overflow")
+            })?;
+            admit_binary_output(memory, num_rows, payload, size_of::<String>())?;
+            let dim_name = dictionary.column_name();
             fields.push(Field::new(dim_name, DataType::Utf8, false));
 
-            let mut values: Vec<String> = Vec::with_capacity(num_rows);
+            let mut values = StringBuilder::with_capacity(num_rows, payload);
             for &(_, key) in rows {
                 let encoded = key[key_pos];
                 let decoded = self.index.dictionaries[dim_idx]
@@ -1042,61 +1224,184 @@ impl<'a> StarTreeQuerier<'a> {
                     .with_context(|| {
                         format!("failed to decode value {encoded} for dimension '{dim_name}'")
                     })?;
-                values.push(decoded.to_owned());
+                values.append_value(decoded);
             }
-            columns.push(Arc::new(StringArray::from(values)));
+            columns.push(Arc::new(values.finish()));
         }
 
         for rm in resolved_metrics {
             let field_name = metric_column_name_for_spec(&rm.col_name, rm.function);
             fields.push(Field::new(&field_name, rm.data_type.clone(), false));
 
-            let array: ArrayRef = match rm.data_type {
-                DataType::Int64 => {
-                    let values: Vec<i64> = rows
-                        .iter()
-                        .map(|&(row_id, _)| {
-                            self.index
-                                .metric_store
-                                .read_i64(rm.metric_col_idx, row_id as usize)
-                                .expect("read i64 metric")
-                        })
-                        .collect();
-                    Arc::new(Int64Array::from(values))
-                }
-                DataType::Float64 => {
-                    let values: Vec<f64> = rows
-                        .iter()
-                        .map(|&(row_id, _)| {
-                            self.index
-                                .metric_store
-                                .read_f64(rm.metric_col_idx, row_id as usize)
-                                .expect("read f64 metric")
-                        })
-                        .collect();
-                    Arc::new(Float64Array::from(values))
-                }
-                DataType::Binary => {
-                    let values: Vec<Vec<u8>> = rows
-                        .iter()
-                        .map(|&(row_id, _)| {
-                            self.index
-                                .metric_store
-                                .read_bytes(rm.metric_col_idx, row_id as usize)
-                                .expect("read binary metric")
-                        })
-                        .collect();
-                    let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-                    Arc::new(BinaryArray::from(refs))
-                }
-                ref other => bail!("unexpected metric data type: {other}"),
-            };
+            let array = self.metric_output_from_rows(memory, rows, rm)?;
             columns.push(array);
         }
 
         let schema = Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, columns)
-            .context("failed to construct query output RecordBatch")
+        memory.claim_output(
+            RecordBatch::try_new(schema, columns)
+                .context("failed to construct query output RecordBatch")?,
+        )
+    }
+
+    fn metric_output_from_groups(
+        memory: &QueryMemory,
+        sorted_groups: &[&GroupAccumulator],
+        m_idx: usize,
+        rm: &ResolvedMetric,
+    ) -> Result<ArrayRef> {
+        let num_output = sorted_groups.len();
+        match rm.data_type {
+            DataType::Int64 | DataType::Float64 => memory.charge(slots(
+                num_output
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .context("output row count overflow")?,
+                size_of::<i64>(),
+            )?)?,
+            DataType::Binary => {
+                let payload = sorted_groups.iter().try_fold(0usize, |total, acc| {
+                    let size = acc.hll_values[m_idx].as_ref().map_or(
+                        1 + (1usize << crate::hll::DEFAULT_LOG2M),
+                        HyperLogLog::serialized_size,
+                    );
+                    total.checked_add(size).context("HLL output size overflow")
+                })?;
+                admit_binary_output(
+                    memory,
+                    num_output,
+                    payload,
+                    size_of::<Vec<u8>>() + size_of::<&[u8]>(),
+                )?;
+                memory.charge(1usize << crate::hll::DEFAULT_LOG2M)?;
+            }
+            ref other => bail!("unexpected metric data type: {other}"),
+        }
+        let array: ArrayRef = match rm.data_type {
+            DataType::Int64 => {
+                let values: Vec<i64> = sorted_groups
+                    .iter()
+                    .map(|acc| acc.i64_values[m_idx])
+                    .collect();
+                Arc::new(Int64Array::from(values))
+            }
+            DataType::Float64 => {
+                let values: Vec<f64> = sorted_groups
+                    .iter()
+                    .map(|acc| acc.f64_values[m_idx])
+                    .collect();
+                Arc::new(Float64Array::from(values))
+            }
+            DataType::Binary => {
+                let values: Vec<Vec<u8>> = sorted_groups
+                    .iter()
+                    .map(|acc| {
+                        acc.hll_values[m_idx].as_ref().map_or_else(
+                            || HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize(),
+                            HyperLogLog::serialize,
+                        )
+                    })
+                    .collect();
+                let payload = values.iter().try_fold(0usize, |sum, value| {
+                    sum.checked_add(value.len())
+                        .context("binary output size overflow")
+                })?;
+                let mut output = BinaryBuilder::with_capacity(values.len(), payload);
+                for value in &values {
+                    output.append_value(value);
+                }
+                Arc::new(output.finish())
+            }
+            ref other => bail!("unexpected metric data type: {other}"),
+        };
+        Ok(array)
+    }
+
+    fn metric_output_from_rows(
+        &self,
+        memory: &QueryMemory,
+        rows: &[(i32, &[i32])],
+        rm: &ResolvedMetric,
+    ) -> Result<ArrayRef> {
+        let num_rows = rows.len();
+        match rm.data_type {
+            DataType::Int64 | DataType::Float64 => memory.charge(slots(
+                num_rows
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .context("output row count overflow")?,
+                size_of::<i64>(),
+            )?)?,
+            DataType::Binary => {
+                let payload = rows.iter().try_fold(0usize, |total, &(row_id, _)| {
+                    let doc = usize::try_from(row_id).context("negative star-tree row ID")?;
+                    let chunk = self
+                        .index
+                        .metric_store
+                        .get_chunk(rm.metric_col_idx, doc / DOCS_PER_CHUNK)?;
+                    let bytes =
+                        FileMetricReader::read_bytes_from_chunk(&chunk, doc % DOCS_PER_CHUNK)?;
+                    total
+                        .checked_add(bytes.len())
+                        .context("binary output size overflow")
+                })?;
+                admit_binary_output(
+                    memory,
+                    num_rows,
+                    payload,
+                    size_of::<Vec<u8>>() + size_of::<&[u8]>(),
+                )?;
+            }
+            ref other => bail!("unexpected metric data type: {other}"),
+        }
+        let array: ArrayRef = match rm.data_type {
+            DataType::Int64 => {
+                let values: Vec<i64> = rows
+                    .iter()
+                    .map(|&(row_id, _)| {
+                        self.index.metric_store.read_i64(
+                            rm.metric_col_idx,
+                            usize::try_from(row_id).context("negative star-tree row ID")?,
+                        )
+                    })
+                    .collect::<Result<_>>()?;
+                Arc::new(Int64Array::from(values))
+            }
+            DataType::Float64 => {
+                let values: Vec<f64> = rows
+                    .iter()
+                    .map(|&(row_id, _)| {
+                        self.index.metric_store.read_f64(
+                            rm.metric_col_idx,
+                            usize::try_from(row_id).context("negative star-tree row ID")?,
+                        )
+                    })
+                    .collect::<Result<_>>()?;
+                Arc::new(Float64Array::from(values))
+            }
+            DataType::Binary => {
+                let values: Vec<Vec<u8>> = rows
+                    .iter()
+                    .map(|&(row_id, _)| {
+                        self.index.metric_store.read_bytes(
+                            rm.metric_col_idx,
+                            usize::try_from(row_id).context("negative star-tree row ID")?,
+                        )
+                    })
+                    .collect::<Result<_>>()?;
+                let payload = values.iter().try_fold(0usize, |sum, value| {
+                    sum.checked_add(value.len())
+                        .context("binary output size overflow")
+                })?;
+                let mut output = BinaryBuilder::with_capacity(values.len(), payload);
+                for value in &values {
+                    output.append_value(value);
+                }
+                Arc::new(output.finish())
+            }
+            ref other => bail!("unexpected metric data type: {other}"),
+        };
+        Ok(array)
     }
 
     /// Build an empty or single-row output (used for empty results).
@@ -1106,8 +1411,9 @@ impl<'a> StarTreeQuerier<'a> {
         rows: &[(i32, &[i32])],
         resolved_group_by: &[usize],
         resolved_metrics: &[ResolvedMetric],
+        memory: &QueryMemory,
     ) -> Result<RecordBatch> {
-        self.build_output_from_rows(rows, resolved_group_by, resolved_metrics)
+        self.build_output_from_rows(rows, resolved_group_by, resolved_metrics, memory)
     }
 }
 
@@ -1160,6 +1466,90 @@ fn pack_key_inline(
 
 // ─── Inline accumulation ───────────────────────────────────────────────
 
+fn group_bytes(dimensions: usize, metrics: usize) -> Result<usize> {
+    slots(dimensions, size_of::<i32>())?
+        .checked_add(slots(
+            metrics,
+            size_of::<i64>() + size_of::<f64>() + size_of::<Option<HyperLogLog>>(),
+        )?)
+        .context("star-tree query group allocation overflow")
+}
+
+fn metric_scratch_bytes(metrics: usize) -> Result<usize> {
+    let tags = metrics
+        .max(8)
+        .checked_next_power_of_two()
+        .context("metric tag capacity overflow")?;
+    let chunks = metrics
+        .max(4)
+        .checked_next_power_of_two()
+        .context("metric chunk header capacity overflow")?;
+    slots(chunks, size_of::<Arc<super::builder::MetricChunk>>() * 2)?
+        .checked_add(tags)
+        .context("metric header size overflow")
+}
+
+fn leaf_scratch_bytes(ctx: &TraversalContext<'_>, groups: usize, metrics: usize) -> Result<usize> {
+    let mut bytes = 0usize;
+    // Filtered collections can grow geometrically with a minimum capacity of four.
+    for count in [
+        ctx.predicates.len(),
+        ctx.range_predicates.len(),
+        ctx.exclusion_predicates.len(),
+        groups,
+    ] {
+        if count != 0 {
+            let capacity = count
+                .max(4)
+                .checked_next_power_of_two()
+                .context("leaf scratch capacity overflow")?;
+            bytes = bytes
+                .checked_add(slots(capacity, size_of::<usize>())?)
+                .context("leaf scratch size overflow")?;
+        }
+    }
+    bytes
+        .checked_add(metric_scratch_bytes(metrics)?)
+        .context("leaf metric scratch size overflow")
+}
+
+fn admit_binary_output(
+    memory: &QueryMemory,
+    rows: usize,
+    payload: usize,
+    value_width: usize,
+) -> Result<()> {
+    let capacity = rows
+        .max(4)
+        .checked_next_power_of_two()
+        .context("output row capacity overflow")?;
+    memory.charge(slots(capacity, value_width)?)?;
+    memory.charge(payload)?;
+    memory.charge(
+        payload
+            .checked_add(63)
+            .context("output payload capacity overflow")?
+            & !63,
+    )?;
+    memory.charge(
+        slots(
+            rows.checked_add(1)
+                .context("output offset count overflow")?,
+            size_of::<i32>(),
+        )?
+        .checked_add(63)
+        .context("output offset capacity overflow")?
+            & !63,
+    )?;
+    memory.charge(
+        rows.div_ceil(8)
+            .checked_add(63)
+            .context("output validity capacity overflow")?
+            & !63,
+    )?;
+    Ok(())
+}
+
 struct GroupAccumulator {
     dim_key: Vec<i32>,
     i64_values: Vec<i64>,
@@ -1184,9 +1574,10 @@ impl GroupAccumulator {
     fn add_row_from_chunks(
         &mut self,
         doc_in_chunk: usize,
-        metric_chunks: &[Arc<[u8]>],
+        metric_chunks: &[Arc<super::builder::MetricChunk>],
         metric_tags: &[u8],
         metrics: &[ResolvedMetric],
+        memory: &QueryMemory,
     ) -> Result<()> {
         for (i, rm) in metrics.iter().enumerate() {
             let chunk = &metric_chunks[i];
@@ -1201,7 +1592,7 @@ impl GroupAccumulator {
                 }
                 METRIC_TAG_BINARY => {
                     let bytes = FileMetricReader::read_bytes_from_chunk(chunk, doc_in_chunk)?;
-                    self.accumulate_binary(i, bytes);
+                    self.accumulate_binary(i, bytes, memory)?;
                 }
                 _ => {}
             }
@@ -1251,15 +1642,15 @@ impl GroupAccumulator {
     }
 
     /// Accumulate a binary (HLL sketch) value for metric slot `i`.
-    fn accumulate_binary(&mut self, i: usize, bytes: &[u8]) {
-        if let Ok(sketch) = HyperLogLog::deserialize(bytes) {
-            match self.hll_values[i] {
-                Some(ref mut m) => {
-                    let _ = m.merge(&sketch);
-                }
-                None => self.hll_values[i] = Some(sketch),
+    fn accumulate_binary(&mut self, i: usize, bytes: &[u8], memory: &QueryMemory) -> Result<()> {
+        match &mut self.hll_values[i] {
+            Some(sketch) => sketch.merge_serialized(bytes)?,
+            slot @ None => {
+                memory.charge(bytes.len())?;
+                *slot = Some(HyperLogLog::deserialize(bytes)?);
             }
         }
+        Ok(())
     }
 }
 
@@ -1267,6 +1658,7 @@ impl GroupAccumulator {
 
 /// Immutable context for tree traversal, avoiding parameter threading.
 struct TraversalContext<'a> {
+    memory: &'a QueryMemory,
     predicates: &'a [ResolvedPredicate],
     range_predicates: &'a [ResolvedRangePredicate],
     exclusion_predicates: &'a [ResolvedExclusionPredicate],
@@ -1332,7 +1724,7 @@ enum CollectedItem {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{AsArray, Int64Array, StringArray};
+    use datafusion::arrow::array::{AsArray, BinaryArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
 
@@ -1388,6 +1780,96 @@ mod tests {
         );
 
         StarTreeBuilder::build(&[batch], &simple_config()).expect("build should succeed")
+    }
+
+    #[test]
+    fn admitted_file_query_output_keeps_charge_after_index_and_query_drop() {
+        use crate::cache_memory_pool::SharedCacheMemoryPool;
+        use crate::index_memory::IndexAllocation;
+        use datafusion::execution::memory_pool::MemoryPool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cities.star");
+        build_city_index().write_to(&path).unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(4 * 1024 * 1024, 0, 0).unwrap());
+        let mut allocation = IndexAllocation::new(Some(pool.clone())).unwrap();
+        let index = StarTreeIndex::read_admitted(&path, &mut allocation).unwrap();
+        let result = StarTreeQuerier::new(&index)
+            .query(
+                &[],
+                &[],
+                &[],
+                &["country".into()],
+                &[("population".into(), AggregationFunction::Sum)],
+            )
+            .unwrap();
+        assert_eq!(result.num_rows(), 3);
+        let population = result.column(1).as_primitive::<Int64Type>();
+        assert_eq!(population.values().iter().sum::<i64>(), 33_900_000);
+        let slice = result.slice(1, 1);
+        drop(result);
+        drop(index);
+        drop(allocation);
+        let pinned = pool.snapshot().query_bytes;
+        assert!(
+            pinned > 0,
+            "Arrow slice must retain admitted query output buffers"
+        );
+        let registry_bytes = pool.buffer_registry_reserved_bytes();
+        assert!(
+            registry_bytes > 0,
+            "live output retains its ownership registry"
+        );
+        assert_eq!(pool.snapshot().metadata_bytes, registry_bytes);
+        assert_eq!(
+            pool.reserved(),
+            pinned + registry_bytes,
+            "only query output and its ownership registry remain after index and scratch drop"
+        );
+        drop(slice);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn denied_file_query_releases_scratch_and_can_retry_after_capacity_returns() {
+        use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerMemoryKind};
+        use crate::index_memory::IndexAllocation;
+        use datafusion::execution::memory_pool::MemoryPool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cities.star");
+        build_city_index().write_to(&path).unwrap();
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(4 * 1024 * 1024, 0, 0).unwrap());
+        let mut allocation = IndexAllocation::new(Some(pool.clone())).unwrap();
+        let index = StarTreeIndex::read_admitted(&path, &mut allocation).unwrap();
+        let blocker = pool
+            .try_reserve(WorkerMemoryKind::IngestionBuffers, pool.available_bytes())
+            .unwrap();
+        let query = || {
+            StarTreeQuerier::new(&index).query(
+                &[],
+                &[],
+                &[],
+                &["country".into()],
+                &[("population".into(), AggregationFunction::Sum)],
+            )
+        };
+        assert!(
+            query().is_err(),
+            "query must reject allocation before exceeding the worker budget"
+        );
+        assert_eq!(
+            pool.snapshot().query_bytes,
+            0,
+            "denied query must release partial admission"
+        );
+        drop(blocker);
+        let result = query().unwrap();
+        assert_eq!(result.num_rows(), 3);
+        drop(result);
+        drop(index);
+        drop(allocation);
+        assert_eq!(pool.reserved(), 0);
     }
 
     /// Reproduction: a node aggregating MANY dimension-tuples but FEW

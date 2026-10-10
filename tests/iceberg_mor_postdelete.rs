@@ -292,7 +292,9 @@ async fn star_tree_over_post_delete_rows_excludes_deleted() {
 
     // ── Feature proof: a star-tree built from the post-delete rows serves the
     //    post-delete aggregate (the path Phase 2b's build feeds). ──
-    let index = Arc::new(StarTreeBuilder::build(&batches, &star_tree_config()).expect("build"));
+    let index = Arc::new(rust_olap::index_cache::LoadedIndex::untracked(
+        StarTreeBuilder::build(&batches, &star_tree_config()).expect("build"),
+    ));
     let segment = IcebergStarTreeSegment::new(
         Arc::from("lake.bench.events"),
         SnapshotId(1),

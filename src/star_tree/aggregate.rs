@@ -5,9 +5,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::compute::{
-    SortColumn, SortOptions, concat_batches, lexsort_to_indices, take,
-};
+use datafusion::arrow::compute::{SortColumn, SortOptions, concat_batches, take};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -141,8 +139,7 @@ impl MetricAccumulator {
                 if arr.is_null(row_idx) {
                     return Ok(());
                 }
-                let str_val = hll::value_at_as_string(arr, row_idx);
-                sketch.insert_value(&str_val);
+                sketch.insert_array_value(arr, row_idx);
             }
             Self::Int64 { value, function } => {
                 let arr = source_array.expect("non-COUNT metric must have a source array");
@@ -372,7 +369,19 @@ fn sort_by_dimensions(batch: &RecordBatch, dimensions: &[String]) -> Result<Reco
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let indices = lexsort_to_indices(&sort_columns, None).context("lexsort_to_indices failed")?;
+    let comparator = datafusion::arrow::compute::kernels::sort::LexicographicalComparator::try_new(
+        &sort_columns,
+    )
+    .context("construct star-tree dimension comparator")?;
+    let rows =
+        u32::try_from(batch.num_rows()).context("star-tree sort exceeds u32 address space")?;
+    let mut positions: Vec<u32> = (0..rows).collect();
+    positions.sort_unstable_by(|left, right| {
+        comparator
+            .compare(*left as usize, *right as usize)
+            .then_with(|| left.cmp(right))
+    });
+    let indices = datafusion::arrow::array::UInt32Array::from(positions);
 
     // Reorder every column according to the sort indices.
     let sorted_columns: Vec<ArrayRef> = batch
@@ -489,9 +498,13 @@ fn aggregate_sorted_rows(
         .collect();
 
     // Builders for output columns: one Vec<i32> per dimension, one Vec per metric.
-    let mut dim_builders: Vec<Vec<i32>> = vec![Vec::new(); dimensions.len()];
-    let mut metric_builders: Vec<Vec<MetricOutputValue>> =
-        resolved_metrics.iter().map(|_| Vec::new()).collect();
+    let mut dim_builders: Vec<Vec<i32>> = (0..dimensions.len())
+        .map(|_| Vec::with_capacity(num_rows))
+        .collect();
+    let mut metric_builders: Vec<Vec<MetricOutputValue>> = resolved_metrics
+        .iter()
+        .map(|_| Vec::with_capacity(num_rows))
+        .collect();
 
     // Pre-fetch source arrays for each resolved metric.
     let metric_source_arrays: Vec<Option<&dyn Array>> = resolved_metrics

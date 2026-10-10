@@ -61,6 +61,10 @@ pub struct IndexCaches {
 
 /// Mutable REPL state shared across command handlers.
 pub struct ReplState {
+    pub memory_admission_guard:
+        Option<Arc<rust_olap::ingestion::memory_pressure::ObservedMemoryGuard>>,
+    pub worker_memory_pool: Option<Arc<rust_olap::cache_memory_pool::SharedCacheMemoryPool>>,
+    pub seal_limiter: Arc<rust_olap::ingestion::seal_resources::SealLimiter>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     pub indexer: BackgroundIndexer,
     pub retention_task: BackgroundRetentionTask,
@@ -183,6 +187,12 @@ impl ReplState {
         };
 
         Self {
+            memory_admission_guard: None,
+            worker_memory_pool: None,
+            seal_limiter: Arc::new(
+                rust_olap::ingestion::seal_resources::SealLimiter::new(1)
+                    .expect("one seal permit is a valid concurrency limit"),
+            ),
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_object_store_config(object_store_config.clone()),
@@ -190,6 +200,11 @@ impl ReplState {
                 Arc::clone(catalog),
                 data_dir.to_path_buf(),
                 Arc::clone(&parquet_metadata_cache),
+            )
+            .with_upsert_registries(
+                Arc::clone(&pk_index_registry),
+                Arc::clone(&bitmap_registry),
+                Arc::clone(&table_provider_registry),
             ),
             compaction_task,
             mutable_segments_registry: Arc::new(RwLock::new(HashMap::new())),

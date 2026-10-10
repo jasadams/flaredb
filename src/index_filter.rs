@@ -44,6 +44,53 @@ pub trait IndexFilter: Send + Sync + Debug {
     }
 }
 
+/// Admit all simultaneously live filter bitmaps, intersection copies and
+/// geometric container-vector growth before legacy filter construction.
+pub(crate) fn reserve_filter_workspace(
+    memory: Option<&Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    rows: usize,
+    predicates: usize,
+    additional_bytes: usize,
+) -> anyhow::Result<Option<crate::cache_memory_pool::WorkerMemoryReservation>> {
+    if memory.is_none() {
+        return Ok(None);
+    }
+    let copies = predicates
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| anyhow::anyhow!("filter workspace copy count overflow"))?;
+    anyhow::ensure!(
+        u32::try_from(rows).is_ok(),
+        "filter rows exceed u32 row IDs"
+    );
+    let full = rows / 65536;
+    let remainder = rows % 65536;
+    let bitmap_bytes = full
+        .checked_mul(131_072 + 64)
+        .and_then(|v| {
+            v.checked_add(if remainder == 0 {
+                0
+            } else {
+                (remainder * 2).max(8192) + 64
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("filter bitmap extent overflow"))?;
+    let bytes = bitmap_bytes
+        .checked_mul(copies)
+        .and_then(|v| v.checked_add(additional_bytes))
+        .and_then(|v| v.checked_add(copies.checked_mul(128)?))
+        .ok_or_else(|| anyhow::anyhow!("filter workspace byte count overflow"))?;
+    memory
+        .map(|pool| {
+            pool.try_reserve(
+                crate::cache_memory_pool::WorkerMemoryKind::QueryScratch,
+                bytes,
+            )
+        })
+        .transpose()
+        .map_err(Into::into)
+}
+
 // ---------------------------------------------------------------------------
 // InvertedIndexFilter
 // ---------------------------------------------------------------------------
@@ -177,7 +224,7 @@ impl IndexFilter for AndFilter {
 /// builder must apply the same `wrapping_add(i64::MAX as u64 + 1)` offset.
 #[derive(Debug)]
 pub struct RangeIndexFilter {
-    range_bitmap: Arc<RangeBitmap>,
+    range_bitmap: crate::index_cache::IndexHandle<RangeBitmap>,
     lower: Option<i64>,
     lower_inclusive: bool,
     upper: Option<i64>,
@@ -187,7 +234,7 @@ pub struct RangeIndexFilter {
 impl RangeIndexFilter {
     #[must_use]
     pub const fn new(
-        range_bitmap: Arc<RangeBitmap>,
+        range_bitmap: crate::index_cache::IndexHandle<RangeBitmap>,
         lower: Option<i64>,
         lower_inclusive: bool,
         upper: Option<i64>,
@@ -522,7 +569,7 @@ mod tests {
         for v in 0..=7 {
             b.add(v);
         }
-        let bitmap = Arc::new(b.build());
+        let bitmap = Arc::new(crate::index_cache::LoadedIndex::untracked(b.build()));
 
         let filter = RangeIndexFilter::new(bitmap, None, false, Some(3), true);
         assert!(filter.can_optimize_count());
@@ -542,7 +589,7 @@ mod tests {
         for v in 0..=7 {
             b.add(v);
         }
-        let bitmap = Arc::new(b.build());
+        let bitmap = Arc::new(crate::index_cache::LoadedIndex::untracked(b.build()));
 
         let filter = RangeIndexFilter::new(bitmap, Some(5), true, None, false);
         assert_eq!(filter.count(), Some(3), "gte(5) should have 3 rows");
@@ -561,7 +608,7 @@ mod tests {
         for v in 0..=7 {
             b.add(v);
         }
-        let bitmap = Arc::new(b.build());
+        let bitmap = Arc::new(crate::index_cache::LoadedIndex::untracked(b.build()));
 
         let filter = RangeIndexFilter::new(bitmap, Some(2), true, Some(5), true);
         assert_eq!(filter.count(), Some(4), "between(2, 5) should have 4 rows");
@@ -582,7 +629,7 @@ mod tests {
         for v in 0..=7 {
             b.add(v);
         }
-        let bitmap = Arc::new(b.build());
+        let bitmap = Arc::new(crate::index_cache::LoadedIndex::untracked(b.build()));
 
         // exclusive lower (2, ...] and exclusive upper [..., 5)
         // effectively between(3, 4)
@@ -608,7 +655,7 @@ mod tests {
         for v in 0..=7 {
             b.add(v);
         }
-        let bitmap = Arc::new(b.build());
+        let bitmap = Arc::new(crate::index_cache::LoadedIndex::untracked(b.build()));
 
         let filter = RangeIndexFilter::new(bitmap, None, false, None, false);
         assert_eq!(filter.count(), Some(8), "no bounds should return all rows");
@@ -622,7 +669,7 @@ mod tests {
         for v in 0..=7 {
             b.add(v);
         }
-        let bitmap = Arc::new(b.build());
+        let bitmap = Arc::new(crate::index_cache::LoadedIndex::untracked(b.build()));
 
         // lower > upper → empty
         let filter = RangeIndexFilter::new(bitmap, Some(5), true, Some(2), true);

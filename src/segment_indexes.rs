@@ -326,6 +326,45 @@ pub struct SegmentIndexes {
 }
 
 impl SegmentIndexes {
+    /// Heap bytes copied by a descriptor clone; shared Arc payloads are excluded.
+    /// `HashMap` clones retain their source bucket layout, so capacity bounds the
+    /// replacement table while the source remains independently owned.
+    pub(crate) fn clone_allocation_bytes(&self) -> Result<usize> {
+        let binding_path = self
+            .binding
+            .segment_dir()
+            .map_or(0, |path| path.as_os_str().len());
+        let stats = self.column_stats.as_ref().map_or(Ok(0), |stats| {
+            let buckets = crate::index_memory::hash_slots(
+                stats.capacity(),
+                std::mem::size_of::<(String, ColumnStats)>(),
+            )?;
+            stats.iter().try_fold(buckets, |bytes, (name, stat)| {
+                let payload =
+                    [&stat.min, &stat.max]
+                        .into_iter()
+                        .try_fold(0_usize, |sum, value| {
+                            let size = match value {
+                                ColumnStatValue::Bytes(value) => value.len(),
+                                ColumnStatValue::Int64(_) | ColumnStatValue::Double(_) => 0,
+                            };
+                            sum.checked_add(size)
+                                .context("column statistic clone overflow")
+                        })?;
+                bytes
+                    .checked_add(name.len())
+                    .and_then(|bytes| bytes.checked_add(payload))
+                    .context("column statistic clone overflow")
+            })
+        })?;
+        self.segment_dir
+            .as_os_str()
+            .len()
+            .checked_add(binding_path)
+            .and_then(|bytes| bytes.checked_add(stats))
+            .context("index descriptor clone overflow")
+    }
+
     /// Create a new `SegmentIndexes` for the given segment directory.
     ///
     /// Pass `None` for any cache that the segment does not need (e.g., if the
@@ -451,7 +490,7 @@ impl SegmentIndexes {
     ///
     /// The file existence check avoids unnecessary error logging from the cache
     /// when the segment simply does not have a star-tree index.
-    pub fn star_tree(&self) -> Result<Option<Arc<StarTreeIndex>>> {
+    pub fn star_tree(&self) -> Result<Option<crate::index_cache::IndexHandle<StarTreeIndex>>> {
         let Some(cache) = &self.star_tree_cache else {
             return Ok(None);
         };
@@ -489,7 +528,7 @@ impl SegmentIndexes {
     ///
     /// Returns `Ok(None)` when no inverted cache is configured or the inverted
     /// index file does not exist on disk.
-    pub fn inverted(&self) -> Result<Option<Arc<InvertedIndex>>> {
+    pub fn inverted(&self) -> Result<Option<crate::index_cache::IndexHandle<InvertedIndex>>> {
         let Some(cache) = &self.inverted_cache else {
             return Ok(None);
         };
@@ -513,7 +552,7 @@ impl SegmentIndexes {
     ///
     /// Returns `Ok(None)` when no bloom cache is configured or the Parquet file
     /// does not exist on disk.
-    pub fn bloom(&self) -> Result<Option<Arc<BloomFilterSet>>> {
+    pub fn bloom(&self) -> Result<Option<crate::index_cache::IndexHandle<BloomFilterSet>>> {
         let Some(cache) = &self.bloom_cache else {
             return Ok(None);
         };
@@ -537,7 +576,10 @@ impl SegmentIndexes {
     ///
     /// Returns `Ok(None)` when no range cache is configured or the range
     /// index file does not exist on disk.
-    pub fn range(&self, column: &str) -> Result<Option<Arc<RangeBitmap>>> {
+    pub fn range(
+        &self,
+        column: &str,
+    ) -> Result<Option<crate::index_cache::IndexHandle<RangeBitmap>>> {
         let Some(cache) = &self.range_cache else {
             return Ok(None);
         };

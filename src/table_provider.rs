@@ -2,9 +2,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::bitmap_registry::BitmapSnapshot;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::DataFusionError;
 use datafusion::common::Statistics;
 use datafusion::common::ToDFSchema;
 use datafusion::common::stats::Precision;
@@ -82,6 +84,17 @@ impl SegmentTable {
     ) -> Self {
         self.scan_policy = policy;
         self
+    }
+
+    /// Install already detached descriptors while preserving native scan policy.
+    pub(crate) fn with_captured_segments(&self, segments: Vec<Arc<ParquetSegment>>) -> Self {
+        Self {
+            schema: Arc::clone(&self.schema),
+            segments,
+            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
+            index_pushdown: self.index_pushdown,
+            scan_policy: self.scan_policy,
+        }
     }
 
     /// The immutable segments backing this table. Exposed so callers (and tests)
@@ -171,18 +184,14 @@ impl TableProvider for SegmentTable {
             .segments
             .iter()
             .map(|segment| {
-                acquire_scan_snapshot(
-                    Arc::new(
-                        segment
-                            .as_ref()
-                            .clone()
-                            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache)),
-                    ),
+                Ok(acquire_scan_snapshot(
+                    segment.clone_with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))?,
                     filter_request.clone(),
                     self.index_pushdown,
-                )
+                ))
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
         let snapshots: Vec<_> = futures::stream::iter(acquisitions)
             .buffer_unordered(crate::query_exec::max_concurrent_segment_scans())
             .try_collect::<Vec<_>>()
@@ -224,12 +233,17 @@ impl TableProvider for SegmentTable {
             let validity =
                 validity.filter(|bitmap| physical_rows == 0 || bitmap.len() < physical_rows);
             let effective = match (match_bitmap, validity) {
-                (Some(matches), Some(valid)) => Some(matches & valid),
-                (Some(matches), None) => Some(matches),
-                (None, Some(valid)) => Some(valid),
+                (Some(matches), Some(mut valid)) => {
+                    valid
+                        .intersect(&matches)
+                        .map_err(|e| datafusion::common::DataFusionError::External(e.into()))?;
+                    Some(Arc::new(valid))
+                }
+                (Some(matches), None) => Some(Arc::new(matches)),
+                (None, Some(valid)) => Some(Arc::new(valid)),
                 (None, None) => None,
             };
-            if effective.as_ref().is_some_and(RoaringBitmap::is_empty) {
+            if effective.as_ref().is_some_and(|bitmap| bitmap.is_empty()) {
                 continue;
             }
             let original_source = if url.starts_with("s3://") {
@@ -301,6 +315,14 @@ impl TableProvider for SegmentTable {
         // the COUNT(*) optimisation and we skip statistics entirely.
         let single_group = groups.len() == 1;
 
+        let mut resources: Vec<Arc<dyn std::fmt::Debug + Send + Sync>> = surviving
+            .iter()
+            .filter_map(|(_, _, bitmap, _)| {
+                bitmap
+                    .as_ref()
+                    .map(|bitmap| Arc::clone(bitmap) as Arc<dyn std::fmt::Debug + Send + Sync>)
+            })
+            .collect();
         let mut group_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(groups.len());
         for (store_url, is_local, files) in &groups {
             let config = self
@@ -313,6 +335,7 @@ impl TableProvider for SegmentTable {
                     projection,
                     limit,
                     single_group.then_some((total_rows, filters.is_empty())),
+                    &mut resources,
                 )
                 .await?;
             group_plans.push(DataSourceExec::from_data_source(config));
@@ -339,7 +362,9 @@ impl TableProvider for SegmentTable {
         } else {
             datafusion::physical_plan::union::UnionExec::try_new(group_plans)?
         };
-        Ok(crate::file_lifetime::LeaseExec::wrap(plan, leases))
+        Ok(crate::file_lifetime::LeaseExec::wrap_with_resources(
+            plan, leases, resources,
+        ))
     }
 }
 
@@ -412,6 +437,47 @@ impl SegmentTable {
     /// `statistics` is `Some((total_rows, filters_empty))` only in the
     /// single-group case; in the multi-store case it is `None` because the
     /// whole-table `total_rows` cannot be attached to an individual store group.
+    fn cached_scan_source(
+        &self,
+        source: ParquetSource,
+        cache: Option<Arc<crate::column_cache::DecodedColumnCache>>,
+        store_url: &ObjectStoreUrl,
+        complete_columns: bool,
+    ) -> datafusion::common::Result<Arc<dyn FileSource>> {
+        let cache = match cache {
+            Some(cache) => cache,
+            None => self
+                .parquet_metadata_cache
+                .memory_pool()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?
+                .map_or_else(
+                    || Arc::new(crate::column_cache::DecodedColumnCache::new(0)),
+                    |pool| {
+                        crate::column_cache::DecodedColumnCache::with_memory_pool(
+                            0,
+                            pool,
+                            std::num::NonZeroUsize::MIN,
+                        )
+                    },
+                ),
+        };
+        let source: Arc<dyn FileSource> = Arc::new(
+            crate::cached_parquet_source::CachedParquetSource::new(
+                Arc::new(source),
+                cache,
+                store_url.as_str().to_owned(),
+            )
+            .with_admitted_metadata_reader()
+            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))
+            .with_scan_policy(if complete_columns {
+                crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
+            } else {
+                crate::cached_parquet_source::DecodedScanPolicy::Selective
+            }),
+        );
+        Ok(source)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "per-store scan config needs all shared scan params threaded through"
@@ -426,6 +492,7 @@ impl SegmentTable {
         projection: Option<&Vec<usize>>,
         limit: Option<usize>,
         statistics: Option<(Option<usize>, bool)>,
+        resources: &mut Vec<Arc<dyn std::fmt::Debug + Send + Sync>>,
     ) -> datafusion::common::Result<datafusion::datasource::physical_plan::FileScanConfig> {
         // Build a ParquetSource with the table schema and optional predicate.
         //
@@ -485,21 +552,7 @@ impl SegmentTable {
         // Retain the source adapter even with a disabled decoded budget: late
         // physical predicate pushdown still needs generation-qualified footer
         // and index coverage. A zero budget always uses the original reader.
-        let cache =
-            cache.unwrap_or_else(|| Arc::new(crate::column_cache::DecodedColumnCache::new(0)));
-        let source: Arc<dyn FileSource> = Arc::new(
-            crate::cached_parquet_source::CachedParquetSource::new(
-                Arc::new(source),
-                cache,
-                store_url.as_str().to_owned(),
-            )
-            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))
-            .with_scan_policy(if complete_columns {
-                crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
-            } else {
-                crate::cached_parquet_source::DecodedScanPolicy::Selective
-            }),
-        );
+        let source = self.cached_scan_source(source, cache, store_url, complete_columns)?;
         let mut builder = FileScanConfigBuilder::new(store_url.clone(), source);
 
         for (url, file_size, bitmap, original_source) in files {
@@ -547,6 +600,14 @@ impl SegmentTable {
                         "load parquet metadata for {url}: {e}"
                     ))
                 })?;
+                let rows = usize::try_from(metadata.file_metadata().num_rows())
+                    .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+                if let Some(charge) = bm
+                    .selection_charge(rows, metadata.num_row_groups())
+                    .map_err(|e| datafusion::common::DataFusionError::External(e.into()))?
+                {
+                    resources.push(Arc::new(charge));
+                }
                 let access_plan = checked_bitmap_access_plan(&metadata, bm, url)?;
                 file = file.with_extension(access_plan);
             }
@@ -923,15 +984,15 @@ pub(crate) fn url_to_object_store_path(url: &str) -> String {
 type NativeScanFile = (
     String,
     u64,
-    Option<RoaringBitmap>,
+    Option<Arc<BitmapSnapshot>>,
     Option<std::path::PathBuf>,
 );
 
 type NativeScanSnapshot = (
     Arc<crate::file_lifetime::FileLease>,
     ParquetSegment,
-    Option<RoaringBitmap>,
-    Option<RoaringBitmap>,
+    Option<BitmapSnapshot>,
+    Option<BitmapSnapshot>,
     String,
 );
 
@@ -952,7 +1013,7 @@ async fn acquire_scan_snapshot(
             let bitmap = if remote || !index_pushdown {
                 None
             } else {
-                indexes.scan_index_bitmap(&initial_request)
+                indexes.scan_index_bitmap(&initial_request)?
             };
             Ok((indexes, validity, bitmap))
         };
@@ -989,7 +1050,7 @@ async fn acquire_scan_snapshot(
     indexes.ensure_bloom(&request.predicates).await?;
     tokio::task::spawn_blocking(move || {
         crate::file_lifetime::with_local_mutation(|| {
-            let bitmap = indexes.scan_index_bitmap(&request);
+            let bitmap = indexes.scan_index_bitmap(&request)?;
             Ok(Some((lease, indexes, validity, bitmap, location)))
         })
     })
@@ -1146,7 +1207,7 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
-            Some(Arc::new(std::sync::RwLock::new(valid))),
+            Some(Arc::new(crate::bitmap_registry::OwnedBitmap::new(valid))),
             meta.row_count,
             Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
             None,

@@ -40,9 +40,13 @@ pub struct IcebergStarTreeSegment {
     snapshot: SnapshotId,
     /// The resident star-tree, loaded once from the artifact (via the shared
     /// LRU cache) by the segment source.
-    star_tree: Arc<StarTreeIndex>,
+    star_tree: crate::index_cache::IndexHandle<StarTreeIndex>,
     /// The config this star-tree was built with — the serviceability oracle.
     config: StarTreeConfig,
+    _selection_memory: Option<(
+        crate::index_memory::IndexAllocation,
+        crate::index_memory::IndexAllocation,
+    )>,
 }
 
 impl IcebergStarTreeSegment {
@@ -51,7 +55,7 @@ impl IcebergStarTreeSegment {
     pub const fn new(
         table: Arc<str>,
         snapshot: SnapshotId,
-        star_tree: Arc<StarTreeIndex>,
+        star_tree: crate::index_cache::IndexHandle<StarTreeIndex>,
         config: StarTreeConfig,
     ) -> Self {
         Self {
@@ -59,6 +63,26 @@ impl IcebergStarTreeSegment {
             snapshot,
             star_tree,
             config,
+            _selection_memory: None,
+        }
+    }
+
+    pub(crate) const fn new_admitted(
+        table: Arc<str>,
+        snapshot: SnapshotId,
+        star_tree: crate::index_cache::IndexHandle<StarTreeIndex>,
+        config: StarTreeConfig,
+        allocation: (
+            crate::index_memory::IndexAllocation,
+            crate::index_memory::IndexAllocation,
+        ),
+    ) -> Self {
+        Self {
+            table,
+            snapshot,
+            star_tree,
+            config,
+            _selection_memory: Some(allocation),
         }
     }
 }
@@ -122,7 +146,7 @@ mod tests {
     }
 
     /// Build a tiny in-memory star-tree from hand-rolled batches.
-    fn build_index() -> Arc<StarTreeIndex> {
+    fn build_index() -> crate::index_cache::IndexHandle<StarTreeIndex> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("country", DataType::Utf8, false),
             Field::new("device", DataType::Utf8, false),
@@ -137,7 +161,9 @@ mod tests {
             ],
         )
         .expect("batch");
-        Arc::new(StarTreeBuilder::build(&[batch], &config()).expect("build star-tree"))
+        Arc::new(crate::index_cache::LoadedIndex::untracked(
+            StarTreeBuilder::build(&[batch], &config()).expect("build star-tree"),
+        ))
     }
 
     fn sum_request() -> AggregationRequest {

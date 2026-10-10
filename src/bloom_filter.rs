@@ -9,7 +9,9 @@ use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use std::sync::Arc;
 
+use crate::cache_memory_pool::SharedCacheMemoryPool;
 use crate::index_cache::CacheableIndex;
+use crate::index_memory::{IndexAllocation, LoadedIndex};
 use crate::object_storage::{self, ObjectStorageConfig};
 use crate::parquet_object_reader::ObjectStoreParquetReader;
 
@@ -133,6 +135,129 @@ impl BloomFilterSet {
         .await
     }
 
+    /// Direct admitted range reads avoid the async builder's opaque Bloom
+    /// allocations. Returned ownership follows pinned readers across eviction.
+    pub(crate) async fn load_columns_admitted(
+        config: &ObjectStorageConfig,
+        url: &str,
+        metadata: Arc<ParquetMetaData>,
+        requested: &[String],
+        pool: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Result<LoadedIndex<Self>> {
+        use object_store::ObjectStoreExt as _;
+
+        let Some(pool) = pool else {
+            return Ok(LoadedIndex::untracked(
+                Self::load_columns_from_object_store(config, url, metadata, requested).await?,
+            ));
+        };
+        let store = object_storage::build_object_store(config)?;
+        let key = object_storage::key_from_s3_url(url, &config.bucket)
+            .context("Bloom filter URL does not belong to the configured bucket")?;
+        let path = object_store::path::Path::from(key);
+        let file_len = store.head(&path).await?.size;
+        let mut allocation = IndexAllocation::new(Some(pool))?;
+        allocation.charge(crate::index_memory::hash_slots(
+            requested.len(),
+            std::mem::size_of::<(String, Vec<Sbbf>)>(),
+        )?)?;
+        let mut columns = HashMap::with_capacity(requested.len());
+        let mut byte_size = 0usize;
+        for name in requested {
+            if columns.contains_key(name) {
+                continue;
+            }
+            let count = Self::admit_remote_column(&metadata, name, &mut allocation)?;
+            let mut filters = Vec::with_capacity(count);
+            let mut complete = count != 0;
+            for group in metadata.row_groups() {
+                for column in group
+                    .columns()
+                    .iter()
+                    .filter(|column| column.column_descr().name() == name)
+                {
+                    let Some(offset) = column.bloom_filter_offset() else {
+                        complete = false;
+                        continue;
+                    };
+                    let offset = u64::try_from(offset).context("negative remote Bloom offset")?;
+                    let remaining = file_len
+                        .checked_sub(offset)
+                        .context("remote Bloom offset outside file")?;
+                    let header_len = remaining.min(64);
+                    let header_charge = allocation.temporary(usize::try_from(header_len)?)?;
+                    let header = store.get_range(&path, offset..offset + header_len).await?;
+                    let (length, prefix) = bloom_header(&header)?;
+                    let total = length
+                        .checked_add(prefix)
+                        .context("remote Bloom extent overflow")?;
+                    anyhow::ensure!(
+                        u64::try_from(total)? <= remaining,
+                        "truncated remote Bloom bitset"
+                    );
+                    if let Some(declared) = column.bloom_filter_length() {
+                        anyhow::ensure!(
+                            usize::try_from(declared)? == total,
+                            "remote Bloom footer/header lengths disagree"
+                        );
+                    }
+                    drop(header);
+                    drop(header_charge);
+                    let raw_charge = allocation.temporary(length)?;
+                    allocation.charge(length)?;
+                    let begin = offset
+                        .checked_add(u64::try_from(prefix)?)
+                        .context("remote Bloom offset overflow")?;
+                    let end = begin
+                        .checked_add(u64::try_from(length)?)
+                        .context("remote Bloom length overflow")?;
+                    let raw = store.get_range(&path, begin..end).await?;
+                    anyhow::ensure!(raw.len() == length, "truncated remote Bloom range");
+                    filters.push(Sbbf::new(&raw));
+                    byte_size = byte_size
+                        .checked_add(length)
+                        .context("remote Bloom payload overflow")?;
+                    drop(raw);
+                    drop(raw_charge);
+                }
+            }
+            if complete {
+                columns.insert(name.clone(), filters);
+            }
+        }
+        Ok(LoadedIndex::admitted(
+            Self { columns, byte_size },
+            allocation,
+        ))
+    }
+
+    fn admit_remote_column(
+        metadata: &ParquetMetaData,
+        name: &str,
+        allocation: &mut IndexAllocation,
+    ) -> Result<usize> {
+        let count = metadata
+            .row_groups()
+            .iter()
+            .map(|group| {
+                group
+                    .columns()
+                    .iter()
+                    .filter(|column| column.column_descr().name() == name)
+                    .count()
+            })
+            .sum::<usize>();
+        allocation.charge(
+            name.len()
+                .checked_add(crate::index_memory::slots(
+                    count,
+                    std::mem::size_of::<Sbbf>(),
+                )?)
+                .context("remote Bloom representation overflow")?,
+        )?;
+        Ok(count)
+    }
+
     async fn load_columns_from_store(
         store: Arc<dyn object_store::ObjectStore>,
         obj_path: object_store::path::Path,
@@ -203,6 +328,770 @@ impl BloomFilterSet {
 
         Ok(Self { columns, byte_size })
     }
+}
+
+// The managed decoder accepts a bounded subset of compact Thrift. This pass
+// borrows the wire bytes and uses bounded stack state; it allocates no vectors,
+// strings or metadata. Charges describe concrete decoded representations rather
+// than a multiplier of the wire length. Unknown allocation-bearing extensions
+// are rejected until their representation is accounted for.
+#[derive(Clone, Copy)]
+enum FooterShape {
+    File,
+    Schema,
+    Group,
+    Chunk,
+    Column,
+    Stats,
+    KeyValue,
+    Sorting,
+    Encoding,
+    SizeStats,
+    Logical,
+    LogicalFields,
+    Unit,
+    ColumnIndex,
+    OffsetIndex,
+    PageLocation,
+    FileCrypto,
+    EncryptionAlgorithm,
+    AesAlgorithm,
+    ColumnCrypto,
+    ColumnKey,
+}
+
+impl FooterShape {
+    const fn width(self) -> usize {
+        use parquet::file::metadata::{
+            ColumnChunkMetaData, FileMetaData, KeyValue, PageEncodingStats, RowGroupMetaData,
+            SortingColumn,
+        };
+        match self {
+            // Vendor exports actual private struct/enum widths, avoiding layout guesses.
+            Self::FileCrypto => parquet::file::metadata::file_crypto_metadata_width(),
+            Self::EncryptionAlgorithm => parquet::file::metadata::encryption_algorithm_width(),
+            Self::AesAlgorithm => parquet::file::metadata::aes_algorithm_width(),
+            Self::ColumnCrypto => {
+                std::mem::size_of::<parquet::file::column_crypto_metadata::ColumnCryptoMetaData>()
+            }
+            Self::ColumnKey => std::mem::size_of::<
+                parquet::file::column_crypto_metadata::EncryptionWithColumnKey,
+            >(),
+            Self::File => {
+                std::mem::size_of::<FileMetaData>() + std::mem::size_of::<ParquetMetaData>()
+            }
+            // SchemaElement is private upstream. These are its nine optional
+            // scalar fields, borrowed name and optional logical annotation,
+            // plus the final Arc<Type> allocation (including strong/weak counts).
+            Self::Schema => {
+                9 * std::mem::size_of::<Option<i32>>()
+                    + std::mem::size_of::<&str>()
+                    + std::mem::size_of::<Option<parquet::basic::LogicalType>>()
+                    + std::mem::size_of::<parquet::schema::types::Type>()
+                    + 2 * std::mem::size_of::<usize>()
+            }
+            Self::Group => std::mem::size_of::<RowGroupMetaData>(),
+            Self::Chunk | Self::Column => std::mem::size_of::<ColumnChunkMetaData>(),
+            Self::Stats => {
+                4 * std::mem::size_of::<Option<&[u8]>>()
+                    + 2 * std::mem::size_of::<Option<i64>>()
+                    + 2 * std::mem::size_of::<Option<bool>>()
+                    + std::mem::size_of::<parquet::file::statistics::Statistics>()
+            }
+            Self::KeyValue => std::mem::size_of::<KeyValue>(),
+            Self::Sorting => std::mem::size_of::<SortingColumn>(),
+            Self::Encoding => std::mem::size_of::<PageEncodingStats>(),
+            Self::SizeStats => {
+                std::mem::size_of::<Option<i64>>() + 2 * std::mem::size_of::<Option<Vec<i64>>>()
+            }
+            Self::Logical | Self::LogicalFields => {
+                std::mem::size_of::<parquet::basic::LogicalType>()
+            }
+            Self::Unit => std::mem::size_of::<parquet::basic::ColumnOrder>(),
+            Self::ColumnIndex => {
+                std::mem::size_of::<parquet::file::page_index::column_index::ColumnIndexMetaData>()
+                    + 5 * std::mem::size_of::<Vec<i64>>()
+                    + 2 * std::mem::size_of::<Vec<&[u8]>>()
+            }
+            Self::OffsetIndex => {
+                std::mem::size_of::<parquet::file::page_index::offset_index::OffsetIndexMetaData>()
+            }
+            Self::PageLocation => {
+                std::mem::size_of::<parquet::file::page_index::offset_index::PageLocation>()
+            }
+        }
+    }
+
+    fn field(self, id: i16) -> Result<FooterField> {
+        use FooterField::{Binary, Bool, Byte, Integer, List, LogicalValue, Struct};
+        use FooterShape::{
+            Chunk, Column, Encoding, Group, KeyValue, Logical, LogicalFields, Schema, SizeStats,
+            Sorting, Stats, Unit,
+        };
+        let field = match (self, id) {
+            (Self::File, 8) | (Self::FileCrypto, 1) => Struct(Self::EncryptionAlgorithm),
+            (Self::EncryptionAlgorithm, 1 | 2) => Struct(Self::AesAlgorithm),
+            (Chunk, 8) => Struct(Self::ColumnCrypto),
+            (Self::ColumnCrypto, 2) => Struct(Self::ColumnKey),
+            (Self::ColumnIndex, 1) => List(1, None),
+            (Self::ColumnKey, 1) | (Self::ColumnIndex, 2 | 3) | (Column, 3) => List(8, None),
+            (Self::ColumnIndex, 5..=7) | (Self::OffsetIndex, 2) | (SizeStats, 2 | 3) => {
+                List(6, None)
+            }
+            (Self::OffsetIndex, 1) => List(12, Some(Self::PageLocation)),
+            (Self::ColumnIndex, 4)
+            | (Self::PageLocation | Encoding, 1..=3)
+            | (Self::File, 1 | 3)
+            | (Schema, 1..=3 | 5..=9)
+            | (Group, 2 | 3 | 5..=7)
+            | (Chunk, 2 | 4..=7)
+            | (Column, 1 | 4..=7 | 9..=11 | 14 | 15)
+            | (Stats, 3 | 4)
+            | (Sorting | SizeStats, 1) => Integer,
+            (LogicalFields, 1 | 2) => LogicalValue,
+            (Self::File, 2) => List(12, Some(Schema)),
+            (Self::File, 4) => List(12, Some(Group)),
+            (Self::File, 5) | (Column, 8) => List(12, Some(KeyValue)),
+            (Self::File, 7) => List(12, Some(Unit)),
+            (Self::File, 6 | 9)
+            | (Self::FileCrypto | Self::ColumnKey, 2)
+            | (Self::AesAlgorithm | KeyValue, 1 | 2)
+            | (Schema, 4)
+            | (Chunk, 1 | 9)
+            | (Stats, 1 | 2 | 5 | 6) => Binary,
+            (Schema, 10) => Struct(Logical),
+            (Group, 1) => List(12, Some(Chunk)),
+            (Group, 4) => List(12, Some(Sorting)),
+            (Chunk, 3) => Struct(Column),
+            (Column, 2) => List(5, None),
+            (Column, 12) => Struct(Stats),
+            (Column, 13) => List(12, Some(Encoding)),
+            (Column, 16) => Struct(SizeStats),
+            (Self::AesAlgorithm, 3) | (Stats, 7 | 8) | (Sorting, 2 | 3) => Bool,
+            // Standard logical unions: all payloads are scalar/empty structs.
+            (Logical, 1..=17) | (Unit, 1..=3) => Struct(LogicalFields),
+            (Self::ColumnCrypto, 1) | (LogicalFields, 3) => Struct(Unit),
+            (LogicalFields, 4) => Byte,
+            _ => anyhow::bail!("managed Parquet footer has unsupported field {id}"),
+        };
+        Ok(field)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FooterField {
+    Integer,
+    Bool,
+    Byte,
+    Binary,
+    LogicalValue,
+    Struct(FooterShape),
+    List(u8, Option<FooterShape>),
+}
+
+struct FooterCursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    allocation: usize,
+    children: [usize; 64],
+    names: [usize; 64],
+    schema_depth: usize,
+    leaves: usize,
+    path_bytes: usize,
+    path_parts: usize,
+    index_values: usize,
+    schema_remaining: usize,
+    schema_children: usize,
+    encryption_algorithm: bool,
+}
+
+impl FooterCursor<'_> {
+    fn add(&mut self, bytes: usize) -> Result<()> {
+        self.allocation = self
+            .allocation
+            .checked_add(bytes)
+            .context("footer allocation overflow")?;
+        Ok(())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let byte = *self
+            .bytes
+            .get(self.position)
+            .context("truncated compact-Thrift footer")?;
+        self.position += 1;
+        Ok(byte)
+    }
+
+    fn varint(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for shift in (0..70).step_by(7) {
+            let byte = self.byte()?;
+            anyhow::ensure!(shift != 63 || byte <= 1, "compact-Thrift integer overflow");
+            value |= u64::from(byte & 127) << shift;
+            if byte & 128 == 0 {
+                return Ok(value);
+            }
+        }
+        anyhow::bail!("compact-Thrift integer overflow")
+    }
+
+    fn integer(&mut self) -> Result<i64> {
+        let value = self.varint()?;
+        Ok(i64::from_le_bytes((value >> 1).to_le_bytes()) ^ -i64::from(value & 1 != 0))
+    }
+
+    fn binary(&mut self) -> Result<usize> {
+        let len = usize::try_from(self.varint()?).context("footer string length overflow")?;
+        self.position = self
+            .position
+            .checked_add(len)
+            .context("footer string offset overflow")?;
+        anyhow::ensure!(self.position <= self.bytes.len(), "truncated footer string");
+        // Borrowed wire strings may become owned schema names, statistics or
+        // key/value strings. Fund two live copies during conversion.
+        self.add(crate::index_memory::slots(
+            2,
+            len + std::mem::size_of::<String>(),
+        )?)?;
+        Ok(len)
+    }
+
+    fn schema_element(&mut self, name: usize, children: usize, primitive: bool) -> Result<()> {
+        anyhow::ensure!(
+            children <= self.schema_remaining,
+            "schema child count exceeds remaining schema elements"
+        );
+        anyhow::ensure!(
+            !primitive || children == 0,
+            "primitive schema element has children"
+        );
+        self.schema_children = self
+            .schema_children
+            .checked_add(children)
+            .context("schema child count overflow")?;
+        self.add(crate::index_memory::slots(
+            children,
+            std::mem::size_of::<Arc<parquet::schema::types::Type>>(),
+        )?)?;
+        while self.schema_depth > 0 && self.children[self.schema_depth - 1] == 0 {
+            self.schema_depth -= 1;
+        }
+        if self.schema_depth > 0 {
+            self.children[self.schema_depth - 1] -= 1;
+        }
+        if primitive {
+            self.leaves += 1;
+            self.path_parts = self
+                .path_parts
+                .checked_add(self.schema_depth)
+                .context("schema path count overflow")?;
+            let ancestors = self.names[1..self.schema_depth.max(1)]
+                .iter()
+                .try_fold(0usize, |sum, n| {
+                    sum.checked_add(*n).context("schema path overflow")
+                })?;
+            self.path_bytes = self
+                .path_bytes
+                .checked_add(ancestors)
+                .and_then(|n| n.checked_add(name))
+                .context("schema path overflow")?;
+        } else {
+            anyhow::ensure!(
+                self.schema_depth < self.children.len(),
+                "managed Parquet schema exceeds 64 levels"
+            );
+            self.children[self.schema_depth] = children;
+            self.names[self.schema_depth] = name;
+            self.schema_depth += 1;
+        }
+        Ok(())
+    }
+
+    fn structure(&mut self, shape: FooterShape, depth: usize) -> Result<()> {
+        anyhow::ensure!(
+            depth < 64,
+            "managed compact-Thrift footer exceeds 64 levels"
+        );
+        self.add(shape.width())?;
+        let mut last = 0i16;
+        let mut seen = 0u64;
+        let mut name = 0;
+        let mut children = 0;
+        let mut primitive = false;
+        loop {
+            let header = self.byte()?;
+            let kind = header & 15;
+            if kind == 0 {
+                break;
+            }
+            let id = if header >> 4 == 0 {
+                i16::try_from(self.integer()?)?
+            } else {
+                last.checked_add(i16::from(header >> 4))
+                    .context("footer field overflow")?
+            };
+            anyhow::ensure!((1..64).contains(&id), "unsupported footer field identifier");
+            let bit = 1u64 << id;
+            anyhow::ensure!(seen & bit == 0, "duplicate compact-Thrift footer field");
+            seen |= bit;
+            let value = self.value(shape.field(id)?, kind, depth)?;
+            if matches!(shape, FooterShape::File) && id == 8 {
+                self.encryption_algorithm = true;
+            }
+            if matches!(shape, FooterShape::ColumnIndex) && (id == 2 || id == 3) {
+                self.index_values = self
+                    .index_values
+                    .checked_add(value)
+                    .context("column-index count overflow")?;
+            }
+            if matches!(shape, FooterShape::Schema) {
+                match id {
+                    1 => primitive = true,
+                    4 => name = value,
+                    5 => children = value,
+                    _ => {}
+                }
+            }
+            last = id;
+        }
+        if matches!(shape, FooterShape::Schema) {
+            self.schema_element(name, children, primitive)?;
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, field: FooterField, kind: u8, depth: usize) -> Result<usize> {
+        match field {
+            FooterField::Integer => {
+                anyhow::ensure!((4..=6).contains(&kind), "invalid footer integer type");
+                let value = self.integer()?;
+                Ok(usize::try_from(value).unwrap_or(0))
+            }
+            FooterField::Bool => {
+                anyhow::ensure!(kind == 1 || kind == 2, "invalid footer boolean");
+                Ok(0)
+            }
+            FooterField::Byte => {
+                anyhow::ensure!(kind == 3, "invalid footer byte");
+                self.byte()?;
+                Ok(0)
+            }
+            FooterField::Binary => {
+                anyhow::ensure!(kind == 8, "invalid footer string type");
+                self.binary()
+            }
+            FooterField::Struct(shape) => {
+                anyhow::ensure!(kind == 12, "invalid footer struct type");
+                self.structure(shape, depth + 1)?;
+                Ok(0)
+            }
+            FooterField::LogicalValue => match kind {
+                1 | 2 => Ok(0),
+                3 => {
+                    self.byte()?;
+                    Ok(0)
+                }
+                4..=6 => {
+                    self.integer()?;
+                    Ok(0)
+                }
+                8 => self.binary(),
+                12 => {
+                    self.structure(FooterShape::Unit, depth + 1)?;
+                    Ok(0)
+                }
+                _ => anyhow::bail!("unsupported logical annotation shape"),
+            },
+            FooterField::List(element, shape) => self.list(kind, element, shape, depth),
+        }
+    }
+
+    fn list(
+        &mut self,
+        kind: u8,
+        element: u8,
+        shape: Option<FooterShape>,
+        depth: usize,
+    ) -> Result<usize> {
+        anyhow::ensure!(kind == 9, "unsupported footer collection type");
+        let header = self.byte()?;
+        // Compact Thrift permits a zero header for an empty list; upstream
+        // accepts it without interpreting an element type. Boolean lists use
+        // either 1 or 2 across writers; all other element types must match.
+        anyhow::ensure!(
+            header == 0 || header & 15 == element || (element == 1 && header & 15 == 2),
+            "invalid footer list element type: expected {element}, got {} at {}",
+            header & 15,
+            self.position,
+        );
+        let count = if header >> 4 == 15 {
+            usize::try_from(self.varint()?)?
+        } else {
+            usize::from(header >> 4)
+        };
+        anyhow::ensure!(
+            count <= self.bytes.len() - self.position,
+            "footer list exceeds remaining wire bytes"
+        );
+        let width = shape.map_or(
+            if element == 8 {
+                std::mem::size_of::<String>()
+            } else {
+                8
+            },
+            FooterShape::width,
+        );
+        // Fund vector capacity and its old/new growth peak separately from
+        // the inline element/conversion representations charged by structure.
+        self.add(crate::index_memory::slots(
+            count,
+            width.checked_mul(2).context("footer vector overflow")?,
+        )?)?;
+        if matches!(shape, Some(FooterShape::Schema)) {
+            self.schema_remaining = count;
+        }
+        for _ in 0..count {
+            if matches!(shape, Some(FooterShape::Schema)) {
+                self.schema_remaining -= 1;
+            }
+            match shape {
+                Some(shape) => self.structure(shape, depth + 1)?,
+                None if element == 1 => {
+                    anyhow::ensure!(
+                        matches!(self.byte()?, 0..=2),
+                        "invalid page-index null boolean"
+                    );
+                }
+                None if element == 8 => {
+                    self.binary()?;
+                }
+                None => {
+                    self.integer()?;
+                }
+            }
+        }
+        if matches!(shape, Some(FooterShape::Schema)) {
+            anyhow::ensure!(
+                self.schema_children == count.saturating_sub(1),
+                "inconsistent flattened schema child counts"
+            );
+        }
+        Ok(count)
+    }
+}
+
+/// Admission bound for the pinned Parquet 59 footer decoder. Unknown
+/// extensions fail conservatively; callers must hold the resulting charge from
+/// before decoding until the metadata and decoder scratch have been dropped.
+/// The wire buffer itself needs its own exact-length admission.
+pub(crate) fn parquet_footer_allocation_bytes(bytes: &[u8]) -> Result<usize> {
+    footer_allocation_bytes(bytes, false)
+}
+
+/// Signed plaintext footers append one nonce and one GCM tag after `FileMetaData`.
+pub(crate) fn parquet_signed_footer_allocation_bytes(bytes: &[u8]) -> Result<usize> {
+    footer_allocation_bytes(bytes, true)
+}
+
+fn footer_allocation_bytes(bytes: &[u8], signed: bool) -> Result<usize> {
+    let mut cursor = FooterCursor {
+        bytes,
+        position: 0,
+        allocation: 0,
+        children: [0; 64],
+        names: [0; 64],
+        schema_depth: 0,
+        leaves: 0,
+        path_bytes: 0,
+        path_parts: 0,
+        index_values: 0,
+        schema_remaining: 0,
+        schema_children: 0,
+        encryption_algorithm: false,
+    };
+    cursor.structure(FooterShape::File, 0)?;
+    anyhow::ensure!(
+        cursor.position == bytes.len()
+            || (signed && cursor.encryption_algorithm && bytes.len() - cursor.position == 28),
+        "trailing compact-Thrift footer bytes"
+    );
+    let descriptor = std::mem::size_of::<parquet::schema::types::ColumnDescriptor>()
+        + 4 * std::mem::size_of::<usize>();
+    cursor.add(crate::index_memory::slots(cursor.leaves, descriptor)?)?;
+    cursor.add(crate::index_memory::slots(
+        cursor.path_parts,
+        2 * std::mem::size_of::<String>(),
+    )?)?;
+    cursor.add(
+        cursor
+            .path_bytes
+            .checked_mul(2)
+            .context("schema path overflow")?,
+    )?;
+    // Schema conversion's temporary DFS path has initial capacity sixteen,
+    // growing geometrically up to the admitted maximum depth.
+    cursor.add(128 * std::mem::size_of::<String>())?;
+    cursor.add(
+        std::mem::size_of::<parquet::schema::types::SchemaDescriptor>()
+            + 2 * std::mem::size_of::<usize>(),
+    )?;
+    Ok(cursor.allocation)
+}
+
+/// Allocation-free admission for the pinned Parquet page-index decoder.
+/// The exact wire buffer is charged separately. Unknown fields/types reject
+/// before the upstream decoder allocates page vectors or value arrays.
+pub(crate) fn parquet_page_index_allocation_bytes(
+    bytes: &[u8],
+    offset: bool,
+    physical_type: parquet::basic::Type,
+) -> Result<usize> {
+    let mut cursor = FooterCursor {
+        bytes,
+        position: 0,
+        allocation: 0,
+        children: [0; 64],
+        names: [0; 64],
+        schema_depth: 0,
+        leaves: 0,
+        path_bytes: 0,
+        path_parts: 0,
+        index_values: 0,
+        schema_remaining: 0,
+        schema_children: 0,
+        encryption_algorithm: false,
+    };
+    cursor.structure(
+        if offset {
+            FooterShape::OffsetIndex
+        } else {
+            FooterShape::ColumnIndex
+        },
+        0,
+    )?;
+    anyhow::ensure!(
+        cursor.position == bytes.len(),
+        "trailing page-index compact-Thrift bytes"
+    );
+    let width = match physical_type {
+        parquet::basic::Type::BOOLEAN => std::mem::size_of::<bool>(),
+        parquet::basic::Type::INT32 | parquet::basic::Type::FLOAT => 4,
+        parquet::basic::Type::INT64 | parquet::basic::Type::DOUBLE => 8,
+        parquet::basic::Type::INT96 => std::mem::size_of::<parquet::data_type::Int96>(),
+        // Byte-array values become packed min/max buffers plus offset vectors;
+        // binary() already admits the byte buffers and borrowed wire values.
+        parquet::basic::Type::BYTE_ARRAY | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY => {
+            std::mem::size_of::<usize>()
+        }
+    };
+    cursor.add(crate::index_memory::slots(cursor.index_values, width)?)?;
+    Ok(cursor.allocation)
+}
+
+fn admitted_footer(
+    path: &Path,
+    allocation: &IndexAllocation,
+) -> Result<(
+    ParquetMetaData,
+    Option<crate::cache_memory_pool::WorkerMemoryReservation>,
+)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    anyhow::ensure!(file_len >= 12, "truncated Parquet file");
+    file.seek(SeekFrom::End(-8))?;
+    let mut trailer = [0u8; 8];
+    file.read_exact(&mut trailer)?;
+    anyhow::ensure!(
+        &trailer[4..] == b"PAR1",
+        "managed Bloom decoder requires an unencrypted Parquet footer"
+    );
+    let length = usize::try_from(u32::from_le_bytes(trailer[..4].try_into()?))?;
+    let start = file_len
+        .checked_sub(8)
+        .and_then(|n| n.checked_sub(length as u64))
+        .context("invalid Parquet footer length")?;
+    anyhow::ensure!(start >= 4, "Parquet footer overlaps file header");
+    let raw_charge = allocation.temporary(length)?;
+    let mut raw = vec![0u8; length];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut raw)?;
+    let decoded_charge = allocation.temporary(parquet_footer_allocation_bytes(&raw)?)?;
+    let metadata = parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&raw)?;
+    drop(raw);
+    drop(raw_charge);
+    Ok((metadata, decoded_charge))
+}
+
+fn bloom_header(bytes: &[u8]) -> Result<(usize, usize)> {
+    let mut cursor = FooterCursor {
+        bytes,
+        position: 0,
+        allocation: 0,
+        children: [0; 64],
+        names: [0; 64],
+        schema_depth: 0,
+        leaves: 0,
+        path_bytes: 0,
+        path_parts: 0,
+        index_values: 0,
+        schema_remaining: 0,
+        schema_children: 0,
+        encryption_algorithm: false,
+    };
+    let mut last = 0i16;
+    let mut seen = 0u8;
+    let mut length = 0usize;
+    loop {
+        let header = cursor.byte()?;
+        if header == 0 {
+            break;
+        }
+        let id = if header >> 4 == 0 {
+            i16::try_from(cursor.integer()?)?
+        } else {
+            last.checked_add(i16::from(header >> 4))
+                .context("Bloom header field overflow")?
+        };
+        anyhow::ensure!((1..=4).contains(&id), "unsupported Bloom header field");
+        let bit = 1u8 << (id - 1);
+        anyhow::ensure!(seen & bit == 0, "duplicate Bloom header field");
+        seen |= bit;
+        if id == 1 {
+            anyhow::ensure!(header & 15 == 5, "invalid Bloom length type");
+            length = usize::try_from(cursor.integer()?).context("invalid Bloom bitset length")?;
+        } else {
+            anyhow::ensure!(header & 15 == 12, "invalid Bloom algorithm union");
+            anyhow::ensure!(
+                cursor.byte()? == 0x1c && cursor.byte()? == 0 && cursor.byte()? == 0,
+                "unsupported Bloom algorithm/hash/compression"
+            );
+        }
+        last = id;
+    }
+    anyhow::ensure!(
+        seen == 15 && (32..=128 * 1024 * 1024).contains(&length) && length.is_multiple_of(32),
+        "invalid Bloom bitset extent"
+    );
+    Ok((length, cursor.position))
+}
+
+fn read_bloom_admitted(
+    file: &mut std::fs::File,
+    column: &parquet::file::metadata::ColumnChunkMetaData,
+    allocation: &mut IndexAllocation,
+) -> Result<Option<Sbbf>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(offset) = column.bloom_filter_offset() else {
+        return Ok(None);
+    };
+    let offset = u64::try_from(offset).context("negative Bloom offset")?;
+    let remaining = file
+        .metadata()?
+        .len()
+        .checked_sub(offset)
+        .context("Bloom offset outside file")?;
+    let mut header = [0u8; 64];
+    let available = usize::try_from(remaining.min(header.len() as u64))?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut header[..available])?;
+    let (length, header_len) = bloom_header(&header[..available])?;
+    let total = length
+        .checked_add(header_len)
+        .context("Bloom extent overflow")?;
+    anyhow::ensure!(total as u64 <= remaining, "truncated Bloom bitset");
+    if let Some(declared) = column.bloom_filter_length() {
+        anyhow::ensure!(
+            usize::try_from(declared)? == total,
+            "Bloom footer/header lengths disagree"
+        );
+    }
+    let raw_charge = allocation.temporary(length)?;
+    // Admission failures propagate: treating budget exhaustion as missing Bloom
+    // coverage would mask the worker's capacity signal.
+    allocation.charge(length)?;
+    let mut raw = vec![0u8; length];
+    file.seek(SeekFrom::Start(offset + header_len as u64))?;
+    file.read_exact(&mut raw)?;
+    let bloom = Sbbf::new(&raw);
+    drop(raw);
+    drop(raw_charge);
+    Ok(Some(bloom))
+}
+
+fn load_local_bloom_admitted(
+    path: &Path,
+    mut allocation: IndexAllocation,
+) -> Result<LoadedIndex<BloomFilterSet>> {
+    let (metadata, footer_charge) = admitted_footer(path, &allocation)?;
+    let descriptors = metadata.file_metadata().schema_descr().columns();
+    let entry_width = std::mem::size_of::<(String, Vec<Sbbf>)>();
+    allocation.charge(crate::index_memory::hash_slots(
+        descriptors.len(),
+        entry_width,
+    )?)?;
+    let mut columns = HashMap::with_capacity(descriptors.len());
+    let mut file = std::fs::File::open(path)?;
+    let mut byte_size = 0usize;
+    for descriptor in descriptors {
+        let name = descriptor.name();
+        // Duplicate nested leaf names retain the raw loader's conservative
+        // semantics. One combined vector is safe only if every group is read.
+        if columns.contains_key(name) {
+            continue;
+        }
+        let copies = metadata
+            .row_groups()
+            .iter()
+            .try_fold(0usize, |count, group| {
+                count
+                    .checked_add(
+                        group
+                            .columns()
+                            .iter()
+                            .filter(|column| column.column_descr().name() == name)
+                            .count(),
+                    )
+                    .context("Bloom vector capacity overflow")
+            })?;
+        allocation.charge(
+            name.len()
+                .checked_add(crate::index_memory::slots(
+                    copies,
+                    std::mem::size_of::<Sbbf>(),
+                )?)
+                .context("Bloom column size overflow")?,
+        )?;
+        let mut filters = Vec::with_capacity(copies);
+        let mut complete = true;
+        for group in metadata.row_groups() {
+            for column in group
+                .columns()
+                .iter()
+                .filter(|column| column.column_descr().name() == name)
+            {
+                match read_bloom_admitted(&mut file, column, &mut allocation)? {
+                    Some(filter) => filters.push(filter),
+                    None => complete = false,
+                }
+            }
+        }
+        if complete {
+            for filter in &filters {
+                byte_size = byte_size
+                    .checked_add(filter.num_blocks() * 32)
+                    .context("Bloom payload size overflow")?;
+            }
+            columns.insert(name.to_owned(), filters);
+        }
+    }
+    drop(metadata);
+    drop(footer_charge);
+    Ok(LoadedIndex::admitted(
+        BloomFilterSet { columns, byte_size },
+        allocation,
+    ))
 }
 
 impl CacheableIndex for BloomFilterSet {
@@ -279,6 +1168,16 @@ impl CacheableIndex for BloomFilterSet {
         Ok(Self { columns, byte_size })
     }
 
+    fn load_admitted(
+        path: &Path,
+        pool: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Result<LoadedIndex<Self>> {
+        if pool.is_none() {
+            return Ok(LoadedIndex::untracked(Self::load_from_path(path)?));
+        }
+        load_local_bloom_admitted(path, IndexAllocation::new(pool)?)
+    }
+
     fn estimated_byte_size(&self) -> usize {
         self.byte_size
     }
@@ -303,6 +1202,111 @@ mod tests {
     use crate::catalog::BloomFilterColumnConfig;
     use crate::index_cache::{BloomFilterCache, CacheableIndex};
     use crate::segment::write_segment;
+
+    #[tokio::test]
+    async fn managed_bloom_charge_follows_reader_and_rejects_tight_footer_budget() {
+        let (_tmp, path) = setup_segment_with_bloom().await;
+        let pool = Arc::new(SharedCacheMemoryPool::new(16 * 1024 * 1024));
+        let loaded = Arc::new(BloomFilterSet::load_admitted(&path, Some(pool.clone())).unwrap());
+        assert!(loaded.reserved_bytes() >= loaded.estimated_byte_size());
+        assert!(loaded.reserved_bytes() > 0);
+        let pinned = loaded.clone();
+        drop(loaded);
+        assert!(pool.snapshot().metadata_bytes > 0);
+        drop(pinned);
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+        let tight = Arc::new(SharedCacheMemoryPool::new(1));
+        assert!(BloomFilterSet::load_admitted(&path, Some(tight.clone())).is_err());
+        assert_eq!(tight.snapshot().metadata_bytes, 0);
+    }
+
+    #[test]
+    fn page_index_accepts_upstream_boolean_wire_encodings() {
+        for list_type in [1, 2] {
+            for boolean in [0, 1, 2] {
+                let column = [
+                    0x19,
+                    0x10 | list_type,
+                    boolean,
+                    0x19,
+                    0x18,
+                    4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x19,
+                    0x18,
+                    4,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0x15,
+                    0,
+                    0,
+                ];
+                assert!(
+                    parquet_page_index_allocation_bytes(
+                        &column,
+                        false,
+                        parquet::basic::Type::INT32,
+                    )
+                    .is_ok()
+                );
+            }
+        }
+        let invalid = [0x19, 0x11, 3, 0];
+        assert!(
+            parquet_page_index_allocation_bytes(&invalid, false, parquet::basic::Type::INT32,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn page_index_shape_funds_physical_vectors_and_rejects_oversized_counts() {
+        let offset = [0x19, 0x1c, 0x16, 0, 0x15, 2, 0x16, 0, 0, 0];
+        let bytes = parquet_page_index_allocation_bytes(&offset, true, parquet::basic::Type::INT64)
+            .unwrap();
+        assert!(
+            bytes >= std::mem::size_of::<parquet::file::page_index::offset_index::PageLocation>()
+        );
+        let column = [
+            0x19, 0x11, 2, 0x19, 0x18, 4, 0, 0, 0, 0, 0x19, 0x18, 4, 1, 0, 0, 0, 0x15, 0, 0,
+        ];
+        assert!(
+            parquet_page_index_allocation_bytes(&column, false, parquet::basic::Type::INT32)
+                .unwrap()
+                > 8
+        );
+        assert!(
+            parquet_page_index_allocation_bytes(
+                &[0x19, 0xfc, 0xff, 0xff, 0xff, 0x7f],
+                true,
+                parquet::basic::Type::INT64
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn footer_shape_rejects_oversized_lists_and_varints_without_decoding() {
+        assert!(parquet_footer_allocation_bytes(&[0x29, 0xfc, 0xff, 0xff, 0xff, 0x7f]).is_err());
+        assert!(
+            parquet_footer_allocation_bytes(&[
+                0x15, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+            ])
+            .is_err()
+        );
+        // One root schema element claims two children that are not present.
+        assert!(parquet_footer_allocation_bytes(&[0x29, 0x1c, 0x58, 0]).is_err());
+        assert!(parquet_footer_allocation_bytes(&[0x29, 0x1c, 0x55, 4, 0, 0]).is_err());
+        // Standard encryption field eight is admitted; unknown file fields and
+        // unknown encryption algorithm variants must still fail before decoding.
+        assert!(parquet_footer_allocation_bytes(&[0x8c, 0, 0]).is_ok());
+        assert!(parquet_footer_allocation_bytes(&[0xac, 0, 0]).is_err());
+        assert!(parquet_footer_allocation_bytes(&[0x8c, 0x3c, 0, 0, 0]).is_err());
+    }
 
     /// Create a CSV with bloom-filter-eligible string columns and write a
     /// segment that has bloom filters enabled. Returns (tmp_dir, parquet_path).
@@ -927,4 +1931,52 @@ mod tests {
             }
         }
     }
+}
+
+/// Prefix extent and typed allocation for `FileCryptoMetaData` preceding ciphertext.
+/// Caller separately admits exact ciphertext and authenticated decrypted output.
+pub(crate) fn parquet_file_crypto_allocation(bytes: &[u8]) -> Result<(usize, usize)> {
+    let mut cursor = FooterCursor {
+        bytes,
+        position: 0,
+        allocation: 0,
+        children: [0; 64],
+        names: [0; 64],
+        schema_depth: 0,
+        leaves: 0,
+        path_bytes: 0,
+        path_parts: 0,
+        index_values: 0,
+        schema_remaining: 0,
+        schema_children: 0,
+        encryption_algorithm: false,
+    };
+    cursor.structure(FooterShape::FileCrypto, 0)?;
+    Ok((cursor.position, cursor.allocation))
+}
+
+/// Typed shape bound for decrypted `ColumnMetaData` before its upstream parse.
+/// Wire/output crypto buffers are admitted independently by the vendor callback.
+pub(crate) fn parquet_decrypted_column_allocation_bytes(bytes: &[u8]) -> Result<usize> {
+    let mut cursor = FooterCursor {
+        bytes,
+        position: 0,
+        allocation: 0,
+        children: [0; 64],
+        names: [0; 64],
+        schema_depth: 0,
+        leaves: 0,
+        path_bytes: 0,
+        path_parts: 0,
+        index_values: 0,
+        schema_remaining: 0,
+        schema_children: 0,
+        encryption_algorithm: false,
+    };
+    cursor.structure(FooterShape::Column, 0)?;
+    anyhow::ensure!(
+        cursor.position == bytes.len(),
+        "trailing decrypted column metadata bytes"
+    );
+    Ok(cursor.allocation)
 }

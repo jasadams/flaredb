@@ -328,6 +328,16 @@ pub trait Segment: Send + Sync {
         None
     }
 
+    /// Fallible count shortcut; managed implementations admit bitmap workspace.
+    fn filtered_count(&self, request: &AggregationRequest) -> Result<Option<usize>> {
+        Ok(self.build_filter(request).and_then(|filter| {
+            filter
+                .can_optimize_count()
+                .then(|| filter.count())
+                .flatten()
+        }))
+    }
+
     /// Whether this segment has a validity bitmap (upsert table).
     ///
     /// Segments with validity bitmaps must be queried individually (not

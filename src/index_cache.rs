@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 
 use crate::bloom_filter::BloomFilterSet;
+use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerCacheReclaimer};
+use crate::index_memory::{IndexAllocation, hash_slots, slots};
+pub use crate::index_memory::{IndexHandle, LoadedIndex};
 use crate::inverted_index::InvertedIndex;
 use crate::range_bitmap::RangeBitmap;
 use crate::star_tree::builder::StarTreeIndex;
@@ -21,6 +24,30 @@ pub trait CacheableIndex: Send + Sync + 'static {
     where
         Self: Sized;
 
+    /// Load with storage-owned admission and returned payload lifetime.
+    ///
+    /// # Errors
+    /// Rejects a managed load when this type has no admitted decoder.
+    fn load_admitted(
+        path: &Path,
+        pool: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Result<LoadedIndex<Self>>
+    where
+        Self: Sized,
+    {
+        anyhow::ensure!(
+            pool.is_none(),
+            "{} has no admitted decoder",
+            Self::cache_name()
+        );
+        Self::load_from_path(path).map(LoadedIndex::untracked)
+    }
+
+    /// Retire an idle lazy payload while a reader pins the index itself.
+    fn reclaim_cached_payload(&self) -> bool {
+        false
+    }
+
     /// Estimated in-memory byte size for cache accounting.
     fn estimated_byte_size(&self) -> usize;
 
@@ -29,8 +56,23 @@ pub trait CacheableIndex: Send + Sync + 'static {
 }
 
 impl CacheableIndex for StarTreeIndex {
+    fn load_admitted(
+        path: &Path,
+        pool: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Result<LoadedIndex<Self>> {
+        let mut allocation = IndexAllocation::new(pool)?;
+        allocation
+            .charge(std::mem::size_of::<LoadedIndex<Self>>() + 2 * std::mem::size_of::<usize>())?;
+        let value = Self::read_admitted(path, &mut allocation)?;
+        Ok(LoadedIndex::admitted(value, allocation))
+    }
+
     fn load_from_path(path: &Path) -> Result<Self> {
         Self::read_from(path)
+    }
+
+    fn reclaim_cached_payload(&self) -> bool {
+        self.metric_store.reclaim_cached_chunk()
     }
 
     fn estimated_byte_size(&self) -> usize {
@@ -43,6 +85,17 @@ impl CacheableIndex for StarTreeIndex {
 }
 
 impl CacheableIndex for InvertedIndex {
+    fn load_admitted(
+        path: &Path,
+        pool: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Result<LoadedIndex<Self>> {
+        let mut allocation = IndexAllocation::new(pool)?;
+        allocation
+            .charge(std::mem::size_of::<LoadedIndex<Self>>() + 2 * std::mem::size_of::<usize>())?;
+        let value = Self::read_admitted(&mut std::fs::File::open(path)?, &mut allocation)?;
+        Ok(LoadedIndex::admitted(value, allocation))
+    }
+
     fn load_from_path(path: &Path) -> Result<Self> {
         let mut file = std::fs::File::open(path)
             .with_context(|| format!("failed to open inverted index: {}", path.display()))?;
@@ -59,6 +112,17 @@ impl CacheableIndex for InvertedIndex {
 }
 
 impl CacheableIndex for RangeBitmap {
+    fn load_admitted(
+        path: &Path,
+        pool: Option<Arc<SharedCacheMemoryPool>>,
+    ) -> Result<LoadedIndex<Self>> {
+        let mut allocation = IndexAllocation::new(pool)?;
+        allocation
+            .charge(std::mem::size_of::<LoadedIndex<Self>>() + 2 * std::mem::size_of::<usize>())?;
+        let value = Self::deserialize_admitted(&mut std::fs::File::open(path)?, &mut allocation)?;
+        Ok(LoadedIndex::admitted(value, allocation))
+    }
+
     fn load_from_path(path: &Path) -> Result<Self> {
         let mut file = std::fs::File::open(path)
             .with_context(|| format!("failed to open range index: {}", path.display()))?;
@@ -96,6 +160,7 @@ pub struct IndexLruCache<T: CacheableIndex> {
     /// leaves this at its prior value, and a retained cache produces zero new
     /// misses on a repeated query.
     miss_count: AtomicU64,
+    memory_pool: Mutex<Option<Arc<SharedCacheMemoryPool>>>,
 }
 
 struct LruCacheInner<T> {
@@ -117,12 +182,14 @@ struct LruCacheInner<T> {
 
     /// Maximum total bytes allowed in the cache.
     max_bytes: usize,
+    metadata: IndexAllocation,
 }
 
 struct LruEntry<T> {
-    value: Arc<T>,
+    value: IndexHandle<T>,
     byte_size: usize,
     generation: IndexFileGeneration,
+    _key_memory: IndexAllocation,
 }
 
 /// Identity of the immutable file backing a decoded index. Path reuse after
@@ -164,8 +231,10 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                 access_order: VecDeque::new(),
                 current_bytes: 0,
                 max_bytes,
+                metadata: IndexAllocation::default(),
             }),
             miss_count: AtomicU64::new(0),
+            memory_pool: Mutex::new(None),
         }
     }
 
@@ -179,7 +248,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     /// 1. Check cache under lock, return immediately on hit.
     /// 2. Drop lock, load from disk (potentially slow).
     /// 3. Re-acquire lock, check if another thread loaded it (dedup), insert.
-    pub fn get_or_load(&self, idx_path: &Path) -> Result<Arc<T>> {
+    pub fn get_or_load(&self, idx_path: &Path) -> Result<IndexHandle<T>> {
         let cache_name = T::cache_name();
 
         // Profiling: timing fields are nanosecond-cheap and always computed;
@@ -230,7 +299,12 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         // miss — count it for index-load assertions in tests.
         self.miss_count.fetch_add(1, Ordering::Relaxed);
         let t_disk = std::time::Instant::now();
-        let index = T::load_from_path(idx_path).with_context(|| {
+        let pool = self
+            .memory_pool
+            .lock()
+            .map_err(|e| anyhow::anyhow!("index memory policy lock poisoned: {e}"))?
+            .clone();
+        let index = T::load_admitted(idx_path, pool).with_context(|| {
             format!("failed to load {cache_name} index: {}", idx_path.display())
         })?;
         let disk_load_us = t_disk.elapsed().as_micros();
@@ -253,9 +327,9 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         &self,
         idx_path: &Path,
         generation: IndexFileGeneration,
-        arc: Arc<T>,
+        arc: IndexHandle<T>,
         byte_size: usize,
-    ) -> Result<Arc<T>> {
+    ) -> Result<IndexHandle<T>> {
         let cache_name = T::cache_name();
         // Revalidate before deduplication/admission. A slow old-generation
         // fill must never substitute its row IDs for a newer resident index.
@@ -306,6 +380,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         // Only insert if the entry fits within the budget (it may not if
         // the single entry exceeds max_bytes, e.g. max_bytes=0).
         if inner.current_bytes + byte_size <= inner.max_bytes {
+            let key_memory = prepare_cache_entry(&mut inner, idx_path)?;
             inner.current_bytes += byte_size;
             inner.access_order.push_back(idx_path.to_path_buf());
             inner.entries.insert(
@@ -314,6 +389,7 @@ impl<T: CacheableIndex> IndexLruCache<T> {
                     value: Arc::clone(&arc),
                     byte_size,
                     generation,
+                    _key_memory: key_memory,
                 },
             );
         }
@@ -330,6 +406,37 @@ impl<T: CacheableIndex> IndexLruCache<T> {
         if let Ok(mut inner) = self.inner.lock() {
             remove_cached_entry(&mut inner, idx_path);
         }
+    }
+
+    /// Configure the worker policy before any index is loaded.
+    ///
+    /// # Errors
+    /// Rejects late configuration or a poisoned cache lock.
+    pub fn configure_memory(self: &Arc<Self>, pool: Arc<SharedCacheMemoryPool>) -> Result<()> {
+        anyhow::ensure!(
+            self.miss_count.load(Ordering::Relaxed) == 0,
+            "index memory policy must be configured before loads"
+        );
+        self.inner
+            .lock()
+            .map_err(|e| anyhow::anyhow!("index cache lock poisoned: {e}"))?
+            .metadata = IndexAllocation::new(Some(pool.clone()))?;
+        let reclaimer: Arc<dyn WorkerCacheReclaimer> = self.clone();
+        pool.register_cache_reclaimer(Arc::downgrade(&reclaimer));
+        *self
+            .memory_pool
+            .lock()
+            .map_err(|e| anyhow::anyhow!("index memory policy lock poisoned: {e}"))? = Some(pool);
+        Ok(())
+    }
+
+    /// Resource owner for storage transfer scratch before index decoding.
+    pub(crate) fn memory_pool(&self) -> Result<Option<Arc<SharedCacheMemoryPool>>> {
+        Ok(self
+            .memory_pool
+            .lock()
+            .map_err(|e| anyhow::anyhow!("index memory policy lock poisoned: {e}"))?
+            .clone())
     }
 
     /// Total bytes currently used by cached indexes.
@@ -351,6 +458,64 @@ impl<T: CacheableIndex> IndexLruCache<T> {
     /// query without new disk loads (no new misses).
     pub fn miss_count(&self) -> u64 {
         self.miss_count.load(Ordering::Relaxed)
+    }
+}
+
+fn prepare_cache_entry<T>(inner: &mut LruCacheInner<T>, path: &Path) -> Result<IndexAllocation> {
+    let count = inner
+        .entries
+        .len()
+        .checked_add(1)
+        .context("index cache entry count overflow")?;
+    let map_bytes = hash_slots(count, std::mem::size_of::<(PathBuf, LruEntry<T>)>())?;
+    let deque_slots = count
+        .checked_next_power_of_two()
+        .context("index cache order capacity overflow")?
+        .max(4);
+    let order_bytes = slots(deque_slots, std::mem::size_of::<PathBuf>())?;
+    let required = map_bytes
+        .checked_add(order_bytes)
+        .context("index cache metadata overflow")?;
+    let old_bytes = inner.metadata.reserved_bytes();
+    let _replacement = if required > old_bytes {
+        inner.metadata.temporary(old_bytes)?
+    } else {
+        None
+    };
+    inner.metadata.resize(required.max(old_bytes))?;
+    let mut key_memory = IndexAllocation::new(inner.metadata.pool().cloned())?;
+    key_memory.charge(slots(path.as_os_str().as_encoded_bytes().len(), 2)?)?;
+    inner.entries.try_reserve(1)?;
+    inner.access_order.try_reserve(1)?;
+    Ok(key_memory)
+}
+
+impl<T: CacheableIndex> WorkerCacheReclaimer for IndexLruCache<T> {
+    fn reclaim_one(&self) -> bool {
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return false;
+        };
+        let candidate = inner.access_order.iter().position(|path| {
+            inner
+                .entries
+                .get(path)
+                .is_some_and(|entry| Arc::strong_count(&entry.value) == 1)
+        });
+        let Some(position) = candidate else {
+            return inner
+                .entries
+                .values()
+                .any(|entry| entry.value.reclaim_cached_payload());
+        };
+        let Some(path) = inner.access_order.remove(position) else {
+            return false;
+        };
+        if let Some(entry) = inner.entries.remove(&path) {
+            inner.current_bytes -= entry.byte_size;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -387,7 +552,7 @@ impl<T: CacheableIndex> std::fmt::Debug for IndexLruCache<T> {
             .field("current_bytes", &bytes)
             .field("max_bytes", &max)
             .field("miss_count", &self.miss_count.load(Ordering::Relaxed))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -486,7 +651,7 @@ mod tests {
     fn replace_warm_generation<T: CacheableIndex>(
         path: &Path,
         replacement: &Path,
-    ) -> (Arc<T>, Arc<T>) {
+    ) -> (IndexHandle<T>, IndexHandle<T>) {
         let cache = IndexLruCache::<T>::new(usize::MAX);
         let generation = IndexFileGeneration::read(path).expect("original generation");
         let original = cache.get_or_load(path).expect("warm original");
@@ -555,6 +720,97 @@ mod tests {
             vec![Arc::new(StringArray::from(values))],
         )
         .expect("index fixture batch")
+    }
+
+    #[test]
+    fn managed_inverted_reader_keeps_charge_after_eviction_until_last_reader() {
+        let root = TempDir::new().expect("fixture directory");
+        let path = root.path().join("inverted.idx");
+        let index = InvertedIndex::build(&[string_batch(vec!["a", "b", "a"])], &["key".to_owned()])
+            .expect("build fixture");
+        index
+            .write_to(&mut std::fs::File::create(&path).expect("create index"))
+            .expect("write fixture");
+        let pool = Arc::new(SharedCacheMemoryPool::new(2 * 1024 * 1024));
+        let cache = Arc::new(InvertedIndexCache::new(1024 * 1024));
+        cache
+            .configure_memory(pool.clone())
+            .expect("configure worker");
+        let reader = cache.get_or_load(&path).expect("admitted load");
+        let charge = reader.reserved_bytes();
+        assert!(charge > 0);
+        assert_eq!(reader.lookup("key", "a").expect("index result").len(), 2);
+        cache.invalidate(&path);
+        drop(cache);
+        assert_eq!(pool.snapshot().metadata_bytes, charge);
+        assert!(
+            reader
+                .lookup("key", "b")
+                .expect("pinned index result")
+                .contains(1)
+        );
+        drop(reader);
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+    }
+
+    #[test]
+    fn managed_reader_rejects_huge_header_before_payload_read_and_releases_charge() {
+        let root = TempDir::new().expect("fixture directory");
+        let path = root.path().join("inverted.idx");
+        let mut wire = b"FLIDX\x01".to_vec();
+        wire.extend_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, wire).expect("write malformed header");
+        let pool = Arc::new(SharedCacheMemoryPool::new(1024));
+        let cache = Arc::new(InvertedIndexCache::new(1024));
+        cache
+            .configure_memory(pool.clone())
+            .expect("configure worker");
+        let error = cache
+            .get_or_load(&path)
+            .expect_err("header allocation must be denied");
+        assert!(error.chain().any(|cause| matches!(
+            cause.downcast_ref::<datafusion::common::DataFusionError>(),
+            Some(datafusion::common::DataFusionError::ResourcesExhausted(_))
+        )));
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
+    }
+
+    #[test]
+    fn pressure_reclaims_idle_index_and_preserves_pinned_reader() {
+        let root = TempDir::new().expect("fixture directory");
+        let pool = Arc::new(SharedCacheMemoryPool::new(2 * 1024 * 1024));
+        let cache = Arc::new(InvertedIndexCache::new(1024 * 1024));
+        cache
+            .configure_memory(pool.clone())
+            .expect("configure worker");
+        let mut paths = Vec::new();
+        for number in 0..2 {
+            let path = root.path().join(format!("{number}.idx"));
+            let index = InvertedIndex::build(&[string_batch(vec!["a", "b"])], &["key".to_owned()])
+                .expect("index fixture");
+            index
+                .write_to(&mut std::fs::File::create(&path).expect("create index"))
+                .expect("write index");
+            paths.push(path);
+        }
+        let pinned = cache.get_or_load(&paths[0]).expect("pinned load");
+        drop(cache.get_or_load(&paths[1]).expect("idle load"));
+        let before = pool.snapshot().metadata_bytes;
+        assert!(cache.reclaim_one());
+        assert!(pool.snapshot().metadata_bytes < before);
+        assert_eq!(cache.entry_count(), 1);
+        assert!(!cache.reclaim_one());
+        assert!(
+            pinned
+                .lookup("key", "a")
+                .expect("pinned indexed result")
+                .contains(0)
+        );
+        assert_eq!(cache.miss_count(), 2);
+        drop(pinned);
+        assert!(cache.reclaim_one());
+        drop(cache);
+        assert_eq!(pool.snapshot().metadata_bytes, 0);
     }
 
     #[cfg(unix)]

@@ -101,7 +101,7 @@ struct TableEntry {
 
 /// What SEAM 2 needs to build an [`crate::iceberg_startree::segment::IcebergStarTreeSegment`]
 /// for a resolved snapshot: the config and the artifact URL.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReadyArtifact {
     pub(crate) config: StarTreeConfig,
     pub(crate) artifact_url: Arc<str>,
@@ -321,6 +321,70 @@ impl IcebergStarTreeRegistry {
         };
         drop(tables);
         ready
+    }
+
+    pub(crate) fn ready_artifact_admitted(
+        &self,
+        qualified: &str,
+        snapshot_id: i64,
+        pool: Option<Arc<crate::cache_memory_pool::SharedCacheMemoryPool>>,
+    ) -> Result<Option<(ReadyArtifact, crate::index_memory::IndexAllocation)>> {
+        let tables = self
+            .tables
+            .read()
+            .map_err(|error| anyhow::anyhow!("index registry poisoned: {error}"))?;
+        let Some(entry) = tables.get(qualified) else {
+            return Ok(None);
+        };
+        let Some(snapshot) = entry.snapshots.get(&snapshot_id) else {
+            return Ok(None);
+        };
+        let (IcebergStarTreeStatus::Ready, Some(url)) = (snapshot.status, &snapshot.artifact_url)
+        else {
+            return Ok(None);
+        };
+        let config = &entry.config;
+        let mut bytes = config
+            .dimensions_split_order
+            .len()
+            .checked_mul(std::mem::size_of::<String>())
+            .and_then(|bytes| {
+                config
+                    .metric_aggregations
+                    .len()
+                    .checked_mul(std::mem::size_of::<
+                        crate::star_tree::config::MetricAggregation,
+                    >())
+                    .and_then(|slots| bytes.checked_add(slots))
+            })
+            .context("artifact config slots overflow")?;
+        for dimension in &config.dimensions_split_order {
+            bytes = bytes
+                .checked_add(dimension.len())
+                .context("artifact dimension extent overflow")?;
+        }
+        for metric in &config.metric_aggregations {
+            bytes = metric
+                .functions
+                .len()
+                .checked_mul(std::mem::size_of::<
+                    crate::star_tree::config::AggregationFunction,
+                >())
+                .and_then(|slots| bytes.checked_add(slots))
+                .and_then(|bytes| bytes.checked_add(metric.column.len()))
+                .context("artifact metric extent overflow")?;
+        }
+        let mut allocation = crate::index_memory::IndexAllocation::new(pool)?;
+        allocation.charge(bytes)?;
+        let selected = (
+            ReadyArtifact {
+                config: config.clone(),
+                artifact_url: Arc::clone(url),
+            },
+            allocation,
+        );
+        drop(tables);
+        Ok(Some(selected))
     }
 
     /// SEAM 1's synchronous gate: should the optimizer rewrite an aggregation

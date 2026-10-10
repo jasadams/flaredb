@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray,
+    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray,
 };
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -18,6 +18,47 @@ const AGG_MASK_COLUMN: &str = "_agg_mask";
 pub struct CubeIndexBuilder;
 
 impl CubeIndexBuilder {
+    pub(crate) const fn metric_value_width() -> usize {
+        std::mem::size_of::<MetricValue>()
+    }
+
+    pub(crate) fn level_count(config: &StarTreeConfig) -> Result<u32> {
+        1u32.checked_shl(u32::try_from(config.dimensions_split_order.len())?)
+            .context("cube dimension count exceeds u32 rollup mask")
+    }
+
+    pub(crate) fn output_schema(batch: &RecordBatch, config: &StarTreeConfig) -> SchemaRef {
+        build_output_schema(
+            &config.dimensions_split_order,
+            &resolve_metrics(config, &batch.schema()),
+        )
+    }
+
+    pub(crate) fn build_level(
+        batch: &RecordBatch,
+        config: &StarTreeConfig,
+        mask: u32,
+    ) -> Result<RecordBatch> {
+        let dimensions = &config.dimensions_split_order;
+        let metric_specs = resolve_metrics(config, &batch.schema());
+        let schema = build_output_schema(dimensions, &metric_specs);
+        let rolled_up = rolled_up_dims(mask, dimensions.len());
+        let group_dims: Vec<usize> = (0..dimensions.len())
+            .filter(|i| !rolled_up.contains(i))
+            .collect();
+        let groups = group_rows(batch, dimensions, &group_dims)?;
+        let mut rows = CubeRows::with_capacity(dimensions.len(), metric_specs.len(), groups.len());
+        for (group_key, row_indices) in &groups {
+            let mut dim_values = vec![String::new(); dimensions.len()];
+            for (key_idx, &dim_idx) in group_dims.iter().enumerate() {
+                dim_values[dim_idx].clone_from(&group_key[key_idx]);
+            }
+            let metric_values = aggregate_group(batch, &metric_specs, row_indices)?;
+            rows.push(mask.cast_signed(), &dim_values, &metric_values);
+        }
+        rows.into_record_batch(schema)
+    }
+
     /// Build a cube index from raw record batches and a star-tree config.
     ///
     /// Iterates all 2^N subsets of dimensions. For each subset, the set bits
@@ -35,7 +76,7 @@ impl CubeIndexBuilder {
 
         let dimensions = &config.dimensions_split_order;
         let num_dims = dimensions.len();
-        let num_subsets = 1u32 << num_dims;
+        let num_subsets = Self::level_count(config)?;
 
         let metric_specs = resolve_metrics(config, &merged.schema());
         let output_schema = build_output_schema(dimensions, &metric_specs);
@@ -46,7 +87,7 @@ impl CubeIndexBuilder {
             let rolled_up = rolled_up_dims(mask, num_dims);
             let group_dims: Vec<usize> = (0..num_dims).filter(|i| !rolled_up.contains(i)).collect();
 
-            let groups = group_rows(&merged, dimensions, &group_dims);
+            let groups = group_rows(&merged, dimensions, &group_dims)?;
 
             for (group_key, row_indices) in &groups {
                 let mut dim_values: Vec<String> = vec![String::new(); num_dims];
@@ -142,7 +183,7 @@ fn group_rows(
     batch: &RecordBatch,
     dimensions: &[String],
     group_dim_indices: &[usize],
-) -> Vec<(Vec<String>, Vec<usize>)> {
+) -> Result<Vec<(Vec<String>, Vec<usize>)>> {
     let num_rows = batch.num_rows();
     let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
 
@@ -154,49 +195,31 @@ fn group_rows(
             .map(|&dim_idx| {
                 batch
                     .column_by_name(&dimensions[dim_idx])
-                    .expect("dimension column should exist")
-                    .as_ref()
+                    .with_context(|| format!("cube dimension {} missing", dimensions[dim_idx]))
+                    .map(std::convert::AsRef::as_ref)
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         for row in 0..num_rows {
             let key: Vec<String> = dim_arrays
                 .iter()
                 .map(|col| extract_string(*col, row))
-                .collect();
+                .collect::<Result<_>>()?;
             groups.entry(key).or_default().push(row);
         }
     }
 
     let mut result: Vec<(Vec<String>, Vec<usize>)> = groups.into_iter().collect();
-    result.sort_by(|a, b| a.0.cmp(&b.0));
-    result
+    result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
 }
 
-fn extract_string(col: &dyn Array, row: usize) -> String {
+fn extract_string(col: &dyn Array, row: usize) -> Result<String> {
     if col.is_null(row) {
-        return String::new();
+        return Ok(String::new());
     }
-    match col.data_type() {
-        DataType::Utf8 => col.as_string::<i32>().value(row).to_owned(),
-        DataType::Utf8View => col.as_string_view().value(row).to_owned(),
-        DataType::LargeUtf8 => col.as_string::<i64>().value(row).to_owned(),
-        DataType::Int64 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64 downcast");
-            arr.value(row).to_string()
-        }
-        DataType::Int32 => {
-            let arr = col
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("Int32 downcast");
-            arr.value(row).to_string()
-        }
-        _ => format!("{col:?}[{row}]"),
-    }
+    datafusion::arrow::util::display::array_value_to_string(col, row)
+        .context("format cube dimension cell")
 }
 
 #[derive(Clone)]
@@ -369,8 +392,7 @@ fn hll_column(col: &dyn Array, rows: &[usize]) -> MetricValue {
     let mut sketch = HyperLogLog::new(hll::DEFAULT_LOG2M);
     for &row in rows {
         if !col.is_null(row) {
-            let val = hll::value_at_as_string(col, row);
-            sketch.insert_value(&val);
+            sketch.insert_array_value(col, row);
         }
     }
     MetricValue::Binary(sketch.serialize())
@@ -383,6 +405,13 @@ struct CubeRows {
 }
 
 impl CubeRows {
+    fn with_capacity(num_dims: usize, num_metrics: usize, rows: usize) -> Self {
+        Self {
+            masks: Vec::with_capacity(rows),
+            dim_columns: (0..num_dims).map(|_| Vec::with_capacity(rows)).collect(),
+            metric_columns: (0..num_metrics).map(|_| Vec::with_capacity(rows)).collect(),
+        }
+    }
     fn new(num_dims: usize, num_metrics: usize) -> Self {
         Self {
             masks: Vec::new(),
@@ -456,6 +485,7 @@ impl CubeRows {
 mod tests {
     use super::*;
     use crate::star_tree::config::MetricAggregation;
+    use datafusion::arrow::array::AsArray;
 
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -499,6 +529,48 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn numeric_rollup_groups_use_cell_values() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "dimension",
+            DataType::Float64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Float64Array::from(vec![1.25, 2.5, 1.25]))],
+        )
+        .unwrap();
+        let config = StarTreeConfig {
+            dimensions_split_order: vec!["dimension".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            }],
+            max_leaf_records: 100,
+        };
+        let grouped = CubeIndexBuilder::build_level(&batch, &config, 0).unwrap();
+        assert_eq!(grouped.num_rows(), 2);
+        assert_eq!(grouped.column(1).as_string::<i32>().value(0), "1.25");
+        assert_eq!(grouped.column(1).as_string::<i32>().value(1), "2.5");
+        assert_eq!(
+            grouped
+                .column(2)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .values(),
+            &[2, 1]
+        );
+        let total = CubeIndexBuilder::build_level(&batch, &config, 1).unwrap();
+        assert_eq!(total.num_rows(), 1);
+        assert_eq!(
+            total
+                .column(2)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .value(0),
+            3
+        );
     }
 
     #[test]

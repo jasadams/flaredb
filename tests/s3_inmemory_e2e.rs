@@ -461,9 +461,9 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
             .expect("create profiles");
         cat.save().expect("save");
     }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new(vec!["user_id".to_owned()]).expect("create primary-key store"),
+    ));
 
     let segment_id = flush_segment_to_s3(
         profiles_batch(0, TOTAL),
@@ -610,9 +610,9 @@ async fn compaction_fully_dead_deletes_s3_object() {
             .expect("create profiles");
         cat.save().expect("save");
     }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new(vec!["user_id".to_owned()]).expect("create primary-key store"),
+    ));
 
     let segment_id = flush_segment_to_s3(
         profiles_batch(0, TOTAL),
@@ -722,9 +722,9 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
             .expect("create profiles");
         cat.save().expect("save");
     }
-    let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
-        "user_id".to_owned(),
-    ])));
+    let upsert_mgr = Arc::new(std::sync::Mutex::new(
+        PartitionUpsertManager::new(vec!["user_id".to_owned()]).expect("create primary-key store"),
+    ));
 
     let mut event_segment_ids = Vec::new();
     let mut profile_segment_ids = Vec::new();

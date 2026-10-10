@@ -24,12 +24,20 @@ use crate::parquet_metadata_cache::ParquetMetadataCache;
 /// Modelled after [`crate::indexer::BackgroundIndexer`]: uses
 /// `Arc<RwLock<Catalog>>`, `AtomicBool` for shutdown, and a `JoinHandle` for
 /// the background loop.
+#[derive(Debug, Clone)]
+struct UpsertRetirementState {
+    primary_keys: crate::upsert::PkIndexRegistry,
+    bitmaps: crate::bitmap_registry::BitmapRegistry,
+    providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+}
+
 #[derive(Debug)]
 pub struct BackgroundRetentionTask {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
     decoded_column_cache: Option<Arc<DecodedColumnCache>>,
+    upsert_state: Option<UpsertRetirementState>,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -48,9 +56,26 @@ impl BackgroundRetentionTask {
             data_dir,
             parquet_metadata_cache,
             decoded_column_cache: None,
+            upsert_state: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
         }
+    }
+
+    /// Retire authoritative PK state under the same manager gate as upserts.
+    #[must_use]
+    pub fn with_upsert_registries(
+        mut self,
+        primary_keys: crate::upsert::PkIndexRegistry,
+        bitmaps: crate::bitmap_registry::BitmapRegistry,
+        providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+    ) -> Self {
+        self.upsert_state = Some(UpsertRetirementState {
+            primary_keys,
+            bitmaps,
+            providers,
+        });
+        self
     }
 
     /// Share the storage cache so expired segments release retained columns.
@@ -73,6 +98,7 @@ impl BackgroundRetentionTask {
         let data_dir = self.data_dir.clone();
         let parquet_metadata_cache = Arc::clone(&self.parquet_metadata_cache);
         let decoded_column_cache = self.decoded_column_cache.clone();
+        let upsert_state = self.upsert_state.clone();
         let shutdown = Arc::clone(&self.shutdown);
 
         let handle = tokio::spawn(async move {
@@ -86,13 +112,15 @@ impl BackgroundRetentionTask {
                     let data_dir_c = data_dir.clone();
                     let cache_c = Arc::clone(&parquet_metadata_cache);
                     let decoded_cache_c = decoded_column_cache.clone();
+                    let upsert_state_c = upsert_state.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        scan_and_delete_expired(
-                            &catalog_c,
-                            &data_dir_c,
-                            &cache_c,
-                            decoded_cache_c.as_deref(),
-                        );
+                        scan_expired(&RetentionContext {
+                            catalog: &catalog_c,
+                            data_dir: &data_dir_c,
+                            metadata: &cache_c,
+                            decoded: decoded_cache_c.as_deref(),
+                            upsert: upsert_state_c.as_ref(),
+                        });
                     })
                     .await
                     {
@@ -142,102 +170,185 @@ impl BackgroundRetentionTask {
 
 /// Collect expired segments (read lock), then delete each one individually
 /// (write lock per deletion).
+struct RetentionContext<'a> {
+    catalog: &'a Arc<RwLock<Catalog>>,
+    data_dir: &'a std::path::Path,
+    metadata: &'a ParquetMetadataCache,
+    decoded: Option<&'a DecodedColumnCache>,
+    upsert: Option<&'a UpsertRetirementState>,
+}
+
+#[cfg(test)]
 fn scan_and_delete_expired(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
-    parquet_metadata_cache: &ParquetMetadataCache,
-    decoded_column_cache: Option<&DecodedColumnCache>,
+    metadata: &ParquetMetadataCache,
+    decoded: Option<&DecodedColumnCache>,
 ) {
-    // Phase 1: Collect expired segments under a read lock.
-    let expired = match collect_expired_segments(catalog) {
+    scan_expired(&RetentionContext {
+        catalog,
+        data_dir,
+        metadata,
+        decoded,
+        upsert: None,
+    });
+}
+
+fn scan_expired(context: &RetentionContext<'_>) {
+    let expired = match collect_expired_segments(context.catalog) {
         Ok(expired) => expired,
-        Err(e) => {
-            tracing::warn!("retention: failed to scan for expired segments: {e:#}");
+        Err(error) => {
+            tracing::warn!("retention: failed to scan expired segments: {error:#}");
             return;
         }
     };
-
-    if expired.is_empty() {
-        return;
+    for (table, segment) in expired {
+        if let Err(error) = retire_segment(context, &table, &segment) {
+            tracing::error!(table, segment, "retention failed: {error:#}");
+        }
     }
+}
 
-    // Phase 2: Process deletions — delete files first, then update catalog.
-    //
-    // Ordering rationale: if we removed from the catalog first and then
-    // directory deletion failed, the segment files would become orphans
-    // (catalog no longer references them but they remain on disk). By
-    // deleting files first, a failure leaves the catalog entry intact so
-    // the next retention pass will retry.
-    for (table_name, segment_id) in expired {
-        // Step 1: Delete segment files from disk.
-        let segment_dir = data_dir.join("tables").join(&table_name).join(&segment_id);
-        // Capture canonical identity before unlinking, then invalidate after
-        // retirement so active fills cannot repopulate retained columns.
-        let parquet_path = segment_dir.join("data.parquet");
-        let retired_location = if decoded_column_cache.is_some() && parquet_path.exists() {
-            let canonical = match std::fs::canonicalize(&parquet_path) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::warn!(
-                        "retention: cannot resolve cache identity for {}: {error}",
-                        parquet_path.display()
-                    );
-                    continue;
-                }
-            };
-            Some(canonical.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        if segment_dir.exists()
-            && let Err(e) = crate::file_lifetime::with_local_mutation(|| {
-                std::fs::remove_dir_all(&segment_dir)?;
+fn selected_expired_segment(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment: &str,
+) -> anyhow::Result<Option<crate::catalog::SegmentMetadata>> {
+    let catalog = catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("retention catalog poisoned: {error}"))?;
+    let Some(metadata) = catalog.get_table(table) else {
+        return Ok(None);
+    };
+    let Some(retention) = metadata.retention_period() else {
+        return Ok(None);
+    };
+    let Some(selected) = metadata.segment(segment) else {
+        return Ok(None);
+    };
+    let expired = (selected.created_at + *retention < Utc::now()).then(|| selected.clone());
+    drop(catalog);
+    Ok(expired)
+}
+
+fn retirement_cache_location(
+    directory: &std::path::Path,
+    decoded: Option<&DecodedColumnCache>,
+) -> anyhow::Result<Option<String>> {
+    let parquet = directory.join("data.parquet");
+    if decoded.is_some() && parquet.exists() {
+        Ok(Some(
+            std::fs::canonicalize(parquet)?
+                .to_string_lossy()
+                .into_owned(),
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+fn retire_segment(
+    context: &RetentionContext<'_>,
+    table: &str,
+    segment: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let publication = context
+        .upsert
+        .map(|state| crate::bitmap_registry::publication_lock(&state.bitmaps, table))
+        .transpose()?;
+    let _publication = match publication.as_ref() {
+        Some(gate) => match gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(()),
+        },
+        None => None,
+    };
+    // Re-select under the publication gate; a stale scan must not remove a
+    // replaced descriptor or a table whose retention policy was changed.
+    let Some(selected) = selected_expired_segment(context.catalog, table, segment)? else {
+        return Ok(());
+    };
+    let directory = context.data_dir.join("tables").join(table).join(segment);
+    let parquet = directory.join("data.parquet");
+    let location = retirement_cache_location(&directory, context.decoded)?;
+    let manager = context
+        .upsert
+        .map(|state| {
+            state
+                .primary_keys
+                .read()
+                .map_err(|error| anyhow::anyhow!("PK registry poisoned: {error}"))
+                .map(|registry| registry.get(table).map(Arc::clone))
+        })
+        .transpose()?
+        .flatten();
+    let mut manager_guard = manager
+        .as_ref()
+        .map(|manager| {
+            manager
+                .lock()
+                .map_err(|error| anyhow::anyhow!("PK manager poisoned: {error}"))
+        })
+        .transpose()?;
+    // Catalog-first durability leaves retryable orphan files on unlink failure.
+    // A crash before this save cancels the retirement intent on recovery; a
+    // crash after it finishes the disk-key tombstones before ground-truth rebuild.
+    {
+        let mut catalog = context
+            .catalog
+            .write()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        let unchanged = catalog.get_table(table).is_some_and(|metadata| {
+            metadata.segment(segment) == Some(&selected)
+                && metadata
+                    .retention_period()
+                    .is_some_and(|period| selected.created_at + *period < Utc::now())
+        });
+        if !unchanged {
+            return Ok(());
+        }
+        if let Some(manager) = &manager_guard {
+            manager.prepare_retirement(segment)?;
+        }
+        if manager_guard.is_none() && directory.exists() {
+            crate::file_lifetime::with_local_mutation(|| {
+                std::fs::remove_dir_all(&directory)
+                    .with_context(|| format!("remove expired directory {}", directory.display()))?;
                 Ok(())
-            })
-        {
-            // Directory exists but could not be deleted (e.g. permissions).
-            // Skip this segment — catalog still references it, so the next
-            // retention pass will retry.
-            tracing::warn!(
-                "retention: failed to delete segment dir {}, skipping catalog removal: {e:#}",
-                segment_dir.display()
-            );
-            continue;
+            })?;
         }
-        if let Some(cache) = decoded_column_cache
-            && let Some(location) = retired_location
-        {
-            cache.invalidate_location(&location);
+        catalog.remove_segment(table, segment)?;
+        catalog.save()?;
+        drop(catalog);
+        if let Some(state) = context.upsert {
+            crate::bitmap_registry::remove_segment_bitmap(&state.bitmaps, table, segment)?;
         }
-        // Evict the segment's Parquet footer from the metadata cache so any
-        // in-flight reader that still holds a path reference does not see
-        // stale metadata after the file is gone.
-        parquet_metadata_cache.invalidate(&segment_dir.join("data.parquet"));
-        // If the directory doesn't exist, treat as already cleaned up and
-        // proceed to remove the stale catalog entry.
-
-        // Step 2: Remove from catalog and save (only after successful deletion).
-        {
-            let mut cat = match catalog.write() {
-                Ok(cat) => cat,
-                Err(e) => {
-                    tracing::error!("retention: catalog lock poisoned: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = cat.remove_segment(&table_name, &segment_id) {
-                tracing::warn!("retention: failed to remove segment: {e:#}");
-                continue;
-            }
-            if let Err(e) = cat.save() {
-                tracing::error!("retention: failed to save catalog: {e:#}");
-                continue;
-            }
-        }
-
-        tracing::info!("retention: deleted expired segment {segment_id} from table {table_name}");
     }
+    if let Some(manager) = manager_guard.as_deref_mut() {
+        manager.remove_segment(segment)?;
+        manager.flush()?;
+    }
+    drop(manager_guard);
+    if let Some(state) = context.upsert
+        && let Some(provider) =
+            crate::ingestion::mutable_table_provider::get_table_provider(&state.providers, table)
+    {
+        provider.refresh_immutable_from_catalog(context.catalog, table)?;
+    }
+    context.metadata.invalidate(&parquet);
+    if let (Some(cache), Some(location)) = (context.decoded, location) {
+        cache.invalidate_location(&location);
+    }
+    if directory.exists() {
+        crate::file_lifetime::with_local_mutation(|| {
+            std::fs::remove_dir_all(&directory)
+                .with_context(|| format!("remove retired directory {}", directory.display()))?;
+            Ok(())
+        })?;
+    }
+    tracing::info!(table, segment, "retired expired segment");
+    Ok(())
 }
 
 /// Scan all tables for segments that have exceeded their retention period.
@@ -679,5 +790,76 @@ mod tests {
             "retention_period should be None for old catalog without the field"
         );
         assert_eq!(table.segments().len(), 1);
+    }
+
+    #[test]
+    fn recovery_publication_gate_blocks_actual_retirement_and_rechecks_stale_policy() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog
+            .set_retention_period("events", chrono::Duration::try_days(1).unwrap())
+            .unwrap();
+        let original = segment_at("old", Utc::now() - chrono::Duration::try_days(2).unwrap());
+        catalog.add_segment("events", original.clone()).unwrap();
+        catalog.save().unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let state = UpsertRetirementState {
+            primary_keys: crate::upsert::new_pk_index_registry(),
+            bitmaps: crate::bitmap_registry::new_bitmap_registry(),
+            providers: crate::ingestion::mutable_table_provider::new_table_provider_registry(),
+        };
+        let metadata = ParquetMetadataCache::new(0);
+        let context = RetentionContext {
+            catalog: &catalog,
+            data_dir: directory.path(),
+            metadata: &metadata,
+            decoded: None,
+            upsert: Some(&state),
+        };
+        let gate = crate::bitmap_registry::publication_lock(&state.bitmaps, "events").unwrap();
+        let held = gate.try_lock().unwrap();
+        assert_eq!(collect_expired_segments(&catalog).unwrap().len(), 1);
+        retire_segment(&context, "events", "old").unwrap();
+        assert_eq!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segment("old"),
+            Some(&original)
+        );
+        drop(held);
+        catalog
+            .write()
+            .unwrap()
+            .clear_retention_period("events")
+            .unwrap();
+        retire_segment(&context, "events", "old").unwrap();
+        assert_eq!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segment("old"),
+            Some(&original)
+        );
+        catalog
+            .write()
+            .unwrap()
+            .set_retention_period("events", chrono::Duration::try_days(1).unwrap())
+            .unwrap();
+        retire_segment(&context, "events", "old").unwrap();
+        assert!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segment("old")
+                .is_none()
+        );
     }
 }

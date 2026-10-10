@@ -10,6 +10,8 @@ use super::builder::{
 };
 use super::config::AggregationFunction;
 use super::dictionary::DimensionDictionary;
+use crate::index_memory::{IndexAllocation, hash_slots, slots};
+use crate::ingestion::seal_resources::SealMemory;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -109,11 +111,16 @@ fn read_i32<R: Read>(r: &mut R) -> Result<i32> {
 
 const MAX_STRING_LEN: u32 = 10 * 1024 * 1024; // 10 MiB
 
-fn read_string<R: Read>(r: &mut R) -> Result<String> {
+fn read_string_admitted<R: Read>(
+    r: &mut R,
+    allocation: &mut IndexAllocation,
+    copies: usize,
+) -> Result<String> {
     let len = read_u32(r)?;
     if len > MAX_STRING_LEN {
         bail!("string length {len} exceeds maximum ({MAX_STRING_LEN})");
     }
+    allocation.charge(slots(len as usize, copies)?)?;
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)
         .with_context(|| format!("failed to read string of length {len}"))?;
@@ -209,33 +216,107 @@ fn compress_numeric_chunk(values: &[MetricValue], tag: u8) -> Result<(Vec<u8>, u
 #[allow(clippy::cast_possible_truncation)]
 fn compress_binary_chunk(values: &[MetricValue]) -> Result<(Vec<u8>, usize)> {
     let num_docs = values.len();
-
-    // First pass: collect all binary values to compute offsets and build
-    // the values area.
-    let mut values_area = Vec::new();
-    let mut offsets = Vec::with_capacity(num_docs);
-
-    for val in values {
-        let MetricValue::Binary(bytes) = val else {
+    let raw_bytes = metric_chunk_bytes(values, METRIC_TAG_BINARY)?;
+    let mut raw = Vec::with_capacity(raw_bytes);
+    raw.extend_from_slice(&(num_docs as u32).to_le_bytes());
+    let mut offset = 0u32;
+    for value in values {
+        let MetricValue::Binary(bytes) = value else {
             bail!("expected Binary metric value during chunk compression");
         };
-        offsets.push(values_area.len() as u32);
-        let vlen = bytes.len() as u32;
-        values_area.extend_from_slice(&vlen.to_le_bytes());
-        values_area.extend_from_slice(bytes);
+        raw.extend_from_slice(&offset.to_le_bytes());
+        offset = offset
+            .checked_add(u32::try_from(bytes.len())?)
+            .and_then(|offset| offset.checked_add(4))
+            .context("binary metric chunk offset overflow")?;
     }
-
-    // Build the chunk: header + offset table + values area.
-    let mut raw = Vec::with_capacity(4 + num_docs * 4 + values_area.len());
-    raw.extend_from_slice(&(num_docs as u32).to_le_bytes());
-    for &off in &offsets {
-        raw.extend_from_slice(&off.to_le_bytes());
+    for value in values {
+        let MetricValue::Binary(bytes) = value else {
+            bail!("expected Binary metric value during chunk compression");
+        };
+        raw.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
+        raw.extend_from_slice(bytes);
     }
-    raw.extend_from_slice(&values_area);
 
     let uncompressed_len = raw.len();
     let compressed = lz4_flex::compress(&raw);
     Ok((compressed, uncompressed_len))
+}
+
+fn metric_chunk_bytes(values: &[MetricValue], tag: u8) -> Result<usize> {
+    if tag != METRIC_TAG_BINARY {
+        return values
+            .len()
+            .checked_mul(8)
+            .context("numeric metric chunk size overflow");
+    }
+    let mut bytes = values
+        .len()
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(4))
+        .context("binary metric chunk size overflow")?;
+    for value in values {
+        let MetricValue::Binary(value) = value else {
+            bail!("expected binary metric value");
+        };
+        bytes = bytes
+            .checked_add(4)
+            .and_then(|bytes| bytes.checked_add(value.len()))
+            .context("binary metric chunk size overflow")?;
+    }
+    Ok(bytes)
+}
+
+fn write_metric_chunks(
+    w: &mut BufWriter<std::fs::File>,
+    values: &[MetricValue],
+    tag: u8,
+    memory: &SealMemory,
+) -> Result<()> {
+    let num_chunks = values.len().div_ceil(DOCS_PER_CHUNK);
+    write_u8(w, tag)?;
+    write_u32(w, u32::try_from(num_chunks)?)?;
+    let directory = w.stream_position()?;
+    for _ in 0..num_chunks {
+        for _ in 0..3 {
+            write_u32(w, 0)?;
+        }
+    }
+    let mut offset = 0u32;
+    for (chunk_idx, values) in values.chunks(DOCS_PER_CHUNK).enumerate() {
+        let raw_bytes = metric_chunk_bytes(values, tag)?;
+        let compressed_bytes = lz4_flex::block::get_maximum_output_size(raw_bytes);
+        let _scratch = memory.reserve(
+            raw_bytes
+                .checked_add(compressed_bytes)
+                .context("metric compression scratch overflow")?,
+        )?;
+        let (compressed, uncompressed_len) = if tag == METRIC_TAG_BINARY {
+            compress_binary_chunk(values)?
+        } else {
+            compress_numeric_chunk(values, tag)?
+        };
+        w.write_all(&compressed)
+            .context("write compressed metric chunk")?;
+        let end = w.stream_position()?;
+        let entry = directory
+            .checked_add(
+                u64::try_from(chunk_idx)?
+                    .checked_mul(12)
+                    .context("chunk directory overflow")?,
+            )
+            .context("chunk directory overflow")?;
+        w.seek(SeekFrom::Start(entry))?;
+        write_u32(w, offset)?;
+        let compressed_len = u32::try_from(compressed.len())?;
+        write_u32(w, compressed_len)?;
+        write_u32(w, u32::try_from(uncompressed_len)?)?;
+        w.seek(SeekFrom::Start(end))?;
+        offset = offset
+            .checked_add(compressed_len)
+            .context("metric compressed column exceeds u32 address space")?;
+    }
+    Ok(())
 }
 
 // ─── Serialization ─────────────────────────────────────────────────────
@@ -246,6 +327,11 @@ impl StarTreeIndex {
     /// Format v4: chunked LZ4-compressed metric columns.
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub fn write_to(&self, path: &Path) -> Result<()> {
+        self.write_to_with_memory(path, &SealMemory::default())
+    }
+
+    pub(crate) fn write_to_with_memory(&self, path: &Path, memory: &SealMemory) -> Result<()> {
+        let _writer_buffer = memory.reserve(8 * 1024)?;
         let file = std::fs::File::create(path)
             .with_context(|| format!("failed to create file: {}", path.display()))?;
         let mut w = BufWriter::new(file);
@@ -323,45 +409,7 @@ impl StarTreeIndex {
                 None => bail!("empty metric column {m_idx}"),
             };
 
-            let num_docs = col_values.len();
-            let num_chunks = num_docs.div_ceil(DOCS_PER_CHUNK);
-
-            write_u8(&mut w, tag)?;
-            #[allow(clippy::cast_possible_truncation)]
-            write_u32(&mut w, num_chunks as u32)?;
-
-            // Compress all chunks first to build the directory.
-            let mut compressed_chunks: Vec<(Vec<u8>, usize)> = Vec::with_capacity(num_chunks);
-            for chunk_idx in 0..num_chunks {
-                let start = chunk_idx * DOCS_PER_CHUNK;
-                let end = (start + DOCS_PER_CHUNK).min(num_docs);
-                let chunk_slice = &col_values[start..end];
-
-                let (compressed, uncompressed_len) = if tag == METRIC_TAG_BINARY {
-                    compress_binary_chunk(chunk_slice)?
-                } else {
-                    compress_numeric_chunk(chunk_slice, tag)?
-                };
-                compressed_chunks.push((compressed, uncompressed_len));
-            }
-
-            // Write chunk directory.
-            let mut running_offset: u32 = 0;
-            for (compressed, uncompressed_len) in &compressed_chunks {
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    write_u32(&mut w, running_offset)?; // compressed_offset
-                    write_u32(&mut w, compressed.len() as u32)?; // compressed_len
-                    write_u32(&mut w, *uncompressed_len as u32)?; // uncompressed_len
-                }
-                running_offset += compressed.len() as u32;
-            }
-
-            // Write concatenated compressed chunk data.
-            for (compressed, _) in &compressed_chunks {
-                w.write_all(compressed)
-                    .context("failed to write compressed metric chunk")?;
-            }
+            write_metric_chunks(&mut w, col_values, tag, memory)?;
         }
 
         // ── Rewrite header ──────────────────────────────────────────
@@ -393,11 +441,15 @@ impl StarTreeIndex {
     /// Dimension columns are fully loaded into bit-packed resident structs.
     /// Metric columns are NOT loaded — only their chunk directories are read.
     /// Actual metric data is read lazily via `FileMetricReader` on query.
-    #[allow(clippy::too_many_lines)]
     pub fn read_from(path: &Path) -> Result<Self> {
+        Self::read_admitted(path, &mut IndexAllocation::default())
+    }
+
+    pub(crate) fn read_admitted(path: &Path, allocation: &mut IndexAllocation) -> Result<Self> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("failed to open file: {}", path.display()))?;
-        let mut r = BufReader::new(file);
+        let _decode_buffer = allocation.temporary(8192)?;
+        let mut r = BufReader::with_capacity(8192, file);
 
         // ── Header ──────────────────────────────────────────────────
         let magic = read_u64(&mut r).context("failed to read magic number")?;
@@ -417,119 +469,30 @@ impl StarTreeIndex {
         let tree_offset = read_u64(&mut r)?;
         let columns_offset = read_u64(&mut r)?;
 
-        // ── Dimension dictionaries ──────────────────────────────────
-        let mut dictionaries = Vec::with_capacity(num_dimensions);
-        for _ in 0..num_dimensions {
-            let name = read_string(&mut r)?;
-            let num_values = read_u32(&mut r)?;
-            let mut values = Vec::with_capacity(num_values as usize);
-            for _ in 0..num_values {
-                values.push(read_string(&mut r)?);
-            }
-            dictionaries.push(DimensionDictionary::from_values(&name, values));
-        }
+        let dictionaries = read_dictionaries(&mut r, allocation, num_dimensions)?;
 
-        // ── Metric specs ────────────────────────────────────────────
-        let num_metrics_read = read_u32(&mut r)? as usize;
-        if num_metrics_read != num_metrics {
-            bail!(
-                "metric count mismatch: header says {num_metrics}, section says {num_metrics_read}"
-            );
-        }
-        let mut metric_specs = Vec::with_capacity(num_metrics);
-        for _ in 0..num_metrics {
-            let column_name = read_string(&mut r)?;
-            let func_byte = read_u8(&mut r)?;
-            let func = aggregation_function_from_u8(func_byte)?;
-            metric_specs.push((column_name, func));
-        }
+        let metric_specs = read_metric_specs(&mut r, allocation, num_metrics)?;
 
         // ── Tree nodes ──────────────────────────────────────────────
         r.seek(SeekFrom::Start(tree_offset))
             .context("failed to seek to tree section")?;
 
-        let mut nodes = Vec::with_capacity(num_nodes);
-        for _ in 0..num_nodes {
-            nodes.push(StarTreeNode {
-                dimension_id: read_i32(&mut r)?,
-                dimension_value: read_i32(&mut r)?,
-                start_doc_id: read_i32(&mut r)?,
-                end_doc_id: read_i32(&mut r)?,
-                aggregated_doc_id: read_i32(&mut r)?,
-                first_child_id: read_i32(&mut r)?,
-                last_child_id: read_i32(&mut r)?,
-            });
-        }
+        let nodes = read_nodes(&mut r, allocation, num_nodes)?;
 
         // ── Dimension columns: bit-packed ───────────────────────────
         r.seek(SeekFrom::Start(columns_offset))
             .context("failed to seek to columns section")?;
 
-        let mut dim_columns = Vec::with_capacity(num_dimensions);
-        for dict in &dictionaries {
-            let bit_width = read_u8(&mut r)?;
-            let packed_len = read_u32(&mut r)? as usize;
-            let mut packed = vec![0u8; packed_len];
-            r.read_exact(&mut packed)
-                .context("failed to read bit-packed dimension column")?;
+        let dim_columns = read_dimensions(&mut r, allocation, &dictionaries, num_docs)?;
 
-            let cardinality = dict.len();
-            dim_columns.push(BitPackedColumn {
-                data: packed,
-                bit_width,
-                cardinality,
-            });
-        }
+        let metric_column_metas = read_metric_directories(&mut r, allocation, num_metrics)?;
 
-        // ── Metric columns: read chunk directories only ─────────────
-        let mut metric_column_metas = Vec::with_capacity(num_metrics);
-
-        for _ in 0..num_metrics {
-            let tag = read_u8(&mut r)?;
-            let num_chunks = read_u32(&mut r)? as usize;
-
-            // Read chunk directory.
-            let mut chunks = Vec::with_capacity(num_chunks);
-            for _ in 0..num_chunks {
-                let compressed_offset = read_u32(&mut r)?;
-                let compressed_len = read_u32(&mut r)?;
-                let uncompressed_len = read_u32(&mut r)?;
-                chunks.push(ChunkEntry {
-                    compressed_offset,
-                    compressed_len,
-                    uncompressed_len,
-                });
-            }
-
-            // Record the current stream position as the base offset for
-            // chunk data. The chunk directory's compressed_offset values
-            // are relative to this position.
-            let base_offset = r
-                .stream_position()
-                .context("failed to get metric column base offset")?;
-
-            // Skip past the concatenated compressed chunk data.
-            let total_compressed: u64 = chunks.iter().map(|c| u64::from(c.compressed_len)).sum();
-            r.seek(SeekFrom::Current(
-                i64::try_from(total_compressed)
-                    .context("total compressed size exceeds i64::MAX")?,
-            ))
-            .context("failed to skip metric column chunk data")?;
-
-            metric_column_metas.push(MetricColumnMeta {
-                tag,
-                base_offset,
-                chunks,
-            });
-        }
-
-        // Open a file handle for positioned reads.
-        let file_for_reads = std::fs::File::open(path).with_context(|| {
-            format!("failed to re-open file for lazy reads: {}", path.display())
-        })?;
-
-        let metric_store =
-            MetricStore::File(FileMetricReader::new(file_for_reads, metric_column_metas));
+        // Preserve the opened immutable file identity for all lazy reads.
+        let metric_store = MetricStore::File(FileMetricReader::new_with_memory(
+            r.into_inner(),
+            metric_column_metas,
+            allocation.pool().cloned(),
+        ));
 
         Ok(Self {
             nodes,
@@ -540,6 +503,173 @@ impl StarTreeIndex {
             metric_store,
         })
     }
+}
+
+fn read_dictionaries<R: Read>(
+    r: &mut R,
+    allocation: &mut IndexAllocation,
+    num_dimensions: usize,
+) -> Result<Vec<DimensionDictionary>> {
+    // ── Dimension dictionaries ──────────────────────────────────
+    allocation.charge(slots(
+        num_dimensions,
+        std::mem::size_of::<DimensionDictionary>(),
+    )?)?;
+    let mut dictionaries = Vec::with_capacity(num_dimensions);
+    for _ in 0..num_dimensions {
+        let name = read_string_admitted(r, allocation, 2)?;
+        let num_values = read_u32(r)?;
+        allocation.charge(slots(num_values as usize, std::mem::size_of::<String>())?)?;
+        allocation.charge(hash_slots(
+            num_values as usize,
+            std::mem::size_of::<(String, i32)>(),
+        )?)?;
+        let mut values = Vec::with_capacity(num_values as usize);
+        for _ in 0..num_values {
+            values.push(read_string_admitted(r, allocation, 2)?);
+        }
+        dictionaries.push(DimensionDictionary::from_values(&name, values));
+    }
+
+    Ok(dictionaries)
+}
+
+fn read_metric_specs<R: Read>(
+    r: &mut R,
+    allocation: &mut IndexAllocation,
+    num_metrics: usize,
+) -> Result<Vec<(String, AggregationFunction)>> {
+    // ── Metric specs ────────────────────────────────────────────
+    let num_metrics_read = read_u32(r)? as usize;
+    if num_metrics_read != num_metrics {
+        bail!("metric count mismatch: header says {num_metrics}, section says {num_metrics_read}");
+    }
+    allocation.charge(slots(
+        num_metrics,
+        std::mem::size_of::<(String, AggregationFunction)>(),
+    )?)?;
+    let mut metric_specs = Vec::with_capacity(num_metrics);
+    for _ in 0..num_metrics {
+        let column_name = read_string_admitted(r, allocation, 1)?;
+        let func_byte = read_u8(r)?;
+        let func = aggregation_function_from_u8(func_byte)?;
+        metric_specs.push((column_name, func));
+    }
+
+    Ok(metric_specs)
+}
+
+fn read_nodes<R: Read>(
+    r: &mut R,
+    allocation: &mut IndexAllocation,
+    num_nodes: usize,
+) -> Result<Vec<StarTreeNode>> {
+    allocation.charge(slots(num_nodes, std::mem::size_of::<StarTreeNode>())?)?;
+    let mut nodes = Vec::with_capacity(num_nodes);
+    for _ in 0..num_nodes {
+        nodes.push(StarTreeNode {
+            dimension_id: read_i32(r)?,
+            dimension_value: read_i32(r)?,
+            start_doc_id: read_i32(r)?,
+            end_doc_id: read_i32(r)?,
+            aggregated_doc_id: read_i32(r)?,
+            first_child_id: read_i32(r)?,
+            last_child_id: read_i32(r)?,
+        });
+    }
+
+    Ok(nodes)
+}
+
+fn read_dimensions<R: Read>(
+    r: &mut R,
+    allocation: &mut IndexAllocation,
+    dictionaries: &[DimensionDictionary],
+    num_docs: usize,
+) -> Result<Vec<BitPackedColumn>> {
+    let num_dimensions = dictionaries.len();
+    allocation.charge(slots(
+        num_dimensions,
+        std::mem::size_of::<BitPackedColumn>(),
+    )?)?;
+    let mut dim_columns = Vec::with_capacity(num_dimensions);
+    for dict in dictionaries {
+        let bit_width = read_u8(r)?;
+        let packed_len = read_u32(r)? as usize;
+        anyhow::ensure!(
+            (1..=32).contains(&bit_width),
+            "invalid star-tree dimension bit width"
+        );
+        let expected = slots(num_docs, bit_width as usize)?.div_ceil(8);
+        anyhow::ensure!(
+            packed_len == expected,
+            "star-tree dimension extent differs from document count"
+        );
+        allocation.charge(packed_len)?;
+        let mut packed = vec![0u8; packed_len];
+        r.read_exact(&mut packed)
+            .context("failed to read bit-packed dimension column")?;
+
+        let cardinality = dict.len();
+        dim_columns.push(BitPackedColumn {
+            data: packed,
+            bit_width,
+            cardinality,
+        });
+    }
+
+    Ok(dim_columns)
+}
+
+fn read_metric_directories<R: Read + Seek>(
+    r: &mut R,
+    allocation: &mut IndexAllocation,
+    num_metrics: usize,
+) -> Result<Vec<MetricColumnMeta>> {
+    // ── Metric columns: read chunk directories only ─────────────
+    allocation.charge(slots(num_metrics, std::mem::size_of::<MetricColumnMeta>())?)?;
+    let mut metric_column_metas = Vec::with_capacity(num_metrics);
+
+    for _ in 0..num_metrics {
+        let tag = read_u8(r)?;
+        let num_chunks = read_u32(r)? as usize;
+
+        // Read chunk directory.
+        allocation.charge(slots(num_chunks, std::mem::size_of::<ChunkEntry>())?)?;
+        let mut chunks = Vec::with_capacity(num_chunks);
+        for _ in 0..num_chunks {
+            let compressed_offset = read_u32(r)?;
+            let compressed_len = read_u32(r)?;
+            let uncompressed_len = read_u32(r)?;
+            chunks.push(ChunkEntry {
+                compressed_offset,
+                compressed_len,
+                uncompressed_len,
+            });
+        }
+
+        // Record the current stream position as the base offset for
+        // chunk data. The chunk directory's compressed_offset values
+        // are relative to this position.
+        let base_offset = r
+            .stream_position()
+            .context("failed to get metric column base offset")?;
+
+        // Skip past the concatenated compressed chunk data.
+        let total_compressed: u64 = chunks.iter().map(|c| u64::from(c.compressed_len)).sum();
+        r.seek(SeekFrom::Current(
+            i64::try_from(total_compressed).context("total compressed size exceeds i64::MAX")?,
+        ))
+        .context("failed to skip metric column chunk data")?;
+
+        metric_column_metas.push(MetricColumnMeta {
+            tag,
+            base_offset,
+            chunks,
+        });
+    }
+
+    Ok(metric_column_metas)
 }
 
 /// Construct the metric output column name: `{column}_{FUNCTION}`.

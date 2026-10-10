@@ -56,7 +56,7 @@ fn schema() -> SchemaRef {
 #[derive(Debug)]
 struct InvalidateAfterScan {
     inner: SegmentTable,
-    bitmap: Arc<RwLock<RoaringBitmap>>,
+    bitmap: rust_olap::bitmap_registry::BitmapHandle,
     scans: AtomicUsize,
     projections: std::sync::Mutex<Vec<Option<Vec<usize>>>>,
 }
@@ -121,7 +121,9 @@ async fn mixed_sum_hll_share_one_captured_storage_visibility_snapshot() {
     let directory = tmp.path().join("tables/events/segment");
     std::fs::create_dir_all(&directory).unwrap();
     let schema = write_wide_mixed_fixture(&directory);
-    let bitmap = Arc::new(RwLock::new((0u32..2).collect::<RoaringBitmap>()));
+    let bitmap = Arc::new(rust_olap::bitmap_registry::OwnedBitmap::new(
+        (0u32..2).collect::<RoaringBitmap>(),
+    ));
     let segment = Arc::new(ParquetSegment::with_index_cache(
         directory,
         Arc::clone(&schema),
@@ -242,7 +244,7 @@ fn indexed_config() -> StarTreeConfig {
 async fn mixed_index_fixture() -> (
     tempfile::TempDir,
     SessionContext,
-    Arc<RwLock<RoaringBitmap>>,
+    rust_olap::bitmap_registry::BitmapHandle,
     std::path::PathBuf,
     Arc<rust_olap::column_cache::DecodedColumnCache>,
 ) {
@@ -684,7 +686,7 @@ async fn unchanged_genuine_index_stays_indexed_after_raw_admission() {
 struct RemoteIndexedFixture {
     _temporary: tempfile::TempDir,
     ctx: SessionContext,
-    bitmap: Arc<RwLock<RoaringBitmap>>,
+    bitmap: rust_olap::bitmap_registry::BitmapHandle,
     location: String,
     retirement_key: String,
     decoded: Arc<rust_olap::column_cache::DecodedColumnCache>,
@@ -1038,7 +1040,7 @@ async fn mutable_sealed_upsert_fixture() -> (
     tempfile::TempDir,
     SessionContext,
     Arc<rust_olap::ingestion::mutable_segment::MutableSegment>,
-    Arc<RwLock<RoaringBitmap>>,
+    rust_olap::bitmap_registry::BitmapHandle,
 ) {
     use rust_olap::ingestion::mutable_segment::MutableSegment;
     use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;

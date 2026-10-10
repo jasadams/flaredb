@@ -290,6 +290,38 @@ pub struct TransformConfig {
     pub expression: TransformExpression,
 }
 
+/// Preflight one streaming row before calling allocation-producing transforms.
+///
+/// String substrings cannot exceed the input bytes. Legacy dates have fixed
+/// 13-byte output; chrono directives have a bounded textual expansion for its
+/// supported timestamp range (64 bytes per pattern byte includes modifiers).
+pub fn streaming_allocation_bound(
+    payload_bytes: usize,
+    transforms: &[TransformConfig],
+) -> Result<usize> {
+    transforms.iter().try_fold(0usize, |total, transform| {
+        let text = match &transform.expression {
+            TransformExpression::Substr { .. } => payload_bytes,
+            TransformExpression::DateFormat { pattern, .. } => pattern
+                .len()
+                .checked_mul(64)
+                .context("date format capacity overflow")?,
+            TransformExpression::Legacy { .. } => 13,
+            TransformExpression::ToEpochSeconds { .. }
+            | TransformExpression::ToEpochMillis { .. } => 0,
+        };
+        // Builder data can coexist with the temporary formatted String; both
+        // grow geometrically. Header/null/offset/default capacities are fixed.
+        total
+            .checked_add(
+                text.checked_mul(6)
+                    .context("transform text capacity overflow")?,
+            )
+            .and_then(|bytes| bytes.checked_add(2048))
+            .context("transform allocation bound overflow")
+    })
+}
+
 impl TransformConfig {
     /// Convenience constructor for legacy-format configs.
     ///
@@ -865,7 +897,7 @@ fn derive_column_from_string(source: &dyn Array, function: TransformFunction) ->
 /// Derive a column by extracting a substring (expression-based).
 fn derive_column_substr(source: &dyn Array, start: usize, length: usize) -> Result<ArrayRef> {
     let len = source.len();
-    let mut builder = StringBuilder::with_capacity(len, len * length);
+    let mut builder = StringBuilder::with_capacity(len, 0);
 
     macro_rules! substr_loop {
         ($arr:expr) => {
@@ -2107,6 +2139,32 @@ mod tests {
     // ========================================================================
     // Expression-based apply_transforms tests
     // ========================================================================
+
+    #[test]
+    fn substr_huge_length_grows_only_for_visible_input() {
+        let transforms = vec![TransformConfig {
+            derived_column: "text_copy".to_owned(),
+            expression: TransformExpression::Substr {
+                column: "text".to_owned(),
+                start: 0,
+                length: usize::MAX,
+            },
+        }];
+        let input = StringArray::from(vec!["π tiny", "second"]);
+        let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(input)]).unwrap();
+        let bound = streaming_allocation_bound(32, &transforms).unwrap();
+        assert!(bound < 4096);
+        let result = apply_transforms(&batch, &transforms).unwrap();
+        let strings = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(strings.value(0), "π tiny");
+        assert_eq!(strings.value(1), "second");
+        assert!(strings.get_array_memory_size() < bound);
+    }
 
     #[test]
     fn apply_substr_transform() {

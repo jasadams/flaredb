@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use anyhow::Context as _;
 use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{ParquetFileMetrics, ParquetFileReaderFactory};
@@ -18,6 +19,8 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 
+use crate::cache_memory_pool::{SharedCacheMemoryPool, WorkerCacheReclaimer};
+use crate::index_memory::{IndexAllocation, hash_slots, slots};
 use crate::parquet_object_reader::ObjectStoreParquetReader;
 
 // ─── ParquetMetadataCache ─────────────────────────────────────────────────
@@ -44,6 +47,7 @@ struct CacheInner {
     entries: HashMap<CacheKey, CacheEntry>,
     access_order: VecDeque<CacheKey>,
     max_entries: usize,
+    metadata_memory: IndexAllocation,
 }
 
 /// Cache key discriminating the two segment-storage models.
@@ -72,6 +76,7 @@ struct CacheEntry {
     validation: Option<(u64, SystemTime)>,
     /// Original segment path, retained only with this bounded LRU entry.
     original_source: Option<PathBuf>,
+    key_memory: IndexAllocation,
 }
 
 impl fmt::Debug for ParquetMetadataCache {
@@ -98,9 +103,50 @@ impl ParquetMetadataCache {
                 entries: HashMap::new(),
                 access_order: VecDeque::new(),
                 max_entries,
+                metadata_memory: IndexAllocation::default(),
             }),
             miss_count: AtomicU64::new(0),
         }
+    }
+
+    /// Configure worker admission before metadata is loaded.
+    ///
+    /// # Errors
+    /// Rejects configuration after a retained entry exists, or insufficient
+    /// worker capacity for the cache headers.
+    pub fn configure_memory(
+        self: &Arc<Self>,
+        pool: Arc<SharedCacheMemoryPool>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Parquet metadata cache poisoned: {error}"))?;
+        anyhow::ensure!(
+            inner.entries.is_empty(),
+            "configure Parquet metadata admission before loading"
+        );
+        anyhow::ensure!(
+            inner.metadata_memory.pool().is_none(),
+            "Parquet metadata admission is already configured"
+        );
+        crate::parquet_memory::configure_metadata_reclamation(&pool);
+        let cache: Arc<dyn WorkerCacheReclaimer> = Arc::clone(self) as Arc<_>;
+        pool.register_cache_reclaimer(Arc::downgrade(&cache));
+        let mut memory = IndexAllocation::new(Some(pool))?;
+        memory.charge(std::mem::size_of::<CacheInner>())?;
+        inner.metadata_memory = memory;
+        drop(inner);
+        Ok(())
+    }
+
+    pub(crate) fn memory_pool(
+        &self,
+    ) -> parquet::errors::Result<Option<Arc<SharedCacheMemoryPool>>> {
+        let inner = self.inner.lock().map_err(|error| {
+            ParquetError::General(format!("Parquet metadata policy lock poisoned: {error}"))
+        })?;
+        Ok(inner.metadata_memory.pool().cloned())
     }
 
     /// Return cached metadata for `path` if the file's size and mtime still
@@ -156,7 +202,10 @@ impl ParquetMetadataCache {
                 _ => return None,
             }
         }
-        if let Some(original) = original_source {
+        if let Some(original) = original_source
+            && entry.original_source.as_deref() != Some(original)
+        {
+            entry.key_memory.charge(original.as_os_str().len()).ok()?;
             entry.original_source = Some(original.to_path_buf());
         }
         let arc = Arc::clone(&entry.metadata);
@@ -167,13 +216,15 @@ impl ParquetMetadataCache {
 
     /// Insert or replace the local-filesystem entry for `path`.  Thin `&Path`
     /// wrapper over [`Self::put_key`] (the unit-test-facing signature).
+    #[cfg(test)]
     fn put(&self, path: &Path, metadata: Arc<ParquetMetaData>, file_size: u64, mtime: SystemTime) {
         self.put_key(
             CacheKey::Local(path.to_path_buf()),
             metadata,
             Some((file_size, mtime)),
             None,
-        );
+        )
+        .expect("test metadata cache insertion");
     }
 
     /// Insert or replace the entry for `key`.  Evicts the LRU entry when
@@ -186,15 +237,15 @@ impl ParquetMetadataCache {
         metadata: Arc<ParquetMetaData>,
         validation: Option<(u64, SystemTime)>,
         original_source: Option<PathBuf>,
-    ) {
-        let Ok(mut inner) = self.inner.lock().map_err(|e| {
-            tracing::warn!("parquet metadata cache lock poisoned on put: {e}");
-        }) else {
-            return;
-        };
+    ) -> parquet::errors::Result<()> {
+        let mut inner = self.inner.lock().map_err(|error| {
+            ParquetError::General(format!(
+                "Parquet metadata cache poisoned on insert: {error}"
+            ))
+        })?;
 
         if inner.max_entries == 0 {
-            return;
+            return Ok(());
         }
 
         // Remove existing entry for this key (update case) so the new
@@ -215,6 +266,8 @@ impl ParquetMetadataCache {
             }
         }
 
+        let key_memory = prepare_metadata_entry(&mut inner, &key, original_source.as_deref())
+            .map_err(|error| ParquetError::External(error.into()))?;
         inner.access_order.push_back(key.clone());
         inner.entries.insert(
             key,
@@ -222,8 +275,11 @@ impl ParquetMetadataCache {
                 metadata,
                 validation,
                 original_source,
+                key_memory,
             },
         );
+        drop(inner);
+        Ok(())
     }
 
     /// Load metadata through a caller's already configured reader.
@@ -235,7 +291,7 @@ impl ParquetMetadataCache {
     ///
     /// # Errors
     /// Propagates the configured reader's metadata error without caching it.
-    pub async fn get_or_load_reader<F, Fut>(
+    pub(crate) async fn get_or_load_reader<F, Fut>(
         &self,
         key: &str,
         load: F,
@@ -244,13 +300,21 @@ impl ParquetMetadataCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = parquet::errors::Result<Arc<ParquetMetaData>>>,
     {
+        // Configured loaders must return storage-admitted metadata when the
+        // cache has a worker policy. Fund the temporary lookup key as well.
+        let mut key_memory = IndexAllocation::new(self.memory_pool()?).map_err(|error| {
+            ParquetError::General(format!("admit configured metadata key: {error}"))
+        })?;
+        key_memory.charge(key.len()).map_err(|error| {
+            ParquetError::General(format!("admit configured metadata key: {error}"))
+        })?;
         let cache_key = CacheKey::Configured(key.to_owned());
         if let Some(cached) = self.get_if_valid_key(&cache_key, None) {
             return Ok(cached);
         }
         self.miss_count.fetch_add(1, Ordering::Relaxed);
         let metadata = load().await?;
-        self.put_key(cache_key, Arc::clone(&metadata), None, None);
+        self.put_key(cache_key, Arc::clone(&metadata), None, None)?;
         Ok(metadata)
     }
 
@@ -280,23 +344,45 @@ impl ParquetMetadataCache {
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
         use sha2::{Digest as _, Sha256};
 
-        let options = options.cloned().unwrap_or_default();
+        let default_options = ArrowReaderOptions::default();
+        let options = options.unwrap_or(&default_options);
+        let mut request_memory = IndexAllocation::new(self.memory_pool()?)
+            .map_err(|error| ParquetError::General(error.to_string()))?;
+        // Fixed-size digest keys, lookup clone, and both reader path owners.
+        let path_bytes = metadata.location.as_ref().len();
+        request_memory
+            .charge(
+                path_bytes
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(512))
+                    .ok_or_else(|| {
+                        ParquetError::General("native metadata request size overflow".into())
+                    })?,
+            )
+            .map_err(|error| ParquetError::General(error.to_string()))?;
         let mut reader =
             ObjectStoreParquetReader::new(Arc::clone(store), metadata.location.clone())
-                .with_file_size(metadata.size);
+                .with_file_size(metadata.size)
+                .with_memory(self.memory_pool()?);
         if options.file_decryption_properties().is_some() {
-            return reader.get_metadata(Some(&options)).await;
+            self.miss_count.fetch_add(1, Ordering::Relaxed);
+            return reader.get_metadata(Some(options)).await;
         }
-        let decoding = format!("{:?}", options.metadata_options());
-        let decoding = format!("{:x}", Sha256::digest(decoding.as_bytes()));
-        let footer_key = format!(
-            "native|{authority}|{}|{}|{}|{:?}|{:?}|{decoding}",
-            metadata.location,
-            metadata.size,
-            metadata.last_modified,
-            metadata.e_tag,
-            metadata.version,
-        );
+        let mut identity = Sha256::new();
+        crate::parquet_memory::hash_debug(
+            &mut identity,
+            &(
+                authority,
+                &metadata.location,
+                metadata.size,
+                metadata.last_modified,
+                &metadata.e_tag,
+                &metadata.version,
+                options.metadata_options(),
+            ),
+        )
+        .map_err(|_| ParquetError::General("hash native metadata identity".into()))?;
+        let footer_key = format!("native|{:x}", identity.finalize());
         let columns = options.column_index_policy();
         let offsets = options.offset_index_policy();
         let key = format!("{footer_key}|columns:{columns:?}|offsets:{offsets:?}");
@@ -315,8 +401,18 @@ impl ParquetMetadataCache {
             return Ok(footer);
         }
         self.get_or_load_reader(&key, || async {
+            if let Some(pool) = self.memory_pool()? {
+                return crate::parquet_memory::upgrade_admitted_metadata(
+                    &mut reader,
+                    &footer,
+                    pool,
+                    options,
+                )
+                .await
+                .map_err(|error| ParquetError::External(error.into()));
+            }
             let mut indexes = ParquetMetaDataReader::new_with_metadata((*footer).clone())
-                .with_arrow_reader_options(Some(&options));
+                .with_arrow_reader_options(Some(options));
             indexes.load_page_index(&mut reader).await?;
             Ok(Arc::new(indexes.finish()?))
         })
@@ -365,8 +461,14 @@ impl ParquetMetadataCache {
         path: &Path,
         original_source: Option<&Path>,
     ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        let mut stat_memory = IndexAllocation::new(self.memory_pool()?)
+            .map_err(|error| ParquetError::General(error.to_string()))?;
+        stat_memory
+            .charge(path.as_os_str().len())
+            .map_err(|error| ParquetError::General(error.to_string()))?;
         let stat_path = path.to_path_buf();
         let (current_size, mtime) = tokio::task::spawn_blocking(move || {
+            let _memory = stat_memory;
             let metadata = std::fs::metadata(&stat_path).map_err(|error| {
                 ParquetError::General(format!("stat {}: {error}", stat_path.display()))
             })?;
@@ -381,6 +483,13 @@ impl ParquetMetadataCache {
         .await
         .map_err(|error| ParquetError::General(format!("local footer stat worker: {error}")))??;
 
+        let mut request_memory = IndexAllocation::new(self.memory_pool()?)
+            .map_err(|error| ParquetError::General(error.to_string()))?;
+        request_memory
+            .charge(path.as_os_str().len().checked_mul(2).ok_or_else(|| {
+                ParquetError::General("local metadata request size overflow".into())
+            })?)
+            .map_err(|error| ParquetError::General(error.to_string()))?;
         let cached = original_source.map_or_else(
             || self.get_if_valid(path, current_size, mtime),
             |original| {
@@ -401,27 +510,20 @@ impl ParquetMetadataCache {
             .to_str()
             .ok_or_else(|| ParquetError::General(format!("non-UTF-8 path: {}", path.display())))?;
         let obj_path = object_store::path::Path::from(path_str.trim_start_matches('/'));
-        let mut reader =
-            ObjectStoreParquetReader::new(Arc::clone(store), obj_path).with_file_size(current_size);
+        let mut reader = ObjectStoreParquetReader::new(Arc::clone(store), obj_path)
+            .with_file_size(current_size)
+            .with_memory(self.memory_pool()?);
 
-        let metadata = ParquetMetaDataReader::new()
-            .with_page_index_policy(PageIndexPolicy::Optional)
-            .load_and_finish(&mut reader, current_size)
-            .await
-            .map_err(|e| {
-                ParquetError::General(format!("load parquet metadata for {}: {e}", path.display()))
-            })?;
-        let arc = Arc::new(metadata);
-
-        match original_source {
-            Some(original) => self.put_key(
-                CacheKey::Local(path.to_path_buf()),
-                Arc::clone(&arc),
-                Some((current_size, mtime)),
-                Some(original.to_path_buf()),
-            ),
-            None => self.put(path, Arc::clone(&arc), current_size, mtime),
-        }
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let arc = reader.get_metadata(Some(&options)).await.map_err(|e| {
+            ParquetError::General(format!("load parquet metadata for {}: {e}", path.display()))
+        })?;
+        self.put_key(
+            CacheKey::Local(path.to_path_buf()),
+            Arc::clone(&arc),
+            Some((current_size, mtime)),
+            original_source.map(Path::to_path_buf),
+        )?;
 
         Ok(arc)
     }
@@ -471,19 +573,15 @@ impl ParquetMetadataCache {
             .map_err(|e| ParquetError::General(format!("head object for {location_key}: {e}")))?;
         let real_size = head.size;
 
-        let mut reader =
-            ObjectStoreParquetReader::new(Arc::clone(store), key.clone()).with_file_size(real_size);
+        let mut reader = ObjectStoreParquetReader::new(Arc::clone(store), key.clone())
+            .with_file_size(real_size)
+            .with_memory(self.memory_pool()?);
 
-        let metadata = ParquetMetaDataReader::new()
-            .with_page_index_policy(PageIndexPolicy::Optional)
-            .load_and_finish(&mut reader, real_size)
-            .await
-            .map_err(|e| {
-                ParquetError::General(format!("load parquet metadata for {location_key}: {e}"))
-            })?;
-        let arc = Arc::new(metadata);
-
-        self.put_key(cache_key, Arc::clone(&arc), None, None);
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let arc = reader.get_metadata(Some(&options)).await.map_err(|e| {
+            ParquetError::General(format!("load parquet metadata for {location_key}: {e}"))
+        })?;
+        self.put_key(cache_key, Arc::clone(&arc), None, None)?;
 
         Ok(arc)
     }
@@ -516,6 +614,107 @@ impl ParquetMetadataCache {
     pub fn miss_count(&self) -> u64 {
         self.miss_count.load(Ordering::Relaxed)
     }
+}
+
+impl WorkerCacheReclaimer for ParquetMetadataCache {
+    fn reclaim_one(&self) -> bool {
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return false;
+        };
+        let Some(position) = inner.access_order.iter().position(|key| {
+            inner
+                .entries
+                .get(key)
+                .is_some_and(|entry| Arc::strong_count(&entry.metadata) == 1)
+        }) else {
+            return false;
+        };
+        let Some(key) = inner.access_order.remove(position) else {
+            return false;
+        };
+        inner.entries.remove(&key);
+        drop(inner);
+        crate::parquet_memory::reap_expired_metadata();
+        true
+    }
+}
+
+fn prepare_metadata_entry(
+    inner: &mut CacheInner,
+    key: &CacheKey,
+    source: Option<&Path>,
+) -> anyhow::Result<IndexAllocation> {
+    let key_bytes = match key {
+        CacheKey::Local(path) => path.as_os_str().len(),
+        CacheKey::Immutable(value) | CacheKey::Configured(value) => value.len(),
+    };
+    let mut key_memory = IndexAllocation::new(inner.metadata_memory.pool().cloned())?;
+    key_memory.charge(
+        key_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(source.map_or(0, |path| path.as_os_str().len())))
+            .context("Parquet metadata key allocation overflow")?,
+    )?;
+    let needed = inner
+        .entries
+        .len()
+        .checked_add(1)
+        .context("Parquet metadata cache entry count overflow")?;
+    let map_grows = needed > inner.entries.capacity();
+    let order_grows = needed > inner.access_order.capacity();
+    let map_bytes = hash_slots(
+        if map_grows {
+            needed
+        } else {
+            inner.entries.capacity()
+        },
+        std::mem::size_of::<(CacheKey, CacheEntry)>(),
+    )?;
+    let order_capacity = if order_grows {
+        needed
+            .max(4)
+            .checked_next_power_of_two()
+            .context("Parquet metadata LRU capacity overflow")?
+    } else {
+        inner.access_order.capacity()
+    };
+    let order_bytes = slots(order_capacity, std::mem::size_of::<CacheKey>())?;
+    let target = std::mem::size_of::<CacheInner>()
+        .checked_add(map_bytes)
+        .and_then(|bytes| bytes.checked_add(order_bytes))
+        .context("Parquet metadata cache header allocation overflow")?;
+    let replacement_bytes = if map_grows {
+        hash_slots(
+            inner.entries.capacity(),
+            std::mem::size_of::<(CacheKey, CacheEntry)>(),
+        )?
+    } else {
+        0
+    }
+    .checked_add(if order_grows {
+        slots(
+            inner.access_order.capacity(),
+            std::mem::size_of::<CacheKey>(),
+        )?
+    } else {
+        0
+    })
+    .context("Parquet metadata cache replacement allocation overflow")?;
+    let _old_headers = inner.metadata_memory.temporary(replacement_bytes)?;
+    inner.metadata_memory.resize(target)?;
+    if map_grows {
+        inner
+            .entries
+            .try_reserve(needed - inner.entries.len())
+            .context("grow admitted Parquet metadata cache")?;
+    }
+    if order_grows {
+        inner
+            .access_order
+            .try_reserve_exact(order_capacity - inner.access_order.len())
+            .context("grow admitted Parquet metadata LRU")?;
+    }
+    Ok(key_memory)
 }
 
 /// Move `key` to the back (most-recently-used end) of the access-order deque.
@@ -699,7 +898,8 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         };
 
         let mut inner = ObjectStoreParquetReader::new(Arc::clone(&self.store), obj_location)
-            .with_file_size(file_size);
+            .with_file_size(file_size)
+            .with_memory(self.cache.memory_pool()?);
 
         if let Some(hint) = metadata_size_hint {
             inner = inner.with_footer_size_hint(hint);
@@ -812,6 +1012,14 @@ impl AsyncFileReader for CachedParquetReader {
                 let path = path.clone();
                 let original_source = original_source.clone();
                 async move {
+                    if options.is_some_and(|options| options.file_decryption_properties().is_some())
+                    {
+                        let object_path = object_store::path::Path::from_filesystem_path(&path)
+                            .map_err(|error| ParquetError::General(error.to_string()))?;
+                        return cache
+                            .get_or_load_native(&store, &object_path, "file://", options)
+                            .await;
+                    }
                     cache
                         .get_or_load_local(&store, &path, original_source.as_deref())
                         .await
@@ -822,6 +1030,12 @@ impl AsyncFileReader for CachedParquetReader {
                 let path = path.clone();
                 let location_key = location_key.clone();
                 async move {
+                    if options.is_some_and(|options| options.file_decryption_properties().is_some())
+                    {
+                        return cache
+                            .get_or_load_native(&store, &path, &location_key, options)
+                            .await;
+                    }
                     cache
                         .get_or_load_immutable(&store, &path, &location_key)
                         .await
@@ -1029,6 +1243,66 @@ mod tests {
     }
 
     // ── Unit tests: cache correctness ────────────────────────────────────
+
+    #[tokio::test]
+    async fn disabled_metadata_cache_still_admits_and_tracks_pinned_footer() {
+        use datafusion::execution::memory_pool::MemoryPool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_test_parquet(directory.path(), "managed.parquet");
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(4 * 1024 * 1024, 0, 0).unwrap());
+        let cache = Arc::new(ParquetMetadataCache::new(0));
+        cache.configure_memory(pool.clone()).unwrap();
+        let metadata = cache.get_or_load(&store, &path).await.unwrap();
+        assert_eq!(metadata.file_metadata().num_rows(), 5);
+        assert!(pool.snapshot().metadata_bytes > 0);
+        let schema = metadata.file_metadata().schema_descr_ptr();
+        drop(cache);
+        drop(metadata);
+        crate::parquet_memory::reap_expired_metadata();
+        assert!(
+            pool.reserved() > 0,
+            "detached schema must retain footer admission"
+        );
+        drop(schema);
+        crate::parquet_memory::reap_expired_metadata();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn managed_metadata_quota_failure_releases_partial_load_and_allows_retry() {
+        use crate::cache_memory_pool::WorkerMemoryKind;
+        use datafusion::execution::memory_pool::MemoryPool;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_test_parquet(directory.path(), "managed.parquet");
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let pool = Arc::new(SharedCacheMemoryPool::with_policy(4 * 1024 * 1024, 0, 0).unwrap());
+        let cache = Arc::new(ParquetMetadataCache::new(0));
+        cache.configure_memory(pool.clone()).unwrap();
+        let cache_headers = pool.reserved();
+        let blocker = pool
+            .try_reserve(WorkerMemoryKind::IngestionBuffers, pool.available_bytes())
+            .unwrap();
+        assert!(
+            cache.get_or_load(&store, &path).await.is_err(),
+            "load must reject allocations when the worker is full"
+        );
+        drop(blocker);
+        crate::parquet_memory::reap_expired_metadata();
+        assert_eq!(
+            pool.reserved(),
+            cache_headers,
+            "failed load must release temporary metadata charges"
+        );
+        let metadata = cache.get_or_load(&store, &path).await.unwrap();
+        assert_eq!(metadata.file_metadata().num_rows(), 5);
+        drop(metadata);
+        drop(cache);
+        crate::parquet_memory::reap_expired_metadata();
+        assert_eq!(pool.reserved(), 0);
+    }
 
     #[test]
     fn cache_miss_on_first_get() {
@@ -2316,11 +2590,22 @@ mod versioned_footer_tests {
         let source = ParquetSource::new(schema)
             .with_table_parquet_options(options)
             .with_parquet_file_reader_factory(Arc::new(factory));
+        let decoded_cache = cache.memory_pool().unwrap().map_or_else(
+            || Arc::new(crate::column_cache::DecodedColumnCache::new(budget)),
+            |pool| {
+                crate::column_cache::DecodedColumnCache::with_memory_pool(
+                    budget,
+                    pool,
+                    std::num::NonZeroUsize::MIN,
+                )
+            },
+        );
         let source = crate::cached_parquet_source::CachedParquetSource::new(
             Arc::new(source),
-            Arc::new(crate::column_cache::DecodedColumnCache::new(budget)),
+            decoded_cache,
             "s3://page-index-fixture/".to_owned(),
         )
+        .with_admitted_metadata_reader()
         .with_metadata_cache(Arc::clone(cache));
         assert!(
             source.filter().is_none(),
@@ -2374,11 +2659,28 @@ mod versioned_footer_tests {
 
     #[tokio::test]
     async fn native_selective_datafusion_scan_reuses_prefetched_page_indexes() {
-        for budget in [0, 1024 * 1024] {
+        for (budget, managed) in [
+            (0, false),
+            (1024 * 1024, false),
+            (0, true),
+            (1024 * 1024, true),
+        ] {
             let (bytes, physical, _) = indexed_bytes(4);
             let indexes = index_region(&physical);
             let (recording, store, actual) = published(bytes).await;
             let cache = Arc::new(ParquetMetadataCache::new(16));
+            if managed {
+                cache
+                    .configure_memory(Arc::new(
+                        crate::cache_memory_pool::SharedCacheMemoryPool::with_policy(
+                            16 << 20,
+                            0,
+                            0,
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap();
+            }
             let mut cold_misses = 0;
             for execution in 0..2 {
                 let (ctx, plan) = selective_page_index_plan(&cache, &store, &actual, budget, true);
