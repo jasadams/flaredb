@@ -76,6 +76,12 @@ does not establish that these ignored cases passed. Honor each test's documented
 prerequisites and blockers when selecting cases for those gates.
 Cargo dependency caching is keyed by the Rust toolchain and dependency/config
 inputs; cache hits never skip validation commands.
+To address the observed hosted-runner disk exhaustion while linking tests, the
+workflow removes only unused preinstalled Android, .NET, GHCup, and CodeQL SDK
+directories from its disposable GitHub-hosted Ubuntu VM before checkout/build.
+It logs filesystem capacity before and after cleanup and disk usage on failure.
+This CI-only capacity preparation preserves Rust/native build tools, repository
+data, the compiler pin, default profiles/features, and every validation gate.
 The workflow has only `contents: read`, persists no checkout credentials, and
 cancels obsolete runs for the same PR. It does not publish artifacts or deploy.
 Treat `Executable validation` as passing only after all steps finish successfully

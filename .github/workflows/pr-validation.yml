@@ -17,6 +17,15 @@ jobs:
     name: Executable validation
     runs-on: ubuntu-latest
     steps:
+      - name: Make room for Rust test executables
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          # Fixed allowlist of unused SDKs on this disposable hosted Ubuntu VM.
+          # Keep Rust, native compilers/linkers, CMake, and repository data intact.
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Check out exact PR head
         uses: actions/checkout@v4
         with:
@@ -51,3 +60,13 @@ jobs:
 
       - name: Run default-profile tests
         run: scripts/dev-build cargo test --locked
+
+      - name: Report disk usage after failure
+        if: failure()
+        run: |
+          df -h
+          for path in target "$HOME/.cargo" "$RUNNER_TEMP"; do
+            if [ -d "$path" ]; then
+              du -sh -- "$path"
+            fi
+          done
