@@ -1276,7 +1276,12 @@ async fn scenario(upsert: bool) -> Result<()> {
         }],
         max_leaf_records: 1,
     };
-    sink.set_table_star_tree_config("events", &config).await?;
+    // Advertise mutually exclusive logical table configurations. The physical
+    // artifact is still built below for both modes so upsert must bypass its
+    // unbound pre-deduplication index and retirement must protect the artifact.
+    if !upsert {
+        sink.set_table_star_tree_config("events", &config).await?;
+    }
     if upsert {
         let config = rust_olap::upsert::UpsertConfig {
             mode: rust_olap::upsert::UpsertMode::Full,
@@ -1286,6 +1291,13 @@ async fn scenario(upsert: bool) -> Result<()> {
         };
         sink.set_table_upsert_config("events", &config).await?;
     }
+    let advertised = sink.load_owned_table("events").await?;
+    let properties = advertised.metadata().properties();
+    ensure!(
+        properties.contains_key(rust_olap::iceberg_sink::PROP_STAR_TREE_CONFIG) == !upsert
+            && properties.contains_key(rust_olap::iceberg_sink::PROP_UPSERT_CONFIG) == upsert,
+        "fixture must advertise mutually exclusive append/upsert configuration before reader start: upsert={upsert} properties={properties:?}"
+    );
     build_index(&env, &config).await?;
     let journal = tempfile::tempdir()?;
     let mut gate = RetirementCatalog::open(journal.path(), policy.clone(), true)?;
@@ -1936,8 +1948,10 @@ async fn indexed_sum(query: &ManagedQuery, expected: i64, upsert: bool) -> Resul
     let path = rust_olap::query_path::extract_query_path(&plan);
     if upsert {
         ensure!(
-            path.indexed_segments == 0,
-            "upsert snapshot used an unbound pre-dedup index"
+            path.indexed_segments == 0
+                && (path.scan_segments > 0
+                    || path.path == rust_olap::query_path::QueryPath::DataFusionScan),
+            "upsert snapshot must use validity-aware raw fallback, not an unbound pre-dedup index: {path:?}"
         );
     } else {
         ensure!(
