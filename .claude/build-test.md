@@ -44,6 +44,50 @@ server for its entire lifetime. Do not stop an existing build to adopt this setu
 ## Pre-commit Check
 - `cargo fmt --check && scripts/dev-build cargo clippy --locked && scripts/dev-build cargo test --locked`
 
+## Pull request executable validation
+
+`.github/workflows/pr-validation.yml` runs on every pull request, including drafts
+and changes to source, tests, Cargo manifests/lockfiles, vendored dependencies,
+and other executable inputs. It checks out the exact PR head SHA and verifies it,
+uses Rust 1.98.0 (above `Cargo.toml`'s minimum `rust-version` of 1.95) with rustfmt
+and clippy, then runs these gates in order:
+
+```bash
+cargo fmt --check
+scripts/dev-build cargo check --locked --tests
+scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
+scripts/dev-build cargo test --locked
+```
+
+The CI toolchain matches the locally validated compiler. Rolling stable selected
+Rust 1.99.0 and introduced strict `double_must_use` failures in `async_trait`
+expansions plus an atomic `fetch_update` deprecation failure; compiler/lint
+upgrades require explicit review and validation. Rust 1.99 compatibility is tracked
+separately in **FLA-155**.
+To reproduce CI locally, install Rust 1.98.0 with rustfmt and clippy and insert
+`+1.98.0` immediately after `cargo` in each command above. The pin preserves all
+strict lint and test gates; it does not establish compatibility with newer Rust.
+
+Tests use the default profile and features. Strict clippy covers production
+library/binary targets; the separate test/example lint backlog remains FLA-140.
+The regular suite leaves `#[ignore]` external-storage/backend cases unexecuted.
+Those require separate integration gates against real MinIO/Iceberg services,
+including the required container runtime and backend setup; green regular CI
+does not establish that these ignored cases passed. Honor each test's documented
+prerequisites and blockers when selecting cases for those gates.
+Cargo dependency caching is keyed by the Rust toolchain and dependency/config
+inputs; cache hits never skip validation commands.
+To address the observed hosted-runner disk exhaustion while linking tests, the
+workflow removes only unused preinstalled Android, .NET, GHCup, and CodeQL SDK
+directories from its disposable GitHub-hosted Ubuntu VM before checkout/build.
+It logs filesystem capacity before and after cleanup and disk usage on failure.
+This CI-only capacity preparation preserves Rust/native build tools, repository
+data, the compiler pin, default profiles/features, and every validation gate.
+The workflow has only `contents: read`, persists no checkout credentials, and
+cancels obsolete runs for the same PR. It does not publish artifacts or deploy.
+Treat `Executable validation` as passing only after all steps finish successfully
+for the current PR head; an empty, skipped, cancelled, or older check is no pass.
+
 ## Efficient validation for backlog-fast
 
 `backlog-fast` reads this file before implementation. Use the following order
