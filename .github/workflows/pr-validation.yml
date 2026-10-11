@@ -1,0 +1,72 @@
+name: PR validation
+
+# Run for every PR so executable inputs cannot accidentally bypass validation.
+# Do not use pull_request_target: fork code must run without privileged tokens.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  executable-validation:
+    name: Executable validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make room for Rust test executables
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          # Fixed allowlist of unused SDKs on this disposable hosted Ubuntu VM.
+          # Keep Rust, native compilers/linkers, CMake, and repository data intact.
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Check out exact PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git log -1 --format='%H %s'
+
+      - name: Install supported Rust toolchain
+        # Match the validated local toolchain; review compiler/lint upgrades explicitly.
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check production and test targets
+        run: scripts/dev-build cargo check --locked --tests
+
+      # Test/example lint cleanup is tracked separately in FLA-140.
+      - name: Lint production targets strictly
+        run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
+
+      - name: Run default-profile tests
+        run: scripts/dev-build cargo test --locked
+
+      - name: Report disk usage after failure
+        if: failure()
+        run: |
+          df -h
+          for path in target "$HOME/.cargo" "$RUNNER_TEMP"; do
+            if [ -d "$path" ]; then
+              du -sh -- "$path"
+            fi
+          done
