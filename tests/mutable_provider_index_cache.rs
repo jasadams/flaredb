@@ -126,6 +126,7 @@ fn build_provider(
         Arc::new(RwLock::new(vec![mutable_seg])),
         Arc::new(ParquetMetadataCache::new(0)),
     )
+    .unwrap()
     .with_index_caches(
         Arc::new(StarTreeIndexCache::new(0)),
         inverted_cache,

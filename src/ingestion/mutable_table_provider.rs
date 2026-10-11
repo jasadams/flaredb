@@ -9,10 +9,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -27,6 +28,8 @@ use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
 use crate::parquet_metadata_cache::ParquetMetadataCache;
+
+type ProjectedPublication = (Vec<Vec<RecordBatch>>, Arc<dyn TableProvider>);
 
 /// Shared registry mapping `table_name → live MutableTableProvider`.
 ///
@@ -89,6 +92,8 @@ pub fn get_table_provider(
 /// add or remove segments concurrently with query execution.
 pub struct MutableTableProvider {
     schema: SchemaRef,
+    publication_fence: Arc<Mutex<()>>,
+    staged_flushes: Mutex<Vec<(i32, Option<String>)>>,
     immutable_table: RwLock<Arc<dyn TableProvider>>,
     mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
@@ -142,9 +147,23 @@ impl MutableTableProvider {
         immutable_table: Arc<dyn TableProvider>,
         mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>>,
         parquet_metadata_cache: Arc<ParquetMetadataCache>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let publication_fence = Arc::new(Mutex::new(()));
+        let mut staged_flushes = Vec::new();
+        {
+            let segments = mutable_segments
+                .read()
+                .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?;
+            staged_flushes.try_reserve_exact(segments.len())?;
+            for segment in segments.iter() {
+                staged_flushes.push((segment.partition(), None));
+                segment.attach_publication_fence(Arc::clone(&publication_fence))?;
+            }
+        }
+        Ok(Self {
             schema,
+            publication_fence,
+            staged_flushes: Mutex::new(staged_flushes),
             immutable_table: RwLock::new(immutable_table),
             mutable_segments,
             parquet_metadata_cache,
@@ -154,7 +173,168 @@ impl MutableTableProvider {
             bloom_cache: None,
             range_cache: None,
             bitmap_registry: None,
+        })
+    }
+
+    /// Table-wide publication order: fence -> upsert manager -> catalog ->
+    /// bitmap registry -> mutable buffer/validity/cache -> immutable provider.
+    /// Readers capture input and validity under this fence, then execute outside it.
+    pub fn publication_fence(&self) -> &Mutex<()> {
+        &self.publication_fence
+    }
+
+    pub fn publication_fence_handle(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.publication_fence)
+    }
+
+    /// Caller holds publication fence. Catalog may already contain staged sealed
+    /// input; only this published list is reader-visible until `finish_flush`.
+    pub(crate) fn published_segment_ids_unfenced(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        let table = self
+            .immutable_table
+            .read()
+            .map_err(|error| anyhow::anyhow!("immutable provider lock poisoned: {error}"))?;
+        let backing = Arc::clone(&*table);
+        drop(table);
+        let segments = backing
+            .downcast_ref::<crate::table_provider::SegmentTable>()
+            .context("immutable backing must be a SegmentTable")?;
+        segments
+            .segments()
+            .iter()
+            .map(|segment| {
+                segment
+                    .catalog_segment_id()
+                    .map(str::to_owned)
+                    .context("segment directory has no valid identity")
+            })
+            .collect()
+    }
+
+    /// Caller holds publication fence; catalog staging must follow this marker.
+    /// One pending sealed identity per fixed startup partition is supported.
+    pub fn stage_flush_unfenced(&self, segment: &MutableSegment, id: &str) -> Result<()> {
+        let mut staged = self
+            .staged_flushes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("flush lifecycle poisoned: {error}"))?;
+        let (_, pending) = staged
+            .iter_mut()
+            .find(|(partition, _)| *partition == segment.partition())
+            .context("flush partition absent from publication registry")?;
+        if let Some(previous) = pending {
+            anyhow::ensure!(
+                previous == id,
+                "partition has another pending seal identity"
+            );
+        } else {
+            *pending = Some(id.to_owned());
         }
+        drop(staged);
+        Ok(())
+    }
+
+    /// Publish immutable input and retire mutable visibility in one generation.
+    /// Durability prerequisites must have completed before calling this method.
+    pub fn finish_flush(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        table_name: &str,
+        segment: &MutableSegment,
+        before_drop: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _publication = self
+            .publication_fence
+            .lock()
+            .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))?;
+        let previous = {
+            let immutable = self
+                .immutable_table
+                .read()
+                .map_err(|error| anyhow::anyhow!("immutable provider lock poisoned: {error}"))?;
+            Arc::clone(&*immutable)
+        };
+        self.refresh_immutable_for_publication(catalog, table_name, Some(segment.partition()))?;
+        if let Err(error) = before_drop() {
+            *self.immutable_table.write().map_err(|poison| {
+                anyhow::anyhow!("immutable provider lock poisoned: {poison}")
+            })? = previous;
+            return Err(error);
+        }
+        segment.drop_flushed_unfenced()?;
+        let mut staged = self
+            .staged_flushes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("flush lifecycle poisoned: {error}"))?;
+        if let Some((_, pending)) = staged
+            .iter_mut()
+            .find(|(partition, _)| *partition == segment.partition())
+        {
+            *pending = None;
+        }
+        drop(staged);
+        Ok(())
+    }
+
+    fn capture_projected_publication(
+        &self,
+        source_segments: &[Arc<MutableSegment>],
+        prepared: Vec<(u64, Vec<RecordBatch>)>,
+    ) -> datafusion::common::Result<ProjectedPublication> {
+        let _publication = self
+            .publication_fence
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    crate::query_exec::publication_conflict("table publication busy; retry query")
+                }
+                std::sync::TryLockError::Poisoned(error) => {
+                    datafusion::common::DataFusionError::Execution(format!(
+                        "table publication poisoned: {error}"
+                    ))
+                }
+            })?;
+        let current = self.mutable_segments.read().map_err(|error| {
+            datafusion::common::DataFusionError::Execution(format!(
+                "mutable list poisoned: {error}"
+            ))
+        })?;
+        let unchanged = current.len() == source_segments.len()
+            && current
+                .iter()
+                .zip(source_segments)
+                .all(|(current, captured)| Arc::ptr_eq(current, captured))
+            && source_segments
+                .iter()
+                .zip(&prepared)
+                .all(|(source, (generation, _))| source.publication_generation() == *generation);
+        if !unchanged {
+            return Err(crate::query_exec::publication_conflict(
+                "mutable publication changed during capture; retry query",
+            ));
+        }
+        drop(current);
+        let immutable = {
+            let guard = self.immutable_table.read().map_err(|error| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "immutable table poisoned: {error}"
+                ))
+            })?;
+            Arc::clone(&*guard)
+        };
+        let immutable: Arc<dyn TableProvider> =
+            match immutable.downcast_ref::<crate::table_provider::SegmentTable>() {
+                Some(table) => Arc::new(table.publication_snapshot().map_err(|error| {
+                    datafusion::common::DataFusionError::Execution(error.to_string())
+                })?),
+                None => immutable,
+            };
+        Ok((
+            prepared.into_iter().map(|(_, batches)| batches).collect(),
+            immutable,
+        ))
     }
 
     /// Attach an S3 object storage config so immutable segments rebuilt from the
@@ -210,10 +390,17 @@ impl MutableTableProvider {
 
     /// Replace the immutable backing table (e.g. after a flush writes a new
     /// Parquet segment that the old `SegmentTable` doesn't know about).
-    pub fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) {
-        if let Ok(mut guard) = self.immutable_table.write() {
-            *guard = new_table;
-        }
+    pub fn swap_immutable(&self, new_table: Arc<dyn TableProvider>) -> Result<()> {
+        let _publication = self
+            .publication_fence
+            .lock()
+            .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))?;
+        *self
+            .immutable_table
+            .write()
+            .map_err(|error| anyhow::anyhow!("immutable provider lock poisoned: {error}"))? =
+            new_table;
+        Ok(())
     }
 
     /// Snapshot whether each immutable segment currently carries a validity
@@ -256,6 +443,39 @@ impl MutableTableProvider {
         catalog: &Arc<RwLock<Catalog>>,
         table_name: &str,
     ) -> Result<()> {
+        let _publication = self
+            .publication_fence
+            .lock()
+            .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))?;
+        self.refresh_immutable_from_catalog_unfenced(catalog, table_name)
+    }
+
+    /// Caller holds the table publication fence.
+    pub fn refresh_immutable_from_catalog_unfenced(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        table_name: &str,
+    ) -> Result<()> {
+        self.refresh_immutable_for_publication(catalog, table_name, None)
+    }
+
+    fn refresh_immutable_for_publication(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        table_name: &str,
+        publishing_partition: Option<i32>,
+    ) -> Result<()> {
+        let excluded = {
+            let staged = self
+                .staged_flushes
+                .lock()
+                .map_err(|error| anyhow::anyhow!("flush lifecycle poisoned: {error}"))?;
+            staged
+                .iter()
+                .filter(|(partition, _)| Some(*partition) != publishing_partition)
+                .filter_map(|(_, id)| id.clone())
+                .collect::<std::collections::HashSet<_>>()
+        };
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
@@ -266,6 +486,7 @@ impl MutableTableProvider {
         let seg_data: Vec<_> = table_meta
             .segments()
             .iter()
+            .filter(|segment| !excluded.contains(&segment.id))
             .map(|seg| {
                 (
                     seg.id.clone(),
@@ -340,7 +561,11 @@ impl MutableTableProvider {
             segments,
             Arc::clone(&self.parquet_metadata_cache),
         ));
-        self.swap_immutable(new_immutable);
+        *self
+            .immutable_table
+            .write()
+            .map_err(|error| anyhow::anyhow!("immutable provider lock poisoned: {error}"))? =
+            new_immutable;
         Ok(())
     }
 }
@@ -378,55 +603,49 @@ impl TableProvider for MutableTableProvider {
             projection = projection.map(std::vec::Vec::len),
             "MutableTableProvider::scan",
         );
-        // FLA-118: sample the MUTABLE snapshot BEFORE cloning the immutable Arc.
-        // Combined with the flush ordering (swap immutable in, THEN drop mutable
-        // rows), sampling mutable-before-immutable makes an undercount across the
-        // flush boundary impossible: a reader that observes an empty mutable
-        // segment necessarily already observes the new immutable segment (the
-        // swap happened-before the drop). UnionExec is order-independent, so the
-        // result is identical regardless of which source we sample first.
-        //
-        // Snapshot all mutable segments under a brief read lock.
-        // Pass projection to snapshot_projected so we only cast needed columns.
-        // Skip projection for empty index lists (e.g. COUNT(*)) since a
-        // zero-column RecordBatch can't represent a nonzero row count.
+        // Prepare complete managed reader backing before publication admission.
+        // The fence only validates source generations and captures immutable
+        // visibility; any stale prepared input is dropped when this query retries.
         let proj_slice = projection
             .filter(|v| !v.is_empty())
             .map(std::vec::Vec::as_slice);
-        let snapshots = {
-            let guard = self.mutable_segments.read().map_err(|e| {
+        let (snapshots, immutable) = crate::query_exec::retry_publication_capture(|| async {
+            let source_segments = self
+                .mutable_segments
+                .read()
+                .map_err(|error| {
+                    datafusion::common::DataFusionError::Execution(format!(
+                        "mutable list poisoned: {error}"
+                    ))
+                })?
+                .clone();
+            let prepared_projection = proj_slice.map(<[usize]>::to_vec);
+            let prepare_sources = source_segments.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                prepare_sources
+                    .iter()
+                    .map(|segment| {
+                        segment.prepare_projected_snapshot(prepared_projection.as_deref())
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|error| {
                 datafusion::common::DataFusionError::Execution(format!(
-                    "mutable segments lock poisoned: {e}"
+                    "mutable capture task failed: {error}"
                 ))
-            })?;
-            guard
-                .iter()
-                .map(|seg| seg.snapshot_projected(proj_slice))
-                .collect::<Vec<_>>()
-        };
-
-        // Clone the immutable table Arc under a brief read lock, then scan
-        // outside the lock to avoid holding it across async work.
-        let immutable = {
-            let guard = self.immutable_table.read().map_err(|e| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "immutable table lock poisoned: {e}"
-                ))
-            })?;
-            Arc::clone(&guard)
-        };
+            })?
+            .map_err(|error| datafusion::common::DataFusionError::Execution(error.to_string()))?;
+            self.capture_projected_publication(&source_segments, prepared)
+        })
+        .await?;
         let immutable_plan = immutable.scan(state, projection, filters, limit).await?;
 
         // Build MemoryExec plans from non-empty snapshots.
         // When we projected during snapshot, the batches already have the
         // projected schema, so pass projection=None to MemorySourceConfig.
         let mut mutable_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
-        for snapshot_result in snapshots {
-            let batches = snapshot_result.map_err(|e| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "failed to snapshot mutable segment: {e}"
-                ))
-            })?;
+        for batches in snapshots {
             if batches.is_empty() {
                 continue;
             }
@@ -529,6 +748,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn staged_seal_stays_hidden_during_concurrent_refresh_and_checkpoint_failure() {
+        let tmp = TempDir::new().unwrap();
+        let schema = test_schema();
+        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        catalog.create_table("cities", Arc::clone(&schema)).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let source = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        source
+            .append(make_batch(&schema, &["Tokyo"], &["Japan"], &[10]), 1)
+            .unwrap();
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                Arc::new(SegmentTable::new(
+                    Arc::clone(&schema),
+                    vec![],
+                    Arc::new(ParquetMetadataCache::new(0)),
+                )),
+                Arc::new(RwLock::new(vec![Arc::clone(&source)])),
+                Arc::new(ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
+        let (captured, offset) = source.freeze_capture().unwrap();
+        let meta = crate::ingestion::flush::flush_batches(
+            captured.to_vec(),
+            "cities",
+            tmp.path(),
+            schema,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            offset,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        {
+            let _publication = provider.publication_fence().lock().unwrap();
+            provider.stage_flush_unfenced(&source, &meta.id).unwrap();
+            let mut catalog = catalog.write().unwrap();
+            catalog.add_segment("cities", meta).unwrap();
+            catalog.save().unwrap();
+        }
+        // This is the compaction publication refresh path while shared validity
+        // persistence is still pending. The seal exists durably in the catalog.
+        let refresh_provider = Arc::clone(&provider);
+        let refresh_catalog = Arc::clone(&catalog);
+        tokio::task::spawn_blocking(move || {
+            let _publication = refresh_provider.publication_fence().lock().unwrap();
+            refresh_provider
+                .refresh_immutable_from_catalog_unfenced(&refresh_catalog, "cities")
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(count_via_scan(&provider, "cities").await, 1);
+        assert!(
+            provider
+                .finish_flush(&catalog, "cities", &source, || anyhow::bail!(
+                    "checkpoint persistence failure"
+                ))
+                .is_err()
+        );
+        provider
+            .refresh_immutable_from_catalog(&catalog, "cities")
+            .unwrap();
+        assert_eq!(count_via_scan(&provider, "cities").await, 1);
+        provider
+            .finish_flush(&catalog, "cities", &source, || Ok(()))
+            .unwrap();
+        assert_eq!(count_via_scan(&provider, "cities").await, 1);
+        assert!(source.snapshot_projected(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prepared_reader_rechecks_mutation_before_publication_capture() {
+        let schema = test_schema();
+        let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        segment
+            .append(make_batch(&schema, &["Tokyo"], &["Japan"], &[10]), 1)
+            .unwrap();
+        let provider = MutableTableProvider::new(
+            Arc::clone(&schema),
+            Arc::new(SegmentTable::new(
+                Arc::clone(&schema),
+                vec![],
+                Arc::new(ParquetMetadataCache::new(0)),
+            )),
+            Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
+            Arc::new(ParquetMetadataCache::new(0)),
+        )
+        .unwrap();
+        let prepared = segment.prepare_projected_snapshot(None).unwrap();
+        let old_batches = prepared.1.clone();
+        segment
+            .append(make_batch(&schema, &["Delhi"], &["India"], &[20]), 2)
+            .unwrap();
+        assert!(
+            provider
+                .capture_projected_publication(&[Arc::clone(&segment)], vec![prepared])
+                .is_err()
+        );
+        assert_eq!(old_batches[0].num_rows(), 1);
+        let fresh = segment.prepare_projected_snapshot(None).unwrap();
+        let (visible, _) = provider
+            .capture_projected_publication(&[segment], vec![fresh])
+            .unwrap();
+        assert_eq!(
+            visible[0].iter().map(RecordBatch::num_rows).sum::<usize>(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_retries_while_table_publication_is_in_progress() {
+        let schema = test_schema();
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                Arc::new(SegmentTable::new(
+                    Arc::clone(&schema),
+                    vec![],
+                    Arc::new(ParquetMetadataCache::new(0)),
+                )),
+                Arc::new(RwLock::new(vec![])),
+                Arc::new(ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
+        let fence = provider.publication_fence_handle();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _publication = fence.lock().unwrap();
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        observed.await.unwrap();
+        let context = SessionContext::new();
+        let during_publication = provider.scan(&context.state(), None, &[], None).await;
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(during_publication.is_err());
+        assert!(
+            provider
+                .scan(&context.state(), None, &[], None)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn failed_checkpoint_restores_provider_and_retains_mutable_input() {
+        let tmp = TempDir::new().unwrap();
+        let schema = test_schema();
+        let mut catalog = Catalog::load(tmp.path()).unwrap();
+        catalog.create_table("cities", Arc::clone(&schema)).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let segment = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 0));
+        segment
+            .append(make_batch(&schema, &["Tokyo"], &["Japan"], &[10]), 1)
+            .unwrap();
+        let immutable: Arc<dyn TableProvider> = Arc::new(SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            Arc::new(ParquetMetadataCache::new(0)),
+        ));
+        let original = Arc::clone(&immutable);
+        let provider = MutableTableProvider::new(
+            schema,
+            immutable,
+            Arc::new(RwLock::new(vec![Arc::clone(&segment)])),
+            Arc::new(ParquetMetadataCache::new(0)),
+        )
+        .unwrap();
+        assert!(
+            provider
+                .finish_flush(&catalog, "cities", &segment, || anyhow::bail!(
+                    "checkpoint injected failure"
+                ))
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &original,
+            &provider.immutable_table.read().unwrap()
+        ));
+        assert_eq!(segment.snapshot_projected(None).unwrap()[0].num_rows(), 1);
+        provider
+            .finish_flush(&catalog, "cities", &segment, || Ok(()))
+            .unwrap();
+        assert!(segment.snapshot_projected(None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn scan_combines_immutable_and_mutable_data() {
         let tmp = TempDir::new().expect("should create temp dir");
         let data_dir = tmp.path().join("data");
@@ -592,7 +1011,8 @@ mod tests {
             immutable_table,
             mutable_segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        )
+        .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("hybrid_test", Arc::new(provider))
             .expect("register_table should succeed");
@@ -673,7 +1093,8 @@ mod tests {
             immutable_table,
             mutable_segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        )
+        .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("filter_hybrid", Arc::new(provider))
             .expect("register_table should succeed");
@@ -790,12 +1211,15 @@ mod tests {
             .expect("append should succeed");
         let mutable_segments = Arc::new(RwLock::new(vec![Arc::clone(&mutable_seg)]));
 
-        let provider = Arc::new(MutableTableProvider::new(
-            Arc::clone(&schema),
-            immutable_table,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                immutable_table,
+                mutable_segments,
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
 
         let pre_flush = count_via_scan(&provider, table_name).await;
         assert_eq!(pre_flush, 5, "pre-flush COUNT(*) should be N×S + F = 2 + 3");
@@ -819,7 +1243,7 @@ mod tests {
 
         // 2. Durable Parquet write for the new immutable segment.
         let new_meta = crate::ingestion::flush::flush_batches(
-            frozen,
+            frozen.to_vec(),
             table_name,
             &data_dir,
             Arc::clone(&schema),
@@ -922,7 +1346,8 @@ mod tests {
             immutable_table,
             mutable_segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        )
+        .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("mutable_only", Arc::new(provider))
             .expect("register_table should succeed");
@@ -953,7 +1378,8 @@ mod tests {
             immutable_table,
             mutable_segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        )
+        .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("empty_hybrid", Arc::new(provider))
             .expect("register_table should succeed");
@@ -1010,7 +1436,8 @@ mod tests {
             immutable_table,
             mutable_segments,
             Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        );
+        )
+        .unwrap();
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("multi_mutable", Arc::new(provider))
             .expect("register_table should succeed");

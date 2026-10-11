@@ -353,6 +353,24 @@ impl BackgroundCompactionTask {
         self
     }
 
+    /// Drive the same production pass deterministically in concurrency fixtures.
+    #[cfg(test)]
+    pub(crate) fn run_test_pass(&self) {
+        let context = CompactionContext {
+            catalog: &self.catalog,
+            data_dir: &self.data_dir,
+            bitmap_registry: &self.bitmap_registry,
+            pk_index_registry: &self.pk_index_registry,
+            provider_registry: &self.provider_registry,
+            parquet_metadata_cache: &self.parquet_metadata_cache,
+            decoded_column_cache: self.decoded_column_cache.as_deref(),
+            object_store_config: self.object_store_config.as_deref(),
+            deferred_deletes: &self.deferred_deletes,
+            orphan_grace: self.orphan_grace,
+        };
+        scan_and_compact(&context, &self.policy);
+    }
+
     /// Spawn the background scanning loop if it is not already running.
     ///
     /// The loop scans all upsert tables for compaction candidates at the
@@ -869,6 +887,19 @@ fn delete_dead_segment(
     segment_id: &str,
     parquet_location: Option<&str>,
 ) -> Result<()> {
+    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
+        ctx.provider_registry,
+        table_name,
+    );
+    let _publication = provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
+        })
+        .transpose()?;
     {
         let mut cat = ctx
             .catalog
@@ -925,7 +956,7 @@ fn delete_dead_segment(
         table_name,
     ) {
         provider
-            .refresh_immutable_from_catalog(ctx.catalog, table_name)
+            .refresh_immutable_from_catalog_unfenced(ctx.catalog, table_name)
             .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
     }
 
@@ -1271,6 +1302,19 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
 
     // ---- Phase 2: critical section ----
 
+    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
+        ctx.provider_registry,
+        table_name,
+    );
+    let publication = provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
+        })
+        .transpose()?;
     let committed = commit_segment_rewrite(
         ctx,
         table_name,
@@ -1311,9 +1355,11 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
         table_name,
     ) {
         provider
-            .refresh_immutable_from_catalog(ctx.catalog, table_name)
+            .refresh_immutable_from_catalog_unfenced(ctx.catalog, table_name)
             .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
     }
+
+    drop(publication);
 
     tracing::info!(
         "compaction: compacted segment {segment_id} in table {table_name}: \
@@ -3838,12 +3884,15 @@ mod tests {
             0,
             0,
         ))]));
-        let provider = Arc::new(MutableTableProvider::new(
-            Arc::clone(&schema),
-            immutable,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                immutable,
+                mutable_segments,
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
 
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("events", Arc::clone(&provider) as _)
@@ -4203,12 +4252,15 @@ mod tests {
             0,
             0,
         ))]));
-        let provider = Arc::new(MutableTableProvider::new(
-            Arc::clone(&schema),
-            immutable,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                immutable,
+                mutable_segments,
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
 
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("users", Arc::clone(&provider) as _)

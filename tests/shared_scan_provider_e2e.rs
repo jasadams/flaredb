@@ -1114,7 +1114,8 @@ async fn mutable_sealed_upsert_fixture() -> (
         )),
         list,
         metadata,
-    );
+    )
+    .unwrap();
     ctx.register_table("events", Arc::new(provider)).unwrap();
     (temporary, ctx, mutable, bitmap)
 }

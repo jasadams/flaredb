@@ -72,7 +72,7 @@ impl PartitionUpsertManager {
     ///
     /// Concatenates each PK column's value with a 0xFF separator byte,
     /// then hashes the result with xxhash64.
-    pub(crate) fn hash_primary_key(&self, batch: &RecordBatch, row: usize) -> Result<u64> {
+    pub fn hash_primary_key(&self, batch: &RecordBatch, row: usize) -> Result<u64> {
         if row >= batch.num_rows() {
             bail!(
                 "row index {row} out of bounds for batch with {} rows",
@@ -112,10 +112,27 @@ impl PartitionUpsertManager {
     /// `doc_id` values no longer correspond to Parquet row positions. Callers
     /// MUST call [`rebuild_segment_index`] immediately after this method to
     /// correct the `doc_id` values by re-scanning the written Parquet file.
+    #[cfg(test)]
     pub(crate) fn remap_mutable_to_immutable(&mut self, new_segment_id: &str) {
         for loc in self.pk_index.values_mut() {
             if matches!(&loc.segment_ref, SegmentRef::Mutable(_)) {
                 loc.segment_ref = SegmentRef::Immutable {
+                    segment_id: new_segment_id.to_owned(),
+                };
+            }
+        }
+    }
+
+    /// Re-point only this published source; other partitions remain mutable.
+    pub(crate) fn remap_source_to_immutable(
+        &mut self,
+        source: &Arc<MutableSegment>,
+        new_segment_id: &str,
+    ) {
+        for location in self.pk_index.values_mut() {
+            if matches!(&location.segment_ref, SegmentRef::Mutable(segment) if Arc::ptr_eq(segment, source))
+            {
+                location.segment_ref = SegmentRef::Immutable {
                     segment_id: new_segment_id.to_owned(),
                 };
             }
@@ -240,6 +257,16 @@ impl PartitionUpsertManager {
         }
 
         total_evicted
+    }
+
+    /// Restore an unpublished update while the table publication fence and
+    /// manager lock are held. Authoritative PK backing remains storage-owned.
+    pub(crate) fn restore_record(&mut self, pk_hash: u64, previous: Option<RecordLocation>) {
+        if let Some(previous) = previous {
+            self.pk_index.insert(pk_hash, previous);
+        } else {
+            self.pk_index.remove(&pk_hash);
+        }
     }
 
     /// Look up the record location for a given PK hash.

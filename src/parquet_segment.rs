@@ -79,6 +79,9 @@ pub struct ParquetSegment {
     /// concurrent reader access during queries and writer access during
     /// row invalidation from the PK manager.
     valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
+    /// Original publication authority retained only to reject an aggregate index
+    /// invalidated after planning. Reader row filtering uses `valid_doc_ids`.
+    index_validity_source: Option<Arc<RwLock<RoaringBitmap>>>,
     /// Row count from the catalog metadata. Used by the metadata-only
     /// `COUNT(*)` path to avoid touching the star-tree or Parquet files.
     catalog_row_count: usize,
@@ -254,6 +257,7 @@ impl ParquetSegment {
             has_cube_index_file,
             has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
+            index_validity_source: None,
             catalog_row_count,
             parquet_location: None,
             parquet_size_bytes_cached,
@@ -309,8 +313,8 @@ impl ParquetSegment {
     /// Like [`with_index_cache`] but also accepts a remote Parquet location
     /// and the file size from the catalog (needed for S3-backed segments).
     ///
-    /// `parquet_location` is `Some(s3_url)` for remote segments and `None`
-    /// for local segments. `size_bytes` is used directly for S3 segments
+    /// `parquet_location` is an explicit remote URL or committed local path;
+    /// `None` selects the segment directory's local Parquet file. `size_bytes` is used directly for S3 segments
     /// (where `std::fs::metadata` would fail); for local segments it is
     /// ignored and the filesystem is consulted instead.
     #[must_use]
@@ -333,8 +337,12 @@ impl ParquetSegment {
         size_bytes: u64,
     ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
-        let local_generation = (parquet_location.is_none()).then(|| {
-            crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
+        let local_path = parquet_location.as_ref().map_or_else(
+            || Some(segment_dir.join("data.parquet")),
+            |location| (!location.starts_with("s3://")).then(|| PathBuf::from(location)),
+        );
+        let local_generation = local_path.map(|path| {
+            crate::file_lifetime::local_generation(&path)
                 .map_err(|error| Arc::<str>::from(error.to_string()))
         });
         let has_star_tree_file =
@@ -378,6 +386,7 @@ impl ParquetSegment {
             has_cube_index_file,
             has_parquet_file,
             valid_doc_ids,
+            index_validity_source: None,
             catalog_row_count,
             parquet_location,
             parquet_size_bytes_cached,
@@ -485,7 +494,19 @@ impl ParquetSegment {
     /// Uses a fast check: if the bitmap's cardinality is less than the total
     /// row count in the Parquet file, some rows have been invalidated.
     fn has_invalidated_rows(&self) -> bool {
-        let Some(ref bitmap_lock) = self.valid_doc_ids else {
+        self.bitmap_has_invalidated_rows(self.valid_doc_ids.as_ref())
+    }
+
+    fn index_has_invalidated_rows(&self) -> bool {
+        self.bitmap_has_invalidated_rows(
+            self.index_validity_source
+                .as_ref()
+                .or(self.valid_doc_ids.as_ref()),
+        )
+    }
+
+    fn bitmap_has_invalidated_rows(&self, bitmap: Option<&Arc<RwLock<RoaringBitmap>>>) -> bool {
+        let Some(bitmap_lock) = bitmap else {
             return false;
         };
         let Ok(bitmap) = bitmap_lock.read() else {
@@ -638,7 +659,7 @@ impl ParquetSegment {
     }
 
     fn validate_index_generation(&self) -> Result<()> {
-        if !self.index_generation_matches() || self.has_invalidated_rows() {
+        if !self.index_generation_matches() || self.index_has_invalidated_rows() {
             return Err(crate::segment_query::IndexSnapshotUnavailable.into());
         }
         Ok(())
@@ -936,7 +957,7 @@ impl Segment for ParquetSegment {
 
     fn index_storage_available(&self, request: &AggregationRequest) -> bool {
         crate::file_lifetime::with_local_mutation(|| {
-            Ok(!self.has_invalidated_rows()
+            Ok(!self.index_has_invalidated_rows()
                 && self.index_generation_matches()
                 && if self.star_tree_request(request).is_some() {
                     self.segment_dir.join(STAR_TREE_INDEX_FILENAME).is_file()
@@ -1065,6 +1086,30 @@ impl Segment for ParquetSegment {
 }
 
 impl ParquetSegment {
+    pub(crate) fn catalog_segment_id(&self) -> Option<&str> {
+        self.segment_dir.file_name()?.to_str()
+    }
+
+    /// Capture an immutable validity generation for one reader. The bitmap copy
+    /// belongs to storage/query workspace and is explicitly unmanaged.
+    pub fn publication_snapshot(&self) -> Result<Self> {
+        let mut snapshot = self.clone();
+        snapshot.index_validity_source = self
+            .index_validity_source
+            .clone()
+            .or_else(|| self.valid_doc_ids.clone());
+        snapshot.valid_doc_ids = self
+            .valid_doc_ids
+            .as_ref()
+            .map(|lock| {
+                lock.read()
+                    .map(|bitmap| Arc::new(RwLock::new(bitmap.clone())))
+                    .map_err(|error| anyhow::anyhow!("validity lock poisoned: {error}"))
+            })
+            .transpose()?;
+        Ok(snapshot)
+    }
+
     /// Snapshot the validity bitmap (the set of still-valid row positions),
     /// cloned under the read lock. `None` when the segment has no bitmap
     /// (append-only) — i.e. all rows are valid. Used by the native scan path to
@@ -1646,6 +1691,59 @@ mod tests {
     use crate::segment_query::ExclusionPredicate;
     use crate::segment_query::{AggFunction, AggregateExpr, RangePredicate};
     use crate::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+
+    #[test]
+    fn local_iceberg_location_pins_actual_physical_generation() {
+        let temporary = TempDir::new().unwrap();
+        let physical = temporary.path().join("committed.parquet");
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(&physical).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let sidecars = temporary.path().join("sidecars");
+        std::fs::create_dir(&sidecars).unwrap();
+        let segment = ParquetSegment::with_index_cache_and_location(
+            sidecars,
+            schema,
+            None,
+            None,
+            None,
+            1,
+            Arc::new(StarTreeIndexCache::new(0)),
+            None,
+            None,
+            None,
+            Some(physical.to_string_lossy().into_owned()),
+            std::fs::metadata(&physical).unwrap().len(),
+        );
+        let lease = crate::file_lifetime::acquire_local_snapshot(&physical, |lease| {
+            segment.validate_file_lease(lease)
+        })
+        .unwrap()
+        .0;
+        assert_eq!(segment.parquet_path().as_deref(), physical.to_str());
+        std::fs::remove_file(&physical).unwrap();
+        std::fs::write(&physical, b"replacement").unwrap();
+        assert!(
+            crate::file_lifetime::acquire_local_snapshot(&physical, |lease| {
+                segment.validate_file_lease(lease)
+            })
+            .is_err()
+        );
+        assert!(lease.path().unwrap().exists());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2880,6 +2978,35 @@ mod tests {
             loaded.is_none(),
             "load_bitmap should return None when no bitmap file exists"
         );
+    }
+
+    #[test]
+    fn reader_publication_snapshot_retains_old_validity_generation() {
+        let segment = ParquetSegment::new(
+            PathBuf::from("/tmp/fake"),
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            None,
+            Some((0..10).collect()),
+            10,
+        );
+        let old = segment.publication_snapshot().unwrap();
+        segment
+            .valid_doc_ids
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .remove(5);
+        assert_eq!(old.valid_doc_ids_snapshot().unwrap().len(), 10);
+        assert_eq!(segment.valid_doc_ids_snapshot().unwrap().len(), 9);
+        assert!(!old.has_invalidated_rows());
+        assert!(old.index_has_invalidated_rows());
+        assert!(segment.has_invalidated_rows());
+        // A second snapshot must retain the original authority, rather than
+        // replacing it with the first snapshot's frozen all-live bitmap.
+        let nested = old.publication_snapshot().unwrap();
+        assert_eq!(nested.valid_doc_ids_snapshot().unwrap().len(), 10);
+        assert!(nested.index_has_invalidated_rows());
     }
 
     #[test]

@@ -189,6 +189,7 @@ fn build_provider(
             mutable_segments,
             Arc::new(ParquetMetadataCache::new(0)),
         )
+        .unwrap()
         .with_bitmap_registry(Arc::clone(registry)),
     );
     provider

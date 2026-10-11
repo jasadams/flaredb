@@ -1,15 +1,7 @@
-//! Process memory pressure monitor for graduated segment flushing.
+//! Best-effort node emergency RSS detector, separate from ingestion admission.
 //!
-//! When the process RSS approaches the configured memory limit, the monitor
-//! sets a shared [`PressureLevel`] (via [`AtomicU8`]) that ingestion tasks
-//! poll. On seeing [`PressureLevel::Critical`], each task performs an
-//! emergency flush of its mutable segment and pauses Kafka consumption until
-//! pressure clears. On [`PressureLevel::Throttle`], the task inserts a delay
-//! to slow consumption without fully stopping.
-//!
-//! Hysteresis prevents oscillation: Throttle activates when RSS exceeds 70%
-//! of the limit, Critical activates at 80%, and both clear only when RSS
-//! drops below 70%.
+//! Intake stops above 95% of the effective envelope and resumes below 90%.
+//! Native receive/decoder and neighboring storage/query work remain unmanaged.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -25,9 +17,9 @@ use tokio::task::JoinHandle;
 pub enum PressureLevel {
     /// RSS is healthy — consume at full speed.
     None = 0,
-    /// RSS is elevated (≥70% of limit) — slow consumption.
+    /// Legacy wire value; never produced by the emergency detector.
     Throttle = 1,
-    /// RSS is critical (≥80% of limit) — emergency flush and pause.
+    /// True node emergency (above 95%): stop intake and request drain.
     Critical = 2,
 }
 
@@ -46,29 +38,29 @@ impl PressureLevel {
     }
 }
 
-/// Throttle threshold: slow consumption when RSS exceeds 70% of memory
-/// limit. Expressed as a numerator/denominator pair for integer math
-/// (7/10 = 70%).
-const THROTTLE_NUMERATOR: usize = 7;
-const THROTTLE_DENOMINATOR: usize = 10;
-
-/// Critical threshold: emergency flush when RSS exceeds 80% of memory
-/// limit. Expressed as a numerator/denominator pair for integer math
-/// (4/5 = 80%).
-const PRESSURE_NUMERATOR: usize = 4;
-const PRESSURE_DENOMINATOR: usize = 5;
-
-/// Recovery threshold: clear pressure when RSS drops below 70% of memory
-/// limit. Expressed as a numerator/denominator pair (7/10 = 70%).
-const RECOVERY_NUMERATOR: usize = 7;
-const RECOVERY_DENOMINATOR: usize = 10;
+const PRESSURE_NUMERATOR: usize = 95;
+const PRESSURE_DENOMINATOR: usize = 100;
+const RECOVERY_NUMERATOR: usize = 90;
+const RECOVERY_DENOMINATOR: usize = 100;
 
 /// How often to check RSS.
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+const fn emergency_level(rss: usize, envelope: usize, current: PressureLevel) -> PressureLevel {
+    let emergency = envelope / PRESSURE_DENOMINATOR * PRESSURE_NUMERATOR;
+    let recovery = envelope / RECOVERY_DENOMINATOR * RECOVERY_NUMERATOR;
+    if rss > emergency {
+        PressureLevel::Critical
+    } else if rss < recovery {
+        PressureLevel::None
+    } else {
+        current
+    }
+}
 
 /// Monitors process RSS and sets a shared pressure level when memory
-/// pressure is detected. Ingestion tasks poll this level to decide whether
-/// to throttle consumption or trigger emergency flushes.
+/// emergency pressure is detected. Ingestion tasks pause intake and drain
+/// admitted input; ordinary ingestion uses its managed allowance.
 ///
 /// # Usage
 ///
@@ -104,8 +96,7 @@ impl MemoryPressureMonitor {
     /// Return a clone of the shared pressure level.
     ///
     /// Ingestion tasks should read this (via `load(Relaxed)`) and convert
-    /// with [`PressureLevel::from_u8`] to decide on throttling or emergency
-    /// flush.
+    /// with [`PressureLevel::from_u8`] to decide on emergency pause and drain.
     pub fn pressure_level(&self) -> Arc<AtomicU8> {
         Arc::clone(&self.pressure_level)
     }
@@ -119,7 +110,7 @@ impl MemoryPressureMonitor {
     /// Spawn the background polling loop.
     ///
     /// The loop reads `/proc/self/status` every [`POLL_INTERVAL`] seconds,
-    /// compares RSS against the throttle, critical, and recovery thresholds,
+    /// compares RSS against the emergency and recovery thresholds,
     /// and updates the shared level accordingly.
     pub fn start(&mut self) {
         if self.handle.is_some() {
@@ -133,9 +124,6 @@ impl MemoryPressureMonitor {
         let shutdown = Arc::clone(&self.shutdown);
 
         // Precompute integer thresholds to avoid floating-point casts.
-        let throttle_threshold = memory_limit / THROTTLE_DENOMINATOR * THROTTLE_NUMERATOR;
-        let critical_threshold = memory_limit / PRESSURE_DENOMINATOR * PRESSURE_NUMERATOR;
-        let recovery_threshold = memory_limit / RECOVERY_DENOMINATOR * RECOVERY_NUMERATOR;
 
         let handle = tokio::spawn(async move {
             loop {
@@ -146,15 +134,7 @@ impl MemoryPressureMonitor {
                 if let Some(rss) = get_process_rss().await {
                     let current = PressureLevel::from_u8(pressure_level.load(Ordering::Relaxed));
 
-                    let new_level = if rss > critical_threshold {
-                        PressureLevel::Critical
-                    } else if rss > throttle_threshold {
-                        PressureLevel::Throttle
-                    } else if current != PressureLevel::None && rss < recovery_threshold {
-                        PressureLevel::None
-                    } else {
-                        current
-                    };
+                    let new_level = emergency_level(rss, memory_limit, current);
 
                     if new_level != current {
                         tracing::info!(
@@ -259,7 +239,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn monitor_detects_pressure_with_low_threshold() {
-        // Set memory limit to 1 byte — any process RSS will exceed 80% of that.
+        // Set memory limit to 1 byte — any process RSS will exceed 95% of that.
         let mut monitor = MemoryPressureMonitor::new(1);
         monitor.start();
 
@@ -278,7 +258,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn monitor_no_pressure_with_high_threshold() {
-        // Set memory limit to 1 TiB — no process will exceed 80% of that.
+        // Set memory limit to 1 TiB — no process will exceed 95% of that.
         let limit = 1024 * 1024 * 1024 * 1024;
         let mut monitor = MemoryPressureMonitor::new(limit);
         monitor.start();
@@ -296,46 +276,23 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn monitor_throttle_level_between_thresholds() {
-        // We cannot easily control actual RSS, so test the logic by setting
-        // the memory limit such that current RSS falls between 70% and 80%.
-        //
-        // Strategy: read current RSS, then set limit to RSS * 1.1 (so RSS is
-        // ~91% of limit → Critical). Then set limit to RSS * 1.3 (so RSS is
-        // ~77% of limit → Throttle). Then set limit to RSS * 0.5 (so RSS is
-        // ~200% of limit → still Critical, but recovery at limit * 0.7 is
-        // above RSS → will recover).
-        //
-        // The simplest reproducible test: use the current RSS to compute a
-        // limit where RSS is between throttle (70%) and critical (80%).
-        let Some(rss) = get_process_rss().await else {
-            return; // Skip on non-Linux.
-        };
-
-        // Set limit so that RSS is ~75% of limit (between 70% and 80%).
-        // rss / limit = 0.75  →  limit = rss / 0.75 = rss * 4 / 3
-        let limit = rss * 4 / 3;
-        // Sanity: throttle_threshold = limit * 7/10, critical = limit * 4/5
-        // rss > throttle? rss > limit * 0.7? rss > rss*4/3*0.7 = rss*0.933? No.
-        // We need rss > limit * 0.7, i.e. rss > rss * 4/3 * 7/10 = rss * 28/30 ≈ rss * 0.933
-        // That means rss needs to be > 0.933 * rss, which is true.
-        // rss > limit * 0.8? rss > rss * 4/3 * 4/5 = rss * 16/15 ≈ rss * 1.067? No.
-        // So level should be Throttle.
-
-        let mut monitor = MemoryPressureMonitor::new(limit);
-        monitor.start();
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
+    #[test]
+    fn emergency_hysteresis_has_no_ordinary_throttle() {
         assert_eq!(
-            monitor.current_level(),
-            PressureLevel::Throttle,
-            "pressure level should be Throttle when RSS is between 70% and 80% \
-             of limit (rss={rss}, limit={limit}, ratio={:.2})",
-            rss as f64 / limit as f64,
+            emergency_level(800, 1000, PressureLevel::None),
+            PressureLevel::None
         );
-
-        monitor.shutdown();
+        assert_eq!(
+            emergency_level(951, 1000, PressureLevel::None),
+            PressureLevel::Critical
+        );
+        assert_eq!(
+            emergency_level(920, 1000, PressureLevel::Critical),
+            PressureLevel::Critical
+        );
+        assert_eq!(
+            emergency_level(899, 1000, PressureLevel::Critical),
+            PressureLevel::None
+        );
     }
 }

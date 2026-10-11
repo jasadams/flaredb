@@ -34,19 +34,29 @@ use crate::star_tree::builder::StarTreeIndex;
 // ─── Column statistics types ───────────────────────────────────────────
 
 /// A typed min/max value from Parquet column statistics.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ColumnStatValue {
     Int64(i64),
     Double(f64),
     Bytes(Vec<u8>),
+    /// Immutable managed dictionary backing; stats retain its owner.
+    SharedBytes(bytes::Bytes),
 }
 
+impl PartialEq for ColumnStatValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(std::cmp::Ordering::Equal)
+    }
+}
 impl PartialOrd for ColumnStatValue {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Self::Int64(a), Self::Int64(b)) => a.partial_cmp(b),
             (Self::Double(a), Self::Double(b)) => a.partial_cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) => a.partial_cmp(b),
+            (Self::SharedBytes(a), Self::SharedBytes(b)) => a.partial_cmp(b),
+            (Self::SharedBytes(a), Self::Bytes(b)) => a.as_ref().partial_cmp(b.as_slice()),
+            (Self::Bytes(a), Self::SharedBytes(b)) => a.as_slice().partial_cmp(b.as_ref()),
             _ => None,
         }
     }
@@ -57,7 +67,7 @@ impl ColumnStatValue {
         match self {
             Self::Int64(_) => value.parse::<i64>().ok().map(Self::Int64),
             Self::Double(_) => value.parse::<f64>().ok().map(Self::Double),
-            Self::Bytes(_) => Some(Self::Bytes(value.as_bytes().to_vec())),
+            Self::Bytes(_) | Self::SharedBytes(_) => Some(Self::Bytes(value.as_bytes().to_vec())),
         }
     }
 
@@ -66,7 +76,7 @@ impl ColumnStatValue {
         match self {
             Self::Int64(_) => "Int64",
             Self::Double(_) => "Double",
-            Self::Bytes(_) => "Bytes",
+            Self::Bytes(_) | Self::SharedBytes(_) => "Bytes",
         }
     }
 }
@@ -110,9 +120,17 @@ pub fn stats_prove_no_match<S: std::hash::BuildHasher>(
     stats: &HashMap<String, ColumnStats, S>,
     request: &crate::segment_query::AggregationRequest,
 ) -> bool {
+    stats_prove_no_match_with(request, |column| stats.get(column))
+}
+
+/// Shared pruning algorithm over a storage-owned statistics directory.
+pub(crate) fn stats_prove_no_match_with<'a>(
+    request: &crate::segment_query::AggregationRequest,
+    lookup: impl Fn(&str) -> Option<&'a ColumnStats>,
+) -> bool {
     // Equality predicates: value outside [min, max] → prune
     for pred in &request.predicates {
-        let Some(col_stats) = stats.get(&pred.column) else {
+        let Some(col_stats) = lookup(&pred.column) else {
             continue;
         };
         let Some(pred_val) = col_stats.min.parse_predicate(&pred.value) else {
@@ -132,7 +150,7 @@ pub fn stats_prove_no_match<S: std::hash::BuildHasher>(
 
     // Range predicates: no overlap with [min, max] → prune
     for rp in &request.range_predicates {
-        let Some(col_stats) = stats.get(&rp.column) else {
+        let Some(col_stats) = lookup(&rp.column) else {
             continue;
         };
         // Query's lower bound > segment's max → no overlap

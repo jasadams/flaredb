@@ -180,3 +180,65 @@ backing. At cap 80, old 32 and new 48 can coexist. At cap 79, replacement fails
 before allocating. Publishing the replacement does not release the old charge
 while an old slice lives. `tests/memory_budget_e2e.rs` proves these ownership rules,
 including waiting for an aborted task to terminate before checking refunds.
+
+## Fixed mutable backing
+
+`Reservation::into_mutable_backing` and `Budget::try_allocate_mutable` expose
+exclusive fixed-length byte slices backed by aligned `u64` storage. The common
+`mutable_backing_capacity` helper reports checked rounded capacity for complete
+input feasibility. Mutable allocations admit any required padding before
+allocation; their logical length is the requested length, while the ledger
+charges the full backing rounded to eight bytes. Failed padding admission or
+allocation releases unpublished reservations. `freeze` moves the same aligned
+backing and credit into `OwnedBytes` without copying or new admission. Immutable
+`into_backing` retains its existing exact-byte contract. Arrow/Bytes child views
+pin the full original owner. Safe `bytemuck` slice casts provide byte access;
+there is no unsafe allocation bridge.
+
+The ingestion adopter resolves writer allowance to 25% of the effective envelope
+with a 64 MiB minimum, disables ingestion on replicas, and defaults headroom to
+max(64 MiB, 10% of the envelope). Exact runtime baseline/completion/schema
+feasibility is a separate startup check; this policy alone does not promise a
+record fits. Native receive/decompression, transient decoder/transform work,
+storage PK/validity, query computation, cache, sealing and background work remain
+explicitly unmanaged by this allowance.
+
+`try_into_mutable_backing` returns the reservation alongside an allocation error,
+so an unpublished capture can restore its completion credit after partial
+preallocation failure. `OwnedMutableBytes::into_reservation` destroys exclusive
+unpublished backing before returning its credit. These utilities cannot operate
+on frozen/aliased backing. Existing `into_mutable_backing` retains refund-on-error
+semantics; retaining credit is an explicit caller choice.
+
+## Owner component telemetry
+
+Common admission assigns every reservation a fixed typed `AllocationClass`:
+unclassified, mutable input, retained decoded input, capture reservation, frozen
+input, snapshot cache, retired input, or runtime overhead. `Budget::with_class`
+selects a default for one handle without creating another limit or ledger.
+Growth, split, exclusive merge, transfer and failure recovery preserve class
+credit. Explicit reclassification moves existing credit between components,
+never increases allowance or creates a second charge. Unused capacity counts.
+
+An immutable owner's `AllocationTag` identifies that allocation without consulting
+payload addresses. Its handles retain metadata, not backing or credit. Consumers
+can mark a logically retired source while Arrow/Bytes child views still own its
+backing. Final backing destruction atomically retires the tag and releases its
+single charge; a later metadata-handle reclassification is inert. Distinct copied
+cache or frozen input has a separate owner and charge. A shared source/cache alias
+keeps its source class until that whole source backing retires.
+
+`Budget::try_component_snapshot` samples component counters under the existing
+admission gate and reports their sum as group usage, so one diagnostics sample
+reconciles without counting aliases twice. Admission and transfer cannot
+interleave. Infallible metadata-only `set_class`/`retire` transitions bracket their
+atomic updates with common active/epoch counters; an overlapping component
+snapshot returns immediate contention rather than exposing a partly moved charge.
+Concurrent allocation-free refunds may lower individual values while sampled, as
+with existing snapshots. This is reporting, never an admission input. Group
+limits/peak remain common ledger values. Guarded `reclassify` also supports explicit
+contention reporting; publication/destruction paths use infallible `set_class` or
+`retire`, which cannot fail after checkpoint durability. Drop and retirement do
+not lock, allocate, park or enqueue. Per-owner tag/control-block metadata is finite
+owner overhead in headroom. Native, decoder-internal and neighboring subsystem
+allocations receive no invented credit.
