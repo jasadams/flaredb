@@ -126,6 +126,7 @@ pub struct MutableTableProvider {
     /// append-only deployments — a registry miss ⇒ all rows valid, exactly as
     /// before.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+    upsert_registry: Option<crate::upsert::PkIndexRegistry>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -137,6 +138,9 @@ impl fmt::Debug for MutableTableProvider {
             .finish_non_exhaustive()
     }
 }
+
+pub(crate) type PreparedNativePublication =
+    (Vec<Arc<MutableSegment>>, Vec<(u64, Vec<RecordBatch>)>);
 
 impl MutableTableProvider {
     /// Create a new `MutableTableProvider` from the table schema, an immutable
@@ -173,6 +177,7 @@ impl MutableTableProvider {
             bloom_cache: None,
             range_cache: None,
             bitmap_registry: None,
+            upsert_registry: None,
         })
     }
 
@@ -278,6 +283,85 @@ impl MutableTableProvider {
         Ok(())
     }
 
+    pub(crate) fn prepare_native_publication(&self) -> Result<PreparedNativePublication> {
+        let sources = self
+            .mutable_segments
+            .read()
+            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?
+            .clone();
+        let prepared = sources
+            .iter()
+            .map(|source| source.prepare_projected_snapshot(None))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((sources, prepared))
+    }
+
+    pub(crate) fn validate_native_publication_unfenced(
+        &self,
+        sources: &[Arc<MutableSegment>],
+        prepared: &[(u64, Vec<RecordBatch>)],
+        metadata: &crate::catalog::TableMetadata,
+    ) -> Result<std::collections::HashSet<String>> {
+        let current = self
+            .mutable_segments
+            .read()
+            .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?;
+        if current.len() != sources.len()
+            || !current
+                .iter()
+                .zip(sources)
+                .all(|(left, right)| Arc::ptr_eq(left, right))
+            || !sources
+                .iter()
+                .zip(prepared)
+                .all(|(source, (generation, _))| source.publication_generation() == *generation)
+        {
+            return Err(crate::query_exec::publication_conflict(
+                "mutable generation changed during admission",
+            )
+            .into());
+        }
+        drop(current);
+        self.validate_published_catalog_unfenced(metadata)
+    }
+
+    pub(crate) fn validate_published_catalog_unfenced(
+        &self,
+        metadata: &crate::catalog::TableMetadata,
+    ) -> Result<std::collections::HashSet<String>> {
+        let immutable = self
+            .immutable_table
+            .read()
+            .map_err(|error| anyhow::anyhow!("immutable provider poisoned: {error}"))?;
+        let backing = immutable
+            .downcast_ref::<crate::table_provider::SegmentTable>()
+            .context("immutable backing must be a SegmentTable")?;
+        for segment in backing.segments() {
+            let id = segment
+                .catalog_segment_id()
+                .context("published segment has no identity")?;
+            let valid = metadata
+                .segments()
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .is_some_and(|candidate| {
+                    segment.matches_published_catalog_file(
+                        candidate.row_count,
+                        candidate.size_bytes,
+                        candidate.parquet_location.as_deref(),
+                    )
+                });
+            if !valid {
+                return Err(crate::query_exec::publication_conflict(
+                    "published immutable generation differs from catalog",
+                )
+                .into());
+            }
+        }
+        drop(immutable);
+        self.published_segment_ids_unfenced()
+    }
+
     fn capture_projected_publication(
         &self,
         source_segments: &[Arc<MutableSegment>],
@@ -335,6 +419,46 @@ impl MutableTableProvider {
             prepared.into_iter().map(|(_, batches)| batches).collect(),
             immutable,
         ))
+    }
+
+    /// Coordinate admission with the same table manager used by ingestion and compaction.
+    #[must_use]
+    pub fn with_upsert_registry(mut self, registry: crate::upsert::PkIndexRegistry) -> Self {
+        self.upsert_registry = Some(registry);
+        self
+    }
+
+    pub(crate) fn admission_manager(
+        &self,
+        table: &str,
+    ) -> Result<Option<Arc<std::sync::Mutex<crate::upsert::manager::PartitionUpsertManager>>>> {
+        self.upsert_registry
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .read()
+                    .map_err(|error| anyhow::anyhow!("PK registry poisoned: {error}"))
+                    .map(|registry| registry.get(table).cloned())
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// Freeze the existing in-memory hot tier alongside admitted cold metadata.
+    /// The caller holds native catalog/retirement serialization. Memoized Arrow
+    /// snapshots clone buffers; no raw history or query result is materialized.
+    pub(crate) fn admit_with_immutable(
+        &self,
+        immutable: Arc<dyn TableProvider>,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Arc<dyn TableProvider>> {
+        let hot =
+            datafusion::datasource::MemTable::try_new(Arc::clone(&self.schema), vec![batches])?;
+        Ok(Arc::new(AdmittedMutableProvider {
+            schema: Arc::clone(&self.schema),
+            immutable,
+            hot,
+        }))
     }
 
     /// Attach an S3 object storage config so immutable segments rebuilt from the
@@ -482,6 +606,7 @@ impl MutableTableProvider {
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
+        let reader_policy = table_meta.reader_policy().cloned();
         let data_dir = cat.data_dir().to_path_buf();
         let seg_data: Vec<_> = table_meta
             .segments()
@@ -539,7 +664,10 @@ impl MutableTableProvider {
                 );
                 // S3-backed segments need the store config so the scan path can
                 // stream them (otherwise they resolve to a removed local file).
-                let ps = if parquet_location.is_some() {
+                let ps = if parquet_location
+                    .as_deref()
+                    .is_some_and(|location| location.starts_with("s3://"))
+                {
                     if let Some(ref osc) = self.object_store_config {
                         ps.with_object_store_config(Arc::clone(osc))
                     } else {
@@ -556,11 +684,17 @@ impl MutableTableProvider {
             })
             .collect();
         drop(cat);
-        let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+        let new_immutable = crate::table_provider::SegmentTable::new(
             Arc::clone(&self.schema),
             segments,
             Arc::clone(&self.parquet_metadata_cache),
-        ));
+        );
+        let new_immutable = if let Some(policy) = reader_policy {
+            new_immutable.with_reader_policy(policy)
+        } else {
+            new_immutable
+        };
+        let new_immutable = Arc::new(new_immutable);
         *self
             .immutable_table
             .write()
@@ -689,6 +823,48 @@ impl TableProvider for MutableTableProvider {
         );
 
         plan
+    }
+}
+
+/// Query-owned hot batches plus a generation-bound cold provider.
+#[derive(Debug)]
+struct AdmittedMutableProvider {
+    schema: SchemaRef,
+    immutable: Arc<dyn TableProvider>,
+    hot: datafusion::datasource::MemTable,
+}
+#[async_trait]
+impl TableProvider for AdmittedMutableProvider {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let lifetime = state
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>()
+            .ok_or_else(|| {
+                datafusion::common::DataFusionError::External(Box::new(
+                    crate::read_lifetime::ReadLifetimeError::MissingLifetime,
+                ))
+            })?;
+        lifetime.check()?;
+        let cold = lifetime
+            .run(self.immutable.scan(state, projection, filters, limit))
+            .await??;
+        let hot = lifetime
+            .run(self.hot.scan(state, projection, filters, limit))
+            .await??;
+        lifetime.check()?;
+        UnionExec::try_new(vec![cold, hot])
     }
 }
 

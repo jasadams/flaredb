@@ -85,6 +85,7 @@ enum LocalAcquisition {
 #[derive(Default)]
 struct RemoteState {
     lease: Weak<FileLease>,
+    managed: HashMap<uuid::Uuid, Weak<FileLease>>,
     owner: uuid::Uuid,
     retired: bool,
 }
@@ -98,6 +99,7 @@ fn registry() -> &'static Mutex<Leases> {
 #[derive(Debug)]
 pub struct FileLease {
     identity: LeaseIdentity,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     owner: uuid::Uuid,
 }
 
@@ -211,12 +213,15 @@ fn cleanup_retired_lease(retired: RetiredLease) {
                     return;
                 }
             };
-            if leases
-                .remote
-                .get(&location)
-                .is_some_and(|state| !state.retired && state.owner == retired.owner)
-            {
-                leases.remote.remove(&location);
+            if let Some(state) = leases.remote.get_mut(&location) {
+                state.managed.remove(&retired.owner);
+                if state.owner == retired.owner {
+                    state.lease = Weak::new();
+                }
+                state.managed.retain(|_, lease| lease.strong_count() != 0);
+                if !state.retired && state.lease.strong_count() == 0 && state.managed.is_empty() {
+                    leases.remote.remove(&location);
+                }
             }
             drop(leases);
         }
@@ -359,6 +364,53 @@ pub fn acquire_local_snapshot<T>(
     }
 }
 
+/// Atomically pin all local generations and capture their visibility under the
+/// storage publication barrier.
+///
+/// Callers hold their catalog read lock first.
+/// The callback must not acquire another storage lease or catalog lock.
+pub fn acquire_local_snapshots<T>(
+    paths: &[PathBuf],
+    snapshot: impl FnOnce(&[Arc<FileLease>]) -> Result<T>,
+) -> Result<(Vec<Arc<FileLease>>, T)> {
+    let mut snapshot = Some(snapshot);
+    loop {
+        let mut acquired = Vec::new();
+        let mut leases = registry()
+            .lock()
+            .map_err(|e| anyhow::anyhow!("lease registry poisoned: {e}"))?;
+        let mut cleaning = None;
+        let mut error = None;
+        for path in paths {
+            match acquire_local_locked(&mut leases, path) {
+                Ok(LocalAcquisition::Ready(lease)) => acquired.push(lease),
+                Ok(LocalAcquisition::Cleaning(gate)) => {
+                    cleaning = Some(gate);
+                    break;
+                }
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = error {
+            drop(leases);
+            drop(acquired);
+            return Err(error);
+        }
+        if let Some(gate) = cleaning {
+            drop(leases);
+            drop(acquired);
+            gate.wait()?;
+            continue;
+        }
+        let result = snapshot.take().expect("snapshot callback used once")(&acquired);
+        drop(leases);
+        return result.map(|value| (acquired, value));
+    }
+}
+
 fn acquire_local_locked(leases: &mut Leases, path: &Path) -> Result<LocalAcquisition> {
     // Initialization happens on acquisition's blocking storage worker, never
     // as an unexpected thread creation when an async stream is dropped.
@@ -409,6 +461,7 @@ fn acquire_local_locked(leases: &mut Leases, path: &Path) -> Result<LocalAcquisi
         );
     }
     let lease = Arc::new(FileLease {
+        lifetime: None,
         owner: uuid::Uuid::new_v4(),
         identity: LeaseIdentity::Local {
             path: leased_path.clone(),
@@ -565,11 +618,83 @@ fn acquire_remote_locked(leases: &mut Leases, location: &str) -> Result<Arc<File
         return Ok(lease);
     }
     let lease = Arc::new(FileLease {
+        lifetime: None,
         owner: uuid::Uuid::new_v4(),
         identity: LeaseIdentity::Remote(location.to_owned()),
     });
     state.lease = Arc::downgrade(&lease);
     state.owner = lease.owner;
+    Ok(lease)
+}
+
+/// Acquire an additional process-local lease bound to the execution entry's
+/// original token.
+///
+/// This API never creates or extends a lifetime. Storage reads
+/// and output publication still require that same token at every guarded seam.
+pub fn acquire_remote_managed(
+    location: &str,
+    lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+) -> Result<Arc<FileLease>> {
+    lifetime.check()?;
+    anyhow::ensure!(
+        lifetime.is_managed(),
+        "managed remote lease requires a bounded lifetime"
+    );
+    let lease;
+    {
+        let mut leases = registry()
+            .lock()
+            .map_err(|error| anyhow::anyhow!("file lease registry poisoned: {error}"))?;
+        lease = acquire_remote_managed_locked(&mut leases, location, lifetime)?;
+    }
+    lifetime.check()?;
+    Ok(lease)
+}
+
+/// Capture visibility atomically with managed acquisition.
+///
+/// Callers hold the native catalog lock first. Callback failures after expiry normalize to the
+/// original typed lifetime error, and never refresh admission.
+pub fn acquire_remote_snapshot_managed<T>(
+    location: &str,
+    lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+    snapshot: impl FnOnce(&FileLease) -> Result<T>,
+) -> Result<(Arc<FileLease>, T)> {
+    lifetime.check()?;
+    anyhow::ensure!(
+        lifetime.is_managed(),
+        "managed remote lease requires a bounded lifetime"
+    );
+    let lease;
+    let result;
+    {
+        let mut leases = registry()
+            .lock()
+            .map_err(|error| anyhow::anyhow!("file lease registry poisoned: {error}"))?;
+        lease = acquire_remote_managed_locked(&mut leases, location, lifetime)?;
+        result = snapshot(&lease);
+    }
+    lifetime.check()?;
+    result.map(|value| (lease, value))
+}
+
+fn acquire_remote_managed_locked(
+    leases: &mut Leases,
+    location: &str,
+    lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+) -> Result<Arc<FileLease>> {
+    lifetime.check()?;
+    cleanup_worker()?;
+    let state = leases.remote.entry(location.to_owned()).or_default();
+    anyhow::ensure!(!state.retired, "immutable object has retired: {location}");
+    state.managed.retain(|_, lease| lease.strong_count() != 0);
+    let lease = Arc::new(FileLease {
+        identity: LeaseIdentity::Remote(location.to_owned()),
+        owner: uuid::Uuid::new_v4(),
+        lifetime: Some(Arc::clone(lifetime)),
+    });
+    state.managed.insert(lease.owner, Arc::downgrade(&lease));
     Ok(lease)
 }
 
@@ -695,6 +820,19 @@ pub fn try_retire_remote(location: &str) -> Result<bool> {
         .map_err(|error| anyhow::anyhow!("file lease registry poisoned: {error}"))?;
     let state = leases.remote.entry(location.to_owned()).or_default();
     if state.lease.strong_count() != 0 {
+        return Ok(false);
+    }
+    // Managed owners carry the original non-extendable execution token.
+    // Retained physical-plan Arcs and late CPU tasks cannot prolong protection.
+    state.managed.retain(|_, owner| {
+        owner.upgrade().is_some_and(|lease| {
+            lease
+                .lifetime
+                .as_ref()
+                .is_none_or(|lifetime| lifetime.check().is_ok())
+        })
+    });
+    if !state.managed.is_empty() {
         return Ok(false);
     }
     state.retired = true;
@@ -1338,6 +1476,77 @@ mod tests {
         drop(original);
         assert!(try_retire_remote(&first_key).unwrap());
         finish_remote_retirement(&first_key).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct LeaseClock(std::sync::atomic::AtomicU64);
+    impl crate::read_lifetime::ReaderClock for LeaseClock {
+        fn now_ns(&self) -> std::result::Result<u64, crate::read_lifetime::ReadLifetimeError> {
+            Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    #[test]
+    fn expired_plan_arcs_do_not_pin_managed_remote_objects_but_other_owners_do() {
+        use crate::read_lifetime::ReadLifetime;
+        use std::sync::atomic::Ordering;
+        let key = format!("managed-expiry-{}", uuid::Uuid::new_v4());
+        let clock = Arc::new(LeaseClock(std::sync::atomic::AtomicU64::new(0)));
+        let first =
+            ReadLifetime::with_clock(std::time::Duration::from_millis(10), clock.clone()).unwrap();
+        let second =
+            ReadLifetime::with_clock(std::time::Duration::from_millis(20), clock.clone()).unwrap();
+        let first_lease = acquire_remote_managed(&key, &first).unwrap();
+        let second_lease = acquire_remote_managed(&key, &second).unwrap();
+        let schema = Arc::new(Schema::empty());
+        let retained_expired_plan =
+            LeaseExec::wrap(Arc::new(EmptyExec::new(schema)), vec![first_lease]);
+        let unmanaged = acquire_remote(&key).unwrap();
+        clock.0.store(10_000_000, Ordering::SeqCst);
+        assert!(
+            !try_retire_remote(&key).unwrap(),
+            "unmanaged and second query still protect the object"
+        );
+        drop(unmanaged);
+        wait_for_cleanup();
+        assert!(
+            !try_retire_remote(&key).unwrap(),
+            "another original unexpired token still protects its shared key"
+        );
+        clock.0.store(20_000_000, Ordering::SeqCst);
+        assert!(
+            try_retire_remote(&key).unwrap(),
+            "expired plan and lease Arcs cannot veto reclamation"
+        );
+        assert!(Arc::strong_count(&retained_expired_plan) > 0);
+        assert!(Arc::strong_count(&second_lease) > 0);
+        assert!(acquire_remote_managed(&key, &first).is_err());
+        finish_remote_retirement(&key).unwrap();
+        drop(second_lease);
+        drop(retained_expired_plan);
+    }
+
+    #[test]
+    fn managed_snapshot_normalizes_late_callback_errors_and_rejects_unbounded_tokens() {
+        use crate::read_lifetime::{ReadLifetime, ReadLifetimeError};
+        use std::sync::atomic::Ordering;
+        let key = format!("managed-callback-{}", uuid::Uuid::new_v4());
+        assert!(acquire_remote_managed(&key, &ReadLifetime::unmanaged()).is_err());
+        let clock = Arc::new(LeaseClock(std::sync::atomic::AtomicU64::new(0)));
+        let lifetime =
+            ReadLifetime::with_clock(std::time::Duration::from_millis(10), clock.clone()).unwrap();
+        let result: Result<(Arc<FileLease>, ())> =
+            acquire_remote_snapshot_managed(&key, &lifetime, |_| {
+                clock.0.store(10_000_000, Ordering::SeqCst);
+                anyhow::bail!("late missing file must not surface as corruption")
+            });
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ReadLifetimeError>(),
+            Some(&ReadLifetimeError::DeadlineExceeded)
+        );
+        assert!(try_retire_remote(&key).unwrap());
+        finish_remote_retirement(&key).unwrap();
     }
 
     #[test]

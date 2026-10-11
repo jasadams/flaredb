@@ -285,6 +285,10 @@ impl SchemaDef {
 /// Serializable representation of table metadata for JSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TableMetadataDef {
+    #[serde(default = "new_table_uuid")]
+    table_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaDef,
     segments: Vec<SegmentMetadata>,
     /// Optional star-tree index config. Uses `#[serde(default)]` so that
@@ -383,9 +387,21 @@ pub struct SegmentMetadata {
     pub parquet_location: Option<String>,
 }
 
+impl SegmentMetadata {
+    pub(crate) fn local_parquet_path(&self, segment_dir: &Path) -> Option<PathBuf> {
+        match self.parquet_location.as_deref() {
+            Some(location) if location.starts_with("s3://") => None,
+            Some(location) => Some(PathBuf::from(location)),
+            None => Some(segment_dir.join("data.parquet")),
+        }
+    }
+}
+
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
+    table_uuid: String,
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
     pub star_tree_config: Option<StarTreeConfig>,
@@ -401,6 +417,12 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
+    pub fn table_uuid(&self) -> &str {
+        &self.table_uuid
+    }
+    pub const fn reader_policy(&self) -> Option<&crate::read_lifetime::ReaderPolicy> {
+        self.reader_policy.as_ref()
+    }
     /// The full runtime schema for this table, including any derived columns
     /// from transform configs.
     pub const fn schema(&self) -> &SchemaRef {
@@ -500,6 +522,8 @@ impl TableMetadata {
 /// On-disk catalog format: version marker plus tables map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CatalogFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     version: u32,
     tables: HashMap<String, TableMetadataDef>,
 }
@@ -528,26 +552,109 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
     )
 }
 
+#[cfg(test)]
+thread_local! { static DIRECTORY_SYNC_FAILURES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn with_directory_sync_failures<T>(failures: u8, operation: impl FnOnce() -> T) -> T {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIRECTORY_SYNC_FAILURES.with(|value| value.set(self.0));
+        }
+    }
+    let _reset = Reset(DIRECTORY_SYNC_FAILURES.with(|value| value.replace(failures)));
+    operation()
+}
+
+/// Publication may have reached disk; callers must retain physical generations.
+#[derive(Debug)]
+pub struct CatalogPublicationUncertain(String);
+impl std::fmt::Display for CatalogPublicationUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "catalog publication quarantined: {}; inspect catalog.publication-intent before reconciliation",
+            self.0
+        )
+    }
+}
+impl std::error::Error for CatalogPublicationUncertain {}
+
 /// In-memory catalog that tracks all tables and their segments.
 ///
 /// Persisted as `catalog.json` in the data directory. All mutations must be
 /// followed by a `save()` call to persist changes.
 #[derive(Debug)]
 pub struct Catalog {
+    publication_uncertain: std::sync::atomic::AtomicBool,
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
 }
 
+fn new_table_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 impl Catalog {
+    pub(crate) fn empty(data_dir: &Path) -> Self {
+        Self {
+            publication_uncertain: std::sync::atomic::AtomicBool::new(false),
+            reader_policy: None,
+            tables: HashMap::new(),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+    pub fn insert_table_snapshot(&mut self, name: String, table: TableMetadata) {
+        self.tables.insert(name, table);
+    }
+    pub(crate) fn set_table_storage_identity(
+        &mut self,
+        name: &str,
+        uuid: String,
+        policy: crate::read_lifetime::ReaderPolicy,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(name)
+            .context("admitted table missing")?;
+        table.table_uuid = uuid;
+        table.reader_policy = Some(policy);
+        Ok(())
+    }
+    pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
+        policy.validate()?;
+        if let Some(previous) = &self.reader_policy {
+            anyhow::ensure!(previous == policy, "reader policy cannot be hot edited");
+        }
+        self.reader_policy = Some(policy.clone());
+        for table in self.tables.values_mut() {
+            if let Some(previous) = &table.reader_policy {
+                anyhow::ensure!(
+                    previous == policy,
+                    "reader policy cannot be hot edited; use coordinated rollout"
+                );
+            }
+            table.reader_policy = Some(policy.clone());
+        }
+        Ok(())
+    }
     /// Load the catalog from `{data_dir}/catalog.json`.
     ///
     /// If the file does not exist, returns an empty catalog.
     /// If the file exists but is malformed, returns an error.
     pub fn load(data_dir: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            !data_dir.join("catalog.publication-intent").try_exists()?,
+            "catalog publication quarantined; inspect catalog.publication-intent before reconciliation"
+        );
         let catalog_path = data_dir.join("catalog.json");
 
         if !catalog_path.exists() {
             return Ok(Self {
+                publication_uncertain: std::sync::atomic::AtomicBool::new(false),
+                reader_policy: None,
                 tables: HashMap::new(),
                 data_dir: data_dir.to_path_buf(),
             });
@@ -601,6 +708,8 @@ impl Catalog {
             tables.insert(
                 name,
                 TableMetadata {
+                    table_uuid: def.table_uuid,
+                    reader_policy: def.reader_policy,
                     schema: runtime_schema,
                     segments: def.segments,
                     star_tree_config: def.star_tree_config,
@@ -627,6 +736,8 @@ impl Catalog {
         let corrections = Self::reconcile_invalid_row_counts(data_dir, &mut tables);
 
         let catalog = Self {
+            publication_uncertain: std::sync::atomic::AtomicBool::new(false),
+            reader_policy: catalog_file.reader_policy,
             tables,
             data_dir: data_dir.to_path_buf(),
         };
@@ -858,10 +969,37 @@ impl Catalog {
     ///
     /// Writes to a temporary file in the same directory, then renames it into
     /// place. This ensures readers always see a complete file.
-    pub fn save(&self) -> Result<()> {
-        let catalog_path = self.data_dir.join("catalog.json");
-        let temp_path = self.data_dir.join("catalog.json.tmp");
+    pub fn ensure_publication_ready(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .publication_uncertain
+                .load(std::sync::atomic::Ordering::Acquire)
+                && !self
+                    .data_dir
+                    .join("catalog.publication-intent")
+                    .try_exists()?,
+            "catalog publication quarantined; inspect catalog.publication-intent before reconciliation"
+        );
+        Ok(())
+    }
 
+    pub fn save(&self) -> Result<()> {
+        self.save_with_directory_sync(|| {
+            #[cfg(test)]
+            if DIRECTORY_SYNC_FAILURES.with(|value| {
+                let failures = value.get();
+                value.set(failures >> 1);
+                failures & 1 != 0
+            }) {
+                return Err(std::io::Error::other(
+                    "injected catalog directory sync failure",
+                ));
+            }
+            std::fs::File::open(&self.data_dir)?.sync_all()
+        })
+    }
+
+    fn serialize_catalog(&self) -> Result<String> {
         let mut table_defs = HashMap::with_capacity(self.tables.len());
         for (name, meta) in &self.tables {
             // Persist the base schema (without derived columns) so that the
@@ -884,6 +1022,8 @@ impl Catalog {
             table_defs.insert(
                 name.clone(),
                 TableMetadataDef {
+                    table_uuid: meta.table_uuid.clone(),
+                    reader_policy: meta.reader_policy.clone(),
                     schema: SchemaDef::from_arrow_schema(&schema_to_save),
                     segments: meta.segments.clone(),
                     star_tree_config: meta.star_tree_config.clone(),
@@ -904,12 +1044,23 @@ impl Catalog {
         }
 
         let catalog_file = CatalogFile {
+            reader_policy: self.reader_policy.clone(),
             version: 1,
             tables: table_defs,
         };
 
-        let json =
-            serde_json::to_string_pretty(&catalog_file).context("failed to serialize catalog")?;
+        serde_json::to_string_pretty(&catalog_file).context("failed to serialize catalog")
+    }
+
+    fn save_with_directory_sync(
+        &self,
+        mut sync: impl FnMut() -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.ensure_publication_ready()?;
+        let catalog_path = self.data_dir.join("catalog.json");
+        let temp_path = self.data_dir.join("catalog.json.tmp");
+
+        let json = self.serialize_catalog()?;
 
         std::fs::write(&temp_path, &json).with_context(|| {
             format!("failed to write temp catalog file: {}", temp_path.display())
@@ -919,17 +1070,58 @@ impl Catalog {
             .sync_all()
             .context("failed to sync catalog before publication")?;
 
-        std::fs::rename(&temp_path, &catalog_path).with_context(|| {
-            format!(
-                "failed to rename temp catalog file {} -> {}",
-                temp_path.display(),
-                catalog_path.display()
-            )
-        })?;
-
-        std::fs::File::open(&self.data_dir)?
-            .sync_all()
-            .context("failed to sync catalog directory")?;
+        let prior = match std::fs::read(&catalog_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("capture prior durable catalog"),
+        };
+        let intent = self.data_dir.join("catalog.publication-intent");
+        let intent_bytes = serde_json::to_vec(&prior)?;
+        let intent_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&intent)?;
+        std::io::Write::write_all(&mut &intent_file, &intent_bytes)?;
+        intent_file.sync_all()?;
+        std::fs::File::open(&self.data_dir)?.sync_all()?;
+        let publication = std::fs::rename(&temp_path, &catalog_path).and_then(|()| sync());
+        if let Err(publication_error) = publication {
+            let restoration = (|| -> std::io::Result<()> {
+                if let Some(prior) = &prior {
+                    std::fs::write(&temp_path, prior)?;
+                    std::fs::File::open(&temp_path)?.sync_all()?;
+                    std::fs::rename(&temp_path, &catalog_path)?;
+                } else {
+                    match std::fs::remove_file(&catalog_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                sync()
+            })();
+            if let Err(restoration_error) = restoration {
+                self.publication_uncertain
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(CatalogPublicationUncertain(format!(
+                    "publish: {publication_error}; restore: {restoration_error}"
+                ))
+                .into());
+            }
+            if let Err(error) = std::fs::remove_file(&intent).and_then(|()| sync()) {
+                tracing::warn!(%error, "prior catalog restored; publication intent cleanup requires reconciliation");
+            }
+            return Err(publication_error)
+                .context("catalog publication failed; prior durable state restored");
+        }
+        if let Err(error) = std::fs::remove_file(&intent).and_then(|()| sync()) {
+            self.publication_uncertain
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(CatalogPublicationUncertain(format!(
+                "published catalog intent cleanup: {error}"
+            ))
+            .into());
+        }
 
         Ok(())
     }
@@ -982,6 +1174,8 @@ impl Catalog {
         self.tables.insert(
             name.to_owned(),
             TableMetadata {
+                table_uuid: new_table_uuid(),
+                reader_policy: self.reader_policy.clone(),
                 schema,
                 segments: Vec::new(),
                 star_tree_config,
@@ -1652,6 +1846,82 @@ mod tests {
     use crate::star_tree::config::{AggregationFunction, MetricAggregation};
     use chrono::TimeZone;
     use tempfile::TempDir;
+
+    #[test]
+    fn directory_sync_failure_restores_prior_durable_catalog() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("old", test_schema()).unwrap();
+        catalog.save().unwrap();
+        let prior = std::fs::read(directory.path().join("catalog.json")).unwrap();
+        catalog.create_table("new", test_schema()).unwrap();
+        let mut calls = 0;
+        let error = catalog
+            .save_with_directory_sync(|| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::other("injected post-rename sync failure"))
+                } else {
+                    std::fs::File::open(directory.path())?.sync_all()
+                }
+            })
+            .unwrap_err();
+        assert!(!error.is::<CatalogPublicationUncertain>());
+        assert_eq!(
+            std::fs::read(directory.path().join("catalog.json")).unwrap(),
+            prior
+        );
+        let restored = Catalog::load(directory.path()).unwrap();
+        assert!(restored.get_table("old").is_some());
+        assert!(restored.get_table("new").is_none());
+    }
+
+    #[test]
+    fn failed_restoration_quarantines_publication_and_restart() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("old", test_schema()).unwrap();
+        catalog.save().unwrap();
+        catalog.create_table("new", test_schema()).unwrap();
+        let error = catalog
+            .save_with_directory_sync(|| Err(std::io::Error::other("injected sync failure")))
+            .unwrap_err();
+        assert!(
+            error
+                .context("caller context")
+                .is::<CatalogPublicationUncertain>()
+        );
+        assert!(directory.path().join("catalog.publication-intent").exists());
+        assert!(catalog.ensure_publication_ready().is_err());
+        assert!(catalog.save().is_err());
+        assert!(Catalog::load(directory.path()).is_err());
+    }
+
+    #[test]
+    fn failed_first_publication_restores_durable_absence() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("new", test_schema()).unwrap();
+        let mut calls = 0;
+        let error = catalog
+            .save_with_directory_sync(|| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::other("injected first-save sync failure"))
+                } else {
+                    std::fs::File::open(directory.path())?.sync_all()
+                }
+            })
+            .unwrap_err();
+        assert!(!error.is::<CatalogPublicationUncertain>());
+        assert!(!directory.path().join("catalog.json").exists());
+        assert!(
+            Catalog::load(directory.path())
+                .unwrap()
+                .list_tables()
+                .is_empty()
+        );
+    }
 
     /// Helper: create a simple Arrow schema for testing.
     fn test_schema() -> SchemaRef {

@@ -42,7 +42,17 @@ pub struct SegmentTable {
     segments: Vec<Arc<ParquetSegment>>,
     parquet_metadata_cache: Arc<ParquetMetadataCache>,
     index_pushdown: bool,
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
+    admitted_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
+}
+
+/// Query options shared by each homogeneous storage group.
+struct GroupScanOptions<'a> {
+    predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    projection: Option<&'a Vec<usize>>,
+    limit: Option<usize>,
+    statistics: Option<(Option<usize>, bool)>,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -67,10 +77,23 @@ impl SegmentTable {
             segments,
             parquet_metadata_cache,
             index_pushdown: true,
+            reader_policy: None,
+            admitted_lifetime: None,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
         }
     }
 
+    pub(crate) fn with_admitted_lifetime(
+        mut self,
+        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+    ) -> Self {
+        self.admitted_lifetime = Some(lifetime);
+        self
+    }
+    pub(crate) fn with_reader_policy(mut self, policy: crate::read_lifetime::ReaderPolicy) -> Self {
+        self.reader_policy = Some(policy);
+        self
+    }
     pub(crate) const fn with_index_pushdown(mut self, enabled: bool) -> Self {
         self.index_pushdown = enabled;
         self
@@ -96,6 +119,8 @@ impl SegmentTable {
             segments,
             parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
             index_pushdown: self.index_pushdown,
+            reader_policy: self.reader_policy.clone(),
+            admitted_lifetime: self.admitted_lifetime.clone(),
             scan_policy: self.scan_policy,
         })
     }
@@ -138,6 +163,46 @@ impl TableProvider for SegmentTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let lifetime = state
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>();
+        if state
+            .config()
+            .get_extension::<crate::managed_query::QuerySettings>()
+            .is_some_and(|settings| settings.managed_gc)
+            && lifetime.as_ref().is_none_or(|token| !token.is_managed())
+        {
+            return Err(datafusion::common::DataFusionError::External(Box::new(
+                crate::read_lifetime::ReadLifetimeError::MissingLifetime,
+            )));
+        }
+        if self.reader_policy.is_some() {
+            let original = self
+                .admitted_lifetime
+                .as_ref()
+                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
+            if lifetime
+                .as_ref()
+                .is_none_or(|token| !Arc::ptr_eq(token, original))
+            {
+                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+            }
+        }
+        if let Some(policy) = &self.reader_policy {
+            let token = lifetime.as_ref().ok_or_else(|| {
+                datafusion::common::DataFusionError::External(Box::new(
+                    crate::read_lifetime::ReadLifetimeError::MissingLifetime,
+                ))
+            })?;
+            token
+                .validate_policy(policy)
+                .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
+        }
+        if let Some(lifetime) = &lifetime {
+            lifetime
+                .check()
+                .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
+        }
         let t_scan_total = std::time::Instant::now();
         for segment in &self.segments {
             segment.record_native_scan();
@@ -192,6 +257,11 @@ impl TableProvider for SegmentTable {
                         segment
                             .as_ref()
                             .clone()
+                            .with_lifetime(
+                                state
+                                    .config()
+                                    .get_extension::<crate::read_lifetime::ReadLifetime>(),
+                            )
                             .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache)),
                     ),
                     filter_request.clone(),
@@ -325,10 +395,12 @@ impl TableProvider for SegmentTable {
                     store_url,
                     *is_local,
                     files,
-                    predicate.clone(),
-                    projection,
-                    limit,
-                    single_group.then_some((total_rows, filters.is_empty())),
+                    GroupScanOptions {
+                        predicate: predicate.clone(),
+                        projection,
+                        limit,
+                        statistics: single_group.then_some((total_rows, filters.is_empty())),
+                    },
                 )
                 .await?;
             group_plans.push(DataSourceExec::from_data_source(config));
@@ -355,7 +427,12 @@ impl TableProvider for SegmentTable {
         } else {
             datafusion::physical_plan::union::UnionExec::try_new(group_plans)?
         };
-        Ok(crate::file_lifetime::LeaseExec::wrap(plan, leases))
+        let plan = crate::file_lifetime::LeaseExec::wrap(plan, leases);
+        Ok(match lifetime {
+            Some(lifetime) => Arc::new(crate::read_lifetime::LifetimeExec::new(plan, lifetime))
+                as Arc<dyn ExecutionPlan>,
+            None => plan,
+        })
     }
 }
 
@@ -410,6 +487,44 @@ impl SegmentTable {
             .filter(|cache| cache.budget_bytes() > 0)
     }
 
+    async fn load_scan_footer(
+        &self,
+        store: &Arc<dyn object_store::ObjectStore>,
+        store_url: &ObjectStoreUrl,
+        is_local: bool,
+        url: &str,
+        obj_path: &str,
+        original_source: Option<&std::path::PathBuf>,
+    ) -> datafusion::common::Result<Arc<parquet::file::metadata::ParquetMetaData>> {
+        let metadata = if is_local {
+            match original_source {
+                Some(original) => {
+                    self.parquet_metadata_cache
+                        .get_or_load_for_source(store, Path::new(url), original)
+                        .await
+                }
+                None => {
+                    self.parquet_metadata_cache
+                        .get_or_load(store, Path::new(url))
+                        .await
+                }
+            }
+        } else {
+            let key = object_store::path::Path::from(obj_path);
+            // Access-plan row counts need only a generation-qualified
+            // footer. The scan reader requests its own index coverage.
+            self.parquet_metadata_cache
+                .get_or_load_native(store, &key, store_url.as_str(), None)
+                .await
+        }
+        .map_err(|e| {
+            datafusion::common::DataFusionError::Execution(format!(
+                "load parquet metadata for {url}: {e}"
+            ))
+        })?;
+        Ok(metadata)
+    }
+
     /// Build a [`FileScanConfig`](datafusion::datasource::physical_plan::FileScanConfig)
     /// for a single homogeneous group of surviving segments that all resolve to
     /// `store_url`.
@@ -428,20 +543,13 @@ impl SegmentTable {
     /// `statistics` is `Some((total_rows, filters_empty))` only in the
     /// single-group case; in the multi-store case it is `None` because the
     /// whole-table `total_rows` cannot be attached to an individual store group.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "per-store scan config needs all shared scan params threaded through"
-    )]
     async fn build_group_scan_config(
         &self,
         state: &dyn Session,
         store_url: &ObjectStoreUrl,
         is_local: bool,
         files: &[&NativeScanFile],
-        predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
-        projection: Option<&Vec<usize>>,
-        limit: Option<usize>,
-        statistics: Option<(Option<usize>, bool)>,
+        options: GroupScanOptions<'_>,
     ) -> datafusion::common::Result<datafusion::datasource::physical_plan::FileScanConfig> {
         // Build a ParquetSource with the table schema and optional predicate.
         //
@@ -458,12 +566,12 @@ impl SegmentTable {
         let complete_columns = cache.is_some()
             && self.scan_policy
                 == crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
-            && limit.is_none()
+            && options.limit.is_none()
             && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
             .with_bloom_filter_on_read(false)
             .with_enable_page_index(state.config_options().execution.parquet.enable_page_index);
-        if let Some(pred) = predicate.filter(|_| !complete_columns) {
+        if let Some(pred) = options.predicate.filter(|_| !complete_columns) {
             source = source.with_predicate(pred);
         }
 
@@ -480,6 +588,15 @@ impl SegmentTable {
             state.runtime_env().object_store(store_url)?
         };
 
+        let store = match state
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>()
+        {
+            Some(lifetime) => Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
+                store, lifetime,
+            )) as Arc<dyn object_store::ObjectStore>,
+            None => store,
+        };
         // Wire the metadata cache as the file reader factory so footer reads are
         // served from the in-process cache on all queries after the first.
         // Planning pre-warms the cache (see the per-file loop) so that
@@ -509,6 +626,11 @@ impl SegmentTable {
                 cache,
                 store_url.as_str().to_owned(),
             )
+            .with_lifetime(
+                state
+                    .config()
+                    .get_extension::<crate::read_lifetime::ReadLifetime>(),
+            )
             .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))
             .with_scan_policy(if complete_columns {
                 crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
@@ -537,32 +659,16 @@ impl SegmentTable {
             // segments validate by path size/mtime; S3 segments load via the
             // per-URL immutable cache (footer offset from a live-size HEAD).
             if let Some(bm) = bitmap {
-                let metadata = if is_local {
-                    match original_source {
-                        Some(original) => {
-                            self.parquet_metadata_cache
-                                .get_or_load_for_source(&store, Path::new(url), original)
-                                .await
-                        }
-                        None => {
-                            self.parquet_metadata_cache
-                                .get_or_load(&store, Path::new(url))
-                                .await
-                        }
-                    }
-                } else {
-                    let key = object_store::path::Path::from(obj_path.as_str());
-                    // Access-plan row counts need only a generation-qualified
-                    // footer. The scan reader requests its own index coverage.
-                    self.parquet_metadata_cache
-                        .get_or_load_native(&store, &key, store_url.as_str(), None)
-                        .await
-                }
-                .map_err(|e| {
-                    datafusion::common::DataFusionError::Execution(format!(
-                        "load parquet metadata for {url}: {e}"
-                    ))
-                })?;
+                let metadata = self
+                    .load_scan_footer(
+                        &store,
+                        store_url,
+                        is_local,
+                        url,
+                        &obj_path,
+                        original_source.as_ref(),
+                    )
+                    .await?;
                 let access_plan = checked_bitmap_access_plan(&metadata, bm, url)?;
                 file = file.with_extension(access_plan);
             }
@@ -571,19 +677,19 @@ impl SegmentTable {
         }
 
         // Apply projection pushdown.
-        if let Some(indices) = projection {
+        if let Some(indices) = options.projection {
             builder = builder.with_projection_indices(Some(indices.clone()))?;
         }
 
         // Apply limit pushdown.
-        builder = builder.with_limit(limit);
+        builder = builder.with_limit(options.limit);
 
         // Provide row-count statistics so DataFusion's AggregateStatistics
         // physical optimiser can replace COUNT(*) with a constant. Only applied
         // in the single-store case (see caller) — the whole-table count is not
         // a valid per-group statistic. Exact when no filters are applied;
         // inexact otherwise (pruning may have removed rows).
-        if let Some((Some(n), filters_empty)) = statistics {
+        if let Some((Some(n), filters_empty)) = options.statistics {
             let num_rows = if filters_empty {
                 Precision::Exact(n)
             } else {
@@ -958,11 +1064,13 @@ async fn acquire_scan_snapshot(
 ) -> anyhow::Result<Option<NativeScanSnapshot>> {
     let initial_request = request.clone();
     let captured = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        segment.check_lifetime()?;
         let Some(location) = segment.parquet_path() else {
             return Ok(None);
         };
         let remote = location.starts_with("s3://");
         let snapshot = |lease: &crate::file_lifetime::FileLease| {
+            segment.check_lifetime()?;
             segment.validate_file_lease(lease)?;
             let (indexes, validity) = segment.scan_visibility_snapshot()?;
             let bitmap = if remote || !index_pushdown {
@@ -972,11 +1080,16 @@ async fn acquire_scan_snapshot(
             };
             Ok((indexes, validity, bitmap))
         };
-        let (lease, (indexes, validity, bitmap)) = if remote {
-            crate::file_lifetime::acquire_remote_snapshot(
-                &segment.remote_lease_key(&location)?,
-                snapshot,
-            )?
+        let (lease, (indexes, validity, bitmap)) = if let Some(lease) = segment.admission_lease() {
+            let captured = snapshot(&lease)?;
+            (lease, captured)
+        } else if remote {
+            let key = segment.remote_lease_key(&location)?;
+            if let Some(token) = segment.read_lifetime() {
+                crate::file_lifetime::acquire_remote_snapshot_managed(&key, &token, snapshot)?
+            } else {
+                crate::file_lifetime::acquire_remote_snapshot(&key, snapshot)?
+            }
         } else {
             crate::file_lifetime::acquire_local_snapshot(Path::new(&location), snapshot)?
         };
@@ -1004,8 +1117,11 @@ async fn acquire_scan_snapshot(
     indexes.ensure_column_stats().await?;
     indexes.ensure_bloom(&request.predicates).await?;
     tokio::task::spawn_blocking(move || {
+        indexes.check_lifetime()?;
         crate::file_lifetime::with_local_mutation(|| {
+            indexes.check_lifetime()?;
             let bitmap = indexes.scan_index_bitmap(&request);
+            indexes.check_lifetime()?;
             Ok(Some((lease, indexes, validity, bitmap, location)))
         })
     })

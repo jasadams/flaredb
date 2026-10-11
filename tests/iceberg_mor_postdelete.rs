@@ -95,9 +95,26 @@ async fn write_data_file(
     schema: &Arc<IcebergSchema>,
     arrow_schema: &Arc<ArrowSchema>,
 ) -> DataFile {
+    write_data_file_with_options(
+        file_io,
+        dir,
+        schema,
+        arrow_schema,
+        WriterProperties::builder().build(),
+    )
+    .await
+}
+
+async fn write_data_file_with_options(
+    file_io: &FileIO,
+    dir: &str,
+    schema: &Arc<IcebergSchema>,
+    arrow_schema: &Arc<ArrowSchema>,
+    options: WriterProperties,
+) -> DataFile {
     let location = DefaultLocationGenerator::with_data_location(dir.to_owned());
     let names = DefaultFileNameGenerator::new("data".to_owned(), None, DataFileFormat::Parquet);
-    let parquet = ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone());
+    let parquet = ParquetWriterBuilder::new(options, schema.clone());
     let rolling = RollingFileWriterBuilder::new_with_default_file_size(
         parquet,
         file_io.clone(),
@@ -440,6 +457,15 @@ async fn snapshot_with_file_io(
     include_deletes: bool,
     file_io: FileIO,
 ) -> iceberg::table::Table {
+    snapshot_with_grouped_file_io(dir, include_deletes, file_io, false).await
+}
+
+async fn snapshot_with_grouped_file_io(
+    dir: &str,
+    include_deletes: bool,
+    file_io: FileIO,
+    grouped: bool,
+) -> iceberg::table::Table {
     use iceberg::spec::{
         FormatVersion, MAIN_BRANCH, Operation, Snapshot, SortOrder, Summary, TableMetadataBuilder,
         UnboundPartitionSpec,
@@ -447,7 +473,20 @@ async fn snapshot_with_file_io(
     use std::collections::HashMap;
 
     let (schema, arrow_schema) = schemas();
-    let data = write_data_file(&file_io, dir, &schema, &arrow_schema).await;
+    let data = if grouped {
+        write_data_file_with_options(
+            &file_io,
+            dir,
+            &schema,
+            &arrow_schema,
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2))
+                .build(),
+        )
+        .await
+    } else {
+        write_data_file(&file_io, dir, &schema, &arrow_schema).await
+    };
     let delete_files = if include_deletes {
         vec![
             write_equality_delete(&file_io, dir, &schema, &arrow_schema).await,
@@ -504,6 +543,138 @@ async fn snapshot_with_file_io(
         ))
         .build()
         .expect("table")
+}
+
+#[tokio::test]
+async fn sparse_upsert_visibility_combines_with_both_delete_kinds_before_row_group_pruning() {
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use iceberg::io::{FileIOBuilder, LocalFsStorageFactory};
+    use iceberg::memory::MEMORY_CATALOG_WAREHOUSE;
+    use std::collections::HashMap;
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path().to_str().unwrap();
+    let file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory))
+        .with_prop(MEMORY_CATALOG_WAREHOUSE, dir)
+        .build();
+    let table = snapshot_with_grouped_file_io(dir, true, file_io, true).await;
+    let tasks = table
+        .scan()
+        .build()
+        .unwrap()
+        .plan_files()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].deletes().len(),
+        2,
+        "both physical position and equality deletes required"
+    );
+    let file = tasks[0].data_file_path().to_owned();
+    let bytes = std::fs::read(&file).unwrap();
+    let parquet = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        bytes::Bytes::from(bytes),
+    )
+    .unwrap();
+    assert_eq!(parquet.metadata().num_row_groups(), 3);
+    // Original positions: 0 US10 is position-deleted,5 JP60 equality-deleted;
+    // sparse upsert validity preserves2 DE30 and4 DE50, excludes1 US20/3 US40.
+    let mut frozen = roaring::RoaringBitmap::from_iter([0, 2, 4, 5]);
+    let provider = Arc::new(
+        rust_olap::iceberg_startree::scan_segment::IcebergScanProvider::new(
+            table.clone(),
+            SnapshotId(1),
+        )
+        .unwrap()
+        .with_validity(HashMap::from([(file.clone(), frozen.clone())])),
+    );
+    frozen.clear();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(1));
+    ctx.register_table("events", provider).unwrap();
+    let rows = ctx
+        .sql("SELECT country, device, duration_ms FROM events ORDER BY duration_ms")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(country_sums(&rows), vec![("DE".into(), 80)]);
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let projected = ctx
+        .sql("SELECT duration_ms FROM events ORDER BY duration_ms")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(duration_values(&projected, 0), vec![30, 50]);
+    let pruned = ctx
+        .sql("SELECT duration_ms FROM events WHERE duration_ms > 40")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        duration_values(&pruned, 0),
+        vec![50],
+        "pruned row groups must retain absolute original positions"
+    );
+    let sum = ctx
+        .sql("SELECT SUM(duration_ms) FROM events WHERE duration_ms > 40")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        sum[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        50
+    );
+    let empty = Arc::new(
+        rust_olap::iceberg_startree::scan_segment::IcebergScanProvider::new(
+            table.clone(),
+            SnapshotId(1),
+        )
+        .unwrap()
+        .with_validity(HashMap::from([(file, roaring::RoaringBitmap::new())])),
+    );
+    ctx.register_table("empty_visibility", empty).unwrap();
+    let no_rows = ctx
+        .sql("SELECT duration_ms FROM empty_visibility")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(no_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    let unknown = Arc::new(
+        rust_olap::iceberg_startree::scan_segment::IcebergScanProvider::new(table, SnapshotId(1))
+            .unwrap()
+            .with_validity(HashMap::new()),
+    );
+    ctx.register_table("unknown_visibility", unknown).unwrap();
+    let error = ctx
+        .sql("SELECT duration_ms FROM unknown_visibility")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("frozen upsert visibility missing immutable file"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

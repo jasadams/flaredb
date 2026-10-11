@@ -30,6 +30,7 @@ pub async fn handle_load(
         let cat = catalog
             .read()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.ensure_publication_ready()?;
         let table = cat.get_table(table_name);
         let t = table.and_then(|t| t.transform_configs().map(<[_]>::to_vec));
         let inv = table.and_then(|t| t.inverted_index_columns().map(<[_]>::to_vec));
@@ -79,17 +80,16 @@ pub async fn handle_load(
             return Err(e);
         }
 
-        if cat.get_table(table_name).is_none() {
-            cat.create_table(table_name, schema)?;
-        }
-
-        cat.add_segment(table_name, metadata)?;
-        cat.save().context("failed to save catalog after load")
+        let result = save_loaded_membership(&mut cat, table_name, schema, metadata);
+        drop(cat);
+        result
     };
 
-    if let Err(e) = &save_result {
-        cleanup_segment("save failure");
-        return Err(anyhow::anyhow!("{e:#}"));
+    if let Err(error) = save_result {
+        if !error.is::<rust_olap::catalog::CatalogPublicationUncertain>() {
+            cleanup_segment("save failure");
+        }
+        return Err(error);
     }
 
     let star_tree_config = {
@@ -114,4 +114,30 @@ pub async fn handle_load(
 
     println!("Loaded {row_count} rows into '{table_name}' from {path}");
     Ok(())
+}
+
+fn save_loaded_membership(
+    catalog: &mut Catalog,
+    table_name: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    metadata: rust_olap::catalog::SegmentMetadata,
+) -> Result<()> {
+    catalog.ensure_publication_ready()?;
+    let previous = catalog.get_table(table_name).cloned();
+    if previous.is_none() {
+        catalog.create_table(table_name, schema)?;
+    }
+    catalog.add_segment(table_name, metadata)?;
+    let result = catalog.save().context("failed to save catalog after load");
+    if result
+        .as_ref()
+        .is_err_and(|error| !error.is::<rust_olap::catalog::CatalogPublicationUncertain>())
+    {
+        if let Some(previous) = previous {
+            catalog.insert_table_snapshot(table_name.to_owned(), previous);
+        } else {
+            catalog.drop_table(table_name)?;
+        }
+    }
+    result
 }

@@ -40,6 +40,7 @@ use crate::query_exec::SegmentQueryPlanner;
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use crate::topk_pushdown::TopKPushdown;
+use futures::TryStreamExt as _;
 
 /// Tuning knobs for a read-replica engine. Cache sizes mirror the writer's CLI
 /// flags so a replica caches indexes the same way; `memory_limit_bytes == 0`
@@ -112,6 +113,22 @@ impl ReadReplicaConfig {
         );
         Ok((column_cache, memory_pool))
     }
+}
+
+fn build_replica_runtime(
+    config: &ReadReplicaConfig,
+    memory_pool: Arc<SharedCacheMemoryPool>,
+) -> Result<Arc<datafusion::execution::runtime_env::RuntimeEnv>> {
+    let runtime_builder = RuntimeEnvBuilder::new();
+    let runtime_builder = if config.memory_limit_bytes > 0 {
+        runtime_builder.with_memory_pool(memory_pool)
+    } else {
+        runtime_builder
+    };
+    let runtime_env = runtime_builder
+        .build_arc()
+        .context("read-replica: build DataFusion RuntimeEnv")?;
+    Ok(runtime_env)
 }
 
 /// Build a stateless cold read-replica engine from a connected Iceberg sink.
@@ -204,25 +221,27 @@ pub async fn build_engine(
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(planner)],
     };
+    let admission = Arc::new(ReplicaAdmission {
+        sink: Arc::clone(sink),
+        registry: Arc::clone(&registry),
+        data_dir: data_dir.to_path_buf(),
+        inverted: Arc::clone(&inverted_cache),
+        bloom: Arc::clone(&bloom_cache),
+        range: Arc::clone(&range_cache),
+        metadata: Arc::clone(&parquet_metadata_cache),
+        store: Arc::clone(object_store_config),
+        memory_pool: Arc::clone(&memory_pool),
+        cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        pk_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        pk_states: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+    });
     let session_config = crate::default_session_config()
         .with_information_schema(true)
+        .with_extension(admission)
         .with_extension(Arc::clone(&column_cache));
 
-    let runtime_builder = RuntimeEnvBuilder::new();
-    let runtime_builder = if config.memory_limit_bytes > 0 {
-        runtime_builder.with_memory_pool(memory_pool)
-    } else {
-        runtime_builder
-    };
-    let runtime_env = runtime_builder
-        .build_arc()
-        .context("read-replica: build DataFusion RuntimeEnv")?;
-    let session_config = session_config.with_extension(
-        crate::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
-            Arc::clone(&parquet_metadata_cache),
-            Arc::clone(&column_cache),
-        ),
-    );
+    let runtime_env = build_replica_runtime(config, memory_pool)?;
+    let session_config = with_worker_hooks(session_config, &parquet_metadata_cache, &column_cache);
     let builder = SessionStateBuilder::new()
         .with_config(session_config)
         .with_runtime_env(runtime_env)
@@ -242,4 +261,515 @@ pub async fn build_engine(
         .context("read-replica: register OLAP schema")?;
 
     Ok(ReadReplicaEngine { ctx, catalog })
+}
+
+fn with_worker_hooks(
+    config: datafusion::execution::config::SessionConfig,
+    metadata: &Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    columns: &Arc<DecodedColumnCache>,
+) -> datafusion::execution::config::SessionConfig {
+    config.with_extension(
+        crate::iceberg_startree::cache_hooks::WorkerIcebergReadHooks::extension(
+            Arc::clone(metadata),
+            Arc::clone(columns),
+        ),
+    )
+}
+
+/// Fresh storage admission reuses immutable per-view preparation and the worker
+/// caches. Each query has a separate catalog container; existing sessions stay intact.
+pub struct ReplicaAdmission {
+    sink: Arc<IcebergSink>,
+    registry: Arc<IcebergStarTreeRegistry>,
+    data_dir: std::path::PathBuf,
+    inverted: Arc<InvertedIndexCache>,
+    bloom: Arc<BloomFilterCache>,
+    range: Arc<RangeIndexCache>,
+    metadata: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+    store: Arc<ObjectStorageConfig>,
+    memory_pool: Arc<SharedCacheMemoryPool>,
+    cache: tokio::sync::Mutex<std::collections::HashMap<String, Arc<PreparedReplicaView>>>,
+    pk_states: tokio::sync::Mutex<std::collections::HashMap<String, ReplicaPkState>>,
+    pk_cache: tokio::sync::Mutex<
+        std::collections::HashMap<String, Arc<Vec<datafusion::arrow::record_batch::RecordBatch>>>,
+    >,
+}
+struct ReplicaPkState {
+    identity: String,
+    files: Vec<String>,
+    manager: crate::upsert::manager::PartitionUpsertManager,
+}
+impl std::fmt::Debug for ReplicaAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaAdmission").finish_non_exhaustive()
+    }
+}
+
+pub struct PreparedReplicaView {
+    pub has_deletes: bool,
+    pub table: Arc<iceberg::table::Table>,
+    pub catalog: Arc<RwLock<Catalog>>,
+    pub bitmaps: crate::bitmap_registry::BitmapRegistry,
+    pub segment_cache:
+        Arc<RwLock<std::collections::HashMap<String, Arc<crate::parquet_segment::ParquetSegment>>>>,
+}
+impl PreparedReplicaView {
+    fn frozen_validity(
+        &self,
+        name: &str,
+    ) -> datafusion::common::Result<Option<std::collections::HashMap<String, roaring::RoaringBitmap>>>
+    {
+        let catalog = self.catalog.read().map_err(|error| {
+            datafusion::common::DataFusionError::Internal(format!(
+                "admitted catalog poisoned: {error}"
+            ))
+        })?;
+        let metadata = catalog.get_table(name).cloned().ok_or_else(|| {
+            datafusion::common::DataFusionError::Plan("admitted table missing".into())
+        })?;
+        drop(catalog);
+        Ok(if metadata.upsert_config().is_some() {
+            let mut validity = std::collections::HashMap::new();
+            for segment in metadata.segments() {
+                let location = segment.parquet_location.clone().ok_or_else(|| {
+                    datafusion::common::DataFusionError::Plan(
+                        "upsert validity segment lacks immutable URL".into(),
+                    )
+                })?;
+                let bitmap = crate::bitmap_registry::get_bitmap(&self.bitmaps, name, &segment.id)
+                    .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Plan(
+                        "upsert snapshot lacks frozen validity".into(),
+                    )
+                })?;
+                let bitmap = bitmap
+                    .read()
+                    .map_err(|error| {
+                        datafusion::common::DataFusionError::Internal(format!(
+                            "admitted validity poisoned: {error}"
+                        ))
+                    })?
+                    .clone();
+                validity.insert(location, bitmap);
+            }
+            Some(validity)
+        } else {
+            None
+        })
+    }
+}
+
+impl std::fmt::Debug for PreparedReplicaView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedReplicaView")
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Debug)]
+pub struct AdmittedViews {
+    pub lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+    pub tables: tokio::sync::Mutex<std::collections::HashMap<String, Arc<PreparedReplicaView>>>,
+}
+pub struct ReplicaQueryCatalog {
+    pub catalogs: Arc<dyn datafusion::catalog::CatalogProviderList>,
+    pub views: Arc<AdmittedViews>,
+}
+impl std::fmt::Debug for ReplicaQueryCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaQueryCatalog")
+            .finish_non_exhaustive()
+    }
+}
+impl ReplicaAdmission {
+    pub fn admit(
+        self: &Arc<Self>,
+        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+        timeout: std::time::Duration,
+    ) -> Result<ReplicaQueryCatalog> {
+        use datafusion::catalog::{CatalogProvider, CatalogProviderList};
+        let views = Arc::new(AdmittedViews {
+            lifetime: Arc::clone(&lifetime),
+            tables: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        let schema = Arc::new(ReplicaQuerySchema {
+            admission: Arc::clone(self),
+            views: Arc::clone(&views),
+            lifetime,
+            timeout,
+        });
+        let catalog = Arc::new(datafusion::catalog::MemoryCatalogProvider::new());
+        catalog.register_schema("public", schema)?;
+        let catalogs = Arc::new(datafusion::catalog::MemoryCatalogProviderList::new());
+        catalogs.register_catalog("datafusion".to_owned(), catalog);
+        Ok(ReplicaQueryCatalog { catalogs, views })
+    }
+
+    async fn prepare(
+        &self,
+        name: &str,
+        lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+        timeout: std::time::Duration,
+    ) -> Result<Arc<PreparedReplicaView>> {
+        let table = lifetime.run(self.sink.load_owned_table(name)).await??;
+        let properties = table.metadata().properties();
+        let policy = crate::read_lifetime::ReaderPolicy::from_properties(properties)?;
+        policy.validate_timeout(timeout)?;
+        let identity = format!(
+            "{name}|{}|{:?}|{}",
+            table.metadata().uuid(),
+            table.metadata_location(),
+            policy.policy_id
+        );
+        let cached = self.cache.lock().await.get(&identity).cloned();
+        if let Some(cached) = cached {
+            lifetime.check()?;
+            return Ok(cached);
+        }
+        let prepared = self.prepare_loaded(name, table, lifetime).await?;
+        let prepared = Arc::new(prepared);
+        let mut cache = self.cache.lock().await;
+        cache.retain(|key, _| !key.starts_with(&format!("{name}|")));
+        cache.insert(identity, Arc::clone(&prepared));
+        drop(cache);
+        lifetime.check()?;
+        Ok(prepared)
+    }
+
+    async fn prepare_pk_file(
+        &self,
+        table: &iceberg::table::Table,
+        config: &crate::upsert::UpsertConfig,
+        file: &crate::iceberg_sink::CommittedDataFile,
+        manager: &mut crate::upsert::manager::PartitionUpsertManager,
+        cache_key: String,
+        lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+    ) -> Result<()> {
+        let cached = self.pk_cache.lock().await.get(&cache_key).cloned();
+        if let Some(cached) = cached {
+            lifetime.check()?;
+            manager.index_segment_batches(&file.segment_id, &cached, None)?;
+            return Ok(());
+        }
+        let mut offset = 0u32;
+        let mut projected = Vec::new();
+        let mut retained_bytes = 0usize;
+        let mut cacheable = true;
+        crate::iceberg_sink::stream_pk_columns_bounded(
+            table,
+            &file.url,
+            &config.primary_key_columns,
+            Some(Arc::clone(lifetime)),
+            |batch| {
+                lifetime.check()?;
+                manager.index_segment_batch_at(&file.segment_id, &batch, offset)?;
+                offset = offset
+                    .checked_add(u32::try_from(batch.num_rows())?)
+                    .context("PK row count overflow")?;
+                retained_bytes = retained_bytes.saturating_add(batch.get_array_memory_size());
+                if retained_bytes <= 64 * 1024 * 1024 && cacheable {
+                    if let Ok(batch) = self.memory_pool.claim_batch(batch) {
+                        projected.push(batch);
+                    } else {
+                        projected.clear();
+                        cacheable = false;
+                    }
+                } else {
+                    projected.clear();
+                    cacheable = false;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if cacheable {
+            let mut cache = self.pk_cache.lock().await;
+            while cache
+                .values()
+                .map(|batches| {
+                    batches
+                        .iter()
+                        .map(datafusion::arrow::record_batch::RecordBatch::get_array_memory_size)
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+                .saturating_add(retained_bytes)
+                > 64 * 1024 * 1024
+            {
+                let Some(key) = cache.keys().next().cloned() else {
+                    break;
+                };
+                cache.remove(&key);
+            }
+            cache.insert(cache_key, Arc::new(projected));
+        }
+        Ok(())
+    }
+
+    async fn prepare_upsert_visibility(
+        &self,
+        name: &str,
+        table: &iceberg::table::Table,
+        config: &crate::upsert::UpsertConfig,
+        files: &mut [crate::iceberg_sink::CommittedDataFile],
+        bitmaps: &crate::bitmap_registry::BitmapRegistry,
+        lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+    ) -> Result<()> {
+        files.sort_by_key(|file| crate::iceberg_sink::segment_offset(&file.segment_id));
+        let pk_identity = format!(
+            "{}|{:?}|{:?}",
+            table.metadata().uuid(),
+            table.metadata().current_schema(),
+            config.primary_key_columns
+        );
+        let urls: Vec<String> = files.iter().map(|file| file.url.clone()).collect();
+        let previous = self.pk_states.lock().await.remove(name);
+        let (mut manager, prepared_count) = match previous {
+            Some(previous)
+                if previous.identity == pk_identity && urls.starts_with(&previous.files) =>
+            {
+                (previous.manager, previous.files.len())
+            }
+            _ => (
+                crate::upsert::manager::PartitionUpsertManager::new(
+                    config.primary_key_columns.clone(),
+                ),
+                0,
+            ),
+        };
+        let current: std::collections::HashSet<&str> =
+            files.iter().map(|file| file.url.as_str()).collect();
+        let namespace = format!(
+            "{name}|{}|{:?}|{:?}|",
+            table.metadata().uuid(),
+            table.metadata().current_schema(),
+            config.primary_key_columns
+        );
+        self.pk_cache.lock().await.retain(|key, _| {
+            !key.starts_with(&format!("{name}|"))
+                || key
+                    .strip_prefix(&namespace)
+                    .is_some_and(|url| current.contains(url))
+        });
+        for file in files.iter().skip(prepared_count) {
+            self.prepare_pk_file(
+                table,
+                config,
+                file,
+                &mut manager,
+                format!("{namespace}{}", file.url),
+                lifetime,
+            )
+            .await?;
+        }
+        lifetime.check()?;
+        let by_segment = manager.valid_doc_ids_by_segment();
+        self.pk_states.lock().await.insert(
+            name.to_owned(),
+            ReplicaPkState {
+                identity: pk_identity,
+                files: urls,
+                manager,
+            },
+        );
+        for file in files.iter() {
+            let bitmap = by_segment
+                .get(&file.segment_id)
+                .map_or_else(roaring::RoaringBitmap::new, Clone::clone);
+            crate::bitmap_registry::register_bitmap(bitmaps, name, &file.segment_id, bitmap)?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_loaded(
+        &self,
+        name: &str,
+        table: iceberg::table::Table,
+        lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+    ) -> Result<PreparedReplicaView> {
+        let mut schema: datafusion::arrow::datatypes::Schema =
+            table.metadata().current_schema().as_ref().try_into()?;
+        if let Some(units) = table
+            .metadata()
+            .properties()
+            .get(crate::iceberg_sink::PROP_TS_UNITS)
+        {
+            schema = crate::iceberg_schema::denormalize_arrow_schema(&schema, units);
+        }
+        let mut catalog = Catalog::empty(&self.data_dir);
+        // Replica preparation never persists this catalog.
+        catalog.create_table(name, Arc::new(schema))?;
+        catalog.set_table_storage_identity(
+            name,
+            table.metadata().uuid().to_string(),
+            crate::read_lifetime::ReaderPolicy::from_properties(table.metadata().properties())?,
+        )?;
+        if let Some(config) = table
+            .metadata()
+            .properties()
+            .get(crate::iceberg_sink::PROP_STAR_TREE_CONFIG)
+        {
+            let config: crate::star_tree::config::StarTreeConfig = serde_json::from_str(config)?;
+            catalog.set_star_tree_config(name, config.clone())?;
+            lifetime
+                .run(self.registry.discover_ready_artifact_from(
+                    OWNED_CATALOG_NAME,
+                    &self.sink.namespace().to_url_string(),
+                    name,
+                    config,
+                    &table,
+                ))
+                .await??;
+        }
+        let upsert: Option<crate::upsert::UpsertConfig> = table
+            .metadata()
+            .properties()
+            .get(crate::iceberg_sink::PROP_UPSERT_CONFIG)
+            .map(|json| serde_json::from_str(json))
+            .transpose()?;
+        if let Some(config) = &upsert {
+            catalog.set_upsert_config(name, config.clone())?;
+        }
+        let has_deletes = if table.metadata().current_snapshot_id().is_some() {
+            let scan = table.scan().build()?;
+            let mut tasks = lifetime.run(scan.plan_files()).await??;
+            let mut found = false;
+            while let Some(task) = lifetime.run(tasks.try_next()).await?? {
+                if !task.deletes().is_empty() {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            false
+        };
+        let mut files = lifetime
+            .run(IcebergSink::committed_data_files_from(&table, name))
+            .await??;
+        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        if let Some(config) = &upsert {
+            self.prepare_upsert_visibility(name, &table, config, &mut files, &bitmaps, lifetime)
+                .await?;
+        }
+        for file in files {
+            catalog.add_segment(
+                name,
+                crate::catalog::SegmentMetadata {
+                    id: file.segment_id,
+                    row_count: usize::try_from(file.record_count)?,
+                    size_bytes: file.size_bytes,
+                    created_at: chrono::Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                    range_index_hash: None,
+                    parquet_location: Some(file.url),
+                },
+            )?;
+        }
+        lifetime.check()?;
+        Ok(PreparedReplicaView {
+            has_deletes,
+            table: Arc::new(table),
+            catalog: Arc::new(RwLock::new(catalog)),
+            bitmaps,
+            segment_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        })
+    }
+}
+#[derive(Debug)]
+struct ReplicaQuerySchema {
+    admission: Arc<ReplicaAdmission>,
+    views: Arc<AdmittedViews>,
+    lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+    timeout: std::time::Duration,
+}
+#[async_trait::async_trait]
+impl datafusion::catalog::SchemaProvider for ReplicaQuerySchema {
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn table_exist(&self, _name: &str) -> bool {
+        true
+    }
+    async fn table(
+        &self,
+        name: &str,
+    ) -> datafusion::common::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        let mut views = self.views.tables.lock().await;
+        let prepared = if let Some(view) = views.get(name) {
+            Arc::clone(view)
+        } else {
+            let prepared = self
+                .admission
+                .prepare(name, &self.lifetime, self.timeout)
+                .await
+                .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?;
+            views.insert(name.to_owned(), Arc::clone(&prepared));
+            prepared
+        };
+        drop(views);
+        if prepared.has_deletes {
+            let snapshot = prepared
+                .table
+                .metadata()
+                .current_snapshot_id()
+                .ok_or_else(|| {
+                    datafusion::common::DataFusionError::Plan(
+                        "delete view lacks current snapshot".to_owned(),
+                    )
+                })?;
+            let validity = prepared.frozen_validity(name)?;
+            let provider = crate::iceberg_startree::scan_segment::IcebergScanProvider::new(
+                prepared.table.as_ref().clone(),
+                crate::index_catalog::SnapshotId(snapshot),
+            )
+            .map_err(|error| datafusion::common::DataFusionError::External(error.into()))?
+            .with_lifetime(Some(Arc::clone(&self.lifetime)));
+            let provider = Arc::new(match validity {
+                Some(validity) => provider.with_validity(validity),
+                None => provider,
+            });
+            return Ok(Some(provider));
+        }
+        let schema = OlapSchema::new(
+            Arc::clone(&prepared.catalog),
+            Arc::clone(&self.admission.inverted),
+            Arc::clone(&self.admission.bloom),
+            Some(Arc::clone(&self.admission.range)),
+            Arc::clone(&self.admission.metadata),
+        )
+        .with_object_store_config(Some(Arc::clone(&self.admission.store)))
+        .with_bitmap_registry(prepared.bitmaps.clone())
+        .with_admission_lifetime(Arc::clone(&self.lifetime));
+        let result = self
+            .lifetime
+            .run(datafusion::catalog::SchemaProvider::table(&schema, name))
+            .await
+            .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))??;
+        self.lifetime.check()?;
+        let metadata = prepared
+            .catalog
+            .read()
+            .map_err(|error| {
+                datafusion::common::DataFusionError::Internal(format!(
+                    "admitted catalog poisoned: {error}"
+                ))
+            })?
+            .get_table(name)
+            .cloned()
+            .ok_or_else(|| {
+                datafusion::common::DataFusionError::Plan("admitted table missing".to_owned())
+            })?;
+        Ok(result.map(|provider| {
+            crate::schema_provider::BoundNativeProvider::bind(
+                provider,
+                Arc::clone(&self.lifetime),
+                metadata,
+            )
+        }))
+    }
 }

@@ -307,13 +307,11 @@ pub async fn object_exists(config: &ObjectStorageConfig, key: &str) -> Result<bo
 
 /// Delete an object from storage at the given key. Used to clean up segments
 /// (e.g. after compaction supersedes one, or by tests tearing down fixtures).
-pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()> {
-    let store = build_object_store(config)?;
-    store
-        .delete(&ObjPath::from(key))
-        .await
-        .with_context(|| format!("failed to delete S3 key '{key}'"))?;
-    Ok(())
+pub fn delete_object(config: &ObjectStorageConfig, key: &str) -> std::future::Ready<Result<()>> {
+    let _ = (config, key);
+    std::future::ready(Err(anyhow::anyhow!(
+        "owned object deletion requires the reader retirement collector"
+    )))
 }
 
 /// Delete every object whose key starts with `key_prefix`; returns the count.
@@ -328,7 +326,22 @@ pub async fn delete_object(config: &ObjectStorageConfig, key: &str) -> Result<()
 /// complete segment of the prefix and apply the raw byte-prefix filter in code,
 /// which both finds partial-segment matches and guarantees only matching keys
 /// are deleted.
-pub async fn delete_prefix(config: &ObjectStorageConfig, key_prefix: &str) -> Result<usize> {
+pub fn delete_prefix(
+    config: &ObjectStorageConfig,
+    key_prefix: &str,
+) -> std::future::Ready<Result<usize>> {
+    let _ = (config, key_prefix);
+    std::future::ready(Err(anyhow::anyhow!(
+        "owned prefix deletion cannot prove reader-safe reachability; use retirement roots"
+    )))
+}
+
+/// Explicit cleanup of isolated standalone test fixtures outside managed storage.
+/// The caller owns the fixture namespace and guarantees it has no managed reader.
+pub async fn delete_fixture_prefix(
+    config: &ObjectStorageConfig,
+    key_prefix: &str,
+) -> Result<usize> {
     use futures::StreamExt as _;
     let store = build_object_store(config)?;
     let list_root = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);

@@ -71,3 +71,22 @@ source invalidation rejects the prepared aggregate index and executes the
 already admitted raw fallback with the reader's frozen validity. Nested snapshots
 preserve that original authority. Directory/file generation checks continue to
 reject replaced sidecars; this authority never changes the reader's row set.
+
+Catalog publication writes and syncs `catalog.publication-intent` before replacing
+`catalog.json`. The intent contains the prior durable catalog bytes (or `null`
+for first publication). If replacement fails, an ordinary error means the prior
+catalog was durably restored and callers may roll back their physical generation.
+A `CatalogPublicationUncertain` error preserves data generations, bitmaps, and
+pending DROP descriptors; native admission, further publication, and GC fail
+closed in the current process. Startup also fails closed if the durable intent
+remains. A cleanup-only sync failure occurs after the new catalog is durable:
+if the intent unlink survives restart, the new matching generation can load;
+if it does not, the retained intent conservatively requires reconciliation.
+
+Do not delete the intent to bypass quarantine. Stop the writer and reconcile the
+persisted catalog with the retained original/promoted data directories, remote
+URLs, validity sidecars, and pending DROP descriptors. Restore one complete
+matching metadata/data generation, sync its files and directories, then remove
+and directory-sync the intent before restarting. There is no automatic choice of
+an uncertain generation: retaining both physical generations permits explicit
+storage reconciliation without guessing which publication became durable.

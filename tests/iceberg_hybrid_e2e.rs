@@ -165,6 +165,7 @@ async fn seal_single_copy(
 ) -> SegmentMetadata {
     let watermark = OffsetWatermark::new("events", vec![(0, 100)]);
     let iceberg_write = IcebergSegmentWrite {
+        native_uuid: None,
         sink,
         watermark: &watermark,
         write_config: SegmentWriteConfig::default(),

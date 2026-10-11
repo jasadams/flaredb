@@ -43,9 +43,27 @@ pub struct IcebergStarTreeSegment {
     star_tree: Arc<StarTreeIndex>,
     /// The config this star-tree was built with — the serviceability oracle.
     config: StarTreeConfig,
+    fallback: Option<Arc<super::scan_segment::IcebergScanProvider>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
 impl IcebergStarTreeSegment {
+    #[must_use]
+    pub fn with_lifetime(
+        mut self,
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+    #[must_use]
+    pub fn with_fallback(
+        mut self,
+        provider: Arc<super::scan_segment::IcebergScanProvider>,
+    ) -> Self {
+        self.fallback = Some(provider);
+        self
+    }
     /// Construct from an already-loaded star-tree index and its config.
     #[must_use]
     pub const fn new(
@@ -59,12 +77,23 @@ impl IcebergStarTreeSegment {
             snapshot,
             star_tree,
             config,
+            fallback: None,
+            lifetime: None,
         }
     }
 }
 
 #[async_trait::async_trait]
 impl Segment for IcebergStarTreeSegment {
+    async fn prepare_scan_provider(
+        self: Arc<Self>,
+        _request: &AggregationRequest,
+    ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        Ok(self
+            .fallback
+            .as_ref()
+            .map(|provider| Arc::clone(provider) as Arc<dyn datafusion::catalog::TableProvider>))
+    }
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
         // Append-only Iceberg snapshot: no validity bitmap, no vacuous-range
         // elision needed (the optimizer already classified range predicates).
@@ -73,6 +102,9 @@ impl Segment for IcebergStarTreeSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        if let Some(token) = &self.lifetime {
+            token.check()?;
+        }
         if !can_serve_star_tree(&self.config, request) {
             // The optimizer marked this servable but the request doesn't match
             // the config — fail loudly rather than scan (we have no Parquet
@@ -84,12 +116,16 @@ impl Segment for IcebergStarTreeSegment {
                 self.snapshot.0,
             ));
         }
-        query_star_tree_index(&self.star_tree, request).with_context(|| {
+        let result = query_star_tree_index(&self.star_tree, request).with_context(|| {
             format!(
                 "iceberg star-tree query failed for '{}' (snapshot {})",
                 self.table, self.snapshot.0
             )
-        })
+        });
+        if let Some(token) = &self.lifetime {
+            token.check()?;
+        }
+        result
     }
 
     // parquet_path()/parquet_size_bytes()/row_count() default to None: this

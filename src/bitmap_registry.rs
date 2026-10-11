@@ -53,6 +53,86 @@ pub fn register_bitmap(
     Ok(())
 }
 
+/// Publish initial validity and catalog membership as one storage transaction.
+///
+/// Upsert ingestion must retain its publication-manager guard around this call.
+/// Initial bitmap disk preparation precedes this transaction. Admission and
+/// compaction take catalog before registry, so neither can observe membership
+/// without the corresponding live bitmap. The immutable UUID fences DROP/recreate.
+pub fn publish_segment(
+    catalog: &Arc<RwLock<Catalog>>,
+    registry: &BitmapRegistry,
+    table_name: &str,
+    table_uuid: &str,
+    meta: crate::catalog::SegmentMetadata,
+    initial_bitmap: Option<RoaringBitmap>,
+) -> Result<()> {
+    let mut catalog = catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+    catalog.ensure_publication_ready()?;
+    anyhow::ensure!(
+        catalog
+            .get_table(table_name)
+            .is_some_and(|table| table.table_uuid() == table_uuid),
+        "ingestion table generation closed before native publication"
+    );
+    // Catalog segment IDs are idempotent. A replay must retain the original
+    // live bitmap, including invalidations made after initial publication.
+    if let Some(existing) = catalog.get_table(table_name).and_then(|table| {
+        table
+            .segments()
+            .iter()
+            .find(|segment| segment.id == meta.id)
+    }) {
+        anyhow::ensure!(
+            existing.parquet_location == meta.parquet_location
+                && existing.row_count == meta.row_count
+                && existing.size_bytes == meta.size_bytes,
+            "segment publication replay conflicts with committed physical identity"
+        );
+        let result = catalog
+            .save()
+            .context("failed to save replayed segment catalog");
+        drop(catalog);
+        return result;
+    }
+    let mut registry = initial_bitmap
+        .as_ref()
+        .map(|_| {
+            registry
+                .write()
+                .map_err(|error| anyhow::anyhow!("bitmap registry lock poisoned: {error}"))
+        })
+        .transpose()?;
+    let segment_id = meta.id.clone();
+    catalog
+        .add_segment(table_name, meta)
+        .context("failed to add segment to catalog")?;
+    if let Err(error) = catalog.save() {
+        if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+            if let (Some(registry), Some(bitmap)) = (&mut registry, initial_bitmap) {
+                registry
+                    .entry(table_name.to_owned())
+                    .or_default()
+                    .insert(segment_id, Arc::new(RwLock::new(bitmap)));
+            }
+            return Err(error);
+        }
+        catalog.remove_segment(table_name, &segment_id)?;
+        return Err(error).context("failed to publish segment catalog");
+    }
+    if let (Some(registry), Some(bitmap)) = (&mut registry, initial_bitmap) {
+        registry
+            .entry(table_name.to_owned())
+            .or_default()
+            .insert(segment_id, Arc::new(RwLock::new(bitmap)));
+    }
+    drop(registry);
+    drop(catalog);
+    Ok(())
+}
+
 /// Look up a bitmap by `(table_name, segment_id)`.
 ///
 /// Returns the shared `Arc<RwLock<RoaringBitmap>>` so callers see live upsert

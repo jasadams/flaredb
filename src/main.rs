@@ -44,6 +44,27 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let query_ms = cli
+        .query_timeout_secs
+        .checked_mul(1000)
+        .context("query timeout overflow")?;
+    let maximum_ms = cli
+        .reader_lifetime_max_secs
+        .checked_mul(1000)
+        .context("reader lifetime overflow")?;
+    let hold_ms = cli
+        .reader_retirement_hold_secs
+        .checked_mul(1000)
+        .context("reader retirement hold overflow")?;
+    let reader_policy = rust_olap::read_lifetime::ReaderPolicy::new(
+        format!("reader-v1-{maximum_ms}-{hold_ms}"),
+        maximum_ms,
+        hold_ms,
+    )?;
+    reader_policy.validate_timeout(Duration::from_millis(query_ms))?;
+    if cli.reader_safe_gc {
+        rust_olap::read_lifetime::ReadLifetime::new(Duration::from_millis(query_ms))?.check()?;
+    }
     let ingestion_profile = resolve_ingestion_memory(&cli)?;
     let memory_budgets = rust_olap::memory_budget::MemoryBudgets::new(&ingestion_profile);
     let start_time = Instant::now();
@@ -81,7 +102,9 @@ async fn main() -> Result<()> {
         return run_read_replica(&cli, &data_dir, start_time, metrics_handle).await;
     }
 
-    let catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
+    let mut catalog = Catalog::load(&data_dir).context("failed to load catalog")?;
+    catalog.set_reader_policy(&reader_policy)?;
+    catalog.save()?;
     let catalog_arc = Arc::new(RwLock::new(catalog));
     let health_registry: HealthRegistry = Arc::new(RwLock::new(HashMap::new()));
     let task_health: TaskHealthRegistry = Arc::new(RwLock::new(HashMap::new()));
@@ -220,7 +243,8 @@ async fn main() -> Result<()> {
             store,
         ))
         .await
-        .context("failed to connect the owned Iceberg sink")?;
+        .context("failed to connect the owned Iceberg sink")?
+        .with_reader_policy(reader_policy.clone())?;
         let sink = Arc::new(sink);
         tracing::info!(
             %uri,
@@ -262,6 +286,30 @@ async fn main() -> Result<()> {
         "Star-tree index LRU cache configured"
     );
 
+    rust_olap::reader_retirement::install_writer_gate(
+        &data_dir,
+        reader_policy.clone(),
+        cli.reader_safe_gc,
+        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
+            data_dir: data_dir.clone(),
+            policy: reader_policy.clone(),
+            native_remote: repl_state.iceberg_sink.is_none(),
+            owned: repl_state.iceberg_sink.as_ref().map(|sink| {
+                Arc::new(rust_olap::owned_retirement::OwnedRetirementAuthority {
+                    sink: Arc::clone(sink),
+                    policy: reader_policy.clone(),
+                }) as Arc<dyn rust_olap::reader_retirement::RetirementAuthority>
+            }),
+        }),
+    )?;
+
+    rust_olap::storage_drop::recover_pending_drops(
+        &data_dir,
+        &catalog_arc,
+        repl_state.iceberg_sink.as_ref(),
+    )
+    .await?;
+
     // Phase 2a: share the foreign-Iceberg star-tree registry from ReplState with
     // the optimizer (SEAM 1) and the segment source (SEAM 2). Configure the
     // separate index store (FlareDB's own bucket — NEVER the user's data bucket)
@@ -273,6 +321,11 @@ async fn main() -> Result<()> {
         iceberg_registry
             .set_index_store(std::sync::Arc::clone(s3_config), &prefix)
             .context("failed to configure Iceberg star-tree index store")?;
+        rust_olap::owned_recovery::register_owned_recovery_index_store(
+            &data_dir,
+            Arc::clone(s3_config),
+            prefix,
+        )?;
     }
     let iceberg_source = Arc::new(rust_olap::iceberg_startree::IcebergSegmentSource::new(
         Arc::clone(&iceberg_registry),
@@ -308,7 +361,15 @@ async fn main() -> Result<()> {
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
-    let config = rust_olap::default_session_config()
+    let mut query_config = rust_olap::default_session_config();
+    if let Some(sink) = &repl_state.iceberg_sink {
+        query_config = query_config.with_extension(Arc::clone(sink));
+    }
+    let config = query_config
+        .with_extension(Arc::new(rust_olap::managed_query::QuerySettings {
+            timeout: Duration::from_secs(cli.query_timeout_secs),
+            managed_gc: cli.reader_safe_gc,
+        }))
         .with_information_schema(true)
         .with_extension(Arc::clone(&column_cache));
 
@@ -693,24 +754,8 @@ async fn run_read_replica(
     start_time: Instant,
     metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
 ) -> Result<()> {
-    let http_addr: Option<SocketAddr> = cli
-        .http
-        .as_ref()
-        .map(|addr_str| {
-            addr_str
-                .parse()
-                .with_context(|| format!("invalid HTTP listen address: {addr_str}"))
-        })
-        .transpose()?;
-    let flight_addr: Option<SocketAddr> = cli
-        .flight
-        .as_ref()
-        .map(|addr_str| {
-            addr_str
-                .parse()
-                .with_context(|| format!("invalid Flight SQL listen address: {addr_str}"))
-        })
-        .transpose()?;
+    let http_addr = replica_listener(cli.http.as_deref(), "HTTP")?;
+    let flight_addr = replica_listener(cli.flight.as_deref(), "Flight SQL")?;
     anyhow::ensure!(
         http_addr.is_some() || flight_addr.is_some(),
         "--read-replica requires a server listener: set --http and/or --flight \
@@ -748,9 +793,11 @@ async fn run_read_replica(
     );
 
     let replica_config = build_replica_config(cli)?;
-    let engine = rust_olap::read_replica::build_engine(&sink, &store, data_dir, &replica_config)
-        .await
-        .context("read-replica: failed to build the query engine from Iceberg")?;
+    let mut engine =
+        rust_olap::read_replica::build_engine(&sink, &store, data_dir, &replica_config)
+            .await
+            .context("read-replica: failed to build the query engine from Iceberg")?;
+    engine.ctx = with_query_settings(&engine.ctx, cli);
 
     // A replica has no recovery/ingestion in flight; every hydrated table is
     // immediately servable (committed cold data via the owned star-tree).
@@ -802,6 +849,30 @@ async fn run_read_replica(
         .context("failed to listen for Ctrl+C")?;
     println!("Shutting down read replica...");
     Ok(())
+}
+
+fn replica_listener(address: Option<&str>, protocol: &str) -> Result<Option<SocketAddr>> {
+    address
+        .map(|address| {
+            address
+                .parse()
+                .with_context(|| format!("invalid {protocol} listen address: {address}"))
+        })
+        .transpose()
+}
+
+fn with_query_settings(ctx: &SessionContext, cli: &Cli) -> SessionContext {
+    let mut state = ctx.state();
+    let config =
+        state
+            .config()
+            .clone()
+            .with_extension(Arc::new(rust_olap::managed_query::QuerySettings {
+                timeout: Duration::from_secs(cli.query_timeout_secs),
+                managed_gc: cli.reader_safe_gc,
+            }));
+    *state.config_mut() = config;
+    SessionContext::new_with_state(state)
 }
 
 /// Build the read-replica cache/memory tuning config from the CLI. The shared

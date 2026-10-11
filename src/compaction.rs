@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -23,6 +23,12 @@ use crate::parquet_segment::ParquetSegment;
 use crate::segment::build_writer_properties;
 use crate::segment_query::filter_batches_by_bitmap;
 use crate::upsert::PkIndexRegistry;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetirementMode {
+    Managed,
+    Unmanaged,
+}
 
 /// A list of `(table_name, segment_id)` pairs identifying segments.
 type SegmentList = Vec<(String, String)>;
@@ -88,7 +94,11 @@ fn drain_deferred_deletes(
     config: Option<&ObjectStorageConfig>,
     now: DateTime<Utc>,
     decoded_column_cache: Option<&DecodedColumnCache>,
+    mode: RetirementMode,
 ) {
+    if mode == RetirementMode::Managed {
+        return; // Managed deletes use the durable retirement collector below.
+    }
     let Some(config) = config else { return };
     let authority = match crate::file_lifetime::remote_store_config_authority(config) {
         Ok(authority) => authority,
@@ -174,6 +184,155 @@ fn drain_deferred_deletes(
     }
 }
 
+/// Capture immutable retirement ownership while the native commit lock is held.
+pub(crate) fn journal_segment_root(
+    data_dir: &std::path::Path,
+    catalog: &Catalog,
+    table_name: &str,
+    segment_id: &str,
+    retired_directory: &std::path::Path,
+    remote_location: Option<&str>,
+) -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    let table = catalog
+        .get_table(table_name)
+        .context("retirement table missing")?;
+    let Some(policy) = table.reader_policy() else {
+        // Legacy stores are never collected; retain all source directories.
+        return Ok(());
+    };
+    let source = data_dir
+        .join("tables")
+        .join(table_name)
+        .join(segment_id)
+        .join("data.parquet");
+    let identity = if let Some(remote) = remote_location {
+        remote.to_owned()
+    } else if source.exists() {
+        crate::file_lifetime::local_generation(&source)?
+    } else {
+        retired_directory.to_string_lossy().into_owned()
+    };
+    let mut objects = vec![retired_directory.to_string_lossy().into_owned()];
+    if let Some(location) = remote_location {
+        objects.push(location.to_owned());
+    }
+    let root_id = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "{}:{identity}:{}",
+                table.table_uuid(),
+                retired_directory.display()
+            )
+            .as_bytes()
+        )
+    );
+    let recorded = crate::reader_retirement::prepare_writer_root(
+        data_dir,
+        crate::reader_retirement::RetirementRoot {
+            root_id,
+            table_uuid: table.table_uuid().to_owned(),
+            authority: data_dir.to_string_lossy().into_owned(),
+            identity,
+            policy_id: policy.policy_id.clone(),
+            objects,
+            state: crate::reader_retirement::RetirementState::Prepared,
+            next_object: 0,
+            retained_bytes: table
+                .segments()
+                .iter()
+                .find(|segment| segment.id == segment_id)
+                .map_or(0, |segment| segment.size_bytes),
+        },
+    )?;
+    anyhow::ensure!(
+        recorded,
+        "managed catalog retirement journal is not installed"
+    );
+    Ok(())
+}
+
+fn quarantine_native_orphans(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    cursor: &std::sync::Mutex<crate::reader_retirement::NativeInventoryCursor>,
+) -> anyhow::Result<usize> {
+    let catalog = catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+    let mut cursor = cursor
+        .lock()
+        .map_err(|error| anyhow::anyhow!("native inventory cursor poisoned: {error}"))?;
+    let result =
+        crate::reader_retirement::quarantine_native_inventory(data_dir, &catalog, &mut cursor, 64);
+    drop(cursor);
+    drop(catalog);
+    result
+}
+
+fn collect_retired_storage(ctx: &CompactionContext<'_>) -> Result<()> {
+    let catalog = ctx
+        .catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+    crate::reader_retirement::collect_writer_roots(ctx.data_dir, &catalog, 64, |object| {
+        if object.starts_with("s3://") {
+            let index_store =
+                crate::owned_recovery::resolve_registered_index_store(ctx.data_dir, object)?;
+            let config = index_store
+                .as_deref()
+                .or(ctx.object_store_config)
+                .context("retired object storage config missing")?;
+            let key = crate::object_storage::key_from_s3_url(object, &config.bucket)
+                .context("retired object authority mismatch")?;
+            let authority = crate::file_lifetime::remote_store_config_authority(config)?;
+            let lease_key = crate::file_lifetime::scoped_remote_key(&authority, object);
+            anyhow::ensure!(
+                crate::file_lifetime::try_retire_remote(&lease_key)?,
+                "retired object remains locally leased"
+            );
+            let store = crate::object_storage::build_object_store(config)?;
+            let result = tokio::runtime::Handle::current()
+                .block_on(store.delete(&object_store::path::Path::from(key)));
+            crate::file_lifetime::finish_remote_retirement(&lease_key)?;
+            match result {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(cache) = ctx.decoded_column_cache {
+                cache.invalidate_location(object);
+            }
+        } else {
+            let path = std::path::Path::new(object);
+            anyhow::ensure!(
+                (path.starts_with(ctx.data_dir.join("tables"))
+                    || path.starts_with(ctx.data_dir.join("reader-retirement/data"))
+                    || path.starts_with(ctx.data_dir.join("iceberg_startree_cache")))
+                    && !path
+                        .components()
+                        .any(|component| component == std::path::Component::ParentDir),
+                "retirement path outside managed storage"
+            );
+            crate::file_lifetime::with_local_mutation(|| {
+                match if path.is_file() {
+                    std::fs::remove_file(path)
+                } else {
+                    std::fs::remove_dir_all(path)
+                } {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.into()),
+                }
+            })?;
+            ctx.parquet_metadata_cache
+                .invalidate(&path.join("data.parquet"));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Shared infrastructure parameters threaded through compaction functions.
 ///
 /// Bundles the catalog, directories, registries, and object storage config
@@ -197,6 +356,7 @@ struct CompactionContext<'a> {
     /// not physically deleted until `now + orphan_grace`, by which point readers
     /// that planned against it have drained.
     orphan_grace: Duration,
+    retirement_mode: RetirementMode,
 }
 
 /// Minimum age of an unreferenced segment directory before the orphan
@@ -367,6 +527,7 @@ impl BackgroundCompactionTask {
             object_store_config: self.object_store_config.as_deref(),
             deferred_deletes: &self.deferred_deletes,
             orphan_grace: self.orphan_grace,
+            retirement_mode: RetirementMode::Managed,
         };
         scan_and_compact(&context, &self.policy);
     }
@@ -395,16 +556,13 @@ impl BackgroundCompactionTask {
         let object_store_config = self.object_store_config.clone();
         let deferred_deletes = Arc::clone(&self.deferred_deletes);
         let orphan_grace = self.orphan_grace;
+        let inventory_cursor = Arc::new(Mutex::new(
+            crate::reader_retirement::NativeInventoryCursor::default(),
+        ));
 
         let handle = tokio::spawn(async move {
-            // Crash backstop (FLA-117): one-shot startup sweep of S3 objects no
-            // longer referenced by the catalog. Safe because a restart killed
-            // every in-flight query, so no reader holds any old object. The
-            // in-memory deferred-delete queue cannot survive a crash, so without
-            // this sweep superseded objects orphaned by the crash would leak.
-            if let Some(ref config) = object_store_config {
-                sweep_orphaned_s3_objects(&catalog, config).await;
-            }
+            // Startup never deletes unknown objects. A restart does not drain
+            // independent replicas; durable replay always starts a full hold.
 
             loop {
                 if shutdown.load(Ordering::Relaxed) {
@@ -422,6 +580,7 @@ impl BackgroundCompactionTask {
                     let decoded_cache_c = decoded_column_cache.clone();
                     let osc_c = object_store_config.clone();
                     let deferred_c = Arc::clone(&deferred_deletes);
+                    let inventory_c = Arc::clone(&inventory_cursor);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
                         let ctx = CompactionContext {
                             catalog: &catalog_c,
@@ -434,6 +593,7 @@ impl BackgroundCompactionTask {
                             object_store_config: osc_c.as_deref(),
                             deferred_deletes: &deferred_c,
                             orphan_grace,
+                            retirement_mode: RetirementMode::Managed,
                         };
                         // Drain superseded objects whose grace has elapsed, then
                         // run the compaction scan (which may enqueue more).
@@ -442,13 +602,25 @@ impl BackgroundCompactionTask {
                             osc_c.as_deref(),
                             Utc::now(),
                             decoded_cache_c.as_deref(),
+                            RetirementMode::Managed,
                         );
+                        let inventory_result =
+                            quarantine_native_orphans(&catalog_c, &data_dir_c, &inventory_c);
+                        if let Err(error) = inventory_result {
+                            tracing::error!(
+                                "compaction: protected orphan inventory failed: {error:#}"
+                            );
+                        }
+                        if let Err(error) = collect_retired_storage(&ctx) {
+                            tracing::error!("compaction: retirement collection failed: {error:#}");
+                        }
                         scan_and_compact(&ctx, &policy_c);
                         drain_deferred_deletes(
                             &deferred_c,
                             osc_c.as_deref(),
                             Utc::now(),
                             decoded_cache_c.as_deref(),
+                            RetirementMode::Managed,
                         );
                     })
                     .await
@@ -656,18 +828,12 @@ fn recover_old_dirs(dir: &std::path::Path, dir_names: &[String]) {
                     continue;
                 }
             }
-            // Case 3: segment + old exist → promotion completed, cleanup
-            // interrupted → delete old.
-            tracing::info!(
-                "compaction recovery: removing leftover backup dir {}",
+            // Published backup roots are retained until the journal collector
+            // has fresh authority and a full hold. Recovery never deletes them.
+            tracing::debug!(
+                "compaction recovery: retaining backup {}",
                 old_path.display()
             );
-            if let Err(e) = std::fs::remove_dir_all(&old_path) {
-                tracing::warn!(
-                    "compaction recovery: failed to remove backup dir {}: {e}",
-                    old_path.display()
-                );
-            }
         } else {
             // Case 4: old exists alone, no segment, no staging → rename
             // old back to segment as safest recovery.
@@ -697,6 +863,7 @@ fn scan_and_compact(ctx: &CompactionContext<'_>, policy: &CompactionPolicy) {
         ORPHAN_DIR_MIN_AGE,
         ctx.parquet_metadata_cache,
         ctx.decoded_column_cache,
+        ctx.retirement_mode,
     ) {
         tracing::warn!("compaction: orphan directory sweep failed: {e:#}");
     }
@@ -905,8 +1072,37 @@ fn delete_dead_segment(
             .catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.ensure_publication_ready()?;
+        journal_segment_root(
+            ctx.data_dir,
+            &cat,
+            table_name,
+            segment_id,
+            &ctx.data_dir
+                .join("tables")
+                .join(table_name)
+                .join(segment_id),
+            parquet_location,
+        )?;
+        let original = cat
+            .get_table(table_name)
+            .and_then(|table| {
+                table
+                    .segments()
+                    .iter()
+                    .find(|segment| segment.id == segment_id)
+            })
+            .cloned();
         cat.remove_segment(table_name, segment_id)?;
-        cat.save()?;
+        if let Err(error) = cat.save() {
+            if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+                return Err(error);
+            }
+            if let Some(original) = original {
+                cat.add_segment(table_name, original)?;
+            }
+            return Err(error).context("publish dead-segment retirement");
+        }
 
         // Remove the registry bitmap WHILE STILL HOLDING the catalog write lock.
         // `flush_dirty_bitmaps` snapshots the registry under this same lock and
@@ -941,7 +1137,9 @@ fn delete_dead_segment(
     // once the grace period elapses.
     if parquet_location.is_some_and(|u| u.starts_with("s3://")) {
         if ctx.object_store_config.is_some() {
-            enqueue_deferred_delete(ctx.deferred_deletes, parquet_location, ctx.orphan_grace);
+            if ctx.retirement_mode == RetirementMode::Unmanaged {
+                enqueue_deferred_delete(ctx.deferred_deletes, parquet_location, ctx.orphan_grace);
+            }
         } else {
             tracing::warn!(
                 "compaction: dead segment '{segment_id}' has S3 parquet_location '{}' \
@@ -1005,7 +1203,11 @@ fn remove_orphan_segment_dirs(
     min_age: Duration,
     parquet_metadata_cache: &ParquetMetadataCache,
     decoded_column_cache: Option<&DecodedColumnCache>,
+    mode: RetirementMode,
 ) -> Result<()> {
+    if mode == RetirementMode::Managed {
+        return Ok(());
+    } // Only the journal can authorize managed deletion.
     // Snapshot the referenced segment ids per table under a read lock.
     let referenced: Vec<(String, std::collections::HashSet<String>)> = {
         let cat = catalog
@@ -1444,7 +1646,7 @@ fn commit_segment_rewrite(
     drop(manager_guard);
 
     // Clean up the backup directory.
-    if staged.backup_dir.exists() {
+    if ctx.retirement_mode == RetirementMode::Unmanaged && staged.backup_dir.exists() {
         std::fs::remove_dir_all(staged.backup_dir).with_context(|| {
             format!(
                 "failed to remove backup dir: {}",
@@ -1476,6 +1678,41 @@ fn upload_staged_segment_to_s3(
     let version = uuid::Uuid::new_v4().simple().to_string();
     let key = config.segment_key_versioned(table_name, segment_id, &version);
     let location = config.segment_url_versioned(table_name, segment_id, &version);
+    {
+        use sha2::{Digest as _, Sha256};
+        let catalog = ctx
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        let table = catalog
+            .get_table(table_name)
+            .context("remote rewrite table missing")?
+            .clone();
+        drop(catalog);
+        if let Some(policy) = table.reader_policy() {
+            let recorded = crate::reader_retirement::prepare_writer_root(
+                ctx.data_dir,
+                crate::reader_retirement::RetirementRoot {
+                    root_id: format!("{:x}", Sha256::digest(location.as_bytes())),
+                    table_uuid: table.table_uuid().to_owned(),
+                    authority: ctx.data_dir.to_string_lossy().into_owned(),
+                    identity: location.clone(),
+                    policy_id: policy.policy_id.clone(),
+                    objects: vec![location.clone()],
+                    state: crate::reader_retirement::RetirementState::Prepared,
+                    next_object: 0,
+                    retained_bytes: std::fs::metadata(staging_dir.join("data.parquet"))?.len(),
+                },
+            )?;
+            anyhow::ensure!(
+                recorded,
+                "managed catalog retirement journal is not installed"
+            );
+        }
+    }
+    // Staging identity precedes dispatch, so the authoritative observer can
+    // exclude active uploads from orphan collection even after interruption.
+    std::fs::write(staging_dir.join("compaction.remote"), &location)?;
     let store = crate::object_storage::build_object_store(config)
         .context("compaction: failed to build S3 object store")?;
     tokio::runtime::Handle::current()
@@ -1486,7 +1723,9 @@ fn upload_staged_segment_to_s3(
         ))
         .with_context(|| format!("compaction: failed to upload staged segment '{segment_id}'"))?;
     if let Err(error) = std::fs::write(staging_dir.join("compaction.remote"), &location) {
-        enqueue_deferred_delete(ctx.deferred_deletes, Some(&location), ctx.orphan_grace);
+        if ctx.retirement_mode == RetirementMode::Unmanaged {
+            enqueue_deferred_delete(ctx.deferred_deletes, Some(&location), ctx.orphan_grace);
+        }
         return Err(error).context("write staged remote compaction recovery identity");
     }
     Ok(PreparedRemoteRewrite {
@@ -1527,84 +1766,10 @@ fn retire_unreferenced_rewrite(
     if let Some(cache) = ctx.decoded_column_cache {
         cache.invalidate_location(retired);
     }
-    enqueue_deferred_delete(ctx.deferred_deletes, Some(retired), ctx.orphan_grace);
+    if ctx.retirement_mode == RetirementMode::Unmanaged {
+        enqueue_deferred_delete(ctx.deferred_deletes, Some(retired), ctx.orphan_grace);
+    }
     Ok(())
-}
-
-/// Crash backstop (FLA-117): delete S3 objects under the table prefixes that the
-/// catalog no longer references.
-///
-/// The deferred-delete queue lives only in memory, so a crash/restart leaks any
-/// superseded object that was still awaiting its grace. This one-shot sweep runs
-/// once at startup, where it is SAFE to delete unreferenced objects immediately:
-/// the restart killed every in-flight query, so no reader holds any old URL.
-///
-/// Best-effort: every failure logs and continues — it must never block serving.
-/// Referenced keys are computed from the catalog's `parquet_location`s (which
-/// reload verbatim, including versioned `data-{version}.parquet` URLs).
-async fn sweep_orphaned_s3_objects(catalog: &Arc<RwLock<Catalog>>, config: &ObjectStorageConfig) {
-    use std::collections::HashSet;
-
-    // Snapshot (table, referenced-key-set) under a read lock.
-    let referenced: HashSet<String> = {
-        let cat = match catalog.read() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("compaction: catalog poisoned, skipping S3 orphan sweep: {e}");
-                return;
-            }
-        };
-        cat.list_tables()
-            .iter()
-            .filter_map(|t| cat.get_table(t))
-            .flat_map(crate::catalog::TableMetadata::segments)
-            .filter_map(|s| s.parquet_location.as_deref())
-            .filter_map(|url| {
-                crate::object_storage::key_from_s3_url(url, &config.bucket).map(str::to_owned)
-            })
-            .collect()
-    };
-
-    // Tables to sweep: the catalog's table names define the prefixes.
-    let table_names: Vec<String> = {
-        let Ok(cat) = catalog.read() else { return };
-        cat.list_tables().iter().map(|t| (*t).to_owned()).collect()
-    };
-
-    let mut swept = 0usize;
-    for table in table_names {
-        let prefix = format!("tables/{table}/");
-        let keys = match crate::object_storage::list_object_keys(config, &prefix).await {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::warn!(
-                    "compaction: S3 orphan sweep failed to list prefix '{prefix}': {e:#}"
-                );
-                continue;
-            }
-        };
-        for key in keys {
-            if referenced.contains(&key) {
-                continue;
-            }
-            let url = format!("s3://{}/{key}", config.bucket);
-            match crate::object_storage::delete_object(config, &key).await {
-                Ok(()) => {
-                    swept += 1;
-                    tracing::info!("compaction: startup sweep deleted orphaned S3 object '{url}'");
-                }
-                Err(e) => tracing::warn!(
-                    "compaction: startup sweep failed to delete orphaned S3 object '{url}': {e:#}"
-                ),
-            }
-        }
-    }
-
-    if swept > 0 {
-        tracing::info!(
-            "compaction: startup S3 orphan sweep deleted {swept} unreferenced object(s)"
-        );
-    }
 }
 
 /// Phase 1 of [`compact_segment`]: snapshot the live validity bitmap, filter
@@ -1783,6 +1948,7 @@ fn swap_segment_and_live_state(
     let mut cat = catalog
         .write()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    cat.ensure_publication_ready()?;
 
     // Optimistic re-check: the Phase 1 snapshot is only valid if no upsert
     // invalidated further rows while the staging files were written.
@@ -1811,6 +1977,20 @@ fn swap_segment_and_live_state(
             "remote compaction snapshot changed before publication"
         );
     }
+    let data_dir = staged
+        .segment_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .context("compaction data directory missing")?;
+    journal_segment_root(
+        data_dir,
+        &cat,
+        table_name,
+        segment_id,
+        staged.backup_dir,
+        original.parquet_location.as_deref(),
+    )?;
     let mut updated = original.clone();
     updated.row_count = staged.live_row_count;
     updated.size_bytes = staged.new_size;
@@ -1841,6 +2021,15 @@ fn swap_segment_and_live_state(
             cat.save()
         })();
         if let Err(error) = publication {
+            if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+                if registry_entry.is_some() {
+                    bitmaps
+                        .entry(table_name.to_owned())
+                        .or_default()
+                        .insert(segment_id.to_owned(), Arc::new(RwLock::new(fresh)));
+                }
+                return Err(error);
+            }
             cat.remove_segment(table_name, segment_id)?;
             cat.add_segment(table_name, original)?;
             std::fs::rename(staged.segment_dir, staged.staging_dir)
@@ -1865,6 +2054,10 @@ fn swap_segment_and_live_state(
 
 /// Promote staged sidecars/data, restoring the original if promotion fails.
 fn promote_staged_directory(staged: &StagedRewrite<'_>) -> Result<()> {
+    anyhow::ensure!(
+        !staged.backup_dir.exists(),
+        "previous compaction root is still retained"
+    );
     std::fs::rename(staged.segment_dir, staged.backup_dir)
         .context("backup original compaction directory")?;
     if let Err(error) = std::fs::rename(staged.staging_dir, staged.segment_dir) {
@@ -2111,7 +2304,7 @@ mod tests {
             // Eligible far in the future — a drain at `now` must retain it.
             eligible_after: Utc::now() + chrono::Duration::hours(1),
         });
-        drain_deferred_deletes(&queue, None, Utc::now(), None);
+        drain_deferred_deletes(&queue, None, Utc::now(), None, RetirementMode::Unmanaged);
         assert_eq!(
             queue.lock().expect("lock").len(),
             1,
@@ -2646,6 +2839,7 @@ mod tests {
                 object_store_config: Some(&self.config),
                 deferred_deletes: &self.deferred,
                 orphan_grace: Duration::ZERO,
+                retirement_mode: RetirementMode::Unmanaged,
             }
         }
 
@@ -2708,7 +2902,13 @@ mod tests {
             let (_, batches) = read_parquet_batches(&downloaded).expect("new generation rows");
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
             assert_eq!(fixture.deferred.lock().expect("queue")[0].s3_url, original);
-            drain_deferred_deletes(&fixture.deferred, Some(&fixture.config), Utc::now(), None);
+            drain_deferred_deletes(
+                &fixture.deferred,
+                Some(&fixture.config),
+                Utc::now(),
+                None,
+                RetirementMode::Unmanaged,
+            );
             let old_key =
                 object_store::path::Path::from(fixture.config.segment_key("users", "remote"));
             assert!(
@@ -2718,7 +2918,13 @@ mod tests {
                 "active old snapshot survives deferred deletion"
             );
             drop(old_lease);
-            drain_deferred_deletes(&fixture.deferred, Some(&fixture.config), Utc::now(), None);
+            drain_deferred_deletes(
+                &fixture.deferred,
+                Some(&fixture.config),
+                Utc::now(),
+                None,
+                RetirementMode::Unmanaged,
+            );
             assert!(
                 tokio::runtime::Handle::current()
                     .block_on(store.head(&old_key))
@@ -2755,7 +2961,13 @@ mod tests {
             );
             assert!(!prepared.staging.exists());
             let store = crate::object_storage::build_object_store(&fixture.config).expect("store");
-            drain_deferred_deletes(&fixture.deferred, Some(&fixture.config), Utc::now(), None);
+            drain_deferred_deletes(
+                &fixture.deferred,
+                Some(&fixture.config),
+                Utc::now(),
+                None,
+                RetirementMode::Unmanaged,
+            );
             let old_key =
                 object_store::path::Path::from(fixture.config.segment_key("users", "remote"));
             assert!(
@@ -2764,6 +2976,86 @@ mod tests {
                     .is_ok(),
                 "uncommitted rewrite cannot delete original data"
             );
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_publication_sync_failure_preserves_matching_restart_generation() {
+        tokio::task::block_in_place(|| {
+            for failures in [1, 3, 2] {
+                let uncertain = failures != 1;
+                let fixture = RemoteRewriteFixture::new();
+                let original = fixture.metadata();
+                let prepared = fixture.prepare();
+                let error = crate::catalog::with_directory_sync_failures(failures, || {
+                    swap_segment_and_live_state(
+                        &fixture.catalog,
+                        "users",
+                        "remote",
+                        &fixture.bitmaps,
+                        &prepared.staged(),
+                    )
+                })
+                .unwrap_err();
+                assert_eq!(
+                    error.is::<crate::catalog::CatalogPublicationUncertain>(),
+                    uncertain
+                );
+                let bitmap =
+                    crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                        .unwrap();
+                if uncertain {
+                    assert!(prepared.segment.exists() && prepared.backup.exists());
+                    assert_eq!(
+                        fixture.metadata().parquet_location.as_deref(),
+                        Some(prepared.remote.location.as_str())
+                    );
+                    assert_eq!(*bitmap.read().unwrap(), [0, 1].into_iter().collect());
+                    assert!(
+                        fixture
+                            .catalog
+                            .read()
+                            .unwrap()
+                            .ensure_publication_ready()
+                            .is_err()
+                    );
+                    if failures == 3 {
+                        assert!(Catalog::load(fixture.root.path()).is_err());
+                    } else {
+                        // Cleanup-only failure follows a durable NEW publication.
+                        let restarted = Catalog::load(fixture.root.path()).unwrap();
+                        let metadata = &restarted.get_table("users").unwrap().segments()[0];
+                        assert_eq!(metadata.row_count, 2);
+                        assert_eq!(
+                            metadata.parquet_location.as_deref(),
+                            Some(prepared.remote.location.as_str())
+                        );
+                        assert_eq!(
+                            ParquetSegment::load_bitmap(&prepared.segment)
+                                .unwrap()
+                                .unwrap(),
+                            [0, 1].into_iter().collect()
+                        );
+                    }
+                } else {
+                    assert!(!prepared.backup.exists());
+                    assert_eq!(
+                        fixture.metadata().parquet_location,
+                        original.parquet_location
+                    );
+                    assert_eq!(*bitmap.read().unwrap(), [1, 3].into_iter().collect());
+                    let restarted = Catalog::load(fixture.root.path()).unwrap();
+                    let metadata = &restarted.get_table("users").unwrap().segments()[0];
+                    assert_eq!(metadata.row_count, original.row_count);
+                    assert_eq!(metadata.parquet_location, original.parquet_location);
+                    assert_eq!(
+                        ParquetSegment::load_bitmap(&prepared.segment)
+                            .unwrap()
+                            .unwrap(),
+                        [1, 3].into_iter().collect()
+                    );
+                }
+            }
         });
     }
 
@@ -2792,7 +3084,11 @@ mod tests {
                 }
                 assert!(prepared.backup.exists());
                 recover_incomplete_compactions(fixture.root.path());
-                assert!(!prepared.backup.exists());
+                assert_eq!(
+                    prepared.backup.exists(),
+                    committed,
+                    "published backups await the durable retirement gate; unpublished rewrites restore the original"
+                );
                 let recovered = ParquetSegment::load_bitmap(&prepared.segment)
                     .expect("recovered visibility")
                     .expect("bitmap");
@@ -2941,6 +3237,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&ctx, "users", "seg-compact").expect("compact should succeed");
 
@@ -3065,6 +3362,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&ctx, "users", "seg-dead").expect("compact should succeed");
         assert_eq!(
@@ -3099,6 +3397,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             Some(&decoded_cache),
+            RetirementMode::Unmanaged,
         )
         .expect("orphan sweep should succeed");
         assert_eq!(decoded_cache.stats().entries, 0);
@@ -3150,6 +3449,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
 
         delete_dead_segment(&ctx, "events", "dead-seg", None).expect("delete should succeed");
@@ -3177,6 +3477,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             None,
+            RetirementMode::Unmanaged,
         )
         .expect("orphan sweep should succeed");
         assert!(
@@ -3222,6 +3523,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
 
         delete_dead_segment(&ctx, "events", "ghost-seg", None)
@@ -3359,7 +3661,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_cleans_up_old_after_promotion() {
+    fn recover_retains_old_after_promotion() {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path();
 
@@ -3376,8 +3678,8 @@ mod tests {
 
         recover_incomplete_compactions(data_dir);
 
-        // Old should be deleted, segment should be untouched.
-        assert!(!old_dir.exists(), "old dir should be removed");
+        // Old remains protected; the published segment is untouched.
+        assert!(old_dir.exists(), "published backup must remain protected");
         assert!(seg_dir.exists(), "segment dir should be untouched");
         let content = std::fs::read(seg_dir.join("data.parquet")).expect("read parquet");
         assert_eq!(content, b"new-data", "segment data should be the new data");
@@ -3489,6 +3791,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&ctx, "users", "seg-idx").expect("compact should succeed");
 
@@ -3560,6 +3863,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
 
         delete_dead_segment(&ctx, "events", "deferred-seg", None).expect("delete should succeed");
@@ -3630,6 +3934,7 @@ mod tests {
             Duration::from_secs(3600),
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             None,
+            RetirementMode::Unmanaged,
         )
         .expect("sweep should succeed");
         assert!(orphan.exists(), "young orphan must survive the age guard");
@@ -3642,6 +3947,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             None,
+            RetirementMode::Unmanaged,
         )
         .expect("sweep should succeed");
         assert!(!orphan.exists(), "old orphan dir should be swept");
@@ -3724,6 +4030,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
 
         delete_dead_segment(&ctx, "events", "dead-seg", None).expect("delete should succeed");
@@ -3922,6 +4229,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
 
         delete_dead_segment(&cctx, "events", "dead-seg", None).expect("delete should succeed");
@@ -3936,6 +4244,7 @@ mod tests {
             Duration::ZERO,
             &crate::parquet_metadata_cache::ParquetMetadataCache::new(0),
             None,
+            RetirementMode::Unmanaged,
         )
         .expect("orphan sweep should succeed");
         let dead_dir = data_dir.join("tables").join("events").join("dead-seg");
@@ -4056,6 +4365,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
@@ -4099,6 +4409,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
@@ -4159,6 +4470,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&ctx, "users", "seg-live").expect("compact should succeed");
 
@@ -4286,6 +4598,7 @@ mod tests {
             object_store_config: None,
             deferred_deletes: &dq,
             orphan_grace: ORPHAN_DIR_MIN_AGE,
+            retirement_mode: RetirementMode::Unmanaged,
         };
         compact_segment(&cctx, "users", "seg-live").expect("compact should succeed");
 

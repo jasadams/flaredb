@@ -222,13 +222,19 @@ impl FlightSqlService for FlareFlightSqlService {
         self.validate_auth(request.metadata())?;
         let sql = &query.query;
 
-        // Create a logical plan to extract the output schema without executing.
-        let df = self
-            .ctx
+        // Schema discovery is a bounded execution independent of DoGet.
+        let execution = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+            .await
+            .map_err(|error| query_status(&error))?;
+        let df = execution
             .sql(sql)
             .await
-            .map_err(|e| Status::invalid_argument(format!("SQL planning failed: {e}")))?;
+            .map_err(|error| query_status(&error))?;
         let schema = df.schema().inner().clone();
+        execution
+            .lifetime
+            .check()
+            .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
 
         // Encode the SQL directly into the ticket so do_get_statement can
         // decode and execute it (stateless — no server-side handle map).
@@ -260,17 +266,22 @@ impl FlightSqlService for FlareFlightSqlService {
         let sql = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|e| Status::invalid_argument(format!("invalid UTF-8 in ticket: {e}")))?;
 
-        let df = self
-            .ctx
+        let execution = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+            .await
+            .map_err(|error| query_status(&error))?;
+        let df = execution
             .sql(&sql)
             .await
-            .map_err(|e| Status::invalid_argument(format!("SQL planning failed: {e}")))?;
-
+            .map_err(|error| query_status(&error))?;
         let schema = df.schema().inner().clone();
-        let batch_stream = df
-            .execute_stream()
+        let plan = execution
+            .plan(df)
             .await
-            .map_err(|e| Status::internal(format!("SQL execution failed: {e}")))?;
+            .map_err(|error| query_status(&error))?;
+        let batch_stream =
+            datafusion::physical_plan::execute_stream(plan, execution.ctx.task_ctx())
+                .map_err(|error| query_status(&error.into()))?;
+        let lifetime = Arc::clone(&execution.lifetime);
 
         let flight_data_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
@@ -278,7 +289,20 @@ impl FlightSqlService for FlareFlightSqlService {
                 batch_stream
                     .map_err(|e| arrow_flight::error::FlightError::ExternalError(Box::new(e))),
             )
-            .map_err(|e| Status::internal(format!("flight encoding error: {e}")));
+            .map_err(|error| Status::internal(format!("flight encoding error: {error}")));
+        let flight_data_stream = futures::stream::try_unfold(
+            (Box::pin(flight_data_stream), lifetime),
+            |(mut stream, lifetime)| async move {
+                let next = lifetime
+                    .run(stream.next())
+                    .await
+                    .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+                match next {
+                    Some(item) => Ok(Some((item?, (stream, lifetime)))),
+                    None => Ok(None),
+                }
+            },
+        );
 
         Ok(Response::new(Box::pin(flight_data_stream)))
     }
@@ -983,5 +1007,17 @@ mod tests {
             "error code should be UNAUTHENTICATED, got: {:?}",
             status.code()
         );
+    }
+}
+
+fn query_status(error: &anyhow::Error) -> Status {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rust_olap::read_lifetime::ReadLifetimeError>()
+            .is_some()
+    }) {
+        Status::deadline_exceeded(error.to_string())
+    } else {
+        Status::invalid_argument(error.to_string())
     }
 }

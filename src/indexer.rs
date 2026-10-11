@@ -506,7 +506,17 @@ async fn process_delete_star_tree(
 ) -> anyhow::Result<()> {
     let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
 
-    if idx_path.exists() {
+    let managed = {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        catalog
+            .get_table(&job.table_name)
+            .context("index table missing")?
+            .reader_policy()
+            .is_some()
+    };
+    if !managed && idx_path.exists() {
         tokio::fs::remove_file(&idx_path).await.with_context(|| {
             format!(
                 "failed to remove star-tree index file: {}",

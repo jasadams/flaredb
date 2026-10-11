@@ -588,9 +588,75 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
     );
 }
 
-/// Fully-dead compaction (100% invalid): routes to `delete_dead_segment`, the
-/// only path that issues a real `store.delete`. Asserts the S3 object is gone
-/// (head → `NotFound`) and the segment is dropped from the catalog.
+#[derive(Debug, Default)]
+struct PhysicalGcReaderClock(std::sync::atomic::AtomicU64);
+impl rust_olap::read_lifetime::ReaderClock for PhysicalGcReaderClock {
+    fn now_ns(&self) -> Result<u64, rust_olap::read_lifetime::ReadLifetimeError> {
+        Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+async fn physical_gc_admission(
+    ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
+    bitmaps: &BitmapRegistry,
+    config: &Arc<ObjectStorageConfig>,
+    lifetime: Arc<rust_olap::read_lifetime::ReadLifetime>,
+) -> rust_olap::managed_query::ManagedQuery {
+    use datafusion::catalog::{CatalogProvider, CatalogProviderList};
+    let storage = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+        None,
+        Arc::new(ParquetMetadataCache::new(16)),
+    )
+    .with_object_store_config(Some(Arc::clone(config)))
+    .with_bitmap_registry(Arc::clone(bitmaps));
+    let admitted = Arc::new(
+        storage
+            .admit_native("profiles", Arc::clone(&lifetime), Duration::from_secs(1))
+            .await
+            .expect("managed original admission")
+            .expect("profiles"),
+    );
+    let views = Arc::new(rust_olap::managed_query::NativeAdmittedViews::default());
+    views
+        .tables
+        .lock()
+        .await
+        .insert("profiles".into(), Arc::clone(&admitted));
+    let schema = Arc::new(datafusion::catalog::MemorySchemaProvider::new());
+    datafusion::catalog::SchemaProvider::register_table(
+        schema.as_ref(),
+        "profiles".into(),
+        Arc::clone(&admitted.provider),
+    )
+    .expect("register frozen original provider");
+    let catalog_view = Arc::new(datafusion::catalog::MemoryCatalogProvider::new());
+    catalog_view
+        .register_schema("public", schema)
+        .expect("register frozen schema");
+    let catalogs = Arc::new(datafusion::catalog::MemoryCatalogProviderList::new());
+    catalogs.register_catalog("datafusion".into(), catalog_view);
+    let state = SessionStateBuilder::new_from_existing(ctx.state())
+        .with_config(
+            ctx.copied_config()
+                .with_create_default_catalog_and_schema(false)
+                .with_extension(Arc::clone(&lifetime))
+                .with_extension(views),
+        )
+        .with_catalog_list(catalogs)
+        .build();
+    rust_olap::managed_query::ManagedQuery {
+        ctx: SessionContext::new_with_state(state),
+        lifetime,
+    }
+}
+
+/// Fully-dead compaction (100% invalid) logically removes the segment,
+/// preserves the original admission, and lets the managed collector delete
+/// its object only after the production hold (HEAD -> NotFound).
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_fully_dead_deletes_s3_object() {
     const TOTAL: i64 = 2_000;
@@ -604,12 +670,29 @@ async fn compaction_fully_dead_deletes_s3_object() {
 
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
     let bitmaps = bitmap_registry::new_bitmap_registry();
+    let reader_policy =
+        rust_olap::read_lifetime::ReaderPolicy::new("physical-gc-fixture".into(), 1000, 4000)
+            .expect("valid Q/H policy");
     {
         let mut cat = catalog.write().expect("catalog write");
+        cat.set_reader_policy(&reader_policy)
+            .expect("persist policy before table publication");
         cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
             .expect("create profiles");
         cat.save().expect("save");
     }
+    rust_olap::reader_retirement::install_writer_gate(
+        &data_dir,
+        reader_policy.clone(),
+        true,
+        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
+            data_dir: data_dir.clone(),
+            policy: reader_policy.clone(),
+            owned: None,
+            native_remote: true,
+        }),
+    )
+    .expect("explicit native-only managed GC owner");
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
         "user_id".to_owned(),
     ])));
@@ -644,9 +727,26 @@ async fn compaction_fully_dead_deletes_s3_object() {
     backdate_segment(&catalog, "profiles", &segment_id);
     invalidate_rows(&bitmaps, "profiles", &segment_id, INVALID);
 
-    // Drive compaction with a near-zero grace and a short scan interval so the
-    // deferred-delete drain (which runs once per scan pass, AFTER the pass that
-    // enqueues the object) physically removes the dead object within the test.
+    let ctx = build_session(&catalog, &data_dir, &bitmaps, &config);
+    let clock = Arc::new(PhysicalGcReaderClock::default());
+    let lifetime = rust_olap::read_lifetime::ReadLifetime::with_clock(
+        Duration::from_millis(reader_policy.max_query_ms),
+        clock.clone(),
+    )
+    .expect("original finite deadline");
+    let query =
+        physical_gc_admission(&ctx, &catalog, &bitmaps, &config, Arc::clone(&lifetime)).await;
+    let planned = query
+        .plan(
+            query
+                .sql("SELECT COUNT(*) FROM profiles")
+                .await
+                .expect("original count"),
+        )
+        .await
+        .expect("freeze fully-dead original view");
+    // The production task journals and observes noncurrent before full H can
+    // authorize deletion; legacy orphan grace has no role in managed GC.
     let mut task = BackgroundCompactionTask::new(
         Arc::clone(&catalog),
         data_dir.clone(),
@@ -656,18 +756,56 @@ async fn compaction_fully_dead_deletes_s3_object() {
         Arc::new(ParquetMetadataCache::new(256)),
     )
     .with_policy(CompactionPolicy {
-        // Short scan interval so the drain pass that follows the delete pass runs
-        // within the test (the default 1-minute interval would be far too slow).
+        // Exercise production authoritative collection frequently while the
+        // independent monotonic hold controls destructive eligibility.
         scan_interval: Duration::from_millis(50),
         ..CompactionPolicy::default()
     })
-    .with_object_store_config(Arc::clone(&config))
-    .with_orphan_grace(Duration::from_millis(1));
+    .with_object_store_config(Arc::clone(&config));
     task.start();
 
-    // First observable result: the segment leaves the catalog (delete_dead_segment
-    // is catalog-first). Then the next drain pass removes the now-unreferenced
-    // S3 object (deferred deletion — NOT an in-place delete).
+    let logical_deadline = Instant::now() + Duration::from_secs(10);
+    while segment_in_catalog(&catalog, "profiles", &segment_id) {
+        assert!(
+            Instant::now() < logical_deadline,
+            "fully-dead logical removal must complete"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        head_size(&store, &key).await.is_some(),
+        "logical removal must preserve original object before H"
+    );
+    lifetime
+        .check()
+        .expect("same original reader stays within controlled Q");
+    let original = lifetime
+        .run(datafusion::physical_plan::collect(
+            Arc::clone(&planned),
+            query.ctx.task_ctx(),
+        ))
+        .await
+        .expect("within original Q")
+        .expect("original fully-dead scan survives removal");
+    assert_eq!(
+        original[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT")
+            .value(0),
+        0
+    );
+    drop(planned);
+    drop(query);
+    clock
+        .0
+        .store(1_000_000_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        lifetime.check(),
+        Err(rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded)
+    );
+    tokio::time::sleep(Duration::from_millis(reader_policy.retirement_hold_ms + 50)).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut object_deleted = false;
     while Instant::now() < deadline {
@@ -681,12 +819,11 @@ async fn compaction_fully_dead_deletes_s3_object() {
     }
     task.shutdown().await;
 
-    // AFTER: the S3 object is genuinely deleted (via the deferred-delete drain),
+    // AFTER: the production managed collector genuinely deletes the S3 object,
     // and the catalog no longer lists the segment.
     assert!(
         object_deleted,
-        "fully-dead compaction must eventually delete the S3 object via the deferred-delete \
-         drain (head → NotFound)"
+        "fully-dead managed compaction must delete after full H (HEAD -> NotFound)"
     );
     assert!(
         !segment_in_catalog(&catalog, "profiles", &segment_id),

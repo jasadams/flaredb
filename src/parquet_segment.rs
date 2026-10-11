@@ -54,6 +54,8 @@ type RemoteBloomColumns = Arc<
 #[derive(Clone)]
 pub struct ParquetSegment {
     segment_dir: PathBuf,
+    admission_lease: Option<Arc<crate::file_lifetime::FileLease>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     local_generation: Option<std::result::Result<String, Arc<str>>>,
     index_generation: Option<String>,
     /// Retain the directory inode so replacement sidecars cannot reuse its identity.
@@ -246,6 +248,8 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
+            admission_lease: None,
+            lifetime: None,
             local_generation,
             index_generation,
             index_directory_handle,
@@ -375,6 +379,8 @@ impl ParquetSegment {
 
         Self {
             segment_dir,
+            admission_lease: None,
+            lifetime: None,
             local_generation,
             index_generation,
             index_directory_handle,
@@ -608,6 +614,7 @@ impl ParquetSegment {
             .context("cube index config not set")?;
         let segment = self.clone();
         let lease = tokio::task::spawn_blocking(move || {
+            segment.check_lifetime()?;
             let path = segment.segment_dir.join(CUBE_INDEX_FILENAME);
             crate::file_lifetime::acquire_local_snapshot(&path, |_| {
                 segment.validate_index_generation()
@@ -638,6 +645,7 @@ impl ParquetSegment {
     /// first access. Delegates to [`SegmentIndexes::star_tree`] which
     /// handles the file-existence check and cache lookup.
     fn get_star_tree_index(&self) -> Result<Arc<StarTreeIndex>> {
+        self.check_lifetime()?;
         self.indexes
             .star_tree()?
             .ok_or_else(|| crate::segment_query::IndexSnapshotUnavailable.into())
@@ -716,11 +724,20 @@ impl ParquetSegment {
         &self,
         s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
     ) -> Result<Arc<ParquetMetaData>> {
+        self.check_lifetime()?;
         if let Some(metadata) = self.parquet_metadata.get() {
             return Ok(Arc::clone(metadata));
         }
         let metadata = if let Some((url, config)) = s3 {
             let store = crate::object_storage::build_object_store(config)?;
+            let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
+                Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
+                    store,
+                    Arc::clone(token),
+                ))
+            } else {
+                store
+            };
             let authority = crate::table_provider::object_store_url_for_url(url)?;
             let key = object_store::path::Path::from(
                 crate::table_provider::url_to_object_store_path(url),
@@ -729,13 +746,26 @@ impl ParquetSegment {
                 .get_or_load_native(&store, &key, authority.as_str(), None)
                 .await?
         } else {
-            let path = self.segment_dir.join("data.parquet");
+            let path = self
+                .admission_lease
+                .as_ref()
+                .and_then(|lease| lease.path())
+                .map_or_else(|| self.segment_dir.join("data.parquet"), Path::to_path_buf);
             let store: Arc<dyn object_store::ObjectStore> =
                 Arc::new(object_store::local::LocalFileSystem::new());
+            let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
+                Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
+                    store,
+                    Arc::clone(token),
+                ))
+            } else {
+                store
+            };
             self.metadata_cache.get_or_load(&store, &path).await?
         };
         // Race-tolerant: an immutable segment yields identical metadata, so if
         // a concurrent query set it first we just use ours and drop the set.
+        self.check_lifetime()?;
         let _ = self.parquet_metadata.set(Arc::clone(&metadata));
         Ok(metadata)
     }
@@ -788,6 +818,41 @@ impl ParquetSegment {
         ))
     }
 
+    pub(crate) fn with_admission_lease(
+        mut self,
+        lease: Arc<crate::file_lifetime::FileLease>,
+    ) -> Self {
+        if let Some(generation) = lease.generation() {
+            self.local_generation = Some(Ok(generation.to_owned()));
+            self.has_parquet_file = true;
+            if let Some(path) = lease.path()
+                && let Ok(metadata) = std::fs::metadata(path)
+            {
+                self.parquet_size_bytes_cached = metadata.len();
+            }
+        }
+        self.admission_lease = Some(lease);
+        self
+    }
+    pub(crate) fn admission_lease(&self) -> Option<Arc<crate::file_lifetime::FileLease>> {
+        self.admission_lease.clone()
+    }
+    pub(crate) fn with_lifetime(
+        mut self,
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+    pub(crate) fn read_lifetime(&self) -> Option<Arc<crate::read_lifetime::ReadLifetime>> {
+        self.lifetime.clone()
+    }
+    pub(crate) fn check_lifetime(&self) -> Result<()> {
+        if let Some(token) = &self.lifetime {
+            token.check()?;
+        }
+        Ok(())
+    }
     pub(crate) fn validate_file_lease(
         &self,
         lease: &crate::file_lifetime::FileLease,
@@ -831,6 +896,27 @@ impl ParquetSegment {
         self.catalog_row_count == row_count
             && self.catalog_size_bytes == size
             && self.parquet_location.as_deref() == location
+    }
+
+    pub(crate) fn matches_published_catalog_file(
+        &self,
+        row_count: usize,
+        size: u64,
+        location: Option<&str>,
+    ) -> bool {
+        self.matches_catalog_file(row_count, size, location)
+            && (location.is_some_and(|location| location.starts_with("s3://"))
+                || self.local_generation.as_ref().is_some_and(|expected| {
+                    expected.as_ref().is_ok_and(|expected| {
+                        crate::file_lifetime::local_generation(
+                            &location.map_or_else(
+                                || self.segment_dir.join("data.parquet"),
+                                PathBuf::from,
+                            ),
+                        )
+                        .is_ok_and(|current| current == *expected)
+                    })
+                }))
     }
 
     /// Number of native provider plans created for this shared segment handle.
@@ -923,6 +1009,7 @@ impl Segment for ParquetSegment {
     ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
+            self.check_lifetime()?;
             Ok(self.parquet_path().map(|_| {
                 Arc::new(
                     crate::table_provider::SegmentTable::new(
@@ -939,7 +1026,8 @@ impl Segment for ParquetSegment {
     }
 
     fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        self.star_tree_request(request).map_or_else(
+        self.check_lifetime()?;
+        let result = self.star_tree_request(request).map_or_else(
             || {
                 if self.can_use_cube_index(request) {
                     self.query_via_cube(request)
@@ -948,7 +1036,9 @@ impl Segment for ParquetSegment {
                 }
             },
             |request| self.query_star_tree(&request),
-        )
+        );
+        self.check_lifetime()?;
+        result
     }
 
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
@@ -996,6 +1086,7 @@ impl Segment for ParquetSegment {
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.check_lifetime()?;
         let seg_name = self
             .segment_dir
             .file_name()
@@ -1023,6 +1114,9 @@ impl Segment for ParquetSegment {
     }
 
     fn parquet_path(&self) -> Option<String> {
+        if let Some(lease) = &self.admission_lease {
+            return lease.path().map(|path| path.to_string_lossy().into_owned());
+        }
         // Remote segment: return the S3 URL string.
         // Local segment: return the absolute path string (or None if no file).
         self.parquet_location.as_ref().map_or_else(
@@ -1123,6 +1217,7 @@ impl ParquetSegment {
     /// Capture visibility once for a provider plan. Predicate indexes operate
     /// independently of validity, then intersect this authoritative snapshot.
     pub(crate) fn scan_visibility_snapshot(&self) -> Result<(Self, Option<RoaringBitmap>)> {
+        self.check_lifetime()?;
         let validity = self
             .valid_doc_ids
             .as_ref()
@@ -1186,6 +1281,7 @@ impl ParquetSegment {
     /// The extraction result (including a legitimate `None`) is stored so the
     /// work runs at most once.
     pub(crate) async fn ensure_column_stats(&self) -> Result<()> {
+        self.check_lifetime()?;
         if self.indexes.column_stats().is_some() || self.lazy_column_stats.get().is_some() {
             return Ok(());
         }
@@ -1205,6 +1301,7 @@ impl ParquetSegment {
         let stats = crate::segment_indexes::SegmentIndexes::column_stats_from_metadata(&metadata);
         // Race-tolerant: an immutable segment yields identical stats, so if a
         // concurrent pre-pass set it first we keep theirs and drop ours.
+        self.check_lifetime()?;
         let _ = self.lazy_column_stats.set(stats);
         Ok(())
     }
@@ -1216,6 +1313,7 @@ impl ParquetSegment {
         &self,
         predicates: &[crate::segment_query::EqualityPredicate],
     ) -> Result<()> {
+        self.check_lifetime()?;
         let (Some(url), Some(cfg)) = (
             self.parquet_location.as_deref(),
             self.object_store_config.as_deref(),
@@ -1244,13 +1342,16 @@ impl ParquetSegment {
         let metadata = self.segment_footer_metadata(Some((url, cfg))).await?;
         for (column, cell) in cells {
             cell.get_or_try_init(|| async {
-                let bloom = crate::bloom_filter::BloomFilterSet::load_columns_from_object_store(
-                    cfg,
-                    url,
-                    Arc::clone(&metadata),
-                    &[column],
-                )
-                .await?;
+                let bloom =
+                    crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_bounded(
+                        cfg,
+                        url,
+                        Arc::clone(&metadata),
+                        &[column],
+                        self.lifetime.clone(),
+                    )
+                    .await?;
+                self.check_lifetime()?;
                 Ok::<_, anyhow::Error>(Arc::new(bloom))
             })
             .await?;
@@ -1436,6 +1537,9 @@ fn index_metadata_generation(metadata: &std::fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
+        // The retained directory handle prevents inode reuse. Directory
+        // timestamps change when sidecars are published or the generation is
+        // renamed; individual index caches validate their own file identities.
         Some(format!("{}:{}", metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]

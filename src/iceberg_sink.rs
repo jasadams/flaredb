@@ -333,6 +333,10 @@ pub struct IcebergSinkConfig {
 pub struct IcebergSink {
     catalog: Arc<dyn Catalog>,
     namespace: NamespaceIdent,
+    reader_policy: crate::read_lifetime::ReaderPolicy,
+    maintenance: Arc<tokio::sync::Mutex<()>>,
+    metadata_file_io: std::sync::Mutex<Option<iceberg::io::FileIO>>,
+    closed_generations: std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 impl std::fmt::Debug for IcebergSink {
@@ -372,6 +376,18 @@ impl IcebergSink {
         Ok(Self {
             catalog: Arc::new(catalog),
             namespace: NamespaceIdent::new(config.namespace.clone()),
+            maintenance: Arc::new(tokio::sync::Mutex::new(())),
+            metadata_file_io: std::sync::Mutex::new(Some(
+                iceberg::io::FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
+                    customized_credential_load: None,
+                }))
+                .with_props(file_io_props_from_object_store(&config.object_store))
+                .build(),
+            )),
+            closed_generations: std::sync::Mutex::new(HashMap::new()),
+            reader_policy: crate::read_lifetime::ReaderPolicy::production_defaults(
+                "reader-v1-30000-3600000".to_owned(),
+            )?,
         })
     }
 
@@ -382,7 +398,93 @@ impl IcebergSink {
         Self {
             catalog,
             namespace: NamespaceIdent::new(namespace.to_owned()),
+            maintenance: Arc::new(tokio::sync::Mutex::new(())),
+            metadata_file_io: std::sync::Mutex::new(None),
+            closed_generations: std::sync::Mutex::new(HashMap::new()),
+            reader_policy: crate::read_lifetime::ReaderPolicy {
+                version: 1,
+                policy_id: "reader-v1-30000-3600000".to_owned(),
+                max_query_ms: 30_000,
+                retirement_hold_ms: 3_600_000,
+            },
         }
+    }
+
+    /// Called under shared maintenance before native DROP publication.
+    pub fn fence_table_generation(&self, table: &str, native_uuid: &str) -> Result<()> {
+        self.closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+            .entry(table.to_owned())
+            .or_default()
+            .insert(native_uuid.to_owned());
+        Ok(())
+    }
+    pub fn maintenance_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.maintenance)
+    }
+
+    pub fn with_reader_policy(
+        mut self,
+        policy: crate::read_lifetime::ReaderPolicy,
+    ) -> Result<Self> {
+        policy.validate()?;
+        self.reader_policy = policy;
+        Ok(self)
+    }
+
+    /// Publish only gate-eligible snapshot removals. The caller holds maintenance
+    /// through this commit, fresh reachability checks and physical collection.
+    pub(crate) async fn expire_owned_snapshot_ids(
+        &self,
+        table: &Table,
+        ids: &[i64],
+    ) -> Result<Table> {
+        use iceberg::transaction::ApplyTransactionAction as _;
+        let advertised =
+            crate::read_lifetime::ReaderPolicy::from_properties(table.metadata().properties())?;
+        anyhow::ensure!(
+            advertised == self.reader_policy,
+            "snapshot expiration reader policy mismatch"
+        );
+        let transaction = iceberg::transaction::Transaction::new(table);
+        let transaction = transaction
+            .expire_snapshots()
+            .expire_exact_snapshot_ids(ids.iter().copied())
+            .apply(transaction)?;
+        transaction
+            .commit(self.catalog.as_ref())
+            .await
+            .context("publish gate-eligible snapshot expiration")
+    }
+
+    /// Publish a branch/tag reference under the same owner gate as expiration.
+    pub async fn set_owned_snapshot_reference(
+        &self,
+        table: &str,
+        name: String,
+        reference: iceberg::spec::SnapshotReference,
+    ) -> Result<Table> {
+        let _maintenance = self.maintenance.lock().await;
+        let loaded = self.load_owned_table(table).await?;
+        anyhow::ensure!(
+            crate::read_lifetime::ReaderPolicy::from_properties(loaded.metadata().properties())?
+                == self.reader_policy,
+            "owned reference reader policy mismatch"
+        );
+        let commit = iceberg::TableCommit::set_snapshot_reference(&loaded, name, reference)?;
+        self.catalog
+            .update_table(commit)
+            .await
+            .context("publish owned snapshot reference")
+    }
+
+    /// DROP publication; caller owns the complete storage transaction gate.
+    pub(crate) async fn drop_owned_table_under_maintenance(&self, table: &str) -> Result<()> {
+        self.catalog
+            .drop_table(&self.table_ident(table))
+            .await
+            .context("publish owned DROP")
     }
 
     fn table_ident(&self, table: &str) -> TableIdent {
@@ -429,7 +531,7 @@ impl IcebergSink {
             crate::iceberg_schema::normalize_arrow_schema_for_iceberg(arrow_schema);
         let schema = arrow_schema_to_schema_auto_assign_ids(&normalized)
             .with_context(|| format!("failed to convert schema for owned table '{table}'"))?;
-        let mut table_props = HashMap::new();
+        let mut table_props = self.reader_policy.to_properties();
         if !ts_overrides.is_empty() {
             table_props.insert(
                 PROP_TS_UNITS.to_owned(),
@@ -464,9 +566,44 @@ impl IcebergSink {
         schema: &ArrowSchema,
         config: &UpsertConfig,
     ) -> Result<()> {
+        self.prepare_upsert_table_generation(table, schema, config, None)
+            .await
+    }
+
+    /// Prepare only the still-open native generation, under the writer gate.
+    pub(crate) async fn prepare_upsert_table_with_generation(
+        &self,
+        table: &str,
+        schema: &ArrowSchema,
+        config: &UpsertConfig,
+        native_uuid: &str,
+    ) -> Result<()> {
+        self.prepare_upsert_table_generation(table, schema, config, Some(native_uuid))
+            .await
+    }
+
+    async fn prepare_upsert_table_generation(
+        &self,
+        table: &str,
+        schema: &ArrowSchema,
+        config: &UpsertConfig,
+        native_uuid: Option<&str>,
+    ) -> Result<()> {
         config.validate(&Arc::new(schema.clone()))?;
+        let _maintenance = self.maintenance.lock().await;
+        if let Some(closed) = self
+            .closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+            .get(table)
+        {
+            anyhow::ensure!(
+                native_uuid.is_some_and(|uuid| !closed.contains(uuid)),
+                "sealed table generation has been dropped; reopen ingestion for the new table UUID"
+            );
+        }
         self.ensure_table(table, schema).await?;
-        self.set_table_upsert_config(table, config).await
+        self.set_table_upsert_config_unlocked(table, config).await
     }
 
     /// Capture the complete committed generation without mixing separate catalog
@@ -523,6 +660,33 @@ impl IcebergSink {
         &self,
         commit: SegmentCommit<'_>,
     ) -> Result<Option<CommittedSegmentInfo>> {
+        self.commit_segment_internal(commit, None).await
+    }
+    pub async fn commit_segment_with_generation(
+        &self,
+        commit: SegmentCommit<'_>,
+        native_uuid: &str,
+    ) -> Result<Option<CommittedSegmentInfo>> {
+        self.commit_segment_internal(commit, Some(native_uuid))
+            .await
+    }
+    async fn commit_segment_internal(
+        &self,
+        commit: SegmentCommit<'_>,
+        native_uuid: Option<&str>,
+    ) -> Result<Option<CommittedSegmentInfo>> {
+        let _maintenance = self.maintenance.lock().await;
+        if let Some(closed) = self
+            .closed_generations
+            .lock()
+            .map_err(|error| anyhow::anyhow!("generation fence poisoned: {error}"))?
+            .get(commit.table)
+        {
+            anyhow::ensure!(
+                native_uuid.is_some_and(|uuid| !closed.contains(uuid)),
+                "sealed table generation has been dropped; reopen ingestion for the new table UUID"
+            );
+        }
         let SegmentCommit {
             table,
             arrow_schema,
@@ -603,12 +767,12 @@ impl IcebergSink {
         tbl.metadata().current_snapshot_id()
     }
 
-    /// The shared writable catalog handle. Phase 4 registers this on the read-side
-    /// `IcebergStarTreeRegistry` (under a reserved owned-catalog name) so the
-    /// existing `IcebergSegmentSource` can serve owned cold reads.
+    /// Read-only owned catalog. All metadata mutations belong to gated sink APIs.
     #[must_use]
     pub fn catalog(&self) -> Arc<dyn Catalog> {
-        Arc::clone(&self.catalog)
+        Arc::new(crate::owned_catalog_read::ReadOnlyOwnedCatalog::new(
+            Arc::clone(&self.catalog),
+        ))
     }
 
     /// The owned namespace under which tables are created.
@@ -669,6 +833,7 @@ impl IcebergSink {
         table: &str,
         config: &StarTreeConfig,
     ) -> Result<()> {
+        let _maintenance = self.maintenance.lock().await;
         let json = serde_json::to_string(config).context("serialize star-tree config")?;
         let tbl = self
             .catalog
@@ -710,6 +875,15 @@ impl IcebergSink {
     /// # Errors
     /// Table load / property-commit failures.
     pub async fn set_table_upsert_config(&self, table: &str, config: &UpsertConfig) -> Result<()> {
+        let _maintenance = self.maintenance.lock().await;
+        self.set_table_upsert_config_unlocked(table, config).await
+    }
+
+    async fn set_table_upsert_config_unlocked(
+        &self,
+        table: &str,
+        config: &UpsertConfig,
+    ) -> Result<()> {
         let json = serde_json::to_string(config).context("serialize upsert config")?;
         let tbl = self
             .catalog
@@ -753,10 +927,101 @@ impl IcebergSink {
     /// # Errors
     /// Scan-plan failures.
     pub async fn committed_data_files(&self, table: &str) -> Result<Vec<CommittedDataFile>> {
-        Ok(self
-            .capture_committed_snapshot(table)
-            .await?
-            .map_or_else(Vec::new, |snapshot| snapshot.data_files))
+        if !self.catalog.table_exists(&self.table_ident(table)).await? {
+            return Ok(Vec::new());
+        }
+        let tbl = self.load_owned_table(table).await?;
+        Self::committed_data_files_from(&tbl, table).await
+    }
+
+    pub async fn load_owned_table(&self, table: &str) -> Result<Table> {
+        let loaded = self
+            .catalog
+            .load_table(&self.table_ident(table))
+            .await
+            .with_context(|| format!("load authoritative owned table '{table}'"))?;
+        *self
+            .metadata_file_io
+            .lock()
+            .map_err(|error| anyhow::anyhow!("owned metadata IO poisoned: {error}"))? =
+            Some(loaded.file_io().clone());
+        Ok(loaded)
+    }
+
+    /// Reopen an immutable recorded authority after current was removed. Storage
+    /// credentials stay on the live sink, never in durable retirement records.
+    pub async fn load_owned_metadata(&self, name: &str, metadata_location: &str) -> Result<Table> {
+        let file_io = self
+            .metadata_file_io
+            .lock()
+            .map_err(|error| anyhow::anyhow!("owned metadata IO poisoned: {error}"))?
+            .clone()
+            .context("owned immutable recovery requires configured metadata FileIO")?;
+        Ok(iceberg::table::StaticTable::from_metadata_file(
+            metadata_location,
+            self.table_ident(name),
+            file_io,
+        )
+        .await?
+        .into_table())
+    }
+
+    pub async fn committed_data_files_from(
+        tbl: &Table,
+        table: &str,
+    ) -> Result<Vec<CommittedDataFile>> {
+        if tbl.metadata().current_snapshot_id().is_none() {
+            return Ok(Vec::new());
+        }
+        // Authoritative segment ids from the snapshot summaries; the data file is
+        // named `{segment_id}-{count}.parquet`, so we map file → segment id by the
+        // (unique, `-`-anchored) prefix match against this set.
+        let committed: Vec<String> = tbl
+            .metadata()
+            .snapshots()
+            .filter_map(|s| {
+                s.summary()
+                    .additional_properties
+                    .get(PROP_SEGMENT_ID)
+                    .cloned()
+            })
+            .collect();
+        let mut tasks = tbl
+            .scan()
+            .build()
+            .with_context(|| format!("build scan for '{table}'"))?
+            .plan_files()
+            .await
+            .with_context(|| format!("plan files for '{table}'"))?;
+        let mut files = Vec::new();
+        while let Some(task) = tasks.next().await {
+            let task = task.with_context(|| format!("scan task for '{table}'"))?;
+            let url = task.data_file_path().to_owned();
+            let basename = url.rsplit('/').next().unwrap_or(&url);
+            // The segment id is the committed id that prefixes the file name up to
+            // the `-{count}` the writer appends (ids contain no `-`, so the match
+            // is unambiguous).
+            let Some(segment_id) = committed.iter().find(|id| {
+                basename
+                    .strip_prefix(id.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+            }) else {
+                tracing::warn!(
+                    table = %table,
+                    file = %url,
+                    "committed data file does not match any sealed segment id; skipping \
+                     (native-scan would risk double-count)",
+                );
+                continue;
+            };
+            files.push(CommittedDataFile {
+                segment_id: segment_id.clone(),
+                url,
+                record_count: task.record_count().unwrap_or(0),
+                size_bytes: task.length(),
+            });
+        }
+        Ok(files)
     }
 
     /// The table's Arrow schema, derived from its current Iceberg schema — what a
@@ -796,6 +1061,33 @@ impl IcebergSink {
     ///
     /// # Errors
     /// Catalog init, table listing/creation, or shared-validity load failures.
+    async fn capture_replica_snapshot(&self, name: &str) -> Result<CommittedSnapshot> {
+        // Queries need only the captured current graph. Replay requires the
+        // stronger complete-append-ancestry proof in capture_committed_snapshot.
+        let table = self.load_owned_table(name).await?;
+        let properties = table.metadata().properties();
+        let schema = declared_arrow_schema(&table)?;
+        let upsert_config = properties
+            .get(PROP_UPSERT_CONFIG)
+            .map(|json| serde_json::from_str(json).context("decode replica upsert config"))
+            .transpose()?;
+        let star_tree_config = properties
+            .get(PROP_STAR_TREE_CONFIG)
+            .map(|json| serde_json::from_str(json).context("decode replica star-tree config"))
+            .transpose()?;
+        let mut data_files = Self::committed_data_files_from(&table, name).await?;
+        data_files.sort_by_key(|file| segment_offset(&file.segment_id));
+        Ok(CommittedSnapshot {
+            snapshot_id: table.metadata().current_snapshot_id(),
+            table,
+            data_files,
+            watermark: None,
+            schema,
+            upsert_config,
+            star_tree_config,
+        })
+    }
+
     pub async fn hydrate_replica_catalog(
         &self,
         registry: &crate::iceberg_startree::IcebergStarTreeRegistry,
@@ -806,19 +1098,30 @@ impl IcebergSink {
             crate::catalog::Catalog::load(data_dir).context("init replica catalog")?;
         let namespace = self.namespace.to_url_string();
         for table in self.list_owned_tables().await? {
-            let snapshot = self
-                .capture_committed_snapshot(&table)
-                .await?
-                .with_context(|| format!("replica: owned table '{table}' disappeared"))?;
+            let snapshot = self.capture_replica_snapshot(&table).await?;
             catalog
                 .create_table(&table, Arc::clone(&snapshot.schema))
                 .with_context(|| format!("replica: create table '{table}'"))?;
+            let policy = crate::read_lifetime::ReaderPolicy::from_properties(
+                snapshot.table.metadata().properties(),
+            )?;
+            catalog.set_table_storage_identity(
+                &table,
+                snapshot.table.metadata().uuid().to_string(),
+                policy,
+            )?;
             if let Some(cfg) = &snapshot.star_tree_config {
                 catalog
                     .set_star_tree_config(&table, cfg.clone())
                     .with_context(|| format!("replica: set star-tree config for '{table}'"))?;
                 registry
-                    .discover_ready_artifact(OWNED_CATALOG_NAME, &namespace, &table, cfg.clone())
+                    .discover_ready_artifact_from(
+                        OWNED_CATALOG_NAME,
+                        &namespace,
+                        &table,
+                        cfg.clone(),
+                        &snapshot.table,
+                    )
                     .await
                     .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
             }
@@ -1001,23 +1304,60 @@ fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
 /// `read_record_batches`). Row positions are preserved through the projection, so
 /// the doc-ids derived from the rebuilt PK index align with the validity bitmap
 /// applied on the full scan.
-async fn read_pk_columns_via_file_io(
+pub(crate) async fn read_pk_columns_via_file_io(
     table: &Table,
     url: &str,
     pk_cols: &[String],
 ) -> Result<Vec<RecordBatch>> {
-    use parquet::arrow::ProjectionMask;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    read_pk_columns_bounded(table, url, pk_cols, None).await
+}
 
-    let bytes = table
-        .file_io()
-        .new_input(url)
-        .with_context(|| format!("open Iceberg data file '{url}'"))?
-        .read()
-        .await
-        .with_context(|| format!("read Iceberg data file '{url}'"))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
-        .with_context(|| format!("open parquet reader for '{url}'"))?;
+pub(crate) async fn read_pk_columns_bounded(
+    table: &Table,
+    url: &str,
+    pk_cols: &[String],
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+) -> Result<Vec<RecordBatch>> {
+    let mut batches = Vec::new();
+    stream_pk_columns_bounded(table, url, pk_cols, lifetime, |batch| {
+        batches.push(batch);
+        Ok(())
+    })
+    .await?;
+    Ok(batches)
+}
+
+pub(crate) async fn stream_pk_columns_bounded(
+    table: &Table,
+    url: &str,
+    pk_cols: &[String],
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    mut consume: impl FnMut(RecordBatch) -> Result<()>,
+) -> Result<()> {
+    use parquet::arrow::ProjectionMask;
+    use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+    let input = table.file_io().new_input(url)?;
+    let metadata = if let Some(token) = &lifetime {
+        token.run(input.metadata()).await??
+    } else {
+        input.metadata().await?
+    };
+    let reader = if let Some(token) = &lifetime {
+        token.run(input.reader()).await??
+    } else {
+        input.reader().await?
+    };
+    let reader = iceberg::arrow::ArrowFileReader::new(metadata, reader);
+    let reader: Box<dyn parquet::arrow::async_reader::AsyncFileReader> =
+        if let Some(token) = &lifetime {
+            Box::new(crate::deadline_storage::DeadlineParquetReader::new(
+                Box::new(reader),
+                Arc::clone(token),
+            ))
+        } else {
+            Box::new(reader)
+        };
+    let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
     let arrow_schema = builder.schema();
     let indices = pk_cols
         .iter()
@@ -1028,15 +1368,31 @@ async fn read_pk_columns_via_file_io(
         })
         .collect::<Result<Vec<usize>>>()?;
     let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
-    let reader = builder
+    let mut reader = builder
         .with_projection(mask)
         .build()
         .with_context(|| format!("build parquet reader for '{url}'"))?;
-    let mut batches = Vec::new();
-    for b in reader {
-        batches.push(b.with_context(|| format!("read batch from '{url}'"))?);
+    while let Some(batch) = reader.next().await {
+        if let Some(token) = &lifetime {
+            token.check()?;
+        }
+        consume(batch.with_context(|| format!("read PK batch from '{url}'"))?)?;
     }
-    Ok(batches)
+    if let Some(token) = &lifetime {
+        token.check()?;
+    }
+    Ok(())
+}
+
+/// Parse the Kafka offset encoded in a deterministic segment id
+/// (`{table}__p{part}__o{offset}`), for ordering segments oldest-first. Returns
+/// `u64::MAX` for an unparseable id so it sorts last (a malformed id never
+/// silently wins last-writer-wins over a well-formed older segment).
+pub(crate) fn segment_offset(segment_id: &str) -> u64 {
+    segment_id
+        .rsplit_once("__o")
+        .and_then(|(_, off)| off.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
 }
 
 /// Phase-4 hybrid classifier: return a table's **local-tail** sealed segments.
@@ -1202,6 +1558,36 @@ mod tests {
         })
         .await
         .expect("commit physical PK rows");
+    }
+
+    #[tokio::test]
+    async fn upsert_preparation_cannot_recreate_a_dropped_native_generation() {
+        let (_directory, sink, schema) = recovery_sink().await;
+        let config = recovery_upsert_config();
+        sink.fence_table_generation("events", "old-native-uuid")
+            .unwrap();
+        let error = sink
+            .prepare_upsert_table_with_generation("events", &schema, &config, "old-native-uuid")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("generation has been dropped"));
+        assert!(
+            !sink
+                .catalog()
+                .namespace_exists(sink.namespace())
+                .await
+                .unwrap()
+        );
+        sink.prepare_upsert_table_with_generation("events", &schema, &config, "new-native-uuid")
+            .await
+            .unwrap();
+        let table = sink.load_owned_table("events").await.unwrap();
+        assert!(
+            table
+                .metadata()
+                .properties()
+                .contains_key(PROP_UPSERT_CONFIG)
+        );
     }
 
     #[tokio::test]

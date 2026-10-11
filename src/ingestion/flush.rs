@@ -41,6 +41,8 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 pub struct IcebergSegmentWrite<'a> {
     /// The owned Iceberg sink that performs the single write.
     pub sink: &'a crate::iceberg_sink::IcebergSink,
+    /// Original native generation; None explicitly denotes a standalone fixture.
+    pub native_uuid: Option<&'a str>,
     /// The offset watermark stamped into the commit's snapshot.
     pub watermark: &'a crate::iceberg_sink::OffsetWatermark,
     /// Parquet write tuning (bloom + sorted/no-dict encodings) for the copy.
@@ -280,21 +282,23 @@ pub async fn flush_batches_with_cube(
     // for M1 (which wrote a local file) and M3 (which committed via the sink).
     let mut m2_parquet_bytes: Option<Vec<u8>> = None;
     let (size_bytes, single_write_location) = if let Some(iw) = &iceberg_write {
-        let info = iw
-            .sink
-            .commit_segment(crate::iceberg_sink::SegmentCommit {
-                table: table_name,
-                arrow_schema: schema.as_ref(),
-                batches: std::slice::from_ref(&merged),
-                segment_id: &segment_id,
-                watermark: iw.watermark,
-                schema_id: 0,
-                write_config: iw.write_config,
-            })
-            .await
-            .with_context(|| {
-                format!("single-copy: Iceberg commit failed for segment '{segment_id}'")
-            })?;
+        let commit = crate::iceberg_sink::SegmentCommit {
+            table: table_name,
+            arrow_schema: schema.as_ref(),
+            batches: std::slice::from_ref(&merged),
+            segment_id: &segment_id,
+            watermark: iw.watermark,
+            schema_id: 0,
+            write_config: iw.write_config,
+        };
+        let info = if let Some(uuid) = iw.native_uuid {
+            iw.sink.commit_segment_with_generation(commit, uuid).await
+        } else {
+            iw.sink.commit_segment(commit).await
+        }
+        .with_context(|| {
+            format!("single-copy: Iceberg commit failed for segment '{segment_id}'")
+        })?;
         // `None` = the deterministic segment id was already committed (a re-seal
         // after a crash between the commit and the catalog write) — fetch the
         // existing data file's URL/size so the catalog still records it.
@@ -1671,6 +1675,7 @@ mod tests {
         let watermark = crate::iceberg_sink::OffsetWatermark::new("events", vec![(0, 30)]);
         let iceberg_write = IcebergSegmentWrite {
             sink: &sink,
+            native_uuid: None,
             watermark: &watermark,
             write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
         };

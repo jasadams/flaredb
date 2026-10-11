@@ -55,6 +55,9 @@ pub struct OlapSchema {
     /// deployments (no upsert table ever registers a bitmap). Looked up
     /// registry-first, with a local `valid_docs.bitmap` disk fallback.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+    frozen_validity: bool,
+    admission_leases: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
+    admission_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
 impl fmt::Debug for OlapSchema {
@@ -63,6 +66,105 @@ impl fmt::Debug for OlapSchema {
             .field("catalog", &"<locked>")
             .finish()
     }
+}
+
+/// One native table's generation and row visibility, reused by every query alias.
+pub struct NativeAdmittedTable {
+    pub catalog: Arc<RwLock<Catalog>>,
+    pub bitmaps: crate::bitmap_registry::BitmapRegistry,
+    pub provider: Arc<dyn TableProvider>,
+    pub segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,
+    pub has_mutable_override: bool,
+    pub owned_table: Option<Arc<iceberg::table::Table>>,
+    pub local_leases: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
+}
+impl fmt::Debug for NativeAdmittedTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeAdmittedTable")
+            .field("has_mutable_override", &self.has_mutable_override)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BoundNativeProvider {
+    pub(crate) metadata: crate::catalog::TableMetadata,
+    pub(crate) has_mutable_override: bool,
+    inner: Arc<dyn TableProvider>,
+    lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+}
+impl BoundNativeProvider {
+    pub(crate) fn bind(
+        inner: Arc<dyn TableProvider>,
+        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+        metadata: crate::catalog::TableMetadata,
+    ) -> Arc<dyn TableProvider> {
+        Arc::new(Self {
+            inner,
+            lifetime,
+            metadata,
+            has_mutable_override: false,
+        })
+    }
+}
+impl BoundNativeProvider {
+    pub(crate) const fn original_lifetime(&self) -> &Arc<crate::read_lifetime::ReadLifetime> {
+        &self.lifetime
+    }
+}
+#[async_trait]
+impl TableProvider for BoundNativeProvider {
+    fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
+        self.inner.schema()
+    }
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        self.inner.table_type()
+    }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::logical_expr::Expr],
+    ) -> datafusion::common::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>>
+    {
+        self.inner.supports_filters_pushdown(filters)
+    }
+    fn statistics(&self) -> Option<datafusion::common::Statistics> {
+        self.inner.statistics()
+    }
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion::logical_expr::Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.lifetime.check()?;
+        let token = state
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>()
+            .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
+        if !Arc::ptr_eq(&token, &self.lifetime) {
+            return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+        }
+        let plan = self
+            .lifetime
+            .run(self.inner.scan(state, projection, filters, limit))
+            .await??;
+        self.lifetime.check()?;
+        Ok(Arc::new(crate::read_lifetime::LifetimeExec::new(
+            plan,
+            Arc::clone(&self.lifetime),
+        )))
+    }
+}
+
+struct NativeCapture<'a> {
+    name: &'a str,
+    table: &'a crate::catalog::TableMetadata,
+    data_dir: &'a std::path::Path,
+    lifetime: &'a Arc<crate::read_lifetime::ReadLifetime>,
+    override_provider: Option<Arc<dyn TableProvider>>,
+    pins: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
+    hot_batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
 }
 
 impl OlapSchema {
@@ -85,7 +187,419 @@ impl OlapSchema {
             object_store_config: None,
             recovery_registry: None,
             bitmap_registry: None,
+            frozen_validity: false,
+            admission_leases: HashMap::new(),
+            admission_lifetime: None,
         }
+    }
+
+    /// Bind replica storage providers to this admission's original deadline.
+    #[must_use]
+    pub(crate) fn with_admission_lifetime(
+        mut self,
+        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+    ) -> Self {
+        self.admission_lifetime = Some(lifetime);
+        self
+    }
+
+    /// Capture native catalog generation and validity before any worker reads.
+    /// Blocking filesystem/bitmap work follows catalog-before-retirement lock order.
+    pub async fn admit_native(
+        &self,
+        name: &str,
+        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<Option<NativeAdmittedTable>> {
+        self.admit_native_with_owned(name, lifetime, timeout, None)
+            .await
+    }
+
+    pub async fn admit_native_with_owned(
+        &self,
+        name: &str,
+        lifetime: Arc<crate::read_lifetime::ReadLifetime>,
+        timeout: std::time::Duration,
+        sink: Option<Arc<crate::iceberg_sink::IcebergSink>>,
+    ) -> anyhow::Result<Option<NativeAdmittedTable>> {
+        lifetime.check()?;
+        if let Some(registry) = &self.recovery_registry {
+            anyhow::ensure!(
+                crate::health::status_nonblocking(registry, name)
+                    != Some(RecoveryStatus::Recovering),
+                "table '{name}' is recovering; retry shortly"
+            );
+        }
+        let override_provider = self
+            .overrides
+            .read()
+            .map_err(|error| anyhow::anyhow!("override lock poisoned: {error}"))?
+            .get(name)
+            .cloned();
+        let storage = Self {
+            catalog: Arc::clone(&self.catalog),
+            overrides: RwLock::new(HashMap::new()),
+            inverted_cache: Arc::clone(&self.inverted_cache),
+            bloom_cache: Arc::clone(&self.bloom_cache),
+            range_cache: self.range_cache.as_ref().map(Arc::clone),
+            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
+            object_store_config: self.object_store_config.as_ref().map(Arc::clone),
+            recovery_registry: None,
+            bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
+            frozen_validity: false,
+            admission_leases: HashMap::new(),
+            admission_lifetime: None,
+        };
+        let name = name.to_owned();
+        let storage = Arc::new(storage);
+        let admitted = lifetime
+            .run(crate::query_exec::retry_publication_capture(|| {
+                let storage = Arc::clone(&storage);
+                let name = name.clone();
+                let worker_lifetime = Arc::clone(&lifetime);
+                let provider = override_provider.clone();
+                let sink = sink.clone();
+                async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        worker_lifetime.check()?;
+                        storage.capture_native(
+                            &name,
+                            &worker_lifetime,
+                            timeout,
+                            provider,
+                            sink.as_ref(),
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        datafusion::common::DataFusionError::Execution(error.to_string())
+                    })?;
+                    match result {
+                        Err(error)
+                            if error
+                                .downcast_ref::<DataFusionError>()
+                                .is_some_and(crate::query_exec::is_publication_conflict) =>
+                        {
+                            error
+                                .downcast::<DataFusionError>()
+                                .map_or_else(|error| Ok(Err(error)), Err)
+                        }
+                        result => Ok(result),
+                    }
+                }
+            }))
+            .await???;
+        lifetime.check()?;
+        Ok(admitted)
+    }
+
+    fn load_matching_owned(
+        name: &str,
+        table: &crate::catalog::TableMetadata,
+        lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+        sink: Option<&Arc<crate::iceberg_sink::IcebergSink>>,
+    ) -> anyhow::Result<Option<Arc<iceberg::table::Table>>> {
+        let runtime = tokio::runtime::Handle::current();
+        let owned_table = if let Some(sink) = sink {
+            runtime.block_on(async {
+                let ident = iceberg::TableIdent::new(sink.namespace().clone(), name.to_owned());
+                if lifetime.run(sink.catalog().table_exists(&ident)).await?? {
+                    let loaded = lifetime.run(sink.load_owned_table(name)).await??;
+                    let policy = crate::read_lifetime::ReaderPolicy::from_properties(
+                        loaded.metadata().properties(),
+                    )?;
+                    lifetime.validate_policy(&policy)?;
+                    anyhow::ensure!(
+                        table.reader_policy() == Some(&policy),
+                        "native and owned reader policy mismatch"
+                    );
+                    Ok::<_, anyhow::Error>(Some(Arc::new(loaded)))
+                } else {
+                    Ok(None)
+                }
+            })?
+        } else {
+            None
+        };
+        Ok(owned_table)
+    }
+
+    fn capture_native(
+        &self,
+        name: &str,
+        lifetime: &Arc<crate::read_lifetime::ReadLifetime>,
+        timeout: std::time::Duration,
+        override_provider: Option<Arc<dyn TableProvider>>,
+        sink: Option<&Arc<crate::iceberg_sink::IcebergSink>>,
+    ) -> anyhow::Result<Option<NativeAdmittedTable>> {
+        let mutable = override_provider.as_ref().and_then(|provider| {
+            provider
+                .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
+        });
+        // Capacity admission precedes all publication/storage locks.
+        let prepared = mutable
+            .map(crate::ingestion::mutable_table_provider::MutableTableProvider::prepare_native_publication)
+            .transpose()?;
+        let fence = mutable.map(crate::ingestion::mutable_table_provider::MutableTableProvider::publication_fence_handle);
+        let publication = fence
+            .as_ref()
+            .map(|fence| {
+                fence.try_lock().map_err(|error| match error {
+                    std::sync::TryLockError::WouldBlock => anyhow::Error::new(
+                        crate::query_exec::publication_conflict("native publication busy"),
+                    ),
+                    std::sync::TryLockError::Poisoned(error) => {
+                        anyhow::anyhow!("publication fence poisoned: {error}")
+                    }
+                })
+            })
+            .transpose()?;
+        let manager = mutable
+            .map(|provider| provider.admission_manager(name))
+            .transpose()?
+            .flatten();
+        let upsert = manager
+            .as_ref()
+            .map(|manager| {
+                manager
+                    .lock()
+                    .map_err(|error| anyhow::anyhow!("upsert manager lock poisoned: {error}"))
+            })
+            .transpose()?;
+        lifetime.check()?;
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+        catalog.ensure_publication_ready()?;
+        let Some(mut table) = catalog.get_table(name).cloned() else {
+            return Ok(None);
+        };
+        if table.upsert_config().is_some() && mutable.is_some() {
+            anyhow::ensure!(
+                manager.is_some(),
+                "native upsert admission requires its shared publication manager"
+            );
+        }
+        if let Some(policy) = table.reader_policy() {
+            policy.validate_timeout(timeout)?;
+            if !lifetime.is_managed() {
+                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+            }
+            lifetime.validate_policy(policy)?;
+        }
+        let hot_batches =
+            Self::capture_published_hot(mutable, prepared, name, &mut table, catalog.data_dir())?;
+        let gate = sink.as_ref().map(|sink| sink.maintenance_gate());
+        let maintenance = gate
+            .as_ref()
+            .map(|gate| {
+                gate.try_lock().map_err(|_| {
+                    anyhow::Error::new(crate::query_exec::publication_conflict(
+                        "owned publication busy",
+                    ))
+                })
+            })
+            .transpose()?;
+        lifetime.check()?;
+        let mut view = self.capture_pinned_native(NativeCapture {
+            name,
+            table: &table,
+            data_dir: catalog.data_dir(),
+            lifetime,
+            override_provider,
+            pins: HashMap::new(),
+            hot_batches,
+        })?;
+        drop(upsert);
+        drop(publication);
+        view.owned_table = Self::load_matching_owned(name, &table, lifetime, sink)?;
+        drop(maintenance);
+        drop(catalog);
+        lifetime.check()?;
+        Ok(Some(view))
+    }
+
+    fn capture_pinned_native(
+        &self,
+        mut capture: NativeCapture<'_>,
+    ) -> anyhow::Result<NativeAdmittedTable> {
+        let paths: Vec<_> = capture
+            .table
+            .segments()
+            .iter()
+            .filter_map(|segment| {
+                segment.local_parquet_path(
+                    &capture
+                        .data_dir
+                        .join("tables")
+                        .join(capture.name)
+                        .join(&segment.id),
+                )
+            })
+            .collect();
+        let (_, view) = crate::file_lifetime::acquire_local_snapshots(&paths, |leases| {
+            capture.lifetime.check()?;
+            capture.pins = paths
+                .iter()
+                .cloned()
+                .zip(leases.iter().map(Arc::clone))
+                .collect();
+            self.capture_native_contents(capture)
+        })?;
+        Ok(view)
+    }
+
+    fn capture_published_hot(
+        mutable: Option<&crate::ingestion::mutable_table_provider::MutableTableProvider>,
+        prepared: Option<crate::ingestion::mutable_table_provider::PreparedNativePublication>,
+        name: &str,
+        table: &mut crate::catalog::TableMetadata,
+        data_dir: &std::path::Path,
+    ) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+        if let (Some(mutable), Some((sources, prepared))) = (mutable, prepared) {
+            let published =
+                mutable.validate_native_publication_unfenced(&sources, &prepared, table)?;
+            let mut filtered = Catalog::empty(data_dir);
+            filtered.insert_table_snapshot(name.to_owned(), table.clone());
+            for segment in table.segments() {
+                if !published.contains(&segment.id) {
+                    filtered.remove_segment(name, &segment.id)?;
+                }
+            }
+            *table = filtered
+                .get_table(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("captured native table disappeared"))?;
+            Ok(prepared
+                .into_iter()
+                .flat_map(|(_, batches)| batches)
+                .collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn capture_native_contents(
+        &self,
+        capture: NativeCapture<'_>,
+    ) -> anyhow::Result<NativeAdmittedTable> {
+        use anyhow::Context as _;
+        let NativeCapture {
+            name,
+            table,
+            data_dir,
+            lifetime,
+            override_provider,
+            pins,
+            hot_batches,
+        } = capture;
+        let bitmaps = self.capture_bitmaps(name, table, data_dir, lifetime)?;
+        let mut snapshot = Catalog::empty(data_dir);
+        snapshot.insert_table_snapshot(name.to_owned(), table.clone());
+        let snapshot = Arc::new(RwLock::new(snapshot));
+        let admitted_storage = Self {
+            catalog: Arc::clone(&snapshot),
+            overrides: RwLock::new(HashMap::new()),
+            inverted_cache: Arc::clone(&self.inverted_cache),
+            bloom_cache: Arc::clone(&self.bloom_cache),
+            range_cache: self.range_cache.as_ref().map(Arc::clone),
+            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
+            object_store_config: self.object_store_config.as_ref().map(Arc::clone),
+            recovery_registry: None,
+            bitmap_registry: Some(Arc::clone(&bitmaps)),
+            frozen_validity: true,
+            admission_leases: pins.clone(),
+            admission_lifetime: Some(Arc::clone(lifetime)),
+        };
+        let immutable = admitted_storage
+            .build_native_table(name)?
+            .context("captured native table disappeared")?;
+        let has_mutable_override = override_provider.as_ref().is_some_and(|provider| {
+            provider
+                .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
+                .is_some()
+        });
+        let provider = if let Some(provider) = override_provider {
+            if let Some(mutable) = provider
+                .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>(
+            ) {
+                mutable.admit_with_immutable(immutable, hot_batches)?
+            } else {
+                anyhow::ensure!(
+                    table.reader_policy().is_none()
+                        || provider
+                            .downcast_ref::<datafusion::datasource::MemTable>()
+                            .is_some(),
+                    "managed native override does not support immutable admission"
+                );
+                provider
+            }
+        } else {
+            immutable
+        };
+        let provider = Arc::new(BoundNativeProvider {
+            metadata: table.clone(),
+            has_mutable_override,
+            inner: provider,
+            lifetime: Arc::clone(lifetime),
+        });
+        lifetime.check()?;
+        Ok(NativeAdmittedTable {
+            owned_table: None,
+            catalog: snapshot,
+            bitmaps,
+            provider,
+            segment_cache: Arc::new(RwLock::new(HashMap::new())),
+            has_mutable_override,
+            local_leases: pins,
+        })
+    }
+
+    fn capture_bitmaps(
+        &self,
+        name: &str,
+        table: &crate::catalog::TableMetadata,
+        data_dir: &std::path::Path,
+        lifetime: &crate::read_lifetime::ReadLifetime,
+    ) -> anyhow::Result<crate::bitmap_registry::BitmapRegistry> {
+        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        for segment in table.segments() {
+            lifetime.check()?;
+            let live = if let Some(registry) = &self.bitmap_registry {
+                let registry = registry
+                    .read()
+                    .map_err(|error| anyhow::anyhow!("bitmap registry poisoned: {error}"))?;
+                registry
+                    .get(name)
+                    .and_then(|entries| entries.get(&segment.id))
+                    .cloned()
+            } else {
+                None
+            };
+            let bitmap = match live {
+                Some(bitmap) => Some(
+                    bitmap
+                        .read()
+                        .map_err(|error| anyhow::anyhow!("validity bitmap poisoned: {error}"))?
+                        .clone(),
+                ),
+                None => ParquetSegment::load_bitmap(
+                    &data_dir.join("tables").join(name).join(&segment.id),
+                )?,
+            };
+            if let Some(bitmap) = bitmap {
+                crate::bitmap_registry::register_bitmap(&bitmaps, name, &segment.id, bitmap)?;
+            } else {
+                anyhow::ensure!(
+                    segment.invalid_row_count.is_none_or(|count| count == 0),
+                    "committed native segment '{}' has missing validity",
+                    segment.id
+                );
+            }
+        }
+        lifetime.check()?;
+        Ok(bitmaps)
     }
 
     /// Attach the per-segment upsert validity-bitmap registry so the native scan
@@ -113,6 +627,11 @@ impl OlapSchema {
         segment_id: &str,
         segment_dir: &std::path::Path,
     ) -> Option<Arc<RwLock<roaring::RoaringBitmap>>> {
+        if self.frozen_validity {
+            return self.bitmap_registry.as_ref().and_then(|registry| {
+                crate::bitmap_registry::get_bitmap(registry, table_name, segment_id)
+            });
+        }
         crate::bitmap_registry::resolve_validity(
             self.bitmap_registry.as_ref(),
             table_name,
@@ -203,6 +722,9 @@ impl SchemaProvider for OlapSchema {
             object_store_config: self.object_store_config.as_ref().map(Arc::clone),
             recovery_registry: None,
             bitmap_registry: self.bitmap_registry.as_ref().map(Arc::clone),
+            frozen_validity: self.frozen_validity,
+            admission_leases: self.admission_leases.clone(),
+            admission_lifetime: self.admission_lifetime.as_ref().map(Arc::clone),
         };
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || storage.build_native_table(&name))
@@ -267,6 +789,9 @@ impl OlapSchema {
             .read()
             .map_err(|e| DataFusionError::Internal(format!("catalog lock poisoned: {e}")))?;
 
+        catalog
+            .ensure_publication_ready()
+            .map_err(|error| DataFusionError::External(error.into()))?;
         let Some(table_meta) = catalog.get_table(name) else {
             return Ok(None);
         };
@@ -292,12 +817,15 @@ impl OlapSchema {
         let segments: Vec<Arc<ParquetSegment>> = segments_meta
             .iter()
             .map(|seg| {
+                if let Some(lifetime) = &self.admission_lifetime {
+                    lifetime.check()?;
+                }
                 let seg_dir = data_dir.join("tables").join(name).join(&seg.id);
                 // Upsert validity bitmap (single-copy step 4.4): so the native
                 // scan excludes dead rows even for a bare `SELECT *`.
                 let valid_doc_ids = self.validity_bitmap(name, &seg.id, &seg_dir);
                 let ps = ParquetSegment::with_index_cache_and_location(
-                    seg_dir,
+                    seg_dir.clone(),
                     Arc::clone(&schema),
                     None,
                     None,
@@ -312,7 +840,11 @@ impl OlapSchema {
                 );
                 // S3-backed segments need the store config so the scan path can
                 // fetch the Parquet into the read-through cache.
-                let ps = if seg.parquet_location.is_some() {
+                let ps = if seg
+                    .parquet_location
+                    .as_deref()
+                    .is_some_and(|location| location.starts_with("s3://"))
+                {
                     if let Some(ref osc) = self.object_store_config {
                         ps.with_object_store_config(Arc::clone(osc))
                     } else {
@@ -321,20 +853,40 @@ impl OlapSchema {
                 } else {
                     ps
                 };
+                let ps = if let Some(lease) = seg
+                    .local_parquet_path(&seg_dir)
+                    .as_ref()
+                    .and_then(|path| self.admission_leases.get(path))
+                {
+                    ps.with_admission_lease(Arc::clone(lease))
+                } else {
+                    ps
+                };
                 let ps = ps.with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
                 let ps = ps
                     .with_index_columns(inverted_columns.clone(), Some(Arc::clone(&bloom_columns)));
                 let ps = ps.with_index_catalog(Arc::clone(&index_catalog), name);
-                Arc::new(ps)
+                if let Some(lifetime) = &self.admission_lifetime {
+                    lifetime.check()?;
+                }
+                Ok(Arc::new(ps))
             })
-            .collect();
+            .collect::<Result<Vec<_>, DataFusionError>>()?;
+        let policy = table_meta.reader_policy().cloned();
         drop(catalog);
-
-        Ok(Some(Arc::new(SegmentTable::new(
-            schema,
-            segments,
-            Arc::clone(&self.parquet_metadata_cache),
-        ))))
+        let provider =
+            SegmentTable::new(schema, segments, Arc::clone(&self.parquet_metadata_cache));
+        let provider = if let Some(policy) = policy {
+            provider.with_reader_policy(policy)
+        } else {
+            provider
+        };
+        let provider = if let Some(lifetime) = &self.admission_lifetime {
+            provider.with_admitted_lifetime(Arc::clone(lifetime))
+        } else {
+            provider
+        };
+        Ok(Some(Arc::new(provider)))
     }
 }
 
@@ -397,6 +949,483 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, content).expect("failed to write CSV file");
         path
+    }
+
+    #[tokio::test]
+    async fn native_admission_keeps_original_generation_and_bitmap() {
+        let directory = TempDir::new().unwrap();
+        let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
+        let (arrow_schema, metadata) = write_segment(
+            &csv,
+            "items",
+            directory.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let source = directory
+            .path()
+            .join("tables")
+            .join("items")
+            .join(&metadata.id)
+            .join("data.parquet");
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", arrow_schema).unwrap();
+        catalog.add_segment("items", metadata.clone()).unwrap();
+        let policy =
+            crate::read_lifetime::ReaderPolicy::production_defaults("native-admission-test".into())
+                .unwrap();
+        catalog.set_reader_policy(&policy).unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        crate::bitmap_registry::register_bitmap(
+            &registry,
+            "items",
+            &metadata.id,
+            roaring::RoaringBitmap::from_iter([0]),
+        )
+        .unwrap();
+        let schema = OlapSchema::new(
+            Arc::clone(&catalog),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        )
+        .with_bitmap_registry(Arc::clone(&registry));
+        let token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
+        let admitted = schema
+            .admit_native(
+                "items",
+                Arc::clone(&token),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let live = crate::bitmap_registry::get_bitmap(&registry, "items", &metadata.id).unwrap();
+        *live.write().unwrap() = roaring::RoaringBitmap::from_iter([1]);
+        {
+            let mut writer = catalog.write().unwrap();
+            crate::file_lifetime::with_local_mutation(|| {
+                writer.remove_segment("items", &metadata.id)?;
+                std::fs::remove_file(&source)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            admitted
+                .catalog
+                .read()
+                .unwrap()
+                .get_table("items")
+                .unwrap()
+                .segments()
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::bitmap_registry::get_bitmap(&admitted.bitmaps, "items", &metadata.id)
+                .unwrap()
+                .read()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(admitted.local_leases.len(), 1);
+        let ctx =
+            SessionContext::new_with_config(crate::default_session_config().with_extension(token));
+        ctx.register_table("items", admitted.provider).unwrap();
+        let rows = ctx
+            .sql("SELECT id FROM items ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn native_admission_rejects_stale_same_id_published_storage() {
+        let directory = TempDir::new().unwrap();
+        let csv = write_csv(directory.path(), "rows.csv", "id\n1\n2\n");
+        let (schema, metadata) = write_segment(
+            &csv,
+            "items",
+            directory.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", Arc::clone(&schema)).unwrap();
+        catalog.add_segment("items", metadata.clone()).unwrap();
+        let native = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        let immutable = native.build_native_table("items").unwrap().unwrap();
+        let mutable = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                schema,
+                immutable,
+                Arc::new(RwLock::new(vec![])),
+                no_cache(),
+            )
+            .unwrap(),
+        );
+        native
+            .register_table("items".into(), mutable.clone())
+            .unwrap();
+        let token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
+        let view = native
+            .admit_native(
+                "items",
+                Arc::clone(&token),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let bound = view.provider.downcast_ref::<BoundNativeProvider>().unwrap();
+        assert!(Arc::ptr_eq(&bound.lifetime, &token));
+        let mut replacement = metadata.clone();
+        replacement.parquet_location = Some("s3://new-generation/items/data.parquet".into());
+        {
+            let mut catalog = native.catalog.write().unwrap();
+            catalog.remove_segment("items", &metadata.id).unwrap();
+            catalog.add_segment("items", replacement).unwrap();
+        }
+        let error = native
+            .capture_native(
+                "items",
+                &token,
+                std::time::Duration::from_secs(30),
+                Some(mutable),
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(error.downcast_ref::<DataFusionError>().is_some());
+        assert!(
+            error
+                .to_string()
+                .contains("published immutable generation differs")
+        );
+        let context =
+            SessionContext::new_with_config(crate::default_session_config().with_extension(token));
+        context.register_table("items", view.provider).unwrap();
+        let batches = context
+            .sql("SELECT id FROM items")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches
+                .iter()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn native_admission_excludes_staged_catalog_segment_without_hiding_hot_rows() {
+        let directory = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let hot = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+            Arc::clone(&schema),
+            0,
+            0,
+        ));
+        hot.append(
+            datafusion::arrow::record_batch::RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    1, 2,
+                ]))],
+            )
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", Arc::clone(&schema)).unwrap();
+        // Durable staging is not provider publication. Its offset must not hide hot rows.
+        catalog
+            .add_segment("items", test_segment("items__p0__o2"))
+            .unwrap();
+        let policy =
+            crate::read_lifetime::ReaderPolicy::production_defaults("staged-admission".into())
+                .unwrap();
+        catalog.set_reader_policy(&policy).unwrap();
+        let native = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        let immutable = Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&schema),
+            vec![],
+            no_cache(),
+        ));
+        let mutable = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                schema,
+                immutable,
+                Arc::new(RwLock::new(vec![hot])),
+                no_cache(),
+            )
+            .unwrap(),
+        );
+        native.register_table("items".into(), mutable).unwrap();
+        let token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
+        let view = native
+            .admit_native(
+                "items",
+                Arc::clone(&token),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            view.catalog
+                .read()
+                .unwrap()
+                .get_table("items")
+                .unwrap()
+                .segments()
+                .is_empty()
+        );
+        let context = SessionContext::new_with_config(
+            crate::default_session_config().with_extension(Arc::clone(&token)),
+        );
+        context.register_table("items", view.provider).unwrap();
+        let batches = context
+            .sql("SELECT id FROM items ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(values, vec![1, 2]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_capture_waits_for_atomic_hot_append_and_cold_invalidation() {
+        let directory = TempDir::new().unwrap();
+        let csv = write_csv(directory.path(), "old.csv", "id\n1\n");
+        let (arrow_schema, metadata) = write_segment(
+            &csv,
+            "items",
+            directory.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog
+            .create_table("items", Arc::clone(&arrow_schema))
+            .unwrap();
+        catalog.add_segment("items", metadata.clone()).unwrap();
+        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        crate::bitmap_registry::register_bitmap(
+            &bitmaps,
+            "items",
+            &metadata.id,
+            roaring::RoaringBitmap::from_iter([0]),
+        )
+        .unwrap();
+        let hot = Arc::new(crate::ingestion::mutable_segment::MutableSegment::new(
+            Arc::clone(&arrow_schema),
+            0,
+            0,
+        ));
+        let managers = crate::upsert::new_pk_index_registry();
+        let manager = Arc::new(std::sync::Mutex::new(
+            crate::upsert::manager::PartitionUpsertManager::new(vec!["id".into()]),
+        ));
+        managers
+            .write()
+            .unwrap()
+            .insert("items".into(), Arc::clone(&manager));
+        let native = Arc::new(
+            OlapSchema::new(
+                Arc::new(RwLock::new(catalog)),
+                test_inverted_cache(),
+                test_bloom_cache(),
+                None,
+                no_cache(),
+            )
+            .with_bitmap_registry(Arc::clone(&bitmaps)),
+        );
+        let cold = native.build_native_table("items").unwrap().unwrap();
+        let mutable = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                Arc::clone(&arrow_schema),
+                cold,
+                Arc::new(RwLock::new(vec![Arc::clone(&hot)])),
+                no_cache(),
+            )
+            .unwrap()
+            .with_upsert_registry(managers),
+        );
+        let fence = mutable.publication_fence_handle();
+        native.register_table("items".into(), mutable).unwrap();
+        let live = crate::bitmap_registry::get_bitmap(&bitmaps, "items", &metadata.id).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+                arrow_schema,
+                vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    1,
+                ]))],
+            )
+            .unwrap();
+            let prepared = hot.prepare_append(batch, 1).unwrap();
+            let _fence = fence.lock().unwrap();
+            let _publication = manager.lock().unwrap();
+            hot.append_prepared_unfenced(prepared).unwrap();
+            // Pause at the formerly visible hybrid: hot replacement exists,
+            // but the old cold row has not been invalidated yet.
+            entered_tx.send(()).unwrap();
+            publish_rx.recv().unwrap();
+            live.write().unwrap().clear();
+        });
+        entered_rx.recv().unwrap();
+        let token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30)).unwrap();
+        let captured_native = Arc::clone(&native);
+        let captured_token = Arc::clone(&token);
+        let capture = tokio::spawn(async move {
+            captured_native
+                .admit_native("items", captured_token, std::time::Duration::from_secs(30))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !capture.is_finished(),
+            "admission exposed the hybrid upsert boundary"
+        );
+        publish_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let admitted = capture.await.unwrap().unwrap().unwrap();
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_extension(token),
+        );
+        ctx.register_table("items", admitted.provider).unwrap();
+        let rows = ctx
+            .sql("SELECT id FROM items")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            1,
+            "one visible PK after atomic publication"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_policy_validates_original_timeout_not_caller_claim() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", test_schema()).unwrap();
+        catalog
+            .set_reader_policy(
+                &crate::read_lifetime::ReaderPolicy::production_defaults(
+                    "native-policy-test".into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let schema = OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        );
+        let oversized =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(60)).unwrap();
+        assert!(
+            schema
+                .admit_native("items", oversized, std::time::Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        let error = schema
+            .admit_native(
+                "items",
+                crate::read_lifetime::ReadLifetime::unmanaged(),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::read_lifetime::ReadLifetimeError>(),
+            Some(&crate::read_lifetime::ReadLifetimeError::MissingLifetime)
+        );
     }
 
     #[test]

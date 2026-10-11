@@ -854,11 +854,40 @@ impl StarTreeOptimizer {
     /// consulting the owned catalog first and the foreign Iceberg registry on a
     /// miss (SEAM 1).
     fn resolve_star_tree_config(&self, table_scan: &TableScan) -> Result<ConfigLookup> {
+        if let Ok(provider) = datafusion::datasource::source_as_provider(&table_scan.source)
+            && provider
+                .downcast_ref::<crate::iceberg_startree::scan_segment::IcebergScanProvider>()
+                .is_some()
+        {
+            return Ok(ConfigLookup::None);
+        }
+        if let Ok(provider) = datafusion::datasource::source_as_provider(&table_scan.source)
+            && let Some(bound) =
+                provider.downcast_ref::<crate::schema_provider::BoundNativeProvider>()
+        {
+            if bound.has_mutable_override {
+                return Ok(ConfigLookup::None);
+            }
+            let table = &bound.metadata;
+            return Ok(table.star_tree_config.as_ref().map_or_else(
+                || ConfigLookup::NonStarTree {
+                    is_upsert: table.upsert_config().is_some(),
+                },
+                |config| ConfigLookup::StarTree {
+                    config: config.clone(),
+                    transforms: table.transform_configs().map(<[TransformConfig]>::to_vec),
+                    table_ref: table_scan.table_name.clone(),
+                },
+            ));
+        }
         let table_name = table_scan.table_name.table();
         let catalog = self.catalog.read().map_err(|_| {
             DataFusionError::Internal("failed to acquire catalog read lock".to_owned())
         })?;
         if let Some(table_meta) = catalog.get_table(table_name) {
+            if table_meta.reader_policy().is_some() {
+                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+            }
             if let Some(config) = table_meta.star_tree_config.clone() {
                 let transforms = table_meta
                     .transform_configs()
@@ -1403,7 +1432,19 @@ impl datafusion::execution::context::QueryPlanner for StarTreeQueryPlanner {
         let planner = datafusion::physical_planner::DefaultPhysicalPlanner::with_extension_planners(
             self.extension_planners.clone(),
         );
-        planner.create_physical_plan(logical_plan, session).await
+        let plan = planner.create_physical_plan(logical_plan, session).await?;
+        if let Some(lifetime) = session
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>()
+        {
+            lifetime
+                .check()
+                .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))?;
+            return Ok(Arc::new(crate::read_lifetime::LifetimeExec::new(
+                plan, lifetime,
+            )));
+        }
+        Ok(plan)
     }
 }
 

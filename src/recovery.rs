@@ -421,6 +421,44 @@ fn load_validity_with_shared_fallback(
     .with_context(|| format!("failed to load shared validity for segment '{segment_id}'"))
 }
 
+fn shared_validity_namespace(
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &ReplState,
+    table_name: &str,
+) -> Result<String> {
+    tokio::task::block_in_place(|| {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("validity namespace catalog poisoned: {error}"))?;
+        let table = catalog
+            .get_table(table_name)
+            .context("validity table missing")?;
+        if table.reader_policy().is_none() {
+            return Ok(table_name.to_owned());
+        }
+        let native_uuid = table.table_uuid().to_owned();
+        let shared_uuid = if let Some(sink) = &repl_state.iceberg_sink {
+            let gate = sink.maintenance_gate();
+            let runtime = tokio::runtime::Handle::current();
+            let _maintenance = runtime.block_on(gate.lock());
+            let ident = iceberg::TableIdent::new(sink.namespace().clone(), table_name.to_owned());
+            if runtime.block_on(sink.catalog().table_exists(&ident))? {
+                runtime
+                    .block_on(sink.load_owned_table(table_name))?
+                    .metadata()
+                    .uuid()
+                    .to_string()
+            } else {
+                native_uuid
+            }
+        } else {
+            native_uuid
+        };
+        drop(catalog);
+        Ok(format!("{shared_uuid}/{table_name}"))
+    })
+}
+
 /// Admit the complete first-start fixed layout before publishing a command's
 /// ingestion configuration. The temporary sources validate actual baseline
 /// allocation under existing reader pins; they are released before intake.
@@ -875,6 +913,7 @@ pub fn start_ingestion_pipeline(
             Arc::clone(&mutable_segments),
             Arc::clone(&repl_state.parquet_metadata_cache),
         )?
+        .with_upsert_registry(Arc::clone(&repl_state.pk_index_registry))
         .with_object_store_config(repl_state.object_store_config.clone())
         // Share the process-wide index LRU caches so the live native-scan path's
         // immutable segments use the same caches as OlapSchema / SegmentQuery
@@ -899,6 +938,7 @@ pub fn start_ingestion_pipeline(
     // The shared index store (Phase 5c.2), if configured — the durable home of
     // validity bitmaps for a fresh / failover node with no local copy.
     let validity_store = repl_state.iceberg_startree_registry.shared_index_store();
+    let validity_namespace = shared_validity_namespace(catalog, repl_state, table_name)?;
 
     // Load existing validity bitmaps into the registry for upsert tables
     // (local cache first, shared store fallback for a fresh/failover node).
@@ -909,7 +949,7 @@ pub fn start_ingestion_pipeline(
             }
             match load_validity_with_shared_fallback(
                 validity_store.as_ref(),
-                table_name,
+                &validity_namespace,
                 seg_id,
                 seg_dir,
             ) {
@@ -991,7 +1031,7 @@ pub fn start_ingestion_pipeline(
                     })?;
                     let bitmap = load_validity_with_shared_fallback(
                         validity_store.as_ref(),
-                        table_name,
+                        &validity_namespace,
                         seg_id,
                         seg_dir,
                     )

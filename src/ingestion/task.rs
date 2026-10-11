@@ -49,6 +49,60 @@ use crate::catalog::Catalog;
 use crate::health::HealthRegistry;
 use crate::upsert::manager::{PartitionUpsertManager, SegmentRef};
 
+/// Prepare disk validity before publication while the caller holds the upsert manager.
+/// Committed IDs retain their existing sidecar on replay.
+fn prepare_initial_validity(
+    catalog: &Arc<std::sync::RwLock<Catalog>>,
+    table_name: &str,
+    native_uuid: &str,
+    segment_id: &str,
+    flushed_row_count: usize,
+    segment_dir: &std::path::Path,
+) -> Result<Option<roaring::RoaringBitmap>> {
+    let catalog = catalog.read().map_err(|error| {
+        anyhow::anyhow!("catalog lock poisoned before bitmap preparation: {error}")
+    })?;
+    let table = catalog
+        .get_table(table_name)
+        .context("ingestion table closed before bitmap preparation")?;
+    anyhow::ensure!(
+        table.table_uuid() == native_uuid,
+        "ingestion table generation closed before bitmap preparation"
+    );
+    if table
+        .segments()
+        .iter()
+        .any(|segment| segment.id == segment_id)
+    {
+        return Ok(None);
+    }
+    drop(catalog);
+    let mut bitmap = roaring::RoaringBitmap::new();
+    let flushed_u32 = u32::try_from(flushed_row_count)
+        .context("segment row count exceeds u32::MAX for validity bitmap")?;
+    bitmap.insert_range(0..flushed_u32);
+    let bitmap_path = segment_dir.join("valid_docs.bitmap");
+    let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
+    let mut writer = std::io::BufWriter::new(
+        std::fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create bitmap: {}", tmp_path.display()))?,
+    );
+    bitmap
+        .serialize_into(&mut writer)
+        .context("failed to serialize initial validity bitmap")?;
+    std::io::Write::flush(&mut writer).context("failed to flush initial validity bitmap")?;
+    writer
+        .get_ref()
+        .sync_all()
+        .context("failed to sync initial validity bitmap")?;
+    drop(writer);
+    std::fs::rename(&tmp_path, &bitmap_path).context("failed to rename initial validity bitmap")?;
+    std::fs::File::open(segment_dir)?
+        .sync_all()
+        .context("failed to sync initial validity directory")?;
+    Ok(Some(bitmap))
+}
+
 /// Maximum number of attempts for `flush_batches()` (initial + retries).
 /// With exponential backoff (1s, 2s, 4s), this gives 3 retry delays.
 const MAX_FLUSH_RETRIES: u32 = 4;
@@ -155,6 +209,7 @@ struct LoopContext {
     fixed_startup_bytes: usize,
     stats: Arc<IngestionStats>,
     config: IngestionConfig,
+    native_uuid: String,
     schema: SchemaRef,
     deser_schema: SchemaRef,
     mutable_segment: Arc<MutableSegment>,
@@ -738,6 +793,16 @@ impl IngestionTask {
             .get(partition)
             .map_or(Offset::Beginning, |offset| Offset::Offset(offset + 1));
 
+        // Retain the generation selected when this task was created. A queued
+        // seal cannot adopt a later DROP/recreate generation at publication.
+        let native_uuid = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?
+            .get_table(&config.table_name)
+            .with_context(|| format!("ingestion table '{}' missing", config.table_name))?
+            .table_uuid()
+            .to_owned();
+
         // Reconcile orphaned segments from prior crashes before starting consumption.
         {
             let cat = catalog
@@ -784,6 +849,7 @@ impl IngestionTask {
                 + runtime.completion.as_slice().len(),
             stats: Arc::clone(&stats),
             config: config.clone(),
+            native_uuid,
             schema: Arc::clone(&schema),
             deser_schema,
             mutable_segment: Arc::clone(&mutable_segment),
@@ -1655,6 +1721,7 @@ impl IngestionTask {
                 .as_deref()
                 .map(|sink| super::flush::IcebergSegmentWrite {
                     sink,
+                    native_uuid: Some(&ctx.native_uuid),
                     watermark: &watermark,
                     write_config,
                 })
@@ -1733,11 +1800,14 @@ impl IngestionTask {
             .get_table(&ctx.config.table_name)
             .and_then(|table| table.upsert_config().cloned());
         if let Some(config) = upsert {
-            sink.prepare_upsert_table(&ctx.config.table_name, frozen[0].schema().as_ref(), &config)
-                .await
-                .context(
-                    "failed to establish durable upsert configuration before data publication",
-                )?;
+            sink.prepare_upsert_table_with_generation(
+                &ctx.config.table_name,
+                frozen[0].schema().as_ref(),
+                &config,
+                &ctx.native_uuid,
+            )
+            .await
+            .context("failed to establish durable upsert configuration before data publication")?;
         }
         Ok(())
     }
@@ -1853,16 +1923,25 @@ impl IngestionTask {
             ctx.config.topic.clone(),
             vec![(ctx.partition, latest_offset)],
         );
-        Self::maybe_commit_to_iceberg(
-            ctx.iceberg_sink.as_deref(),
-            &ctx.config.table_name,
-            &segment_id,
-            frozen,
-            &watermark,
-            star_tree_config,
-            write_config,
-        )
-        .await;
+        if let Some(first) = frozen.first() {
+            // Use the post-capture schema after dictionary casts and invalid-row removal.
+            let arrow_schema = first.schema();
+            Self::maybe_commit_to_iceberg(
+                ctx.iceberg_sink.as_deref(),
+                crate::iceberg_sink::SegmentCommit {
+                    table: &ctx.config.table_name,
+                    arrow_schema: arrow_schema.as_ref(),
+                    batches: frozen,
+                    segment_id: &segment_id,
+                    watermark: &watermark,
+                    schema_id: 0,
+                    write_config,
+                },
+                Some(&ctx.native_uuid),
+                star_tree_config,
+            )
+            .await;
+        }
         Self::maybe_publish_upsert_config(ctx).await;
         #[cfg(test)]
         Self::inject_failure(ctx, 6)?;
@@ -1936,34 +2015,24 @@ impl IngestionTask {
     /// path is directly testable without standing up a full ingestion loop.
     async fn maybe_commit_to_iceberg(
         sink: Option<&crate::iceberg_sink::IcebergSink>,
-        table_name: &str,
-        segment_id: &str,
-        frozen: &[RecordBatch],
-        watermark: &crate::iceberg_sink::OffsetWatermark,
+        commit: crate::iceberg_sink::SegmentCommit<'_>,
+        native_uuid: Option<&str>,
         star_tree_config: Option<&crate::star_tree::config::StarTreeConfig>,
-        write_config: crate::iceberg_sink::SegmentWriteConfig<'_>,
     ) {
         let Some(sink) = sink else {
             return;
         };
-        let Some(first) = frozen.first() else {
+        if commit.batches.is_empty() {
             return;
+        }
+        let table_name = commit.table;
+        let segment_id = commit.segment_id;
+        let result = if let Some(uuid) = native_uuid {
+            sink.commit_segment_with_generation(commit, uuid).await
+        } else {
+            sink.commit_segment(commit).await
         };
-        // The committed schema is the post-capture batch schema (`freeze_capture`
-        // has already cast dictionary columns to Utf8 and dropped invalid rows),
-        // so the owned Iceberg table matches exactly what we write.
-        let arrow_schema = first.schema();
-        let result = sink
-            .commit_segment(crate::iceberg_sink::SegmentCommit {
-                table: table_name,
-                arrow_schema: arrow_schema.as_ref(),
-                batches: frozen,
-                segment_id,
-                watermark,
-                schema_id: 0,
-                write_config,
-            })
-            .await;
+
         match &result {
             Ok(Some(info)) => tracing::info!(
                 table = %table_name,
@@ -2016,14 +2085,57 @@ impl IngestionTask {
         if flushed_validity.is_empty() {
             return Ok(());
         }
-        crate::shared_validity::publish_flushed(
-            store_cfg,
-            prefix,
-            &ctx.config.table_name,
-            flushed_validity,
-        )
+        let catalog = Arc::clone(&ctx.catalog);
+        let data_dir = ctx.data_dir.clone();
+        let table = ctx.config.table_name.clone();
+        let native_uuid = ctx.native_uuid.clone();
+        let sink = ctx.iceberg_sink.clone();
+        let store_cfg = Arc::clone(store_cfg);
+        let prefix = Arc::clone(prefix);
+        let flushed_validity = flushed_validity.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let runtime = tokio::runtime::Handle::current();
+            let catalog = catalog.read().map_err(|error| {
+                anyhow::anyhow!("validity publication catalog poisoned: {error}")
+            })?;
+            let current = catalog
+                .get_table(&table)
+                .context("validity table has been dropped")?;
+            anyhow::ensure!(
+                current.table_uuid() == native_uuid,
+                "validity publication generation has been dropped"
+            );
+            let gate = sink.as_ref().map(|sink| sink.maintenance_gate());
+            let _maintenance = gate.as_ref().map(|gate| runtime.block_on(gate.lock()));
+            let shared_uuid = if let Some(sink) = &sink {
+                runtime
+                    .block_on(sink.load_owned_table(&table))?
+                    .metadata()
+                    .uuid()
+                    .to_string()
+            } else {
+                native_uuid.clone()
+            };
+            for (segment, bitmap) in flushed_validity {
+                let qualified = crate::owned_recovery::persist_validity_binding(
+                    &data_dir,
+                    &store_cfg,
+                    &prefix,
+                    &table,
+                    &segment,
+                    &native_uuid,
+                    &shared_uuid,
+                )?;
+                runtime.block_on(crate::shared_validity::publish_next(
+                    &store_cfg, &prefix, &qualified, &segment, &bitmap,
+                ))?;
+            }
+            drop(catalog);
+            Ok(())
+        })
         .await
-        .context("failed to publish shared validity versions")
+        .context("shared validity publication worker failed")?
+        .context("failed to publish UUID-bound shared validity versions")
     }
 
     /// Prepare storage input before entering the bounded publication section.
@@ -2120,60 +2232,55 @@ impl IngestionTask {
         // PK rebuild below streams the PK columns from object storage. See
         // `flush_batches_with_cube`.
         let is_s3_backed = meta.parquet_location.is_some();
-        // Update catalog under a write lock.
-        {
-            let mut cat = ctx
-                .catalog
-                .write()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            cat.add_segment(&ctx.config.table_name, meta)
-                .context("failed to add segment to catalog")?;
-            cat.save().context("failed to save catalog")?;
-        }
+        // The object-store URL (M2 `tables/…` or M3 Iceberg). Captured before
+        // `meta` is moved into the catalog — the PK index is rebuilt by re-reading
+        // PK columns from here (no local Parquet exists on either path).
 
-        // For upsert tables: write an initial all-valid bitmap for the new
-        // segment so later upserts can invalidate individual rows, then remap
-        // PK index entries from the mutable segment to the new immutable one.
-        if let Some(ref upsert_mutex) = ctx.upsert_manager {
-            let segment_dir = ctx
-                .data_dir
-                .join("tables")
-                .join(&ctx.config.table_name)
-                .join(&new_segment_id);
-            let mut bitmap = roaring::RoaringBitmap::new();
-            let flushed_u32 = u32::try_from(flushed_row_count)
-                .context("segment row count exceeds u32::MAX for validity bitmap")?;
-            bitmap.insert_range(0..flushed_u32);
-            let bitmap_path = segment_dir.join("valid_docs.bitmap");
-            let tmp_path = segment_dir.join("valid_docs.bitmap.tmp");
-            let mut writer = std::io::BufWriter::new(
-                std::fs::File::create(&tmp_path)
-                    .with_context(|| format!("failed to create bitmap: {}", tmp_path.display()))?,
-            );
-            bitmap
-                .serialize_into(&mut writer)
-                .context("failed to serialize initial validity bitmap")?;
-            std::io::Write::flush(&mut writer).context("failed to flush validity bitmap")?;
-            writer
-                .get_ref()
-                .sync_all()
-                .context("failed to sync validity bitmap")?;
-            drop(writer);
-            std::fs::rename(&tmp_path, &bitmap_path)
-                .context("failed to rename initial validity bitmap")?;
-            std::fs::File::open(&segment_dir)?.sync_all()?;
+        // Admission sees flush membership, validity and hot removal as one
+        // manager-serialized publication, using compaction's lock order.
+        let mut publication_manager = ctx
+            .upsert_manager
+            .as_ref()
+            .map(|manager| {
+                manager.lock().map_err(|error| {
+                    anyhow::anyhow!("upsert manager poisoned during flush publication: {error}")
+                })
+            })
+            .transpose()?;
 
-            // Register the all-valid bitmap in the in-memory registry so
-            // subsequent upsert invalidations use in-memory bit flips.
-            crate::bitmap_registry::register_bitmap(
-                &ctx.bitmap_registry,
+        // Prepare initial disk validity before exposing catalog membership.
+        // Readers and compaction must acquire one coherent membership/live-mask
+        // generation; bitmap publication uses the catalog -> registry order.
+        let segment_dir = ctx
+            .data_dir
+            .join("tables")
+            .join(&ctx.config.table_name)
+            .join(&new_segment_id);
+        let initial_bitmap = if publication_manager.is_some() {
+            prepare_initial_validity(
+                &ctx.catalog,
                 &ctx.config.table_name,
+                &ctx.native_uuid,
                 &new_segment_id,
-                bitmap,
-            )?;
+                flushed_row_count,
+                &segment_dir,
+            )?
+        } else {
+            None
+        };
+        crate::bitmap_registry::publish_segment(
+            &ctx.catalog,
+            &ctx.bitmap_registry,
+            &ctx.config.table_name,
+            &ctx.native_uuid,
+            meta,
+            initial_bitmap,
+        )?;
 
-            // Read the PK index cap + PK columns before taking the manager lock to
-            // avoid holding catalog + manager locks simultaneously.
+        // Initial membership and live validity are now visible together. Keep
+        // the manager guard through PK remapping and mutable-row removal.
+        if let Some(ref mut mgr) = publication_manager {
+            // Manager precedes catalog, matching admission and compaction.
             let pk_max_entries = {
                 let cat = ctx
                     .catalog
@@ -2187,9 +2294,6 @@ impl IngestionTask {
                 resolved
             };
 
-            let mut mgr = upsert_mutex
-                .lock()
-                .map_err(|e| anyhow::anyhow!("upsert manager lock poisoned on remap: {e}"))?;
             mgr.remap_source_to_immutable(&ctx.mutable_segment, &new_segment_id);
 
             mgr.rebuild_segment_index_from_batches(
@@ -2225,6 +2329,10 @@ impl IngestionTask {
         } else {
             Vec::new()
         };
+
+        // Keep the manager through bitmap checkpoint publication; the remaining
+        // cleanup only removes a stale local copy and cannot change visibility.
+        drop(publication_manager);
 
         // Object-store seals (M2 `tables/…` and M3 Iceberg) write NO local
         // data.parquet — the data is PUT/committed straight to object storage and
@@ -2347,6 +2455,76 @@ mod overlap;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_validity_replay_preserves_committed_disk_invalidations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut catalog = Catalog::load(root.path())?;
+        catalog.create_table(
+            "events",
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+        )?;
+        let uuid = catalog.get_table("events").unwrap().table_uuid().to_owned();
+        let catalog = Arc::new(std::sync::RwLock::new(catalog));
+        let directory = root.path().join("segment");
+        std::fs::create_dir(&directory)?;
+        let initial =
+            prepare_initial_validity(&catalog, "events", &uuid, "segment", 10, &directory)?
+                .expect("fresh segment prepares validity");
+        let metadata = crate::catalog::SegmentMetadata {
+            id: "segment".into(),
+            row_count: 10,
+            size_bytes: 1,
+            created_at: chrono::Utc::now(),
+            index_config_hash: None,
+            index_size_bytes: None,
+            indexed_at: None,
+            invalid_row_count: None,
+            inverted_index_hash: None,
+            bloom_filter_hash: None,
+            range_index_hash: None,
+            parquet_location: None,
+        };
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        crate::bitmap_registry::publish_segment(
+            &catalog,
+            &registry,
+            "events",
+            &uuid,
+            metadata.clone(),
+            Some(initial),
+        )?;
+        let live = crate::bitmap_registry::get_bitmap(&registry, "events", "segment").unwrap();
+        live.write().unwrap().remove(0);
+        let bitmap_path = directory.join("valid_docs.bitmap");
+        live.read()
+            .unwrap()
+            .serialize_into(std::fs::File::create(&bitmap_path)?)?;
+        let invalidated_bytes = std::fs::read(&bitmap_path)?;
+        assert!(
+            prepare_initial_validity(&catalog, "events", &uuid, "segment", 10, &directory)?
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&bitmap_path)?, invalidated_bytes);
+        assert!(!directory.join("valid_docs.bitmap.tmp").exists());
+        crate::bitmap_registry::publish_segment(
+            &catalog, &registry, "events", &uuid, metadata, None,
+        )?;
+        assert_eq!(live.read().unwrap().len(), 9);
+        assert!(
+            prepare_initial_validity(
+                &catalog,
+                "events",
+                "different-generation",
+                "segment",
+                10,
+                &directory
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(bitmap_path)?, invalidated_bytes);
+        Ok(())
+    }
 
     #[test]
     fn shutdown_flag_default_is_false() {
@@ -2630,6 +2808,7 @@ mod tests {
         )
         .expect("batch");
         let frozen = vec![batch];
+        let frozen_schema = frozen[0].schema();
         let segment_id = "events__p0__o7";
         let cfg = crate::star_tree::config::StarTreeConfig {
             dimensions_split_order: vec!["country".to_owned()],
@@ -2645,12 +2824,17 @@ mod tests {
         let watermark = crate::iceberg_sink::OffsetWatermark::new("events", vec![(0, 7)]);
         IngestionTask::maybe_commit_to_iceberg(
             Some(&sink),
-            "events",
-            segment_id,
-            &frozen,
-            &watermark,
+            crate::iceberg_sink::SegmentCommit {
+                table: "events",
+                arrow_schema: frozen_schema.as_ref(),
+                batches: &frozen,
+                segment_id,
+                watermark: &watermark,
+                schema_id: 0,
+                write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+            },
+            None,
             Some(&cfg),
-            crate::iceberg_sink::SegmentWriteConfig::default(),
         )
         .await;
 
@@ -2685,12 +2869,17 @@ mod tests {
         // Idempotent: re-committing the same segment id adds no new snapshot.
         IngestionTask::maybe_commit_to_iceberg(
             Some(&sink),
-            "events",
-            segment_id,
-            &frozen,
-            &watermark,
+            crate::iceberg_sink::SegmentCommit {
+                table: "events",
+                arrow_schema: frozen_schema.as_ref(),
+                batches: &frozen,
+                segment_id,
+                watermark: &watermark,
+                schema_id: 0,
+                write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
+            },
             None,
-            crate::iceberg_sink::SegmentWriteConfig::default(),
+            None,
         )
         .await;
         let reloaded = memcat.load_table(&ident).await.expect("reload");

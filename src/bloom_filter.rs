@@ -121,7 +121,28 @@ impl BloomFilterSet {
         metadata: Arc<ParquetMetaData>,
         requested: &[String],
     ) -> Result<Self> {
+        Self::load_columns_from_object_store_bounded(config, url, metadata, requested, None).await
+    }
+
+    pub(crate) async fn load_columns_from_object_store_bounded(
+        config: &ObjectStorageConfig,
+        url: &str,
+        metadata: Arc<ParquetMetaData>,
+        requested: &[String],
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Result<Self> {
+        if let Some(token) = &lifetime {
+            token.check()?;
+        }
         let store = object_storage::build_object_store(config)?;
+        let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &lifetime {
+            Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
+                store,
+                Arc::clone(token),
+            ))
+        } else {
+            store
+        };
         let key = object_storage::key_from_s3_url(url, &config.bucket)
             .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
         Self::load_columns_from_store(
