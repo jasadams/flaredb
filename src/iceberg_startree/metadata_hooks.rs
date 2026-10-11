@@ -251,6 +251,16 @@ pub(crate) fn wrap_reader_with_routing(
     reader: Box<dyn AsyncFileReader>,
     routing: &StorageRoutingEnvironment,
 ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
+    wrap_reader_with_lifetime(cache, context, reader, routing, None)
+}
+
+pub(crate) fn wrap_reader_with_lifetime(
+    cache: Arc<ParquetMetadataCache>,
+    context: ParquetReadContext,
+    reader: Box<dyn AsyncFileReader>,
+    routing: &StorageRoutingEnvironment,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+) -> iceberg::Result<Box<dyn AsyncFileReader>> {
     let remote_location = if is_s3_location(&context.path) {
         Some(file_io_retirement_key_with_routing(
             &context.file_io,
@@ -265,6 +275,7 @@ pub(crate) fn wrap_reader_with_routing(
         Some(location) => Box::new(LeasedIcebergReader {
             reader,
             location,
+            lifetime,
             lease: None,
         }),
         None => reader,
@@ -307,6 +318,7 @@ fn wrap_metadata_reader(
 struct LeasedIcebergReader {
     reader: Box<dyn AsyncFileReader>,
     location: String,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     lease: Option<Arc<crate::file_lifetime::FileLease>>,
 }
 
@@ -314,8 +326,12 @@ impl LeasedIcebergReader {
     async fn ensure_lease(&mut self) -> parquet::errors::Result<()> {
         if self.lease.is_none() {
             let location = self.location.clone();
+            let lifetime = self.lifetime.clone();
             let lease = tokio::task::spawn_blocking(move || {
-                crate::file_lifetime::acquire_remote(&location)
+                lifetime.as_ref().map_or_else(
+                    || crate::file_lifetime::acquire_remote(&location),
+                    |token| crate::file_lifetime::acquire_remote_managed(&location, token),
+                )
             })
             .await
             .map_err(|error| {

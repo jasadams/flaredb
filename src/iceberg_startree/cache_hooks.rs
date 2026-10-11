@@ -79,8 +79,15 @@ impl WorkerIcebergReadHooks {
         &self,
         scan: RawParquetScan,
     ) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream> {
-        let (lease, physical_path) =
-            acquire_scan_lease(scan.task.data_file_path(), &scan.file_io, &self.routing).await?;
+        let (lease, physical_path) = acquire_scan_lease(
+            scan.task.data_file_path(),
+            &scan.file_io,
+            &self.routing,
+            self.execution
+                .config
+                .get_extension::<crate::read_lifetime::ReadLifetime>(),
+        )
+        .await?;
         let authority =
             super::metadata_hooks::file_io_authority(&scan.file_io, scan.task.data_file_path())?;
         // Iceberg data files are immutable. Bind the physical schema and data
@@ -137,12 +144,18 @@ impl WorkerIcebergReadHooks {
                     .unwrap_or_else(|| self.execution.config.batch_size()),
             );
         let source: Arc<dyn FileSource> = source;
-        let source: Arc<dyn FileSource> =
-            Arc::new(crate::cached_parquet_source::CachedParquetSource::new(
+        let source: Arc<dyn FileSource> = Arc::new(
+            crate::cached_parquet_source::CachedParquetSource::new(
                 source,
                 Arc::clone(&self.decoded),
                 url.as_str().to_owned(),
-            ));
+            )
+            .with_lifetime(
+                self.execution
+                    .config
+                    .get_extension::<crate::read_lifetime::ReadLifetime>(),
+            ),
+        );
         let projection = (0..scan.resolved_schema.fields().len())
             .filter(|index| scan.projection.leaf_included(*index))
             .collect();
@@ -193,11 +206,20 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
                     )
                 })
                 .collect::<iceberg::Result<Vec<_>>>()?;
+            let lifetime = self
+                .execution
+                .config
+                .get_extension::<crate::read_lifetime::ReadLifetime>();
             tokio::task::spawn_blocking(move || {
                 paths
                     .into_iter()
                     .map(|path| {
-                        crate::file_lifetime::acquire_remote(&path)
+                        lifetime
+                            .as_ref()
+                            .map_or_else(
+                                || crate::file_lifetime::acquire_remote(&path),
+                                |token| crate::file_lifetime::acquire_remote_managed(&path, token),
+                            )
                             .map(|lease| lease as Arc<dyn iceberg::arrow::ScanLease>)
                     })
                     .collect::<anyhow::Result<Vec<_>>>()
@@ -213,12 +235,27 @@ impl ParquetReadHooks for WorkerIcebergReadHooks {
         context: ParquetReadContext,
         reader: Box<dyn AsyncFileReader>,
     ) -> iceberg::Result<Box<dyn AsyncFileReader>> {
-        super::metadata_hooks::wrap_reader_with_routing(
+        let reader = super::metadata_hooks::wrap_reader_with_lifetime(
             Arc::clone(&self.metadata),
             context,
             reader,
             &self.routing,
-        )
+            self.execution
+                .config
+                .get_extension::<crate::read_lifetime::ReadLifetime>(),
+        )?;
+        if let Some(lifetime) = self
+            .execution
+            .config
+            .get_extension::<crate::read_lifetime::ReadLifetime>()
+        {
+            lifetime.check().map_err(iceberg_error)?;
+            Ok(Box::new(
+                crate::deadline_storage::DeadlineParquetReader::new(reader, lifetime),
+            ))
+        } else {
+            Ok(reader)
+        }
     }
 
     fn read_raw(
@@ -244,6 +281,7 @@ async fn acquire_scan_lease(
     path: &str,
     file_io: &iceberg::io::FileIO,
     routing: &super::metadata_hooks::StorageRoutingEnvironment,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 ) -> iceberg::Result<(Option<Arc<crate::file_lifetime::FileLease>>, String)> {
     let original = path.to_owned();
     let key = super::metadata_hooks::file_io_retirement_key_with_routing(file_io, path, routing)?;
@@ -281,7 +319,12 @@ async fn acquire_scan_lease(
                 .into_owned();
             Ok::<_, anyhow::Error>((Some(lease), physical))
         } else {
-            Ok((Some(crate::file_lifetime::acquire_remote(&key)?), original))
+            let lease = if let Some(token) = lifetime {
+                crate::file_lifetime::acquire_remote_managed(&key, &token)?
+            } else {
+                crate::file_lifetime::acquire_remote(&key)?
+            };
+            Ok((Some(lease), original))
         }
     })
     .await

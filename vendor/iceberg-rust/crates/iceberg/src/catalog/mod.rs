@@ -385,6 +385,18 @@ pub struct TableCommit {
 }
 
 impl TableCommit {
+    /// Construct a reference update against one immutable loaded table view.
+    /// Storage owners must serialize this commit with snapshot expiration.
+    pub fn set_snapshot_reference(table: &Table, name: String, reference: SnapshotReference) -> Result<Self> {
+        if table.metadata().snapshot_by_id(reference.snapshot_id).is_none() {
+            return Err(Error::new(ErrorKind::DataInvalid, "snapshot reference target is absent from authoritative metadata"));
+        }
+        Ok(Self::builder().ident(table.identifier().clone()).requirements(vec![
+            TableRequirement::UuidMatch { uuid: table.metadata().uuid() },
+            TableRequirement::RefSnapshotIdMatch { r#ref: name.clone(), snapshot_id: table.metadata().snapshot_for_ref(&name).map(|snapshot| snapshot.snapshot_id()) },
+        ]).updates(vec![TableUpdate::SetSnapshotRef { ref_name: name, reference }]).build())
+    }
+
     /// Return the table identifier.
     pub fn identifier(&self) -> &TableIdent {
         &self.ident

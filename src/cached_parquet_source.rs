@@ -80,6 +80,7 @@ pub struct CachedParquetSource {
     store_authority: String,
     scan_policy: DecodedScanPolicy,
     metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
 impl fmt::Debug for CachedParquetSource {
@@ -104,7 +105,16 @@ impl CachedParquetSource {
             store_authority,
             scan_policy: DecodedScanPolicy::Selective,
             metadata_cache: None,
+            lifetime: None,
         }
+    }
+
+    pub(crate) fn with_lifetime(
+        mut self,
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Self {
+        self.lifetime = lifetime;
+        self
     }
 
     pub(crate) const fn with_scan_policy(mut self, policy: DecodedScanPolicy) -> Self {
@@ -124,6 +134,7 @@ impl CachedParquetSource {
         let mut source = Self::new(inner, Arc::clone(&self.cache), self.store_authority.clone())
             .with_scan_policy(self.scan_policy);
         source.metadata_cache.clone_from(&self.metadata_cache);
+        source.lifetime.clone_from(&self.lifetime);
         Arc::new(source)
     }
 }
@@ -146,6 +157,17 @@ impl FileSource for CachedParquetSource {
         config: &FileScanConfig,
         partition: usize,
     ) -> Result<Box<dyn Morselizer>> {
+        let store = if let Some(lifetime) = &self.lifetime {
+            lifetime
+                .check()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
+                store,
+                Arc::clone(lifetime),
+            )) as Arc<dyn ObjectStore>
+        } else {
+            store
+        };
         // Physical filter pushdown can attach predicates after provider.scan.
         // Bind metadata coverage to the final source rather than a stale
         // plan-time predicate. Complete decoded reads keep footer-only coverage.
@@ -212,6 +234,7 @@ impl FileSource for CachedParquetSource {
                 store_authority: self.store_authority.clone(),
                 schema_fingerprint: schema_fingerprint(&schema),
                 metadata_cache: self.metadata_cache.clone(),
+                lifetime: self.lifetime.clone(),
             }),
         }))
     }
@@ -377,6 +400,7 @@ struct CachedScan {
     store_authority: String,
     schema_fingerprint: String,
     metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
 impl fmt::Debug for CachedScan {
@@ -445,6 +469,7 @@ struct CachedStreamState {
 
 impl CachedStreamState {
     async fn next_batch(mut self) -> Result<Option<(RecordBatch, Self)>> {
+        self.view.scan.check_lifetime()?;
         if self.next_row == self.view.rows {
             return Ok(None);
         }
@@ -512,10 +537,19 @@ impl Morsel for CachedBatchesMorsel {
 }
 
 impl CachedScan {
+    fn check_lifetime(&self) -> Result<()> {
+        if let Some(lifetime) = &self.lifetime {
+            lifetime
+                .check()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        Ok(())
+    }
     async fn load_file(
         self: Arc<Self>,
         mut file: PartitionedFile,
     ) -> Result<Option<CachedFileView>> {
+        self.check_lifetime()?;
         let schema = Arc::clone(self.source.table_schema().table_schema());
         let (key, location) = self.file_identity(&mut file).await?;
         let rows = if let Some(rows) = self.cache.cached_row_count(&key, &self.projection)? {
@@ -538,6 +572,7 @@ impl CachedScan {
         if !self.cache.contains_columns(&key, &self.projection) {
             return Ok(None);
         }
+        self.check_lifetime()?;
         Ok(Some(CachedFileView {
             scan: self,
             file,
@@ -547,6 +582,7 @@ impl CachedScan {
     }
 
     async fn file_identity(&self, file: &mut PartitionedFile) -> Result<(String, String)> {
+        self.check_lifetime()?;
         let (key, location) = if self.store_authority.starts_with("file:") {
             let path = std::path::PathBuf::from(format!("/{}", file.object_meta.location));
             let metadata = tokio::fs::metadata(&path).await?;

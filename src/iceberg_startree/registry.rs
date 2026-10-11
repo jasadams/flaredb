@@ -384,14 +384,29 @@ impl IcebergStarTreeRegistry {
         let Some((catalog, _)) = self.catalog(catalog_name)? else {
             return Ok(false);
         };
-        let Some(store) = self.index_store()? else {
+        if self.index_store()?.is_none() {
             return Ok(false);
-        };
+        }
         let ident = TableIdent::new(NamespaceIdent::new(namespace.to_owned()), table.to_owned());
         let loaded = catalog
             .load_table(&ident)
             .await
             .with_context(|| format!("discover: load owned table '{namespace}.{table}'"))?;
+        self.discover_ready_artifact_from(catalog_name, namespace, table, config, &loaded)
+            .await
+    }
+
+    pub async fn discover_ready_artifact_from(
+        &self,
+        catalog_name: &str,
+        namespace: &str,
+        table: &str,
+        config: StarTreeConfig,
+        loaded: &iceberg::table::Table,
+    ) -> Result<bool> {
+        let Some(store) = self.index_store()? else {
+            return Ok(false);
+        };
         let Some(snapshot_id) = loaded.metadata().current_snapshot_id() else {
             return Ok(false); // empty table → nothing to serve.
         };

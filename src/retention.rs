@@ -92,6 +92,7 @@ impl BackgroundRetentionTask {
                             &data_dir_c,
                             &cache_c,
                             decoded_cache_c.as_deref(),
+                            RetentionMode::Managed,
                         );
                     })
                     .await
@@ -140,110 +141,102 @@ impl BackgroundRetentionTask {
 // Scanning logic
 // ---------------------------------------------------------------------------
 
-/// Collect expired segments (read lock), then delete each one individually
-/// (write lock per deletion).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetentionMode {
+    Managed,
+    #[cfg(test)] // Explicit standalone fixture mode; production uses the gate.
+    Unmanaged,
+}
+
+/// Journal before removing visibility; managed physical deletion belongs to
+/// the shared durable collector, including the full hold after writer replay.
 fn scan_and_delete_expired(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &std::path::Path,
     parquet_metadata_cache: &ParquetMetadataCache,
     decoded_column_cache: Option<&DecodedColumnCache>,
+    mode: RetentionMode,
 ) {
-    // Phase 1: Collect expired segments under a read lock.
     let expired = match collect_expired_segments(catalog) {
         Ok(expired) => expired,
-        Err(e) => {
-            tracing::warn!("retention: failed to scan for expired segments: {e:#}");
+        Err(error) => {
+            tracing::warn!("retention: expired scan failed: {error:#}");
             return;
         }
     };
-
-    if expired.is_empty() {
-        return;
-    }
-
-    // Phase 2: Process deletions — delete files first, then update catalog.
-    //
-    // Ordering rationale: if we removed from the catalog first and then
-    // directory deletion failed, the segment files would become orphans
-    // (catalog no longer references them but they remain on disk). By
-    // deleting files first, a failure leaves the catalog entry intact so
-    // the next retention pass will retry.
     for (table_name, segment_id) in expired {
-        // Step 1: Delete segment files from disk.
         let segment_dir = data_dir.join("tables").join(&table_name).join(&segment_id);
-        // Capture canonical identity before unlinking, then invalidate after
-        // retirement so active fills cannot repopulate retained columns.
-        let parquet_path = segment_dir.join("data.parquet");
-        let retired_location = if decoded_column_cache.is_some() && parquet_path.exists() {
-            let canonical = match std::fs::canonicalize(&parquet_path) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::warn!(
-                        "retention: cannot resolve cache identity for {}: {error}",
-                        parquet_path.display()
-                    );
-                    continue;
-                }
+        let result = (|| -> anyhow::Result<()> {
+            let mut cat = catalog
+                .write()
+                .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
+            let original = cat
+                .get_table(&table_name)
+                .and_then(|table| {
+                    table
+                        .segments()
+                        .iter()
+                        .find(|segment| segment.id == segment_id)
+                })
+                .cloned();
+            let Some(original) = original else {
+                return Ok(());
             };
-            Some(canonical.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        if segment_dir.exists()
-            && let Err(e) = crate::file_lifetime::with_local_mutation(|| {
-                std::fs::remove_dir_all(&segment_dir)?;
-                Ok(())
-            })
-        {
-            // Directory exists but could not be deleted (e.g. permissions).
-            // Skip this segment — catalog still references it, so the next
-            // retention pass will retry.
-            tracing::warn!(
-                "retention: failed to delete segment dir {}, skipping catalog removal: {e:#}",
-                segment_dir.display()
-            );
-            continue;
-        }
-        if let Some(cache) = decoded_column_cache
-            && let Some(location) = retired_location
-        {
-            cache.invalidate_location(&location);
-        }
-        // Evict the segment's Parquet footer from the metadata cache so any
-        // in-flight reader that still holds a path reference does not see
-        // stale metadata after the file is gone.
-        parquet_metadata_cache.invalidate(&segment_dir.join("data.parquet"));
-        // If the directory doesn't exist, treat as already cleaned up and
-        // proceed to remove the stale catalog entry.
-
-        // Step 2: Remove from catalog and save (only after successful deletion).
-        {
-            let mut cat = match catalog.write() {
-                Ok(cat) => cat,
-                Err(e) => {
-                    tracing::error!("retention: catalog lock poisoned: {e}");
-                    return;
+            if mode == RetentionMode::Managed {
+                crate::compaction::journal_segment_root(
+                    data_dir,
+                    &cat,
+                    &table_name,
+                    &segment_id,
+                    &segment_dir,
+                    original.parquet_location.as_deref(),
+                )?;
+            } else {
+                // Explicit standalone fixture mode, outside GC-managed storage.
+                let parquet = segment_dir.join("data.parquet");
+                let identity = if parquet.try_exists()? {
+                    Some(
+                        std::fs::canonicalize(&parquet)?
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                } else {
+                    None
+                };
+                crate::file_lifetime::with_local_mutation(|| {
+                    match std::fs::remove_dir_all(&segment_dir) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error.into()),
+                    }
+                })?;
+                if let Some(cache) = decoded_column_cache
+                    && let Some(identity) = identity
+                {
+                    cache.invalidate_location(&identity);
                 }
-            };
-
-            if let Err(e) = cat.remove_segment(&table_name, &segment_id) {
-                tracing::warn!("retention: failed to remove segment: {e:#}");
-                continue;
+                parquet_metadata_cache.invalidate(&parquet);
             }
-            if let Err(e) = cat.save() {
-                tracing::error!("retention: failed to save catalog: {e:#}");
-                continue;
+            cat.remove_segment(&table_name, &segment_id)?;
+            if let Err(error) = cat.save() {
+                cat.add_segment(&table_name, original)?;
+                drop(cat);
+                return Err(error);
             }
+            drop(cat);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                tracing::info!("retention: retired expired segment {segment_id} from {table_name}");
+            }
+            Err(error) => tracing::error!(
+                "retention: protected retirement failed for {table_name}/{segment_id}: {error:#}"
+            ),
         }
-
-        tracing::info!("retention: deleted expired segment {segment_id} from table {table_name}");
     }
 }
 
-/// Scan all tables for segments that have exceeded their retention period.
-///
-/// Returns a list of `(table_name, segment_id)` pairs for expired segments.
-/// Only acquires a read lock on the catalog.
 fn collect_expired_segments(
     catalog: &Arc<RwLock<Catalog>>,
 ) -> anyhow::Result<Vec<(String, String)>> {
@@ -314,6 +307,64 @@ mod tests {
             range_index_hash: None,
             parquet_location: None,
         }
+    }
+
+    #[test]
+    fn managed_retention_journals_before_visibility_removal_and_preserves_files() {
+        let temporary = TempDir::new().unwrap();
+        let data_dir = temporary.path();
+        let mut catalog = Catalog::load(data_dir).unwrap();
+        catalog.create_table("events", test_schema()).unwrap();
+        catalog
+            .set_retention_period("events", chrono::Duration::days(1))
+            .unwrap();
+        catalog
+            .add_segment(
+                "events",
+                segment_at("expired", Utc::now() - chrono::Duration::days(3)),
+            )
+            .unwrap();
+        let policy =
+            crate::read_lifetime::ReaderPolicy::new("retention-test".into(), 10, 1030).unwrap();
+        catalog.set_reader_policy(&policy).unwrap();
+        catalog.save().unwrap();
+        let segment = data_dir.join("tables/events/expired");
+        std::fs::create_dir_all(&segment).unwrap();
+        std::fs::write(segment.join("data.parquet"), b"immutable old data").unwrap();
+        let authority = Arc::new(crate::reader_retirement::NativeRetirementAuthority {
+            data_dir: data_dir.to_owned(),
+            policy: policy.clone(),
+            owned: None,
+            native_remote: true,
+        });
+        crate::reader_retirement::install_writer_gate(data_dir, policy.clone(), false, authority)
+            .unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        scan_and_delete_expired(
+            &catalog,
+            data_dir,
+            &ParquetMetadataCache::new(0),
+            None,
+            RetentionMode::Managed,
+        );
+        assert!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("events")
+                .unwrap()
+                .segments()
+                .is_empty()
+        );
+        assert!(segment.join("data.parquet").exists());
+        let replay =
+            crate::reader_retirement::RetirementCatalog::open(data_dir, policy, false).unwrap();
+        let root = replay.roots().next().unwrap().unwrap();
+        assert_eq!(
+            root.state,
+            crate::reader_retirement::RetirementState::Prepared
+        );
+        assert_eq!(root.objects, [segment.to_string_lossy().to_string()]);
     }
 
     #[test]
@@ -446,7 +497,13 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run the scan-and-delete.
-        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0), None);
+        scan_and_delete_expired(
+            &catalog_arc,
+            data_dir,
+            &ParquetMetadataCache::new(0),
+            None,
+            RetentionMode::Unmanaged,
+        );
 
         // Verify: expired segment removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -496,7 +553,13 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Should not panic even if the directory doesn't exist.
-        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0), None);
+        scan_and_delete_expired(
+            &catalog_arc,
+            data_dir,
+            &ParquetMetadataCache::new(0),
+            None,
+            RetentionMode::Unmanaged,
+        );
 
         // Segment should still be removed from catalog.
         let cat = catalog_arc.read().expect("read lock");
@@ -549,7 +612,13 @@ mod tests {
         let catalog_arc = Arc::new(RwLock::new(catalog));
 
         // Run the scan-and-delete — directory deletion should fail.
-        scan_and_delete_expired(&catalog_arc, data_dir, &ParquetMetadataCache::new(0), None);
+        scan_and_delete_expired(
+            &catalog_arc,
+            data_dir,
+            &ParquetMetadataCache::new(0),
+            None,
+            RetentionMode::Unmanaged,
+        );
 
         // Restore permissions so TempDir cleanup works.
         std::fs::set_permissions(&table_dir, original_perms).expect("restore permissions");

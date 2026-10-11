@@ -35,7 +35,7 @@ pub struct RecordLocation {
 /// Maintains a `HashMap<u64, RecordLocation>` mapping hashed primary keys to
 /// their current location across all segments (mutable and immutable) in a
 /// single Kafka partition.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PartitionUpsertManager {
     primary_key_columns: Vec<String>,
     pk_index: HashMap<u64, RecordLocation>,
@@ -369,6 +369,30 @@ impl PartitionUpsertManager {
     /// This is the batch-based core shared by [`rebuild_from_segments`] (local
     /// file read) and startup recovery for S3-backed segments (Parquet streamed
     /// from object storage into memory — no local copy).
+    /// Consume one projected batch without retaining the historical file.
+    pub(crate) fn index_segment_batch_at(
+        &mut self,
+        segment_id: &str,
+        batch: &RecordBatch,
+        offset: u32,
+    ) -> Result<()> {
+        for row in 0..batch.num_rows() {
+            let doc_id = offset
+                .checked_add(u32::try_from(row)?)
+                .context("PK doc-id overflow")?;
+            let hash = self.hash_primary_key(batch, row)?;
+            self.pk_index.insert(
+                hash,
+                RecordLocation {
+                    segment_ref: SegmentRef::Immutable {
+                        segment_id: segment_id.to_owned(),
+                    },
+                    doc_id,
+                },
+            );
+        }
+        Ok(())
+    }
     pub fn index_segment_batches(
         &mut self,
         segment_id: &str,

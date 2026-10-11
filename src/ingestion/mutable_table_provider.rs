@@ -121,6 +121,7 @@ pub struct MutableTableProvider {
     /// append-only deployments — a registry miss ⇒ all rows valid, exactly as
     /// before.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+    upsert_registry: Option<crate::upsert::PkIndexRegistry>,
 }
 
 impl fmt::Debug for MutableTableProvider {
@@ -154,7 +155,82 @@ impl MutableTableProvider {
             bloom_cache: None,
             range_cache: None,
             bitmap_registry: None,
+            upsert_registry: None,
         }
+    }
+
+    /// Coordinate admission with the same table manager used by ingestion and compaction.
+    #[must_use]
+    pub fn with_upsert_registry(mut self, registry: crate::upsert::PkIndexRegistry) -> Self {
+        self.upsert_registry = Some(registry);
+        self
+    }
+
+    pub(crate) fn admission_manager(
+        &self,
+        table: &str,
+    ) -> Result<Option<Arc<std::sync::Mutex<crate::upsert::manager::PartitionUpsertManager>>>> {
+        self.upsert_registry
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .read()
+                    .map_err(|error| anyhow::anyhow!("PK registry poisoned: {error}"))
+                    .map(|registry| registry.get(table).cloned())
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// Freeze the existing in-memory hot tier alongside admitted cold metadata.
+    /// The caller holds native catalog/retirement serialization. Memoized Arrow
+    /// snapshots clone buffers; no raw history or query result is materialized.
+    pub(crate) fn admit_with_immutable(
+        &self,
+        immutable: Arc<dyn TableProvider>,
+        table: &crate::catalog::TableMetadata,
+    ) -> Result<Arc<dyn TableProvider>> {
+        let mut committed = HashMap::<i32, i64>::new();
+        for metadata in table.segments() {
+            let Some((prefix, offset)) = metadata.id.rsplit_once("__o") else {
+                continue;
+            };
+            let Some((_, partition)) = prefix.rsplit_once("__p") else {
+                continue;
+            };
+            let (Ok(partition), Ok(offset)) = (partition.parse::<i32>(), offset.parse::<i64>())
+            else {
+                continue;
+            };
+            committed
+                .entry(partition)
+                .and_modify(|previous| *previous = (*previous).max(offset))
+                .or_insert(offset);
+        }
+        let segments = self
+            .mutable_segments
+            .read()
+            .map_err(|error| anyhow::anyhow!("mutable segment registry poisoned: {error}"))?;
+        let mut batches = Vec::new();
+        for segment in segments.iter() {
+            // Flush publishes its immutable descriptor before dropping captured
+            // hot rows. A complete committed offset excludes that exact overlap.
+            if committed
+                .get(&segment.partition())
+                .is_some_and(|offset| *offset >= segment.latest_offset())
+            {
+                continue;
+            }
+            batches.extend(segment.snapshot()?);
+        }
+        drop(segments);
+        let hot =
+            datafusion::datasource::MemTable::try_new(Arc::clone(&self.schema), vec![batches])?;
+        Ok(Arc::new(AdmittedMutableProvider {
+            schema: Arc::clone(&self.schema),
+            immutable,
+            hot,
+        }))
     }
 
     /// Attach an S3 object storage config so immutable segments rebuilt from the
@@ -262,6 +338,7 @@ impl MutableTableProvider {
         let table_meta = cat
             .get_table(table_name)
             .with_context(|| format!("table '{table_name}' not found in catalog"))?;
+        let reader_policy = table_meta.reader_policy().cloned();
         let data_dir = cat.data_dir().to_path_buf();
         let seg_data: Vec<_> = table_meta
             .segments()
@@ -335,11 +412,17 @@ impl MutableTableProvider {
             })
             .collect();
         drop(cat);
-        let new_immutable = Arc::new(crate::table_provider::SegmentTable::new(
+        let new_immutable = crate::table_provider::SegmentTable::new(
             Arc::clone(&self.schema),
             segments,
             Arc::clone(&self.parquet_metadata_cache),
-        ));
+        );
+        let new_immutable = if let Some(policy) = reader_policy {
+            new_immutable.with_reader_policy(policy)
+        } else {
+            new_immutable
+        };
+        let new_immutable = Arc::new(new_immutable);
         self.swap_immutable(new_immutable);
         Ok(())
     }
@@ -470,6 +553,48 @@ impl TableProvider for MutableTableProvider {
         );
 
         plan
+    }
+}
+
+/// Query-owned hot batches plus a generation-bound cold provider.
+#[derive(Debug)]
+struct AdmittedMutableProvider {
+    schema: SchemaRef,
+    immutable: Arc<dyn TableProvider>,
+    hot: datafusion::datasource::MemTable,
+}
+#[async_trait]
+impl TableProvider for AdmittedMutableProvider {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let lifetime = state
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>()
+            .ok_or_else(|| {
+                datafusion::common::DataFusionError::External(Box::new(
+                    crate::read_lifetime::ReadLifetimeError::MissingLifetime,
+                ))
+            })?;
+        lifetime.check()?;
+        let cold = lifetime
+            .run(self.immutable.scan(state, projection, filters, limit))
+            .await??;
+        let hot = lifetime
+            .run(self.hot.scan(state, projection, filters, limit))
+            .await??;
+        lifetime.check()?;
+        UnionExec::try_new(vec![cold, hot])
     }
 }
 

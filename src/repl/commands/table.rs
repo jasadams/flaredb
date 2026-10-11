@@ -53,59 +53,25 @@ pub fn handle_schema(catalog: &Arc<RwLock<Catalog>>, table_name: &str) -> Result
     Ok(())
 }
 
-pub fn handle_drop(
+pub async fn handle_drop(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     table_name: &str,
     decoded_column_cache: Option<&rust_olap::column_cache::DecodedColumnCache>,
+    sink: Option<&Arc<rust_olap::iceberg_sink::IcebergSink>>,
 ) -> Result<()> {
-    let retired_locations = {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let mut locations = Vec::new();
-        if decoded_column_cache.is_some() {
-            let table = cat
-                .get_table(table_name)
-                .with_context(|| format!("table '{table_name}' not found"))?;
-            for segment in table.segments() {
-                if let Some(location) = &segment.parquet_location {
-                    locations.push(location.clone());
-                }
-                let path = data_dir
-                    .join("tables")
-                    .join(table_name)
-                    .join(&segment.id)
-                    .join("data.parquet");
-                if path.exists() {
-                    let canonical = std::fs::canonicalize(&path).with_context(|| {
-                        format!("resolve dropped Parquet identity: {}", path.display())
-                    })?;
-                    locations.push(canonical.to_string_lossy().into_owned());
-                }
-            }
-        }
-        cat.drop_table(table_name)?;
-        cat.save().context("failed to save catalog after drop")?;
-        locations
-    };
-
-    let table_dir = data_dir.join("tables").join(table_name);
-    let deletion = if table_dir.exists() {
-        rust_olap::file_lifetime::with_local_mutation(|| {
-            std::fs::remove_dir_all(&table_dir)?;
-            Ok(())
-        })
-    } else {
-        Ok(())
-    };
+    let locations = rust_olap::storage_drop::drop_table(
+        Arc::clone(catalog),
+        data_dir.to_owned(),
+        table_name.to_owned(),
+        sink.cloned(),
+    )
+    .await?;
     if let Some(cache) = decoded_column_cache {
-        for location in retired_locations {
+        for location in locations {
             cache.invalidate_location(&location);
         }
     }
-    deletion
-        .with_context(|| format!("failed to delete table directory: {}", table_dir.display()))?;
 
     println!("Dropped table '{table_name}'");
     Ok(())
@@ -175,4 +141,551 @@ pub(super) fn extract_single_quoted(s: &str) -> Option<(String, &str)> {
     let content = s[..end].to_owned();
     let rest = s[end + 1..].trim();
     Some((content, rest))
+}
+
+#[cfg(test)]
+mod lifetime_drop_tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use rust_olap::reader_retirement::{NativeRetirementAuthority, install_writer_gate};
+
+    fn fixture(root: &Path) -> Result<Arc<RwLock<Catalog>>> {
+        let mut catalog = Catalog::load(root)?;
+        let policy = rust_olap::read_lifetime::ReaderPolicy::new("drop-test".into(), 1000, 4000)?;
+        catalog.set_reader_policy(&policy)?;
+        catalog.create_table(
+            "hot",
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        )?;
+        catalog.save()?;
+        std::fs::create_dir_all(root.join("tables/hot"))?;
+        std::fs::write(root.join("tables/hot/hot-marker"), b"live")?;
+        install_writer_gate(
+            root,
+            policy.clone(),
+            true,
+            Arc::new(NativeRetirementAuthority {
+                data_dir: root.to_owned(),
+                policy,
+                owned: None,
+                native_remote: true,
+            }),
+        )?;
+        Ok(Arc::new(RwLock::new(catalog)))
+    }
+
+    #[tokio::test]
+    async fn legacy_native_drop_removes_visibility_and_retains_unknown_policy_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut native = Catalog::load(root.path())?;
+        native.create_table(
+            "legacy",
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        )?;
+        let uuid = native.get_table("legacy").unwrap().table_uuid().to_owned();
+        native.save()?;
+        std::fs::create_dir_all(root.path().join("tables/legacy"))?;
+        std::fs::write(root.path().join("tables/legacy/data.parquet"), b"retained")?;
+        let catalog = Arc::new(RwLock::new(native));
+        handle_drop(&catalog, root.path(), "legacy", None, None).await?;
+        assert!(catalog.read().unwrap().get_table("legacy").is_none());
+        assert!(!root.path().join("tables/legacy").exists());
+        let restarted = Arc::new(RwLock::new(Catalog::load(root.path())?));
+        assert!(restarted.read().unwrap().get_table("legacy").is_none());
+        assert_eq!(
+            rust_olap::storage_drop::recover_pending_drops(root.path(), &restarted, None).await?,
+            0
+        );
+        assert_eq!(
+            std::fs::read(
+                root.path()
+                    .join("reader-retirement/data")
+                    .join(uuid)
+                    .join("data.parquet")
+            )?,
+            b"retained"
+        );
+        assert!(
+            std::fs::read_dir(root.path().join("reader-retirement"))?.all(|entry| entry.is_ok_and(
+                |entry| entry
+                    .path()
+                    .extension()
+                    .is_none_or(|extension| extension != "json")
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hot_only_drop_with_configured_sink_and_recreate_uses_distinct_uuid() -> Result<()> {
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::{CatalogBuilder, NamespaceIdent};
+        let root = tempfile::tempdir()?;
+        let catalog = fixture(root.path())?;
+        let memory = MemoryCatalogBuilder::default()
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    root.path().join("warehouse").to_string_lossy().into_owned(),
+                )]),
+            )
+            .await?;
+        iceberg::Catalog::create_namespace(
+            &memory,
+            &NamespaceIdent::new("owned".to_owned()),
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        let sink = Arc::new(rust_olap::iceberg_sink::IcebergSink::with_catalog(
+            Arc::new(memory),
+            "owned",
+        ));
+        let old = catalog
+            .read()
+            .unwrap()
+            .get_table("hot")
+            .unwrap()
+            .table_uuid()
+            .to_owned();
+        handle_drop(&catalog, root.path(), "hot", None, Some(&sink)).await?;
+        assert!(catalog.read().unwrap().get_table("hot").is_none());
+        assert!(
+            root.path()
+                .join("reader-retirement/data")
+                .join(&old)
+                .join("hot-marker")
+                .exists()
+        );
+        catalog.write().unwrap().create_table(
+            "hot",
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        )?;
+        assert_ne!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("hot")
+                .unwrap()
+                .table_uuid(),
+            old
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_native_drop_publication_restores_catalog_and_storage() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let catalog = fixture(root.path())?;
+        let uuid = catalog
+            .read()
+            .unwrap()
+            .get_table("hot")
+            .unwrap()
+            .table_uuid()
+            .to_owned();
+        std::fs::remove_file(root.path().join("catalog.json"))?;
+        std::fs::create_dir(root.path().join("catalog.json"))?;
+        assert!(
+            handle_drop(&catalog, root.path(), "hot", None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            catalog
+                .read()
+                .unwrap()
+                .get_table("hot")
+                .unwrap()
+                .table_uuid(),
+            uuid
+        );
+        assert!(root.path().join("tables/hot/hot-marker").exists());
+        assert!(
+            !root
+                .path()
+                .join("reader-retirement/data")
+                .join(&uuid)
+                .exists()
+        );
+        Ok(())
+    }
+    #[derive(Debug)]
+    struct FaultCatalog {
+        inner: Arc<dyn iceberg::Catalog>,
+        pause: std::sync::atomic::AtomicBool,
+        lose_response: std::sync::atomic::AtomicBool,
+        drops: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl iceberg::Catalog for FaultCatalog {
+        async fn list_namespaces(
+            &self,
+            parent: Option<&iceberg::NamespaceIdent>,
+        ) -> iceberg::Result<Vec<iceberg::NamespaceIdent>> {
+            self.inner.list_namespaces(parent).await
+        }
+        async fn create_namespace(
+            &self,
+            namespace: &iceberg::NamespaceIdent,
+            properties: std::collections::HashMap<String, String>,
+        ) -> iceberg::Result<iceberg::Namespace> {
+            self.inner.create_namespace(namespace, properties).await
+        }
+        async fn get_namespace(
+            &self,
+            namespace: &iceberg::NamespaceIdent,
+        ) -> iceberg::Result<iceberg::Namespace> {
+            self.inner.get_namespace(namespace).await
+        }
+        async fn namespace_exists(
+            &self,
+            namespace: &iceberg::NamespaceIdent,
+        ) -> iceberg::Result<bool> {
+            self.inner.namespace_exists(namespace).await
+        }
+        async fn update_namespace(
+            &self,
+            namespace: &iceberg::NamespaceIdent,
+            properties: std::collections::HashMap<String, String>,
+        ) -> iceberg::Result<()> {
+            self.inner.update_namespace(namespace, properties).await
+        }
+        async fn drop_namespace(&self, namespace: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
+            self.inner.drop_namespace(namespace).await
+        }
+        async fn list_tables(
+            &self,
+            namespace: &iceberg::NamespaceIdent,
+        ) -> iceberg::Result<Vec<iceberg::TableIdent>> {
+            self.inner.list_tables(namespace).await
+        }
+        async fn create_table(
+            &self,
+            namespace: &iceberg::NamespaceIdent,
+            creation: iceberg::TableCreation,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            self.inner.create_table(namespace, creation).await
+        }
+        async fn load_table(
+            &self,
+            table: &iceberg::TableIdent,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            self.inner.load_table(table).await
+        }
+        async fn purge_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {
+            self.inner.purge_table(table).await
+        }
+        async fn table_exists(&self, table: &iceberg::TableIdent) -> iceberg::Result<bool> {
+            self.inner.table_exists(table).await
+        }
+        async fn rename_table(
+            &self,
+            src: &iceberg::TableIdent,
+            dest: &iceberg::TableIdent,
+        ) -> iceberg::Result<()> {
+            self.inner.rename_table(src, dest).await
+        }
+        async fn register_table(
+            &self,
+            table: &iceberg::TableIdent,
+            metadata_location: String,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            self.inner.register_table(table, metadata_location).await
+        }
+        async fn update_table(
+            &self,
+            commit: iceberg::TableCommit,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            self.inner.update_table(commit).await
+        }
+        async fn drop_table(&self, table: &iceberg::TableIdent) -> iceberg::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.drops.fetch_add(1, SeqCst);
+            if self.pause.swap(false, SeqCst) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            self.inner.drop_table(table).await?;
+            if self.lose_response.swap(false, SeqCst) {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "DROP response lost after authoritative success",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn drop_batch() -> datafusion::arrow::record_batch::RecordBatch {
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                7,
+            ]))],
+        )
+        .unwrap()
+    }
+    async fn owned_fixture(
+        root: &Path,
+        native: &Arc<RwLock<Catalog>>,
+    ) -> Result<(
+        Arc<rust_olap::iceberg_sink::IcebergSink>,
+        Arc<FaultCatalog>,
+        String,
+    )> {
+        use iceberg::CatalogBuilder;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        let memory = MemoryCatalogBuilder::default()
+            .load(
+                "owned",
+                std::collections::HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.into(),
+                    root.join("warehouse").to_string_lossy().into_owned(),
+                )]),
+            )
+            .await?;
+        iceberg::Catalog::create_namespace(
+            &memory,
+            &iceberg::NamespaceIdent::new("owned".into()),
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        let fault = Arc::new(FaultCatalog {
+            inner: Arc::new(memory),
+            pause: false.into(),
+            lose_response: false.into(),
+            drops: 0.into(),
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let policy = native
+            .read()
+            .unwrap()
+            .get_table("hot")
+            .unwrap()
+            .reader_policy()
+            .unwrap()
+            .clone();
+        let uuid = native
+            .read()
+            .unwrap()
+            .get_table("hot")
+            .unwrap()
+            .table_uuid()
+            .to_owned();
+        let sink = Arc::new(
+            rust_olap::iceberg_sink::IcebergSink::with_catalog(fault.clone(), "owned")
+                .with_reader_policy(policy.clone())?,
+        );
+        let batch = drop_batch();
+        sink.commit_segment_with_generation(
+            rust_olap::iceberg_sink::SegmentCommit {
+                table: "hot",
+                arrow_schema: batch.schema().as_ref(),
+                batches: std::slice::from_ref(&batch),
+                segment_id: "hot__p0__o1",
+                watermark: &rust_olap::iceberg_sink::OffsetWatermark::new("hot", vec![(0, 1)]),
+                schema_id: 0,
+                write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+            },
+            &uuid,
+        )
+        .await?;
+        install_writer_gate(
+            root,
+            policy.clone(),
+            true,
+            Arc::new(NativeRetirementAuthority {
+                data_dir: root.into(),
+                policy: policy.clone(),
+                owned: Some(Arc::new(
+                    rust_olap::owned_retirement::OwnedRetirementAuthority {
+                        sink: Arc::clone(&sink),
+                        policy: policy.clone(),
+                    },
+                )),
+                native_remote: true,
+            }),
+        )?;
+        Ok((sink, fault, uuid))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn owned_drop_boundary_rejects_queued_original_generation_seal_and_preserves_admitted_read()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let native = fixture(root.path())?;
+        let (sink, fault, uuid) = owned_fixture(root.path(), &native).await?;
+        let csv = root.path().join("cold.csv");
+        std::fs::write(&csv, "id\n7\n")?;
+        let (_, segment) = rust_olap::segment::write_segment(
+            &csv,
+            "hot",
+            root.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        native.write().unwrap().add_segment("hot", segment)?;
+        let schema = rust_olap::schema_provider::OlapSchema::new(
+            native.clone(),
+            Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+        );
+        let token = rust_olap::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(1))?;
+        let admitted = schema
+            .admit_native_with_owned(
+                "hot",
+                token.clone(),
+                std::time::Duration::from_secs(1),
+                Some(sink.clone()),
+            )
+            .await?
+            .unwrap();
+        fault.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+        let dropped_native = native.clone();
+        let dropped_sink = sink.clone();
+        let dropped_root = root.path().to_owned();
+        let dropping = tokio::spawn(async move {
+            handle_drop(
+                &dropped_native,
+                &dropped_root,
+                "hot",
+                None,
+                Some(&dropped_sink),
+            )
+            .await
+        });
+        fault.entered.notified().await;
+        let sealing_sink = sink.clone();
+        let original_uuid = uuid.clone();
+        let queued = tokio::spawn(async move {
+            let batch = drop_batch();
+            sealing_sink
+                .commit_segment_with_generation(
+                    rust_olap::iceberg_sink::SegmentCommit {
+                        table: "hot",
+                        arrow_schema: batch.schema().as_ref(),
+                        batches: std::slice::from_ref(&batch),
+                        segment_id: "hot__p0__o2",
+                        watermark: &rust_olap::iceberg_sink::OffsetWatermark::new(
+                            "hot",
+                            vec![(0, 2)],
+                        ),
+                        schema_id: 0,
+                        write_config: rust_olap::iceberg_sink::SegmentWriteConfig::default(),
+                    },
+                    &original_uuid,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(
+            !queued.is_finished(),
+            "seal must wait for shared publication serialization"
+        );
+        fault.resume.notify_one();
+        dropping.await??;
+        assert!(
+            queued.await?.is_err(),
+            "queued old-generation seal recreated dropped owned table"
+        );
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_extension(token),
+        );
+        ctx.register_table("hot", admitted.provider)?;
+        let batches = ctx.sql("SELECT id FROM hot").await?.collect().await?;
+        assert_eq!(
+            batches
+                .iter()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        assert!(native.read().unwrap().get_table("hot").is_none());
+        assert!(
+            !sink
+                .catalog()
+                .table_exists(&iceberg::TableIdent::new(
+                    sink.namespace().clone(),
+                    "hot".into()
+                ))
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn owned_drop_response_lost_replays_durable_pending_without_redeleting() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let native = fixture(root.path())?;
+        let (sink, fault, _) = owned_fixture(root.path(), &native).await?;
+        fault
+            .lose_response
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            handle_drop(&native, root.path(), "hot", None, Some(&sink))
+                .await
+                .is_err()
+        );
+        assert!(native.read().unwrap().get_table("hot").is_none());
+        assert_eq!(
+            std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
+            1
+        );
+        assert_eq!(
+            rust_olap::storage_drop::recover_pending_drops(root.path(), &native, Some(&sink))
+                .await?,
+            1
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("reader-pending-drops"))?.count(),
+            0
+        );
+        assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_save_failure_precedes_owned_drop_mutation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let native = fixture(root.path())?;
+        let (sink, fault, uuid) = owned_fixture(root.path(), &native).await?;
+        std::fs::remove_file(root.path().join("catalog.json"))?;
+        std::fs::create_dir(root.path().join("catalog.json"))?;
+        assert!(
+            handle_drop(&native, root.path(), "hot", None, Some(&sink))
+                .await
+                .is_err()
+        );
+        assert_eq!(fault.drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            native
+                .read()
+                .unwrap()
+                .get_table("hot")
+                .unwrap()
+                .table_uuid(),
+            uuid
+        );
+        assert!(
+            sink.catalog()
+                .table_exists(&iceberg::TableIdent::new(
+                    sink.namespace().clone(),
+                    "hot".into()
+                ))
+                .await?
+        );
+        assert!(root.path().join("tables/hot/hot-marker").exists());
+        Ok(())
+    }
 }

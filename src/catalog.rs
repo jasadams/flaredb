@@ -285,6 +285,10 @@ impl SchemaDef {
 /// Serializable representation of table metadata for JSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TableMetadataDef {
+    #[serde(default = "new_table_uuid")]
+    table_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaDef,
     segments: Vec<SegmentMetadata>,
     /// Optional star-tree index config. Uses `#[serde(default)]` so that
@@ -386,6 +390,8 @@ pub struct SegmentMetadata {
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
+    table_uuid: String,
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaRef,
     segments: Vec<SegmentMetadata>,
     pub star_tree_config: Option<StarTreeConfig>,
@@ -401,6 +407,12 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
+    pub fn table_uuid(&self) -> &str {
+        &self.table_uuid
+    }
+    pub const fn reader_policy(&self) -> Option<&crate::read_lifetime::ReaderPolicy> {
+        self.reader_policy.as_ref()
+    }
     /// The full runtime schema for this table, including any derived columns
     /// from transform configs.
     pub const fn schema(&self) -> &SchemaRef {
@@ -500,6 +512,8 @@ impl TableMetadata {
 /// On-disk catalog format: version marker plus tables map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CatalogFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     version: u32,
     tables: HashMap<String, TableMetadataDef>,
 }
@@ -534,11 +548,57 @@ fn base_schema_for(table: &TableMetadata) -> Schema {
 /// followed by a `save()` call to persist changes.
 #[derive(Debug)]
 pub struct Catalog {
+    reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     tables: HashMap<String, TableMetadata>,
     data_dir: PathBuf,
 }
 
+fn new_table_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 impl Catalog {
+    pub(crate) fn empty(data_dir: &Path) -> Self {
+        Self {
+            reader_policy: None,
+            tables: HashMap::new(),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+    pub fn insert_table_snapshot(&mut self, name: String, table: TableMetadata) {
+        self.tables.insert(name, table);
+    }
+    pub(crate) fn set_table_storage_identity(
+        &mut self,
+        name: &str,
+        uuid: String,
+        policy: crate::read_lifetime::ReaderPolicy,
+    ) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(name)
+            .context("admitted table missing")?;
+        table.table_uuid = uuid;
+        table.reader_policy = Some(policy);
+        Ok(())
+    }
+    pub fn set_reader_policy(&mut self, policy: &crate::read_lifetime::ReaderPolicy) -> Result<()> {
+        policy.validate()?;
+        if let Some(previous) = &self.reader_policy {
+            anyhow::ensure!(previous == policy, "reader policy cannot be hot edited");
+        }
+        self.reader_policy = Some(policy.clone());
+        for table in self.tables.values_mut() {
+            if let Some(previous) = &table.reader_policy {
+                anyhow::ensure!(
+                    previous == policy,
+                    "reader policy cannot be hot edited; use coordinated rollout"
+                );
+            }
+            table.reader_policy = Some(policy.clone());
+        }
+        Ok(())
+    }
     /// Load the catalog from `{data_dir}/catalog.json`.
     ///
     /// If the file does not exist, returns an empty catalog.
@@ -548,6 +608,7 @@ impl Catalog {
 
         if !catalog_path.exists() {
             return Ok(Self {
+                reader_policy: None,
                 tables: HashMap::new(),
                 data_dir: data_dir.to_path_buf(),
             });
@@ -601,6 +662,8 @@ impl Catalog {
             tables.insert(
                 name,
                 TableMetadata {
+                    table_uuid: def.table_uuid,
+                    reader_policy: def.reader_policy,
                     schema: runtime_schema,
                     segments: def.segments,
                     star_tree_config: def.star_tree_config,
@@ -627,6 +690,7 @@ impl Catalog {
         let corrections = Self::reconcile_invalid_row_counts(data_dir, &mut tables);
 
         let catalog = Self {
+            reader_policy: catalog_file.reader_policy,
             tables,
             data_dir: data_dir.to_path_buf(),
         };
@@ -884,6 +948,8 @@ impl Catalog {
             table_defs.insert(
                 name.clone(),
                 TableMetadataDef {
+                    table_uuid: meta.table_uuid.clone(),
+                    reader_policy: meta.reader_policy.clone(),
                     schema: SchemaDef::from_arrow_schema(&schema_to_save),
                     segments: meta.segments.clone(),
                     star_tree_config: meta.star_tree_config.clone(),
@@ -904,6 +970,7 @@ impl Catalog {
         }
 
         let catalog_file = CatalogFile {
+            reader_policy: self.reader_policy.clone(),
             version: 1,
             tables: table_defs,
         };
@@ -974,6 +1041,8 @@ impl Catalog {
         self.tables.insert(
             name.to_owned(),
             TableMetadata {
+                table_uuid: new_table_uuid(),
+                reader_policy: self.reader_policy.clone(),
                 schema,
                 segments: Vec::new(),
                 star_tree_config,

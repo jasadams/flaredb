@@ -355,7 +355,9 @@ async fn handle_input(
             data_dir,
             table_name,
             repl_state.decoded_column_cache.as_deref(),
-        )?;
+            repl_state.iceberg_sink.as_ref(),
+        )
+        .await?;
         return Ok(false);
     }
 
@@ -497,8 +499,8 @@ async fn handle_input(
     }
 
     let start = Instant::now();
-    let df = ctx.sql(input).await?;
-    let results = df.collect().await?;
+    let query = rust_olap::managed_query::ManagedQuery::begin(ctx, None).await?;
+    let results = query.collect(input).await?;
     let elapsed = start.elapsed();
 
     let row_count: usize = results

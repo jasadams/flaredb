@@ -542,14 +542,27 @@ async fn query_sql(
     let start = Instant::now();
     let (result, path_label, captured_stats) = rust_olap::query_exec::QUERY_STATS
         .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-            let r = match tokio::time::timeout(
-                state.query_timeout,
-                execute_query(&state.ctx, &req.sql),
+            let r = match rust_olap::managed_query::ManagedQuery::begin(
+                &state.ctx,
+                Some(state.query_timeout),
             )
             .await
             {
-                Ok(inner) => inner,
-                Err(_elapsed) => Err(QueryError::Timeout(state.query_timeout)),
+                Ok(query) => match query
+                    .lifetime
+                    .run(execute_query(&query.ctx, &req.sql))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(QueryError::Timeout(state.query_timeout)),
+                },
+                Err(error) => match error.downcast::<rust_olap::read_lifetime::ReadLifetimeError>()
+                {
+                    Ok(_) => Err(QueryError::Timeout(state.query_timeout)),
+                    Err(error) => Err(QueryError::Planning(
+                        datafusion::common::DataFusionError::External(error.into()),
+                    )),
+                },
             };
             let captured = match rust_olap::query_exec::QUERY_STATS
                 .with(rust_olap::query_exec::QueryStatsSlot::snapshot)

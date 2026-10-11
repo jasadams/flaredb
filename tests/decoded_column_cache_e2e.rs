@@ -1144,6 +1144,29 @@ async fn sql_and_raw_aggregation_plan_the_same_native_segment_and_share_decoded_
     assert_eq!(cache.stats().misses, before.misses);
 }
 
+fn retirement_policy() -> rust_olap::read_lifetime::ReaderPolicy {
+    rust_olap::read_lifetime::ReaderPolicy::new("decoded-retirement".into(), 1000, 4000).unwrap()
+}
+#[derive(Debug, Default)]
+struct RetirementReaderClock(std::sync::atomic::AtomicU64);
+impl rust_olap::read_lifetime::ReaderClock for RetirementReaderClock {
+    fn now_ns(&self) -> Result<u64, rust_olap::read_lifetime::ReadLifetimeError> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
+fn retirement_lifetime() -> (
+    Arc<rust_olap::read_lifetime::ReadLifetime>,
+    Arc<RetirementReaderClock>,
+) {
+    let clock = Arc::new(RetirementReaderClock::default());
+    let lifetime = rust_olap::read_lifetime::ReadLifetime::with_clock(
+        std::time::Duration::from_millis(retirement_policy().max_query_ms),
+        clock.clone(),
+    )
+    .unwrap();
+    (lifetime, clock)
+}
+
 fn retirement_catalog(
     data_dir: &Path,
     directory: &Path,
@@ -1151,6 +1174,10 @@ fn retirement_catalog(
 ) -> rust_olap::catalog::Catalog {
     use rust_olap::catalog::{Catalog, SegmentMetadata};
     let mut catalog = Catalog::load(data_dir).unwrap();
+    catalog.set_reader_policy(&retirement_policy()).unwrap();
+    if catalog.get_table("events").is_some() {
+        return catalog;
+    }
     catalog.create_table("events", schema()).unwrap();
     catalog
         .add_segment(
@@ -1173,6 +1200,7 @@ fn retirement_catalog(
             },
         )
         .unwrap();
+    catalog.save().unwrap();
     catalog
 }
 
@@ -1182,7 +1210,7 @@ async fn apply_production_retirement(
     mutation: &str,
     rows: usize,
     cache: Arc<DecodedColumnCache>,
-) {
+) -> Arc<RwLock<rust_olap::catalog::Catalog>> {
     let mut catalog = retirement_catalog(data_dir, directory, rows);
     if mutation == "retention" {
         catalog
@@ -1203,11 +1231,30 @@ async fn apply_production_retirement(
     }
     catalog.save().unwrap();
     let catalog = Arc::new(RwLock::new(catalog));
+    rust_olap::reader_retirement::install_writer_gate(
+        data_dir,
+        retirement_policy(),
+        true,
+        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
+            data_dir: data_dir.to_owned(),
+            policy: retirement_policy(),
+            owned: None,
+            native_remote: true,
+        }),
+    )
+    .unwrap();
     let metadata = Arc::new(ParquetMetadataCache::new(16));
     match mutation {
         "drop" => {
-            production_table_commands::handle_drop(&catalog, data_dir, "events", Some(&cache))
-                .unwrap();
+            production_table_commands::handle_drop(
+                &catalog,
+                data_dir,
+                "events",
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
             assert!(catalog.read().unwrap().get_table("events").is_none());
             assert!(!directory.exists());
         }
@@ -1219,7 +1266,20 @@ async fn apply_production_retirement(
             );
             task.set_decoded_column_cache(cache);
             task.start();
-            wait_for_retirement(&catalog, || !directory.exists()).await;
+            wait_for_retirement(&catalog, || {
+                catalog
+                    .read()
+                    .unwrap()
+                    .get_table("events")
+                    .unwrap()
+                    .segments()
+                    .is_empty()
+            })
+            .await;
+            assert!(
+                directory.join("data.parquet").exists(),
+                "logical retention must preserve admitted source until full H"
+            );
             task.shutdown().await;
             assert!(
                 catalog
@@ -1268,6 +1328,85 @@ async fn apply_production_retirement(
         }
         _ => panic!("unknown retirement"),
     }
+    let journal =
+        rust_olap::reader_retirement::RetirementCatalog::open(data_dir, retirement_policy(), true)
+            .unwrap();
+    for root in journal.roots() {
+        for object in root.unwrap().objects {
+            assert!(
+                Path::new(&object).exists(),
+                "retirement archive/source must survive admission: {object}"
+            );
+        }
+    }
+    catalog
+}
+
+async fn finish_production_retirement(
+    data_dir: &Path,
+    catalog: Arc<RwLock<rust_olap::catalog::Catalog>>,
+    cache: &Arc<DecodedColumnCache>,
+    original: &Path,
+    mutation: &str,
+) {
+    use rust_olap::reader_retirement::collect_writer_roots;
+    collect_writer_roots(data_dir, &catalog.write().unwrap(), 64, |_| {
+        anyhow::bail!("physical cleanup before full production hold")
+    })
+    .unwrap();
+    let held =
+        rust_olap::reader_retirement::RetirementCatalog::open(data_dir, retirement_policy(), true)
+            .unwrap();
+    for root in held.roots() {
+        for object in root.unwrap().objects {
+            assert!(
+                Path::new(&object).exists(),
+                "source/archive must remain present before H: {object}"
+            );
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(
+        retirement_policy().retirement_hold_ms + 50,
+    ))
+    .await;
+    let identity = original.join("data.parquet").to_string_lossy().into_owned();
+    let mut deleted = 0;
+    for _ in 0..8 {
+        deleted += collect_writer_roots(data_dir, &catalog.write().unwrap(), 64, |object| {
+            let path = Path::new(object);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            cache.invalidate_location(&identity);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert!(
+        deleted > 0,
+        "production collector must reclaim eligible {mutation} roots"
+    );
+    if mutation == "retention" {
+        assert!(!original.exists());
+    }
+    let journal =
+        rust_olap::reader_retirement::RetirementCatalog::open(data_dir, retirement_policy(), true)
+            .unwrap();
+    for root in journal.roots() {
+        let root = root.unwrap();
+        if root.state == rust_olap::reader_retirement::RetirementState::Done {
+            for object in root.objects {
+                assert!(!Path::new(&object).exists());
+            }
+        }
+    }
+    assert_eq!(
+        cache.stats().entries,
+        0,
+        "retired original decoded cache must be invalidated"
+    );
 }
 
 async fn wait_for_retirement(
@@ -1286,7 +1425,6 @@ async fn wait_for_retirement(
 }
 
 async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
-    use datafusion::catalog::TableProvider;
     use futures::StreamExt as _;
 
     const ROWS: usize = 5 * 8192;
@@ -1299,11 +1437,43 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
     let ctx = context_with_partitions(vec![Arc::clone(&segment)], &cache, 1);
     let warm = rows(&ctx, "SELECT value FROM events").await;
     assert_eq!(warm.len(), ROWS);
-    let provider = SegmentTable::new(
-        schema(),
-        vec![segment],
+    let (lifetime, reader_clock) = retirement_lifetime();
+    let ctx = SessionContext::new_with_config_rt(
+        ctx.copied_config().with_extension(Arc::clone(&lifetime)),
+        ctx.runtime_env(),
+    );
+    assert!(
+        Arc::ptr_eq(
+            &ctx.copied_config()
+                .get_extension::<DecodedColumnCache>()
+                .unwrap(),
+            &cache
+        ),
+        "admitted reader uses the same decoded cache and shared runtime pool"
+    );
+    let native = rust_olap::schema_provider::OlapSchema::new(
+        Arc::new(RwLock::new(retirement_catalog(
+            tmp.path(),
+            &directory,
+            ROWS,
+        ))),
+        Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+        None,
         Arc::new(ParquetMetadataCache::new(16)),
     );
+    let admitted = native
+        .admit_native(
+            "events",
+            Arc::clone(&lifetime),
+            std::time::Duration::from_millis(1000),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let provider = admitted.provider;
+    drop(admitted.local_leases);
+    drop(admitted.segment_cache);
     let plan = provider
         .scan(&ctx.state(), Some(&vec![1]), &[], None)
         .await
@@ -1327,7 +1497,12 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
         "all future decoded columns must be reclaimable"
     );
     pressure.free();
-    apply_production_retirement(tmp.path(), &directory, mutation, ROWS, Arc::clone(&cache)).await;
+    let retired_catalog =
+        apply_production_retirement(tmp.path(), &directory, mutation, ROWS, Arc::clone(&cache))
+            .await;
+    lifetime
+        .check()
+        .expect("original reader remains within injected Q after logical retirement");
     let mut next_value = i64::try_from(emitted).unwrap();
     while let Some(batch) = stream.next().await {
         let batch = batch.unwrap();
@@ -1351,6 +1526,7 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
     );
     drop(stream);
     drop(plan);
+    drop(provider);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let aliases = std::fs::read_dir(tmp.path().join(".flaredb-scan-leases"))
@@ -1366,6 +1542,12 @@ async fn resumed_warm_scan_survives_file_mutation(mutation: &str) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    reader_clock.0.store(1_000_000_000, Ordering::SeqCst);
+    assert_eq!(
+        lifetime.check(),
+        Err(rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded)
+    );
+    finish_production_retirement(tmp.path(), retired_catalog, &cache, &directory, mutation).await;
 }
 
 #[tokio::test]
@@ -1501,12 +1683,13 @@ async fn interleaved_native_files_preserve_projection_predicate_order_limit_and_
     }
 }
 
-fn optimized_retirement_context(
+async fn optimized_retirement_context(
     data_dir: &Path,
     directory: &Path,
     row_count: usize,
     cache: &Arc<DecodedColumnCache>,
     base: &SessionContext,
+    lifetime: Arc<rust_olap::read_lifetime::ReadLifetime>,
 ) -> (SessionContext, Arc<RwLock<RoaringBitmap>>) {
     use datafusion::execution::SessionStateBuilder;
     use rust_olap::query_exec::SegmentQueryPlanner;
@@ -1538,9 +1721,38 @@ fn optimized_retirement_context(
         None,
     )
     .with_column_cache(Arc::clone(cache))
+    .with_bitmap_registry(Arc::clone(&registry));
+    let storage = rust_olap::schema_provider::OlapSchema::new(
+        Arc::clone(&catalog),
+        Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+        None,
+        Arc::new(ParquetMetadataCache::new(16)),
+    )
     .with_bitmap_registry(registry);
+    let admitted = Arc::new(
+        storage
+            .admit_native(
+                "events",
+                Arc::clone(&lifetime),
+                std::time::Duration::from_millis(1000),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let views = Arc::new(rust_olap::managed_query::NativeAdmittedViews::default());
+    views
+        .tables
+        .lock()
+        .await
+        .insert("events".into(), Arc::clone(&admitted));
     let state = SessionStateBuilder::new()
-        .with_config(base.copied_config())
+        .with_config(
+            base.copied_config()
+                .with_extension(lifetime)
+                .with_extension(views),
+        )
         .with_runtime_env(base.runtime_env())
         .with_default_features()
         .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(catalog)))
@@ -1549,15 +1761,8 @@ fn optimized_retirement_context(
         }))
         .build();
     let ctx = SessionContext::new_with_state(state);
-    ctx.register_table(
-        "events",
-        Arc::new(SegmentTable::new(
-            schema(),
-            vec![local_segment_with_rows(directory, None, row_count)],
-            Arc::new(ParquetMetadataCache::new(16)),
-        )),
-    )
-    .unwrap();
+    ctx.register_table("events", Arc::clone(&admitted.provider))
+        .unwrap();
     (ctx, bitmap)
 }
 
@@ -1608,8 +1813,16 @@ async fn admitted_segment_query_survives_production_mutation(
         .await
         .unwrap();
     }
-    let (ctx, bitmap) =
-        optimized_retirement_context(temporary.path(), &directory, ROWS, &cache, &base);
+    let (lifetime, reader_clock) = retirement_lifetime();
+    let (ctx, bitmap) = optimized_retirement_context(
+        temporary.path(),
+        &directory,
+        ROWS,
+        &cache,
+        &base,
+        Arc::clone(&lifetime),
+    )
+    .await;
     let plan = ctx
         .sql("SELECT SUM(value) FROM events")
         .await
@@ -1637,7 +1850,7 @@ async fn admitted_segment_query_survives_production_mutation(
         "warm columns evicted before optimized execution"
     );
     pressure.free();
-    apply_production_retirement(
+    let retired_catalog = apply_production_retirement(
         temporary.path(),
         &directory,
         mutation,
@@ -1645,6 +1858,9 @@ async fn admitted_segment_query_survives_production_mutation(
         Arc::clone(&cache),
     )
     .await;
+    lifetime
+        .check()
+        .expect("original optimized admission remains within injected Q");
     let mut stream =
         datafusion::physical_plan::execute_stream(Arc::clone(&plan), ctx.task_ctx()).unwrap();
     drop(plan);
@@ -1652,6 +1868,20 @@ async fn admitted_segment_query_survives_production_mutation(
         drop(stream);
         drop(ctx);
         wait_for_scan_alias_cleanup(temporary.path()).await;
+        lifetime.cancel();
+        reader_clock.0.store(1_000_000_000, Ordering::SeqCst);
+        assert!(
+            lifetime.check().is_err(),
+            "cancelled admission stays terminal"
+        );
+        finish_production_retirement(
+            temporary.path(),
+            retired_catalog,
+            &cache,
+            &directory,
+            mutation,
+        )
+        .await;
         return;
     }
     let result = stream.try_next().await.unwrap().unwrap();
@@ -1672,6 +1902,19 @@ async fn admitted_segment_query_survives_production_mutation(
     drop(ctx);
     wait_for_scan_alias_cleanup(temporary.path()).await;
     assert!(stream.try_next().await.unwrap().is_none());
+    reader_clock.0.store(1_000_000_000, Ordering::SeqCst);
+    assert_eq!(
+        lifetime.check(),
+        Err(rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded)
+    );
+    finish_production_retirement(
+        temporary.path(),
+        retired_catalog,
+        &cache,
+        &directory,
+        mutation,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -126,8 +126,9 @@ fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
 /// ordering from `IngestionTask::post_flush_updates`:
 ///   1. `flush_batches` writes the Parquet DIRECTLY to S3 — NO local
 ///      `data.parquet` (FLA-125),
-///   2. register the segment in the catalog,
-///   3. register an all-valid bitmap (upsert only),
+///   2. publish catalog membership and the initial live bitmap atomically
+///      under the production catalog -> registry transaction,
+///   3. make the same registry available to both native schema and planner,
 ///   4. rebuild the PK index by STREAMING the PK columns from S3 — the FLA-108
 ///      "data.parquet not found" showstopper cannot recur because the flush
 ///      never depends on a local file.
@@ -185,19 +186,29 @@ async fn flush_segment_to_s3(
         "M2 seal must NOT write a local data.parquet.tmp (FLA-125)"
     );
 
-    {
-        let mut cat = catalog.write().expect("catalog write");
-        cat.add_segment(table, meta).expect("add segment");
-        cat.save().expect("save catalog");
-    }
-
-    if let Some(mgr) = upsert_mgr {
-        // All-valid bitmap for the new segment.
+    let initial_bitmap = upsert_mgr.map(|_| {
         let mut bitmap = roaring::RoaringBitmap::new();
         bitmap.insert_range(0..u32::try_from(row_count).expect("row count fits u32"));
-        bitmap_registry::register_bitmap(bitmaps, table, &segment_id, bitmap)
-            .expect("register bitmap");
+        bitmap
+    });
+    let table_uuid = catalog
+        .read()
+        .expect("catalog read")
+        .get_table(table)
+        .expect("table exists")
+        .table_uuid()
+        .to_owned();
+    rust_olap::bitmap_registry::publish_segment(
+        catalog,
+        bitmaps,
+        table,
+        &table_uuid,
+        meta,
+        initial_bitmap,
+    )
+    .expect("publish segment membership and initial live bitmap together");
 
+    if let Some(mgr) = upsert_mgr {
         // Rebuild the PK index by STREAMING the PK columns from S3 — the FLA-108
         // showstopper ("data.parquet not found") cannot recur because the rebuild
         // never reads a local file. Read the PK columns under a short lock, then
@@ -243,7 +254,8 @@ fn build_session(
         None,
         Arc::clone(&pq_cache),
     )
-    .with_object_store_config(Some(Arc::clone(config)));
+    .with_object_store_config(Some(Arc::clone(config)))
+    .with_bitmap_registry(Arc::clone(bitmaps));
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -786,6 +798,71 @@ fn catalog_row_count(
         .map(|s| s.row_count)
 }
 
+#[derive(Debug, Default)]
+struct PhysicalGcReaderClock(std::sync::atomic::AtomicU64);
+impl rust_olap::read_lifetime::ReaderClock for PhysicalGcReaderClock {
+    fn now_ns(&self) -> Result<u64, rust_olap::read_lifetime::ReadLifetimeError> {
+        Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+async fn physical_gc_admission(
+    ctx: &SessionContext,
+    catalog: &Arc<RwLock<Catalog>>,
+    bitmaps: &BitmapRegistry,
+    config: &Arc<ObjectStorageConfig>,
+    lifetime: Arc<rust_olap::read_lifetime::ReadLifetime>,
+) -> rust_olap::managed_query::ManagedQuery {
+    use datafusion::catalog::{CatalogProvider, CatalogProviderList};
+    let storage = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::new(rust_olap::index_cache::InvertedIndexCache::new(0)),
+        Arc::new(rust_olap::index_cache::BloomFilterCache::new(0)),
+        None,
+        Arc::new(ParquetMetadataCache::new(16)),
+    )
+    .with_object_store_config(Some(Arc::clone(config)))
+    .with_bitmap_registry(Arc::clone(bitmaps));
+    let admitted = Arc::new(
+        storage
+            .admit_native("profiles", Arc::clone(&lifetime), Duration::from_secs(1))
+            .await
+            .expect("managed original admission")
+            .expect("profiles"),
+    );
+    let views = Arc::new(rust_olap::managed_query::NativeAdmittedViews::default());
+    views
+        .tables
+        .lock()
+        .await
+        .insert("profiles".into(), Arc::clone(&admitted));
+    let schema = Arc::new(datafusion::catalog::MemorySchemaProvider::new());
+    datafusion::catalog::SchemaProvider::register_table(
+        schema.as_ref(),
+        "profiles".into(),
+        Arc::clone(&admitted.provider),
+    )
+    .expect("register frozen original provider");
+    let catalog_view = Arc::new(datafusion::catalog::MemoryCatalogProvider::new());
+    catalog_view
+        .register_schema("public", schema)
+        .expect("register frozen schema");
+    let catalogs = Arc::new(datafusion::catalog::MemoryCatalogProviderList::new());
+    catalogs.register_catalog("datafusion".into(), catalog_view);
+    let state = SessionStateBuilder::new_from_existing(ctx.state())
+        .with_config(
+            ctx.copied_config()
+                .with_create_default_catalog_and_schema(false)
+                .with_extension(Arc::clone(&lifetime))
+                .with_extension(views),
+        )
+        .with_catalog_list(catalogs)
+        .build();
+    rust_olap::managed_query::ManagedQuery {
+        ctx: SessionContext::new_with_state(state),
+        lifetime,
+    }
+}
+
 /// DETERMINISTIC reproduction of FLA-117 (red on in-place-overwrite `main`).
 ///
 /// Forces the exact bug interleave instead of racing for it:
@@ -801,6 +878,7 @@ fn catalog_row_count(
 /// On in-place-overwrite `main`, step 3 truncates the object the step-2 plan
 /// holds, so step 4 fails with a Parquet range/decode error (the 500). The fix
 /// keeps the old object alive, so step 4 succeeds.
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_old_object() {
     const TOTAL: i64 = 2_000;
@@ -814,8 +892,13 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
 
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
     let bitmaps = bitmap_registry::new_bitmap_registry();
+    let reader_policy =
+        rust_olap::read_lifetime::ReaderPolicy::new("physical-gc-fixture".into(), 1000, 4000)
+            .expect("valid Q/H policy");
     {
         let mut cat = catalog.write().expect("catalog write");
+        cat.set_reader_policy(&reader_policy)
+            .expect("persist policy before table publication");
         cat.create_table_with_config(
             "profiles",
             profiles_schema(),
@@ -830,6 +913,18 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         .expect("create profiles");
         cat.save().expect("save");
     }
+    rust_olap::reader_retirement::install_writer_gate(
+        &data_dir,
+        reader_policy.clone(),
+        true,
+        Arc::new(rust_olap::reader_retirement::NativeRetirementAuthority {
+            data_dir: data_dir.clone(),
+            policy: reader_policy.clone(),
+            owned: None,
+            native_remote: true,
+        }),
+    )
+    .expect("explicit native-only managed GC owner");
     let upsert_mgr = Arc::new(std::sync::Mutex::new(PartitionUpsertManager::new(vec![
         "user_id".to_owned(),
     ])));
@@ -872,28 +967,43 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
     let live_rows = i64::from(u32::try_from(TOTAL).expect("fits") - INVALID);
 
     let ctx = build_session(&catalog, &data_dir, &bitmaps, &config);
+    let clock = Arc::new(PhysicalGcReaderClock::default());
+    let lifetime = rust_olap::read_lifetime::ReadLifetime::with_clock(
+        Duration::from_millis(reader_policy.max_query_ms),
+        clock.clone(),
+    )
+    .expect("original finite deadline");
+    let query =
+        physical_gc_admission(&ctx, &catalog, &bitmaps, &config, Arc::clone(&lifetime)).await;
 
     // ── Step 2: PLAN the scan now (snapshots the pre-compaction object). Use a
     //    GROUP BY so execution must read COLUMN DATA pages (byte-range GETs),
     //    not just the cached footer — a COUNT(*) can be answered from row-group
     //    metadata alone and would never touch the data the overwrite corrupts. ──
-    let planned = ctx
-        .sql("SELECT country, COUNT(*) AS c FROM profiles GROUP BY country ORDER BY country")
+    let planned = query
+        .plan(
+            query
+                .sql(
+                    "SELECT country, COUNT(*) AS c FROM profiles GROUP BY country ORDER BY country",
+                )
+                .await
+                .expect("original group scan"),
+        )
         .await
-        .expect("plan parse")
-        .create_physical_plan()
-        .await
-        .expect("create physical plan (snapshots pre-compaction parquet_location)");
+        .expect("freeze original object and valid rows");
 
-    // ── Step 3: run the REAL compaction task. grace ~= 0 so the eventual-delete
-    //    drain can fire, but the swap itself leaves the old object intact for the
-    //    in-flight plan. Wait for the rewrite to COMPLETE — observable on BOTH
-    //    buggy (in-place overwrite) and fixed (versioned) code as the catalog
-    //    row_count dropping to the live count. ──
-    // Short scan_interval so the eventual-delete drain (which runs once per scan
-    // pass) fires within the test; grace ~= 0 so an enqueued object is due by the
-    // next pass. The swap happens on pass 1 and the drain on pass ~2, leaving a
-    // ~1s window where the old object is provably still present.
+    let planned_rows = query
+        .plan(
+            query
+                .sql("SELECT user_id FROM profiles ORDER BY user_id")
+                .await
+                .expect("original row scan"),
+        )
+        .await
+        .expect("freeze exact original live rows");
+
+    // Real compaction journals and swaps the immutable object; the enabled
+    // production collector must retain the original key throughout legal H.
     let mut task = BackgroundCompactionTask::new(
         Arc::clone(&catalog),
         data_dir.clone(),
@@ -908,8 +1018,7 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         min_invalid_ratio: 0.01,
         scan_interval: Duration::from_secs(1),
     })
-    .with_object_store_config(Arc::clone(&config))
-    .with_orphan_grace(Duration::from_millis(1));
+    .with_object_store_config(Arc::clone(&config));
     task.start();
 
     let live_rows_usize = usize::try_from(live_rows).expect("fits");
@@ -927,8 +1036,8 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         "compaction must rewrite the segment to the live row count within 10s"
     );
 
-    // ── Old-key survival: immediately after the swap, before the next drain
-    //    pass, the pre-swap object must still exist so an in-flight reader can
+    // ── Old-key survival: immediately after the swap, before full H,
+    //    the pre-swap object must still exist so an in-flight reader can
     //    GET it. (On in-place-overwrite `main` the catalog URL is unchanged and
     //    this same key now holds the SMALLER compacted object — the next
     //    assertion's in-flight read is what faults.) ──
@@ -943,8 +1052,16 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
     //    fault → Parquet range/decode error → QueryError::Execution → HTTP 500.
     //    On the fixed code the old object still exists under its own versioned
     //    key, so the scan succeeds. ──
-    let batches = datafusion::physical_plan::collect(Arc::clone(&planned), ctx.task_ctx())
+    lifetime
+        .check()
+        .expect("original frozen clock remains within Q across compaction");
+    let batches = lifetime
+        .run(datafusion::physical_plan::collect(
+            Arc::clone(&planned),
+            query.ctx.task_ctx(),
+        ))
         .await
+        .expect("within original Q")
         .expect("in-flight scan planned before compaction must not fault after the swap");
     let in_flight_count: i64 = batches
         .iter()
@@ -963,6 +1080,33 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         "in-flight scan must return the live (bitmap-applied) row count"
     );
 
+    let original_rows = lifetime
+        .run(datafusion::physical_plan::collect(
+            Arc::clone(&planned_rows),
+            query.ctx.task_ctx(),
+        ))
+        .await
+        .expect("same original Q for row scan")
+        .expect("original row ranges remain readable");
+    let actual_ids = original_rows
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("user_id")
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual_ids,
+        (i64::from(INVALID)..TOTAL).collect::<Vec<_>>(),
+        "original immutable view preserves the exact live row IDs across compaction"
+    );
+
     // The catalog must now point at a NEW versioned object (the fix); on buggy
     // in-place code this stays equal to old_url.
     let new_url = catalog_parquet_location(&catalog, "profiles", &segment_id)
@@ -977,11 +1121,24 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         "compacted segment must use a versioned data-<version>.parquet key, got {new_url}"
     );
 
-    // The reusable physical plan owns its file lease until it is dropped.
+    // Complete and release the SAME original admission; no deadline renewal.
     drop(planned);
-
-    // ── Eventual delete (no leak): after the grace elapses, a drain pass must
-    //    physically remove the old object. The task keeps scanning, so poll. ──
+    drop(planned_rows);
+    drop(query);
+    clock
+        .0
+        .store(1_000_000_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        lifetime.check(),
+        Err(rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded)
+    );
+    let new_key = object_storage::key_from_s3_url(&new_url, &config.bucket).expect("new key");
+    assert!(
+        head_size(&store, &new_key).await.is_some(),
+        "replacement exists before collection"
+    );
+    tokio::time::sleep(Duration::from_millis(reader_policy.retirement_hold_ms + 50)).await;
+    // The background task retains ownership of journaling and physical deletion.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut deleted = false;
     while Instant::now() < deadline {
@@ -994,14 +1151,33 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
     task.shutdown().await;
     assert!(
         deleted,
-        "old S3 object must be deferred-deleted after the grace period (no leak)"
+        "production collector must delete old S3 object after full H (HEAD -> NotFound)"
     );
 
     // ── Correctness: a fresh scan reads the compacted versioned object. ──
     assert_eq!(
-        scalar_count(&ctx, "SELECT COUNT(*) FROM profiles").await,
+        {
+            let fresh =
+                rust_olap::managed_query::ManagedQuery::begin(&ctx, Some(Duration::from_secs(1)))
+                    .await
+                    .expect("fresh bounded current admission");
+            let batches = fresh
+                .collect("SELECT COUNT(*) FROM profiles")
+                .await
+                .expect("current COUNT");
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("COUNT")
+                .value(0)
+        },
         live_rows,
         "post-compaction COUNT(*) must still equal the live row count"
+    );
+    assert!(
+        head_size(&store, &new_key).await.is_some(),
+        "replacement survives old-object collection"
     );
     // New object exists; physically holds exactly the live rows.
     let (_, batches) = object_storage::read_record_batches(&config, &new_url, None)
@@ -1386,7 +1562,7 @@ async fn real_minio_streaming_overlaps_latency_and_is_correct() {
     //    left by an earlier interrupted run). Test tables are all named
     //    fla108_*, so their segment keys live under tables/fla108_. ──
     let _ = (&segment_ids, &single_id); // keys are covered by the prefix sweep
-    match rust_olap::object_storage::delete_prefix(&config, "tables/fla108_").await {
+    match rust_olap::object_storage::delete_fixture_prefix(&config, "tables/fla108_").await {
         Ok(n) => println!("real-MinIO cleanup: deleted {n} test object(s)"),
         Err(e) => eprintln!("cleanup warning: prefix delete failed: {e:#}"),
     }

@@ -43,6 +43,7 @@ use rust_olap::iceberg_sink::{
 };
 use rust_olap::iceberg_startree::IcebergStarTreeRegistry;
 use rust_olap::iceberg_startree::ddl::{execute_startree_ddl, parse_startree_ddl};
+use rust_olap::managed_query::ManagedQuery;
 use rust_olap::object_storage::ObjectStorageConfig;
 use rust_olap::read_replica::{ReadReplicaConfig, build_engine};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -58,6 +59,15 @@ const REGION: &str = "us-east-1";
 const BUCKET: &str = "warehouse";
 const NAMESPACE: &str = "bench";
 const SEGMENT_ID: &str = "events__p0__o100";
+
+async fn bounded_collect(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Vec<RecordBatch> {
+    ManagedQuery::begin(ctx, None)
+        .await
+        .expect("bounded replica admission")
+        .collect(sql)
+        .await
+        .expect("bounded replica collect")
+}
 
 fn rows() -> Vec<(&'static str, i64)> {
     vec![("US", 10), ("DE", 20), ("US", 30), ("JP", 40)]
@@ -219,17 +229,28 @@ async fn read_replica_serves_committed_from_iceberg() {
         .await
         .expect("build read-replica engine purely from Iceberg");
     let replica_ctx = replica.ctx;
+    let unbounded_error = match replica_ctx.sql("SELECT country, v FROM events").await {
+        Ok(frame) => frame
+            .collect()
+            .await
+            .expect_err("direct replica context must require a bounded token"),
+        Err(error) => error,
+    };
+    assert!(
+        unbounded_error
+            .to_string()
+            .contains("explicit lifetime required"),
+        "{unbounded_error}"
+    );
 
     // ── The contract: the replica answers the committed cold query from Iceberg,
     //    identical to the writer's data, with no local catalog or segments. ──
     let got = {
-        let batches = replica_ctx
-            .sql("SELECT country, SUM(v) FROM events GROUP BY country")
-            .await
-            .expect("sql")
-            .collect()
-            .await
-            .expect("collect");
+        let batches = bounded_collect(
+            &replica_ctx,
+            "SELECT country, SUM(v) FROM events GROUP BY country",
+        )
+        .await;
         collect_sums(&batches)
     };
     assert_eq!(
@@ -303,13 +324,7 @@ async fn read_replica_serves_select_star_from_iceberg() {
     let ctx = replica.ctx;
 
     // (a) Full SELECT * — every committed row, served from the Iceberg data file.
-    let full = ctx
-        .sql("SELECT country, v FROM events ORDER BY country, v")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let full = bounded_collect(&ctx, "SELECT country, v FROM events ORDER BY country, v").await;
     let mut expected = rows()
         .into_iter()
         .map(|(c, v)| (c.to_owned(), v))
@@ -322,13 +337,11 @@ async fn read_replica_serves_select_star_from_iceberg() {
     );
 
     // (b) Filtered SELECT — predicate pushdown (over the step-1 bloom) on country.
-    let us = ctx
-        .sql("SELECT country, v FROM events WHERE country = 'US' ORDER BY v")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let us = bounded_collect(
+        &ctx,
+        "SELECT country, v FROM events WHERE country = 'US' ORDER BY v",
+    )
+    .await;
     assert_eq!(
         collect_rows(&us),
         vec![("US".to_owned(), 10), ("US".to_owned(), 30)],
@@ -336,13 +349,7 @@ async fn read_replica_serves_select_star_from_iceberg() {
     );
 
     // (c) Projection pushdown — a single column.
-    let proj = ctx
-        .sql("SELECT v FROM events ORDER BY v")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let proj = bounded_collect(&ctx, "SELECT v FROM events ORDER BY v").await;
     assert_eq!(
         proj[0].num_columns(),
         1,
@@ -435,13 +442,7 @@ async fn read_replica_serves_ms_timestamp_from_iceberg() {
         .expect("build read-replica engine purely from Iceberg");
     let ctx = replica.ctx;
 
-    let out = ctx
-        .sql("SELECT event_time FROM events ORDER BY event_time")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let out = bounded_collect(&ctx, "SELECT event_time FROM events ORDER BY event_time").await;
 
     // The replica serves the column in the declared ms precision, not Iceberg's µs.
     assert_eq!(
@@ -580,13 +581,7 @@ async fn read_replica_reconstructs_upsert_validity_from_iceberg_ground_truth() {
     let ctx = replica.ctx;
 
     // SELECT *: one row per PK, latest version. US is 99 (not 10), no duplicate US.
-    let full = ctx
-        .sql("SELECT country, v FROM events ORDER BY country, v")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let full = bounded_collect(&ctx, "SELECT country, v FROM events ORDER BY country, v").await;
     assert_eq!(
         collect_rows(&full),
         vec![
@@ -599,13 +594,7 @@ async fn read_replica_reconstructs_upsert_validity_from_iceberg_ground_truth() {
     );
 
     // COUNT(*) == distinct PK == 4 (the superseded US@0 must NOT leak).
-    let cnt = ctx
-        .sql("SELECT COUNT(*) FROM events")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let cnt = bounded_collect(&ctx, "SELECT COUNT(*) FROM events").await;
     let n = cnt[0]
         .column(0)
         .as_any()
@@ -618,13 +607,11 @@ async fn read_replica_reconstructs_upsert_validity_from_iceberg_ground_truth() {
     );
 
     // No primary key may appear more than once.
-    let dups = ctx
-        .sql("SELECT country FROM events GROUP BY country HAVING COUNT(*) > 1")
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect");
+    let dups = bounded_collect(
+        &ctx,
+        "SELECT country FROM events GROUP BY country HAVING COUNT(*) > 1",
+    )
+    .await;
     let dup_rows: usize = dups.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(
         dup_rows, 0,

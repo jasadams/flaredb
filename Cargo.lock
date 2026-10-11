@@ -4748,6 +4748,7 @@ dependencies = [
  "rdkafka",
  "reqwest 0.12.28",
  "roaring",
+ "rustix",
  "rustyline",
  "serde",
  "serde_json",

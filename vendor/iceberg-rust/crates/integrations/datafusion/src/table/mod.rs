@@ -75,6 +75,11 @@ pub struct IcebergTableProvider {
 }
 
 impl IcebergTableProvider {
+    /// Load one authoritative immutable table for query-scoped admission.
+    /// Callers retain this table through every alias and fallback of the query.
+    pub async fn admit_current_table(&self) -> Result<Table> {
+        self.catalog.load_table(&self.table_ident).await
+    }
     /// Creates a new catalog-backed table provider.
     ///
     /// Loads the table once to get the initial schema, then stores the catalog

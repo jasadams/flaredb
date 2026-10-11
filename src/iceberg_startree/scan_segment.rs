@@ -16,13 +16,9 @@
 //! truth for committed data (Decision E5: indexed-local → Iceberg-scan on the
 //! cold tier, a perf-for-correctness trade).
 //!
-//! ## Scope: append-only
-//!
-//! `to_arrow` applies Iceberg position/equality deletes but NOT the upsert
-//! validity bitmap (which is not an Iceberg delete — it lives in the shared
-//! index store, Phase 5c.2). So this segment is correct only for **append-only**
-//! committed data; the caller gates it to non-upsert tables. A validity-aware
-//! cold scan (apply the shared bitmap to the scanned rows) is a follow-up.
+//! Iceberg position/equality deletes and the admitted upsert validity bitmap
+//! apply together. Validity selects original file row positions before decode,
+//! preserving their meaning through row-group pruning and delete filtering.
 
 use std::sync::Arc;
 
@@ -54,6 +50,8 @@ pub struct IcebergScanSegment {
     snapshot_id: SnapshotId,
     /// `catalog.namespace.table`, for logs / the registered scan-view name.
     qualified: Arc<str>,
+    admitted: Option<Arc<iceberg::table::Table>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
 // `Arc<dyn Catalog>` has no `Debug`; the segment is otherwise trivial.
@@ -82,7 +80,22 @@ impl IcebergScanSegment {
             table,
             snapshot_id,
             qualified,
+            admitted: None,
+            lifetime: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_lifetime(
+        mut self,
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+    pub(crate) fn with_admitted_table(mut self, table: Arc<iceberg::table::Table>) -> Self {
+        self.admitted = Some(table);
+        self
     }
 
     /// Resolve storage metadata once; the returned provider remains bound to this
@@ -92,12 +105,21 @@ impl IcebergScanSegment {
             NamespaceIdent::new(self.namespace.clone()),
             self.table.clone(),
         );
+        if let Some(table) = &self.admitted {
+            return Ok(
+                IcebergScanProvider::new(table.as_ref().clone(), self.snapshot_id)?
+                    .with_lifetime(self.lifetime.clone()),
+            );
+        }
         let loaded = self
             .catalog
             .load_table(&ident)
             .await
             .with_context(|| format!("failed to load owned table '{}'", self.qualified))?;
-        IcebergScanProvider::new(loaded, self.snapshot_id)
+        Ok(
+            IcebergScanProvider::new(loaded, self.snapshot_id)?
+                .with_lifetime(self.lifetime.clone()),
+        )
     }
     /// Execute worker-local operators with the invoking query's runtime and
     /// memory budget. Snapshot/FileIO ownership stays in the storage adapter.
@@ -107,7 +129,18 @@ impl IcebergScanSegment {
         execution: Option<&crate::query_exec::ScanExecutionContext>,
     ) -> Result<RecordBatch> {
         let provider = self.scan_provider().await?;
-        let ctx = crate::query_exec::local_scan_context(execution, None)?;
+        let mut ctx = crate::query_exec::local_scan_context(execution, None)?;
+        if let Some(lifetime) = &self.lifetime
+            && ctx
+                .copied_config()
+                .get_extension::<crate::read_lifetime::ReadLifetime>()
+                .is_none()
+        {
+            ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+                ctx.copied_config().with_extension(Arc::clone(lifetime)),
+                Arc::clone(&ctx.runtime_env()),
+            );
+        }
         let view = "iceberg_cold_scan";
         ctx.register_table(view, Arc::new(provider))
             .with_context(|| format!("failed to register scan view for '{}'", self.qualified))?;
@@ -161,10 +194,28 @@ impl Segment for IcebergScanSegment {
 pub struct IcebergScanProvider {
     table: Arc<iceberg::table::Table>,
     snapshot_id: SnapshotId,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     schema: SchemaRef,
+    validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
 }
 
 impl IcebergScanProvider {
+    /// Frozen upsert visibility keyed by immutable file URL, in original row IDs.
+    #[must_use]
+    pub fn with_validity(
+        mut self,
+        validity: std::collections::HashMap<String, roaring::RoaringBitmap>,
+    ) -> Self {
+        self.validity = Some(Arc::new(validity));
+        self
+    }
+    pub(crate) fn with_lifetime(
+        mut self,
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
     /// Retain the loaded metadata rather than resolving the current snapshot
     /// again when a worker begins consuming batches.
     pub fn new(table: iceberg::table::Table, snapshot_id: SnapshotId) -> Result<Self> {
@@ -185,7 +236,9 @@ impl IcebergScanProvider {
         Ok(Self {
             table: Arc::new(table),
             snapshot_id,
+            lifetime: None,
             schema: Arc::new(declared),
+            validity: None,
         })
     }
 }
@@ -206,6 +259,62 @@ impl TableProvider for IcebergScanProvider {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let lifetime = state
+            .config()
+            .get_extension::<crate::read_lifetime::ReadLifetime>();
+        if self
+            .table
+            .metadata()
+            .properties()
+            .contains_key("flaredb.reader-lifetime.version")
+            || state
+                .config()
+                .get_extension::<crate::managed_query::QuerySettings>()
+                .is_some_and(|settings| settings.managed_gc)
+        {
+            let original = self
+                .lifetime
+                .as_ref()
+                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
+            if lifetime
+                .as_ref()
+                .is_none_or(|token| !Arc::ptr_eq(token, original))
+            {
+                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+            }
+            let policy = crate::read_lifetime::ReaderPolicy::from_properties(
+                self.table.metadata().properties(),
+            )
+            .map_err(|error| DataFusionError::External(error.into()))?;
+            let token = lifetime
+                .as_ref()
+                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
+            token
+                .validate_policy(&policy)
+                .map_err(|error| DataFusionError::External(error.into()))?;
+            if self.table.metadata().current_snapshot_id() != Some(self.snapshot_id.0) {
+                return Err(DataFusionError::Plan(
+                    "historical managed Iceberg admission is unsupported".to_owned(),
+                ));
+            }
+        }
+        if state
+            .config()
+            .get_extension::<crate::managed_query::QuerySettings>()
+            .is_some_and(|settings| settings.managed_gc)
+        {
+            if lifetime.as_ref().is_none_or(|token| !token.is_managed()) {
+                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+            }
+            if self.table.metadata().current_snapshot_id() != Some(self.snapshot_id.0) {
+                return Err(DataFusionError::Plan(
+                    "historical Iceberg admission is unsupported for managed GC".to_owned(),
+                ));
+            }
+        }
+        if let Some(lifetime) = &lifetime {
+            lifetime.check()?;
+        }
         let projection = projection
             .cloned()
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
@@ -217,7 +326,11 @@ impl TableProvider for IcebergScanProvider {
             Boundedness::Bounded,
         ));
         let context = state.task_ctx();
-        let hooks = storage_hooks(&context);
+        let hooks = visibility_hooks(
+            storage_hooks(&context),
+            self.validity.as_ref().map(Arc::clone),
+            lifetime.clone(),
+        );
         let columns = schema.fields().iter().map(|field| field.name().clone());
         let prepared = self
             .table
@@ -230,12 +343,19 @@ impl TableProvider for IcebergScanProvider {
             .prepare_with_hooks(hooks)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        Ok(Arc::new(IcebergScanExec {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(IcebergScanExec {
             prepared: Arc::new(prepared),
+            validity: self.validity.as_ref().map(Arc::clone),
+            lifetime: lifetime.clone(),
             snapshot_id: self.snapshot_id,
             source_schema: Arc::clone(&schema),
             properties,
-        }))
+        });
+        Ok(match lifetime {
+            Some(lifetime) => Arc::new(crate::read_lifetime::LifetimeExec::new(plan, lifetime))
+                as Arc<dyn ExecutionPlan>,
+            None => plan,
+        })
     }
 }
 
@@ -243,6 +363,8 @@ impl TableProvider for IcebergScanProvider {
 #[derive(Debug)]
 pub struct IcebergScanExec {
     prepared: Arc<iceberg::scan::PreparedTableScan>,
+    validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     snapshot_id: SnapshotId,
     source_schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -292,7 +414,11 @@ impl ExecutionPlan for IcebergScanExec {
                 "Iceberg scan has one partition".into(),
             ));
         }
-        let hooks = storage_hooks(&context);
+        let hooks = visibility_hooks(
+            storage_hooks(&context),
+            self.validity.as_ref().map(Arc::clone),
+            self.lifetime.clone(),
+        );
         let prepared = Arc::clone(&self.prepared);
         let source_schema = Arc::clone(&self.source_schema);
         // Iceberg's reader loads equality-delete keys independently of the
@@ -316,6 +442,181 @@ impl ExecutionPlan for IcebergScanExec {
             self.schema(),
             stream,
         )))
+    }
+}
+
+#[derive(Debug)]
+struct VisibilityHooks {
+    inner: Arc<dyn iceberg::arrow::ParquetReadHooks>,
+    validity: Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+}
+fn visibility_hooks(
+    inner: Arc<dyn iceberg::arrow::ParquetReadHooks>,
+    validity: Option<Arc<std::collections::HashMap<String, roaring::RoaringBitmap>>>,
+    lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+) -> Arc<dyn iceberg::arrow::ParquetReadHooks> {
+    match validity {
+        None => inner,
+        Some(validity) => Arc::new(VisibilityHooks {
+            inner,
+            validity,
+            lifetime,
+        }),
+    }
+}
+impl iceberg::arrow::ParquetReadHooks for VisibilityHooks {
+    fn admit_tasks<'a>(
+        &'a self,
+        tasks: &'a [iceberg::scan::FileScanTask],
+        file_io: &'a iceberg::io::FileIO,
+    ) -> futures::future::BoxFuture<'a, iceberg::Result<Vec<Arc<dyn iceberg::arrow::ScanLease>>>>
+    {
+        Box::pin(async move {
+            if let Some(token) = &self.lifetime {
+                token.check().map_err(|error| {
+                    iceberg::Error::new(iceberg::ErrorKind::Unexpected, "reader lifetime")
+                        .with_source(error)
+                })?;
+            }
+            for task in tasks {
+                if !self.validity.contains_key(task.data_file_path()) {
+                    return Err(iceberg::Error::new(
+                        iceberg::ErrorKind::DataInvalid,
+                        "frozen upsert visibility missing immutable file",
+                    )
+                    .with_context("file", task.data_file_path()));
+                }
+            }
+            if let Some(token) = &self.lifetime {
+                token
+                    .run(self.inner.admit_tasks(tasks, file_io))
+                    .await
+                    .map_err(|error| {
+                        iceberg::Error::new(iceberg::ErrorKind::Unexpected, "reader lifetime")
+                            .with_source(error)
+                    })?
+            } else {
+                self.inner.admit_tasks(tasks, file_io).await
+            }
+        })
+    }
+    fn wrap_reader(
+        &self,
+        context: iceberg::arrow::ParquetReadContext,
+        reader: Box<dyn parquet::arrow::async_reader::AsyncFileReader>,
+    ) -> iceberg::Result<Box<dyn parquet::arrow::async_reader::AsyncFileReader>> {
+        self.inner.wrap_reader(context, reader)
+    }
+    fn read_raw(
+        &self,
+        scan: iceberg::arrow::RawParquetScan,
+    ) -> futures::future::BoxFuture<
+        'static,
+        iceberg::Result<Option<iceberg::scan::ArrowRecordBatchStream>>,
+    > {
+        if self.validity.contains_key(scan.task.data_file_path()) {
+            Box::pin(async { Ok(None) })
+        } else {
+            self.inner.read_raw(scan)
+        }
+    }
+    fn row_selection(
+        &self,
+        task: &iceberg::scan::FileScanTask,
+        groups: &[parquet::file::metadata::RowGroupMetaData],
+        selected: &Option<Vec<usize>>,
+    ) -> iceberg::Result<Option<parquet::arrow::arrow_reader::RowSelection>> {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        let check = || {
+            self.lifetime
+                .as_ref()
+                .map(|token| {
+                    token.check().map_err(|error| {
+                        iceberg::Error::new(iceberg::ErrorKind::Unexpected, "reader lifetime")
+                            .with_source(error)
+                    })
+                })
+                .transpose()
+                .map(|_| ())
+        };
+        check()?;
+        let inherited = self.inner.row_selection(task, groups, selected)?;
+        let valid = self.validity.get(task.data_file_path()).ok_or_else(|| {
+            iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                "frozen upsert visibility missing immutable file",
+            )
+            .with_context("file", task.data_file_path())
+        })?;
+        let row_count = |count: u64| {
+            usize::try_from(count).map_err(|error| {
+                iceberg::Error::new(
+                    iceberg::ErrorKind::DataInvalid,
+                    "row selection length exceeds platform size",
+                )
+                .with_source(error)
+            })
+        };
+        let mut selectors = Vec::new();
+        let mut base = 0u64;
+        for (index, group) in groups.iter().enumerate() {
+            check()?;
+            let count = u64::try_from(group.num_rows()).map_err(|error| {
+                iceberg::Error::new(
+                    iceberg::ErrorKind::DataInvalid,
+                    "negative Parquet row count",
+                )
+                .with_source(error)
+            })?;
+            let end = base.checked_add(count).ok_or_else(|| {
+                iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "row position overflow")
+            })?;
+            if selected
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&index))
+            {
+                let start = u32::try_from(base).map_err(|error| {
+                    iceberg::Error::new(
+                        iceberg::ErrorKind::DataInvalid,
+                        "upsert row ID exceeds u32",
+                    )
+                    .with_source(error)
+                })?;
+                let stop = u32::try_from(end).map_err(|error| {
+                    iceberg::Error::new(
+                        iceberg::ErrorKind::DataInvalid,
+                        "upsert row ID exceeds u32",
+                    )
+                    .with_source(error)
+                })?;
+                let mut invalid = roaring::RoaringBitmap::new();
+                invalid.insert_range(start..stop);
+                invalid -= valid;
+                if invalid.len() == count {
+                    selectors.push(RowSelector::skip(row_count(count)?));
+                } else {
+                    let mut position = base;
+                    for row in invalid.iter().map(u64::from) {
+                        if row > position {
+                            selectors.push(RowSelector::select(row_count(row - position)?));
+                        }
+                        selectors.push(RowSelector::skip(1));
+                        position = row + 1;
+                    }
+                    if position < end {
+                        selectors.push(RowSelector::select(row_count(end - position)?));
+                    }
+                }
+            }
+            base = end;
+        }
+        check()?;
+        let selection = RowSelection::from(selectors);
+        Ok(Some(match inherited {
+            Some(inherited) => inherited.intersection(&selection),
+            None => selection,
+        }))
     }
 }
 
@@ -356,6 +657,96 @@ mod tests {
     use crate::iceberg_sink::{IcebergSink, OffsetWatermark};
     use crate::segment_query::{AggFunction, AggregateExpr};
 
+    #[test]
+    fn frozen_visibility_keeps_absolute_ids_after_row_group_pruning() {
+        use iceberg::arrow::ParquetReadHooks;
+        use parquet::arrow::arrow_reader::{
+            ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+        };
+        #[derive(Debug)]
+        struct NoopHooks;
+        impl ParquetReadHooks for NoopHooks {}
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5]))],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            &mut bytes,
+            schema.clone(),
+            Some(
+                parquet::file::properties::WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(2))
+                    .build(),
+            ),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        let task = iceberg::scan::FileScanTask::builder()
+            .with_file_size_in_bytes(1)
+            .with_start(0)
+            .with_length(1)
+            .with_data_file_path("immutable".into())
+            .with_data_file_format(iceberg::spec::DataFileFormat::Parquet)
+            .with_schema(Arc::new(
+                iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(&schema).unwrap(),
+            ))
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let hooks = VisibilityHooks {
+            inner: Arc::new(NoopHooks),
+            validity: Arc::new(HashMap::from([(
+                "immutable".into(),
+                roaring::RoaringBitmap::from_iter([0, 2, 4]),
+            )])),
+            lifetime: None,
+        };
+        let selected = hooks
+            .row_selection(&task, reader.metadata().row_groups(), &Some(vec![2]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected,
+            RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(1)])
+        );
+        let selected = hooks
+            .row_selection(&task, reader.metadata().row_groups(), &Some(vec![1, 2]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected,
+            RowSelection::from(vec![
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1)
+            ])
+        );
+        let selected = hooks
+            .row_selection(&task, reader.metadata().row_groups(), &Some(vec![0, 2]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected,
+            RowSelection::from(vec![
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1)
+            ])
+        );
+    }
+
     async fn verify_stream_and_snapshot(
         sink: &IcebergSink,
         seg: &IcebergScanSegment,
@@ -364,14 +755,28 @@ mod tests {
         snapshot_id: i64,
     ) {
         let provider = seg.scan_provider().await.expect("snapshot provider");
-        let ctx = SessionContext::new();
+        let ctx = SessionContext::new_with_config(
+            crate::default_session_config()
+                .with_extension(Arc::clone(seg.lifetime.as_ref().expect("admission token"))),
+        );
         let plan = provider
             .scan(&ctx.state(), Some(&vec![2, 1]), &[], None)
             .await
             .expect("scan plan");
-        let scan = plan
-            .downcast_ref::<IcebergScanExec>()
-            .expect("typed Iceberg storage path");
+        fn iceberg_leaf(plan: &dyn ExecutionPlan) -> Option<&IcebergScanExec> {
+            plan.downcast_ref::<IcebergScanExec>().or_else(|| {
+                plan.children()
+                    .into_iter()
+                    .find_map(|child| iceberg_leaf(child.as_ref()))
+            })
+        }
+        assert!(
+            plan.downcast_ref::<crate::read_lifetime::LifetimeExec>()
+                .is_some(),
+            "managed storage scan must retain the deadline wrapper"
+        );
+        let scan = iceberg_leaf(plan.as_ref())
+            .expect("typed Iceberg storage path beneath deadline wrapper");
         assert_eq!(scan.snapshot_id, SnapshotId(snapshot_id));
         assert_eq!(
             plan.schema().field(0).data_type(),
@@ -532,13 +937,22 @@ mod tests {
             .current_snapshot_id("events")
             .await
             .expect("current snapshot");
+        let lifetime = crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(30))
+            .expect("bounded original admission");
+        let admitted = Arc::new(
+            sink.load_owned_table("events")
+                .await
+                .expect("admitted table"),
+        );
         let seg = IcebergScanSegment::new(
             Arc::clone(&memcat),
             "flaredb".to_owned(),
             "events".to_owned(),
             SnapshotId(snapshot_id),
             Arc::from("flaredb-owned.flaredb.events"),
-        );
+        )
+        .with_lifetime(Some(lifetime))
+        .with_admitted_table(admitted);
 
         verify_stream_and_snapshot(&sink, &seg, &schema, &batch, snapshot_id).await;
         verify_invoking_execution_context(&seg).await;

@@ -673,6 +673,26 @@ impl FileScanTaskReader {
             };
         }
 
+        let additional_selection = self
+            .parquet_read_hooks
+            .as_ref()
+            .map(|hooks| {
+                hooks.row_selection(
+                    &task,
+                    record_batch_stream_builder.metadata().row_groups(),
+                    &selected_row_group_indices,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let has_additional_selection = additional_selection.is_some();
+        if let Some(additional_selection) = additional_selection {
+            row_selection = Some(match row_selection {
+                Some(selection) => selection.intersection(&additional_selection),
+                None => additional_selection,
+            });
+        }
+
         if let Some(row_selection) = row_selection {
             record_batch_stream_builder =
                 record_batch_stream_builder.with_row_selection(row_selection);
@@ -688,7 +708,8 @@ impl FileScanTaskReader {
         // batches (using the reader-produced `_pos` position) before the transformer, which
         // then passes it through as a virtual field.
         let first_row_id = task.first_row_id();
-        let cache_eligible = task.start() == 0
+        let cache_eligible = !has_additional_selection
+            && task.start() == 0
             && (task.length() == 0 || task.length() == task.file_size_in_bytes())
             && task.predicate().is_none()
             && task.deletes().is_empty()

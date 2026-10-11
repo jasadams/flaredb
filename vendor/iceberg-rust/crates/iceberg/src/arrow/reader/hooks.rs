@@ -99,6 +99,17 @@ pub trait ParquetReadHooks: Debug + Send + Sync {
         Ok(reader)
     }
 
+    /// Additional immutable row visibility in original physical file positions.
+    /// Intersected with Iceberg deletes/predicates before decoding output rows.
+    fn row_selection(
+        &self,
+        _task: &FileScanTask,
+        _row_groups: &[parquet::file::metadata::RowGroupMetaData],
+        _selected_row_groups: &Option<Vec<usize>>,
+    ) -> Result<Option<parquet::arrow::arrow_reader::RowSelection>> {
+        Ok(None)
+    }
+
     /// Optionally supply an eligible physical stream before schema transformation.
     fn read_raw(
         &self,
