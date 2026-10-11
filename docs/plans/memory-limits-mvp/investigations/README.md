@@ -13,23 +13,27 @@ ordinary implementation tests are part of delivering it. A reviewed no-go ends a
 feasibility investigation with evidence and a follow-up decision, never marks the
 parent implementation complete or weakens its acceptance criteria.
 
-| Slice | Work | Entry dependency | Parent delivery |
+| Ticket / slice | Work | Entry dependency | Parent delivery |
 | --- | --- | --- | --- |
-| S1 | Leased redb page/pin/transaction patch within a derived file ceiling | FLA-156 | FLA-149 |
-| S2 | Paged allocator/repair feasibility and recovery proof | S1 | FLA-149 |
-| S3 | Fixed validity codec and dirty/publication seam | Frozen FLA-165 contract; tiny test adapter | FLA-148/160 |
-| S4 | Bounded REST/metadata fixture and patch | FLA-156 | FLA-164 |
-| S5 | Streaming Avro manifests and admitted append/OCC | S4 | FLA-164 |
-| P1 | Sequential object transport with admitted control/part metadata | FLA-156 | FLA-116 |
-| P2 | Admitted Parquet writer and Arrow frame proof | FLA-156 | FLA-159/163 |
-| P3 | Native Kafka receive/decompression pre-growth feasibility | Pinned approved rdkafka sources | FLA-158 |
-| P4a | Existing-format index assembler parity | FLA-156 | FLA-159/163 |
-| P4b | JSON/transform admitted frame adapter | FLA-156 | FLA-158 |
-| R1 | Bounded read/decode backing-owner proof | FLA-156; pinned readers | FLA-161/162 |
-| R2a | Typed query resource contexts and propagation | FLA-156 | FLA-162 |
-| R2b | Bounded parser/optimizer proof | FLA-156 | FLA-162 |
-| R2c | Five representative operator allocation proofs | R2a | FLA-162 |
-| R3 | HTTP/Flight output buffering and transport-copy proof | FLA-156 | FLA-162 |
+| [FLA-167](https://trakkt.app/issues/FLA-167) (S1) | Leased redb page/pin/transaction patch within a derived file ceiling | FLA-156 | FLA-149 |
+| [FLA-168](https://trakkt.app/issues/FLA-168) (S2) | Paged allocator/repair feasibility and recovery proof | S1 | FLA-149 |
+| [FLA-169](https://trakkt.app/issues/FLA-169) (S3) | Fixed validity codec and dirty/publication seam | Frozen FLA-165 contract; tiny test adapter | FLA-148/160 |
+| [FLA-170](https://trakkt.app/issues/FLA-170) (S4) | Bounded REST/metadata fixture and patch | FLA-156 | FLA-164 |
+| [FLA-171](https://trakkt.app/issues/FLA-171) (S5) | Streaming Avro manifests and admitted append/OCC | S4 | FLA-164 |
+| [FLA-172](https://trakkt.app/issues/FLA-172) (P1) | Sequential object transport with admitted control/part metadata | FLA-156 | FLA-116 |
+| [FLA-173](https://trakkt.app/issues/FLA-173) (P2) | Admitted Parquet writer and Arrow frame proof | FLA-156 | FLA-159/163 |
+| [FLA-174](https://trakkt.app/issues/FLA-174) (P3) | Native Kafka receive/decompression pre-growth feasibility | Pinned approved rdkafka sources | FLA-158 |
+| [FLA-175](https://trakkt.app/issues/FLA-175) (P4a) | Existing-format index assembler parity | FLA-156 | FLA-159/163 |
+| [FLA-176](https://trakkt.app/issues/FLA-176) (P4b) | JSON/transform admitted frame adapter | FLA-156 | FLA-158 |
+| [FLA-177](https://trakkt.app/issues/FLA-177) (R1) | Bounded read/decode backing-owner proof | FLA-156; pinned readers | FLA-161/162 |
+| [FLA-178](https://trakkt.app/issues/FLA-178) (R2a) | Typed query resource contexts and propagation | FLA-156 | FLA-162 |
+| [FLA-179](https://trakkt.app/issues/FLA-179) (R2b) | Bounded parser/optimizer proof | FLA-156 | FLA-162 |
+| [FLA-180](https://trakkt.app/issues/FLA-180) (R2c) | Five representative operator allocation proofs | R2a | FLA-162 |
+| [FLA-181](https://trakkt.app/issues/FLA-181) (R3) | HTTP/Flight output buffering and transport-copy proof | FLA-156 | FLA-162 |
+
+All fifteen tickets are published in the project with `agent-ready`, parent links
+and the dependencies above. Readiness describes the scoped task, including its
+required executable tests; it does not mean a delivery dependency has landed.
 
 Read the exact handoffs and source findings:
 
