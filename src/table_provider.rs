@@ -553,6 +553,13 @@ impl SegmentTable {
     ) -> datafusion::common::Result<datafusion::datasource::physical_plan::FileScanConfig> {
         // Build a ParquetSource with the table schema and optional predicate.
         //
+        // Audited against locked DataFusion 55.1.0: new() uses default table
+        // options; try_pushdown_filters() reconciles pushdown with the session
+        // via table || session. create_morselizer() reads reorder, page-index,
+        // and bloom directly from the source. Copy the session's reorder and
+        // page-index flags, retaining the explicit bloom policy below. Passing
+        // table options wholesale would also change unrelated reader settings.
+        //
         // FLA-132: honor the session-level `bloom_filter_on_read = false`
         // (default_session_config, src/lib.rs). A bare `ParquetSource::new()` resets
         // this to DataFusion's default `true`, and — unlike pushdown_filters, which
@@ -570,6 +577,7 @@ impl SegmentTable {
             && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
             .with_bloom_filter_on_read(false)
+            .with_reorder_filters(state.config_options().execution.parquet.reorder_filters)
             .with_enable_page_index(state.config_options().execution.parquet.enable_page_index);
         if let Some(pred) = options.predicate.filter(|_| !complete_columns) {
             source = source.with_predicate(pred);
@@ -681,9 +689,6 @@ impl SegmentTable {
             builder = builder.with_projection_indices(Some(indices.clone()))?;
         }
 
-        // Apply limit pushdown.
-        builder = builder.with_limit(options.limit);
-
         // Provide row-count statistics so DataFusion's AggregateStatistics
         // physical optimiser can replace COUNT(*) with a constant. Only applied
         // in the single-store case (see caller) — the whole-table count is not
@@ -706,7 +711,7 @@ impl SegmentTable {
             });
         }
 
-        Ok(builder.build())
+        Ok(builder.with_limit(options.limit).build())
     }
 }
 

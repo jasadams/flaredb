@@ -255,3 +255,73 @@ async fn warm_cache_preserves_topk_dynamic_filter_and_runtime_row_group_pruning(
         );
     }
 }
+
+fn assert_parquet_filter_options(plan: &dyn ExecutionPlan, reorder: bool) -> usize {
+    use datafusion::datasource::physical_plan::{FileSource, ParquetSource};
+
+    let mut scans = 0;
+    if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
+        // Sort negotiation exposes the actual inner Parquet source, retaining
+        // the options from SegmentTable and physical filter pushdown.
+        let (_, source) = exec
+            .downcast_to_file_source::<ParquetSource>()
+            .expect("sorted fixture must expose its typed Parquet source");
+        let options = &source.table_parquet_options().global;
+        assert_eq!(options.reorder_filters, reorder);
+        assert!(
+            options.pushdown_filters,
+            "optimizer must enable row filtering"
+        );
+        assert!(options.enable_page_index);
+        assert!(!options.bloom_filter_on_read, "preserve FLA-132");
+        assert!(source.filter().is_some());
+        scans += 1;
+    }
+    scans
+        + plan
+            .children()
+            .iter()
+            .map(|child| assert_parquet_filter_options(child.as_ref(), reorder))
+            .sum::<usize>()
+}
+
+#[tokio::test]
+async fn segment_scan_reorders_multiple_filters_from_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let segments = vec![write_segment(&tmp.path().join("even"), 0)];
+    for reorder in [true, false] {
+        let ctx = SessionContext::new_with_config(
+            rust_olap::default_session_config()
+                .with_target_partitions(1)
+                .set_bool("datafusion.execution.parquet.reorder_filters", reorder),
+        );
+        ctx.register_table(
+            "events",
+            Arc::new(SegmentTable::new(
+                schema(),
+                segments.clone(),
+                Arc::new(ParquetMetadataCache::new(64)),
+            )),
+        )
+        .unwrap();
+        let plan = ctx.sql(
+            "SELECT id, value FROM events WHERE id >= 0 AND value >= 139 AND value < 241 ORDER BY id",
+        ).await.unwrap().create_physical_plan().await.unwrap();
+        assert!(assert_parquet_filter_options(plan.as_ref(), reorder) > 0);
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![8, 10, 12], "reorder={reorder}");
+    }
+}
