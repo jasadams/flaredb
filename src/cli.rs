@@ -35,6 +35,22 @@ pub struct Cli {
     #[arg(long, env = "FLAREDB_MEMORY_LIMIT")]
     pub memory_limit: Option<String>,
 
+    /// Effective node envelope; cannot raise detected host/cgroup ceilings.
+    /// Environment: `FLAREDB_MEMORY_ENVELOPE`.
+    #[arg(long)]
+    pub memory_envelope: Option<String>,
+
+    /// Runtime/allocator headroom; defaults to max(64 MiB, 10% of envelope).
+    /// Environment: `FLAREDB_MEMORY_HEADROOM`.
+    #[arg(long)]
+    pub memory_headroom: Option<String>,
+
+    /// Retained ingestion backing cap; writer default 25% of node envelope.
+    /// Environment: `FLAREDB_MEMORY_INGESTION`.
+    /// Minimum 64 MiB. Native Kafka/decoder workspace remains unmanaged.
+    #[arg(long)]
+    pub memory_ingestion: Option<String>,
+
     /// Maximum memory for the star-tree index LRU cache (e.g. 512M, 1G).
     /// Default: 256M. Indexes are loaded lazily on first query and evicted
     /// under memory pressure.
@@ -126,6 +142,53 @@ pub struct Cli {
     /// and `--http` and/or `--flight`. Incompatible with `--load-tables`.
     #[arg(long, env = "FLAREDB_READ_REPLICA")]
     pub read_replica: bool,
+}
+
+/// Resolve startup sources explicitly so CLI/environment provenance is retained.
+pub fn resolve_ingestion_memory(cli: &Cli) -> Result<rust_olap::memory_config::ResolvedProfile> {
+    use rust_olap::memory_config::{
+        NodeEnvelope, RuntimeRole, ValueSources, resolve_ingestion_profile,
+    };
+    let detected = rust_olap::memory_config::detector::detect_system()?;
+    tracing::info!(observations = ?detected.observations, "Node memory discovery (shared ceilings, hidden ancestors may be unknown)");
+    let sources = |cli: &Option<String>, variable: &str| -> Result<ValueSources> {
+        if cli.is_some() {
+            return Ok(ValueSources {
+                cli: cli.clone(),
+                environment: None,
+                default: None,
+            });
+        }
+        let environment = match std::env::var(variable) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error).with_context(|| format!("invalid {variable}")),
+        };
+        Ok(ValueSources {
+            cli: cli.clone(),
+            environment,
+            default: None,
+        })
+    };
+    let profile = resolve_ingestion_profile(
+        NodeEnvelope {
+            host_bytes: detected.host_bytes,
+            cgroup_bytes: detected.cgroup_bytes,
+            explicit: sources(&cli.memory_envelope, "FLAREDB_MEMORY_ENVELOPE")?,
+        },
+        sources(&cli.memory_headroom, "FLAREDB_MEMORY_HEADROOM")?,
+        if cli.read_replica {
+            RuntimeRole::Replica
+        } else {
+            RuntimeRole::Writer
+        },
+        sources(&cli.memory_ingestion, "FLAREDB_MEMORY_INGESTION")?,
+    )?;
+    tracing::info!(envelope = profile.envelope(), terms = ?profile.terms(), groups = ?profile.groups(), "Retained ingestion memory profile");
+    tracing::info!(
+        "Unmanaged memory: Kafka native fetch/receive/decompression and metadata; decoder/transform transient workspace; authoritative PK maps and validity bitmaps; query computation; caches; sealing/index/upload workspace; background tasks. Retained backing credit is not an RSS ceiling."
+    );
+    Ok(profile)
 }
 
 /// Parse a human-readable memory size string into bytes.

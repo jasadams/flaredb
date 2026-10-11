@@ -30,6 +30,43 @@ use crate::ingestion::mutable_segment::MutableSegment;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::{AggregationRequest, Segment};
 
+/// A publication conflict occurs before execution and permits a fresh capture.
+#[derive(Debug)]
+struct PublicationConflict(String);
+impl fmt::Display for PublicationConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for PublicationConflict {}
+
+pub(crate) fn publication_conflict(message: impl Into<String>) -> DataFusionError {
+    DataFusionError::External(Box::new(PublicationConflict(message.into())))
+}
+
+/// Only conflicts produced by the capture checks retry; storage/query failures
+/// remain errors. Each attempt prepares outside the publication fence and owns
+/// its buffers until the attempt ends. Awaiting backoff allows cancellation.
+pub(crate) async fn retry_publication_capture<T, F, Fut>(mut capture: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    const MAX_ATTEMPTS: u32 = 128;
+    for attempt in 0..MAX_ATTEMPTS - 1 {
+        match capture().await {
+            Err(DataFusionError::External(error)) if error.is::<PublicationConflict>() => {
+                tokio::time::sleep(std::time::Duration::from_millis(u64::from(
+                    (attempt + 1).min(10),
+                )))
+                .await;
+            }
+            result => return result,
+        }
+    }
+    capture().await
+}
+
 /// Default cap on concurrent segment Parquet scans during a query's fan-out.
 /// These scans are I/O-bound on object storage, so the cap is deliberately
 /// higher than the CPU count (threads mostly wait on S3); it bounds how many
@@ -1289,14 +1326,16 @@ async fn execute_scan_query(
         .await?;
     }
 
-    // HLL consumes this same filtered provider stream batch by batch. Only
-    // sketches/group keys remain resident, not the entire raw input.
-    let raw_for_hll = if has_hll {
+    // Retain the HLL branch's frozen plan and admission while the ordinary
+    // aggregate reaches EOF. Creating its stream earlier can eagerly start
+    // storage work before that branch completes. HLL later consumes batches
+    // incrementally, retaining only sketches and group keys.
+    let hll_input = if has_hll {
         let select_exprs: Vec<Expr> = hll_column_names(request)
             .iter()
             .map(|column| crate::segment_query::storage_column(*column))
             .collect();
-        Some(df.clone().select(select_exprs)?.execute_stream().await?)
+        Some(df.clone().select(select_exprs)?)
     } else {
         None
     };
@@ -1347,8 +1386,9 @@ async fn execute_scan_query(
         }
     };
 
-    if let Some(mut stream) = raw_for_hll {
+    if let Some(hll_input) = hll_input {
         use futures::TryStreamExt as _;
+        let mut stream = hll_input.execute_stream().await?;
         let hll_aggs: Vec<_> = request
             .aggregates
             .iter()
@@ -1546,6 +1586,7 @@ pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     mutable_segments: Option<MutableSegmentsRegistry>,
+    table_providers: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
     /// In-memory bitmap registry for upsert invalidation bitmaps.
     /// When present, bitmap lookups avoid disk I/O entirely.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
@@ -1601,6 +1642,21 @@ struct TableIndexInputs<'a> {
     index_catalog: &'a Arc<dyn crate::index_catalog::IndexCatalog>,
 }
 
+struct OwnedQueryInputs {
+    schema: SchemaRef,
+    star_tree: Option<crate::star_tree::config::StarTreeConfig>,
+    metas: Vec<crate::catalog::SegmentMetadata>,
+    inverted: Option<Arc<[String]>>,
+    bloom: Option<Arc<[String]>>,
+    indexes: Arc<dyn crate::index_catalog::IndexCatalog>,
+}
+struct HybridSelection {
+    provider: Option<Arc<crate::ingestion::mutable_table_provider::MutableTableProvider>>,
+    published: Option<HashSet<String>>,
+    cold: Vec<Arc<dyn Segment>>,
+    local: Vec<crate::catalog::SegmentMetadata>,
+}
+
 impl SegmentQueryPlanner {
     /// Create a new `SegmentQueryPlanner` with shared index caches.
     pub fn new(
@@ -1615,6 +1671,7 @@ impl SegmentQueryPlanner {
             catalog,
             data_dir,
             mutable_segments: None,
+            table_providers: None,
             bitmap_registry: None,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
             index_cache,
@@ -1655,6 +1712,234 @@ impl SegmentQueryPlanner {
     pub fn with_iceberg_sink(mut self, sink: Arc<crate::iceberg_sink::IcebergSink>) -> Self {
         self.iceberg_sink = Some(sink);
         self
+    }
+
+    fn owned_query_inputs(&self, name: &str) -> Result<OwnedQueryInputs> {
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|error| DataFusionError::Execution(format!("catalog poisoned: {error}")))?;
+        let table = catalog
+            .get_table(name)
+            .ok_or_else(|| DataFusionError::Plan(format!("table '{name}' not found")))?;
+        let inputs = OwnedQueryInputs {
+            schema: Arc::clone(table.schema()),
+            star_tree: table.star_tree_config().cloned(),
+            metas: table.segments().to_vec(),
+            inverted: table.inverted_index_columns().map(Arc::<[String]>::from),
+            bloom: Some(Arc::from(table.bloom_filter_column_names())),
+            indexes: Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
+                name, table,
+            )),
+        };
+        drop(catalog);
+        Ok(inputs)
+    }
+
+    async fn select_hybrid_input(
+        &self,
+        name: &str,
+        metas: Vec<crate::catalog::SegmentMetadata>,
+    ) -> Result<HybridSelection> {
+        let provider = self.table_providers.as_ref().and_then(|registry| {
+            crate::ingestion::mutable_table_provider::get_table_provider(registry, name)
+        });
+        let published = provider
+            .as_ref()
+            .map(|provider| {
+                let _publication =
+                    provider
+                        .publication_fence()
+                        .try_lock()
+                        .map_err(|error| match error {
+                            std::sync::TryLockError::WouldBlock => {
+                                publication_conflict("table publication busy; retry query")
+                            }
+                            std::sync::TryLockError::Poisoned(error) => DataFusionError::Execution(
+                                format!("table publication poisoned: {error}"),
+                            ),
+                        })?;
+                provider
+                    .published_segment_ids_unfenced()
+                    .map_err(|error| DataFusionError::External(error.into()))
+            })
+            .transpose()?;
+        let planning = match &published {
+            Some(published) => metas
+                .into_iter()
+                .filter(|meta| published.contains(&meta.id))
+                .collect(),
+            None => metas,
+        };
+        let before = self.hybrid_read_stamp(name).await;
+        if let (Some(published), Some((_, committed))) = (&published, &before)
+            && !committed.is_subset(published)
+        {
+            return Err(publication_conflict(
+                "cold input is not yet locally published; retry query",
+            ));
+        }
+        let (cold, local) = self.owned_hybrid_split(name, planning).await;
+        if before != self.hybrid_read_stamp(name).await {
+            return Err(publication_conflict(
+                "cold snapshot changed during hybrid planning; retry query",
+            ));
+        }
+        Ok(HybridSelection {
+            provider,
+            published,
+            cold,
+            local,
+        })
+    }
+
+    fn mutable_query_sources(&self, name: &str) -> Result<Vec<Arc<MutableSegment>>> {
+        let Some(registry) = &self.mutable_segments else {
+            return Ok(Vec::new());
+        };
+        let registry = registry.read().map_err(|error| {
+            DataFusionError::Execution(format!("mutable registry poisoned: {error}"))
+        })?;
+        registry.get(name).map_or_else(
+            || Ok(Vec::new()),
+            |segments| {
+                segments
+                    .read()
+                    .map(|segments| segments.clone())
+                    .map_err(|error| {
+                        DataFusionError::Execution(format!("mutable list poisoned: {error}"))
+                    })
+            },
+        )
+    }
+
+    fn capture_local_query_input(
+        &self,
+        name: &str,
+        request: &AggregationRequest,
+        inputs: &OwnedQueryInputs,
+        selection: &HybridSelection,
+    ) -> Result<Vec<Arc<dyn Segment>>> {
+        let sources = self.mutable_query_sources(name)?;
+        let prepared = sources
+            .iter()
+            .map(|segment| {
+                segment
+                    .prepare_publication_snapshot(request)
+                    .map_err(|error| DataFusionError::External(error.into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let _publication = selection
+            .provider
+            .as_ref()
+            .map(|provider| {
+                provider.publication_fence().lock().map_err(|error| {
+                    DataFusionError::Execution(format!("publication fence poisoned: {error}"))
+                })
+            })
+            .transpose()?;
+        self.recheck_catalog_generation(name, &inputs.metas)?;
+        if let (Some(provider), Some(expected)) = (&selection.provider, &selection.published)
+            && &provider
+                .published_segment_ids_unfenced()
+                .map_err(|error| DataFusionError::External(error.into()))?
+                != expected
+        {
+            return Err(publication_conflict(
+                "provider publication changed during hybrid planning; retry query",
+            ));
+        }
+        let current = self.mutable_query_sources(name)?;
+        let same_sources = current.len() == sources.len()
+            && current
+                .iter()
+                .zip(&sources)
+                .all(|(current, captured)| Arc::ptr_eq(current, captured));
+        if !same_sources
+            || sources
+                .iter()
+                .zip(&prepared)
+                .any(|(source, (generation, _))| source.publication_generation() != *generation)
+        {
+            return Err(publication_conflict(
+                "mutable publication changed during hybrid capture; retry query",
+            ));
+        }
+        let mut segments = self.build_cached_segments(
+            name,
+            &selection.local,
+            &inputs.schema,
+            &TableIndexInputs {
+                star_tree_config: inputs.star_tree.as_ref(),
+                inverted_columns: inputs.inverted.as_ref(),
+                bloom_columns: inputs.bloom.as_ref(),
+                index_catalog: &inputs.indexes,
+            },
+        )?;
+        segments.extend(prepared.into_iter().map(|(_, snapshot)| snapshot));
+        Ok(segments)
+    }
+
+    async fn capture_owned_query_segments(
+        &self,
+        node: &SegmentQueryNode,
+    ) -> Result<Vec<Arc<dyn Segment>>> {
+        retry_publication_capture(|| self.capture_owned_query_attempt(node)).await
+    }
+
+    async fn capture_owned_query_attempt(
+        &self,
+        node: &SegmentQueryNode,
+    ) -> Result<Vec<Arc<dyn Segment>>> {
+        let inputs = self.owned_query_inputs(node.table_name())?;
+        let selection = self
+            .select_hybrid_input(node.table_name(), inputs.metas.clone())
+            .await?;
+        let planner = self.clone();
+        let name = node.table_name().to_owned();
+        let request = node.request().clone();
+        tokio::task::spawn_blocking(move || {
+            let mut segments =
+                planner.capture_local_query_input(&name, &request, &inputs, &selection)?;
+            segments.extend(selection.cold);
+            Ok(segments)
+        })
+        .await
+        .map_err(|error| {
+            DataFusionError::Execution(format!("native provider construction failed: {error}"))
+        })?
+    }
+
+    async fn hybrid_read_stamp(&self, table: &str) -> Option<(Option<i64>, HashSet<String>)> {
+        let sink = self.iceberg_sink.as_ref()?;
+        Some((
+            sink.current_snapshot_id(table).await,
+            sink.committed_segment_ids(table).await,
+        ))
+    }
+
+    fn recheck_catalog_generation(
+        &self,
+        table_name: &str,
+        expected: &[crate::catalog::SegmentMetadata],
+    ) -> Result<()> {
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|error| DataFusionError::Execution(format!("catalog poisoned: {error}")))?;
+        let table = catalog.get_table(table_name).ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "table '{table_name}' retired during hybrid planning"
+            ))
+        })?;
+        let unchanged = table.segments() == expected;
+        drop(catalog);
+        if !unchanged {
+            return Err(publication_conflict(
+                "catalog publication changed during hybrid planning; retry query",
+            ));
+        }
+        Ok(())
     }
 
     /// Phase 4 hybrid split for an owned table's sealed segments.
@@ -1821,6 +2106,16 @@ impl SegmentQueryPlanner {
         self
     }
 
+    /// Use the storage provider's table-local publication fence during capture.
+    #[must_use]
+    pub fn with_table_providers(
+        mut self,
+        providers: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+    ) -> Self {
+        self.table_providers = Some(providers);
+        self
+    }
+
     /// Attach a mutable segments registry so the planner can include
     /// in-flight streaming data in query results.
     ///
@@ -1895,6 +2190,27 @@ impl SegmentQueryPlanner {
     /// Uses two-phase locking: first checks with a read lock whether all
     /// segments are cached (fast path for concurrent readers), only
     /// escalates to a write lock when there are cache misses.
+    fn capture_cached_publication(
+        cache: &HashMap<String, Arc<ParquetSegment>>,
+        table: &str,
+        metas: &[crate::catalog::SegmentMetadata],
+    ) -> Result<Vec<Arc<dyn Segment>>> {
+        metas
+            .iter()
+            .map(|meta| {
+                let segment = &cache[&format!("{table}/{}", meta.id)];
+                if segment.has_validity_bitmap() {
+                    segment
+                        .publication_snapshot()
+                        .map(|snapshot| Arc::new(snapshot) as Arc<dyn Segment>)
+                        .map_err(|error| DataFusionError::External(error.into()))
+                } else {
+                    Ok(Arc::clone(segment) as Arc<dyn Segment>)
+                }
+            })
+            .collect()
+    }
+
     fn build_cached_segments(
         &self,
         table_name: &str,
@@ -1920,7 +2236,7 @@ impl SegmentQueryPlanner {
                     && current.parquet_location == expected.parquet_location
             });
             if !unchanged {
-                return Err(DataFusionError::Plan(format!(
+                return Err(publication_conflict(format!(
                     "segment '{}' storage snapshot changed during planning; retry query",
                     expected.id
                 )));
@@ -1950,17 +2266,10 @@ impl SegmentQueryPlanner {
         };
 
         if all_cached {
-            // Fast path: serve entirely from read lock, no write contention.
             let cache = self.segment_cache.read().map_err(|e| {
                 DataFusionError::Internal(format!("segment cache lock poisoned: {e}"))
             })?;
-            return Ok(segment_metas
-                .iter()
-                .map(|seg| {
-                    let key = format!("{table_name}/{}", seg.id);
-                    Arc::clone(&cache[&key]) as Arc<dyn Segment>
-                })
-                .collect());
+            return Self::capture_cached_publication(&cache, table_name, segment_metas);
         }
 
         // Slow path: write lock to populate cache misses and evict stale entries.
@@ -2005,13 +2314,7 @@ impl SegmentQueryPlanner {
             cache.insert(key, Arc::new(ps));
         }
 
-        let segments: Vec<Arc<dyn Segment>> = segment_metas
-            .iter()
-            .map(|seg| {
-                let key = format!("{table_name}/{}", seg.id);
-                Arc::clone(&cache[&key]) as Arc<dyn Segment>
-            })
-            .collect();
+        let segments = Self::capture_cached_publication(&cache, table_name, segment_metas)?;
 
         // Drop the write lock before returning to minimize hold time.
         drop(cache);
@@ -2143,76 +2446,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             return Ok(Some(Arc::new(exec)));
         }
 
-        let (
-            table_schema,
-            star_tree_config,
-            segment_metas,
-            inverted_columns,
-            bloom_columns,
-            index_catalog,
-        ) = {
-            let cat = self.catalog.read().map_err(|e| {
-                DataFusionError::Internal(format!("failed to acquire catalog read lock: {e}"))
-            })?;
-            let table = cat.get_table(query_node.table_name()).ok_or_else(|| {
-                DataFusionError::Plan(format!("table '{}' not found", query_node.table_name()))
-            })?;
-            // Build the per-table index overlay from catalog ground truth so
-            // segment index resolution routes through the shared catalog seam
-            // (FLA Phase 1). Rebuilt per plan; pure function of TableMetadata.
-            let index_catalog: Arc<dyn crate::index_catalog::IndexCatalog> =
-                Arc::new(crate::index_catalog::ManifestIndexCatalog::from_table(
-                    query_node.table_name(),
-                    table,
-                ));
-            (
-                Arc::clone(table.schema()),
-                table.star_tree_config().cloned(),
-                table.segments().to_vec(),
-                table.inverted_index_columns().map(Arc::<[String]>::from),
-                Some(Arc::<[String]>::from(table.bloom_filter_column_names())),
-                index_catalog,
-            )
-        };
-
-        // Phase 4 hybrid split: committed sealed segments → owned Iceberg
-        // star-tree (cold); only the uncommitted tail stays local.
-        let (cold_iceberg, local_metas) = self
-            .owned_hybrid_split(query_node.table_name(), segment_metas)
-            .await;
-
-        let planner = self.clone();
-        let table_name = query_node.table_name().to_owned();
-        let mut segments: Vec<Arc<dyn Segment>> = tokio::task::spawn_blocking(move || {
-            planner.build_cached_segments(
-                &table_name,
-                &local_metas,
-                &table_schema,
-                &TableIndexInputs {
-                    star_tree_config: star_tree_config.as_ref(),
-                    inverted_columns: inverted_columns.as_ref(),
-                    bloom_columns: bloom_columns.as_ref(),
-                    index_catalog: &index_catalog,
-                },
-            )
-        })
-        .await
-        .map_err(|error| {
-            DataFusionError::Execution(format!("native provider construction failed: {error}"))
-        })??;
-        // Cold tier: the owned Iceberg star-tree segment(s) for committed data.
-        segments.extend(cold_iceberg);
-
-        // Also add mutable segments if available for this table.
-        if let Some(ms_registry) = &self.mutable_segments
-            && let Ok(registry) = ms_registry.read()
-            && let Some(table_segments) = registry.get(query_node.table_name())
-            && let Ok(segs) = table_segments.read()
-        {
-            for seg in segs.iter() {
-                segments.push(Arc::clone(seg) as Arc<dyn Segment>);
-            }
-        }
+        let segments = self.capture_owned_query_segments(query_node).await?;
 
         let exec = build_local_segment_exec(
             query_node.table_name().to_owned(),
@@ -2265,6 +2499,91 @@ mod tests {
     use crate::segment_query::{AggFunction, AggregateExpr, AggregationRequest, Segment};
 
     use super::*;
+
+    #[tokio::test]
+    async fn publication_capture_retries_only_typed_conflicts() {
+        let attempts = std::cell::Cell::new(0usize);
+        let result = retry_publication_capture(|| {
+            attempts.set(attempts.get() + 1);
+            let generation = attempts.get();
+            async move {
+                if generation < 3 {
+                    Err(publication_conflict("fresh capture required"))
+                } else {
+                    Ok(generation)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, 3);
+        assert_eq!(attempts.get(), 3);
+        let attempts = std::cell::Cell::new(0usize);
+        let error = retry_publication_capture(|| {
+            attempts.set(attempts.get() + 1);
+            async { Err::<(), _>(DataFusionError::Plan("actual storage failure".to_owned())) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1);
+        assert!(error.to_string().contains("actual storage failure"));
+    }
+
+    #[tokio::test]
+    async fn fresh_catalog_capture_recovers_a_real_generation_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let planner = planner_at(dir.path().to_path_buf());
+        planner
+            .catalog
+            .write()
+            .unwrap()
+            .create_table("events", raw_table_schema())
+            .unwrap();
+        let stale = planner.owned_query_inputs("events").unwrap();
+        planner
+            .catalog
+            .write()
+            .unwrap()
+            .add_segment("events", seg_meta("new"))
+            .unwrap();
+        let attempts = std::cell::Cell::new(0usize);
+        let captured = retry_publication_capture(|| {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            let inputs = if attempt == 0 {
+                Ok(stale.metas.clone())
+            } else {
+                planner
+                    .owned_query_inputs("events")
+                    .map(|inputs| inputs.metas)
+            };
+            let result = inputs.and_then(|metas| {
+                planner.recheck_catalog_generation("events", &metas)?;
+                Ok(metas)
+            });
+            std::future::ready(result)
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].id, "new");
+    }
+
+    #[tokio::test]
+    async fn publication_capture_backoff_is_cancellable() {
+        let attempts = std::cell::Cell::new(0usize);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(15),
+            retry_publication_capture(|| {
+                attempts.set(attempts.get() + 1);
+                async { Err::<(), _>(publication_conflict("concurrent publication")) }
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!((1..128).contains(&attempts.get()));
+    }
 
     // ─── SegmentQueryNode tests ────────────────────────────────────────
 
@@ -3017,6 +3336,59 @@ mod tests {
             // Single-copy committed segment: data lives in Iceberg (S3 URL).
             parquet_location: Some("s3://warehouse/wh/events/data-0.parquet".to_owned()),
         }
+    }
+
+    #[tokio::test]
+    async fn hybrid_generation_recheck_rejects_concurrent_cold_catalog_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let planner = planner_at(tmp.path().to_path_buf());
+        let old = seg_meta("cold_old");
+        {
+            let mut catalog = planner.catalog.write().unwrap();
+            catalog
+                .create_table(
+                    "events",
+                    Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                )
+                .unwrap();
+            catalog.add_segment("events", old.clone()).unwrap();
+        }
+        let expected = vec![old];
+        planner
+            .recheck_catalog_generation("events", &expected)
+            .unwrap();
+        let catalog = Arc::clone(&planner.catalog);
+        let (published, observed) = tokio::sync::oneshot::channel();
+        let writer = std::thread::spawn(move || {
+            catalog
+                .write()
+                .unwrap()
+                .add_segment("events", seg_meta("cold_new"))
+                .unwrap();
+            published.send(()).unwrap();
+        });
+        // A split selected before the asynchronous cold phase cannot discard
+        // a later cold addition merely because its local-tail list is unchanged.
+        let (_, local) = planner.owned_hybrid_split("events", expected.clone()).await;
+        observed.await.unwrap();
+        writer.join().unwrap();
+        assert_eq!(local, expected);
+        assert!(
+            planner
+                .recheck_catalog_generation("events", &expected)
+                .is_err()
+        );
+        let fresh = planner
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .unwrap()
+            .segments()
+            .to_vec();
+        planner
+            .recheck_catalog_generation("events", &fresh)
+            .unwrap();
     }
 
     /// The single-copy writer builds a per-segment `startree.idx` on local disk

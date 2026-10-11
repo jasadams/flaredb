@@ -136,7 +136,7 @@ pub fn resolve_validity(
 /// shared store. Synchronous (local write only); the async publish happens at the
 /// call site from the returned pairs.
 #[allow(clippy::significant_drop_tightening)]
-pub(crate) fn flush_dirty_bitmaps(
+pub fn flush_dirty_bitmaps(
     registry: &BitmapRegistry,
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -157,11 +157,13 @@ pub(crate) fn flush_dirty_bitmaps(
 
         table_bitmaps
             .iter()
-            .filter_map(|(seg_id, bitmap_lock)| {
-                let bitmap = bitmap_lock.read().ok()?;
-                Some((seg_id.clone(), bitmap.clone()))
+            .map(|(segment_id, bitmap_lock)| {
+                let bitmap = bitmap_lock.read().map_err(|error| {
+                    anyhow::anyhow!("validity bitmap poisoned for '{segment_id}': {error}")
+                })?;
+                Ok((segment_id.clone(), bitmap.clone()))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?
     };
 
     if bitmaps_snapshot.is_empty() {
@@ -200,6 +202,11 @@ pub(crate) fn flush_dirty_bitmaps(
             bitmap
                 .serialize_into(&mut writer)
                 .with_context(|| format!("failed to serialize bitmap to {}", tmp_path.display()))?;
+            std::io::Write::flush(&mut writer).context("failed to flush validity bitmap")?;
+            writer
+                .get_ref()
+                .sync_all()
+                .context("failed to sync validity bitmap")?;
         }
         std::fs::rename(&tmp_path, &bitmap_path).with_context(|| {
             format!(
@@ -208,6 +215,8 @@ pub(crate) fn flush_dirty_bitmaps(
                 bitmap_path.display()
             )
         })?;
+
+        std::fs::File::open(&segment_dir)?.sync_all()?;
 
         // Update the catalog's invalid_row_count for this segment.
         let valid_rows = usize::try_from(bitmap.len()).context("bitmap length exceeds usize")?;

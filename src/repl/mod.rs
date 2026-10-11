@@ -61,6 +61,8 @@ pub struct IndexCaches {
 
 /// Mutable REPL state shared across command handlers.
 pub struct ReplState {
+    pub ingestion_budget: Option<rust_olap::memory_budget::Budget>,
+    pub ingestion_runtime: Option<Arc<rust_olap::ingestion::task::IngestionRuntime>>,
     pub active_ingestions: HashMap<String, ActiveIngestion>,
     pub indexer: BackgroundIndexer,
     pub retention_task: BackgroundRetentionTask,
@@ -183,6 +185,8 @@ impl ReplState {
         };
 
         Self {
+            ingestion_budget: None,
+            ingestion_runtime: None,
             active_ingestions: HashMap::new(),
             indexer: BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
                 .with_object_store_config(object_store_config.clone()),

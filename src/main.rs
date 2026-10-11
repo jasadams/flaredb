@@ -23,7 +23,10 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::topk_pushdown::TopKPushdown;
 
-use cli::{Cli, parse_memory_size, resolve_column_cache_size, resolve_memory_limit};
+use cli::{
+    Cli, parse_memory_size, resolve_column_cache_size, resolve_ingestion_memory,
+    resolve_memory_limit,
+};
 use recovery::{recover_indexes, recover_ingestions};
 use repl::{ReplState, repl_loop, spawn_task_monitor};
 use table_config_loader::load_table_configs;
@@ -41,6 +44,8 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let ingestion_profile = resolve_ingestion_memory(&cli)?;
+    let memory_budgets = rust_olap::memory_budget::MemoryBudgets::new(&ingestion_profile);
     let start_time = Instant::now();
 
     let metrics_handle = {
@@ -184,6 +189,8 @@ async fn main() -> Result<()> {
         },
     );
 
+    repl_state.ingestion_budget = memory_budgets.budget(rust_olap::memory_config::Group::Ingestion);
+
     if column_cache_bytes > 0 {
         repl_state.set_decoded_column_cache(Arc::clone(&column_cache));
     }
@@ -286,6 +293,7 @@ async fn main() -> Result<()> {
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&parquet_metadata_cache))
     .with_mutable_segments(Arc::clone(&repl_state.mutable_segments_registry))
+    .with_table_providers(Arc::clone(&repl_state.table_provider_registry))
     .with_bitmap_registry(Arc::clone(&repl_state.bitmap_registry))
     .with_iceberg_segment_source(Arc::clone(&iceberg_source));
     if let Some(ref s3_config) = object_store_config {
@@ -383,9 +391,10 @@ async fn main() -> Result<()> {
         spawn_task_monitor("compaction", h, &task_health);
     }
 
-    if memory_limit_bytes > 0 {
-        let mut monitor =
-            rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(memory_limit_bytes);
+    {
+        let mut monitor = rust_olap::ingestion::memory_pressure::MemoryPressureMonitor::new(
+            ingestion_profile.envelope(),
+        );
         repl_state.memory_pressure_flag = monitor.pressure_level();
         monitor.start();
         if let Some(h) = monitor.take_handle() {
@@ -945,6 +954,11 @@ fn run_background_recovery(
 /// Orderly shutdown of ingestion tasks and background workers owned by
 /// `repl_state`.
 async fn shutdown_repl_state(repl_state: &mut ReplState) {
+    for ingestion in repl_state.active_ingestions.values() {
+        for task in &ingestion.tasks {
+            task.request_shutdown();
+        }
+    }
     for (table_name, mut ingestion) in repl_state.active_ingestions.drain() {
         for (i, task) in ingestion.tasks.iter_mut().enumerate() {
             if let Err(e) = task.shutdown().await {
@@ -953,6 +967,11 @@ async fn shutdown_repl_state(repl_state: &mut ReplState) {
                 );
             }
         }
+    }
+    if let Some(runtime) = &repl_state.ingestion_runtime
+        && let Err(error) = runtime.shutdown().await
+    {
+        eprintln!("Warning: ingestion runtime shutdown failed: {error:#}");
     }
     match repl_state.mutable_segments_registry.write() {
         Ok(mut registry) => registry.clear(),

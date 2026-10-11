@@ -111,10 +111,82 @@ pub struct CommittedDataFile {
     pub segment_id: String,
     /// The data file's object-store URL (e.g. `s3://bucket/wh/…parquet`).
     pub url: String,
-    /// Row count of the data file (from the scan task; 0 if unreported).
+    /// Physical row count of the complete data file.
     pub record_count: u64,
     /// Data file size in bytes.
     pub size_bytes: u64,
+}
+
+/// One immutable Iceberg metadata generation captured for recovery or hydration.
+///
+/// Files, configuration and offsets are resolved from the same loaded table.
+/// Data files are ordered by their append ancestry, oldest first. This owned
+/// append-only history is also the durable upsert truth: shared validity pointers
+/// may describe a newer mutable writer generation and must not filter it.
+#[derive(Debug)]
+pub struct CommittedSnapshot {
+    table: Table,
+    pub snapshot_id: Option<i64>,
+    pub data_files: Vec<CommittedDataFile>,
+    pub watermark: Option<OffsetWatermark>,
+    pub schema: SchemaRef,
+    pub upsert_config: Option<UpsertConfig>,
+    pub star_tree_config: Option<StarTreeConfig>,
+}
+
+/// Reconstructed storage state; installing it into a live provider belongs to
+/// recovery, after reconciling any local-tail segments.
+#[derive(Debug)]
+pub struct CommittedUpsertState {
+    pub manager: crate::upsert::manager::PartitionUpsertManager,
+    /// Every committed segment is present, including fully superseded segments.
+    pub validity: Vec<(String, roaring::RoaringBitmap)>,
+}
+
+impl CommittedSnapshot {
+    /// Read PK columns in the captured file's physical row order. No publication
+    /// fence may be held while this storage I/O runs.
+    ///
+    /// # Errors
+    /// The file is outside this generation, or its data cannot be read.
+    pub async fn read_pk_batches(
+        &self,
+        file: &CommittedDataFile,
+        pk_columns: &[String],
+    ) -> Result<Vec<RecordBatch>> {
+        anyhow::ensure!(
+            self.data_files.iter().any(|captured| {
+                captured.segment_id == file.segment_id && captured.url == file.url
+            }),
+            "PK read is outside the captured Iceberg generation"
+        );
+        read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await
+    }
+
+    /// Rebuild winners from committed physical rows, ignoring unbound local or
+    /// shared bitmap caches. Only one file's PK batches are retained at a time;
+    /// the existing PK index and bitmap representation remain storage-owned.
+    ///
+    /// # Errors
+    /// A committed file cannot be read or contains invalid primary keys.
+    pub async fn rebuild_upsert(&self, pk_columns: &[String]) -> Result<CommittedUpsertState> {
+        let mut manager = crate::upsert::manager::PartitionUpsertManager::new(pk_columns.to_vec());
+        for file in &self.data_files {
+            let batches = read_pk_columns_via_file_io(&self.table, &file.url, pk_columns).await?;
+            manager.index_segment_batches(&file.segment_id, &batches, None)?;
+        }
+        let mut winners = manager.valid_doc_ids_by_segment();
+        let validity = self
+            .data_files
+            .iter()
+            .map(|file| {
+                // Absence means every physical row was superseded, not all-valid.
+                let bitmap = winners.remove(&file.segment_id).unwrap_or_default();
+                (file.segment_id.clone(), bitmap)
+            })
+            .collect();
+        Ok(CommittedUpsertState { manager, validity })
+    }
 }
 
 /// A table's Parquet write-tuning config (single-copy sealed storage, step 1).
@@ -380,6 +452,63 @@ impl IcebergSink {
         }
     }
 
+    /// Establish required upsert metadata before the first data publication.
+    /// Callers must propagate failure and must not commit upsert data until this
+    /// succeeds; replicas select their validity reconstruction from this property.
+    ///
+    /// # Errors
+    /// Table creation or durable property publication fails.
+    pub async fn prepare_upsert_table(
+        &self,
+        table: &str,
+        schema: &ArrowSchema,
+        config: &UpsertConfig,
+    ) -> Result<()> {
+        config.validate(&Arc::new(schema.clone()))?;
+        self.ensure_table(table, schema).await?;
+        self.set_table_upsert_config(table, config).await
+    }
+
+    /// Capture the complete committed generation without mixing separate catalog
+    /// loads for files, configuration or recovery offsets.
+    ///
+    /// # Errors
+    /// Catalog failures, malformed owned metadata, incomplete ancestry, or file
+    /// planning failures. Only a genuinely absent table returns `None`.
+    pub async fn capture_committed_snapshot(
+        &self,
+        table: &str,
+    ) -> Result<Option<CommittedSnapshot>> {
+        if !self.catalog.namespace_exists(&self.namespace).await? {
+            return Ok(None);
+        }
+        let ident = self.table_ident(table);
+        if !self.catalog.table_exists(&ident).await? {
+            return Ok(None);
+        }
+        let captured = self.catalog.load_table(&ident).await?;
+        let (segment_ids, watermark) = committed_ancestry(&captured)?;
+        let data_files = committed_files_in_table(&captured, &segment_ids).await?;
+        let properties = captured.metadata().properties();
+        let upsert_config = properties
+            .get(PROP_UPSERT_CONFIG)
+            .map(|json| serde_json::from_str(json).context("decode committed upsert config"))
+            .transpose()?;
+        let star_tree_config = properties
+            .get(PROP_STAR_TREE_CONFIG)
+            .map(|json| serde_json::from_str(json).context("decode committed star-tree config"))
+            .transpose()?;
+        Ok(Some(CommittedSnapshot {
+            snapshot_id: captured.metadata().current_snapshot_id(),
+            schema: declared_arrow_schema(&captured)?,
+            table: captured,
+            data_files,
+            watermark,
+            upsert_config,
+            star_tree_config,
+        }))
+    }
+
     /// Commit a sealed segment: write its rows as an Iceberg data file and append
     /// a snapshot stamped with the watermark, segment id, and schema id.
     ///
@@ -624,61 +753,10 @@ impl IcebergSink {
     /// # Errors
     /// Scan-plan failures.
     pub async fn committed_data_files(&self, table: &str) -> Result<Vec<CommittedDataFile>> {
-        let Ok(tbl) = self.catalog.load_table(&self.table_ident(table)).await else {
-            return Ok(Vec::new());
-        };
-        if tbl.metadata().current_snapshot_id().is_none() {
-            return Ok(Vec::new());
-        }
-        // Authoritative segment ids from the snapshot summaries; the data file is
-        // named `{segment_id}-{count}.parquet`, so we map file → segment id by the
-        // (unique, `-`-anchored) prefix match against this set.
-        let committed: Vec<String> = tbl
-            .metadata()
-            .snapshots()
-            .filter_map(|s| {
-                s.summary()
-                    .additional_properties
-                    .get(PROP_SEGMENT_ID)
-                    .cloned()
-            })
-            .collect();
-        let mut tasks = tbl
-            .scan()
-            .build()
-            .with_context(|| format!("build scan for '{table}'"))?
-            .plan_files()
-            .await
-            .with_context(|| format!("plan files for '{table}'"))?;
-        let mut files = Vec::new();
-        while let Some(task) = tasks.next().await {
-            let task = task.with_context(|| format!("scan task for '{table}'"))?;
-            let url = task.data_file_path().to_owned();
-            let basename = url.rsplit('/').next().unwrap_or(&url);
-            // The segment id is the committed id that prefixes the file name up to
-            // the `-{count}` the writer appends (ids contain no `-`, so the match
-            // is unambiguous).
-            let Some(segment_id) = committed.iter().find(|id| {
-                basename
-                    .strip_prefix(id.as_str())
-                    .is_some_and(|rest| rest.starts_with('-'))
-            }) else {
-                tracing::warn!(
-                    table = %table,
-                    file = %url,
-                    "committed data file does not match any sealed segment id; skipping \
-                     (native-scan would risk double-count)",
-                );
-                continue;
-            };
-            files.push(CommittedDataFile {
-                segment_id: segment_id.clone(),
-                url,
-                record_count: task.record_count().unwrap_or(0),
-                size_bytes: task.length(),
-            });
-        }
-        Ok(files)
+        Ok(self
+            .capture_committed_snapshot(table)
+            .await?
+            .map_or_else(Vec::new, |snapshot| snapshot.data_files))
     }
 
     /// The table's Arrow schema, derived from its current Iceberg schema — what a
@@ -689,15 +767,7 @@ impl IcebergSink {
             .load_table(&self.table_ident(table))
             .await
             .ok()?;
-        let arrow: ArrowSchema = tbl.metadata().current_schema().as_ref().try_into().ok()?;
-        // Restore FlareDB's declared timestamp precision (Iceberg stores µs; the
-        // original ms/second units are recorded in the ts_units property) so the
-        // replica registers tables — and serves queries — in the declared schema.
-        let declared = tbl.metadata().properties().get(PROP_TS_UNITS).map_or_else(
-            || arrow.clone(),
-            |units| crate::iceberg_schema::denormalize_arrow_schema(&arrow, units),
-        );
-        Some(Arc::new(declared))
+        declared_arrow_schema(&tbl).ok()
     }
 
     /// List the owned tables in the sink's namespace (replica table discovery).
@@ -719,10 +789,10 @@ impl IcebergSink {
     /// Each owned table is registered with its Iceberg schema + star-tree config
     /// property and one native-scan catalog segment per committed Iceberg data
     /// file (`parquet_location` = the data-file URL) so `SELECT *` reads committed
-    /// data straight from Iceberg. For UPSERT tables, each segment's validity
-    /// bitmap is loaded from the shared index store (5c.2) into `bitmap_registry`
-    /// so both the native-scan and aggregation paths exclude dead rows (the bitmap
-    /// is positionally aligned to the single Iceberg copy, step 4.1c).
+    /// data straight from Iceberg. For UPSERT tables, validity is reconstructed
+    /// from physical PK rows in the same captured committed generation. Shared
+    /// bitmap pointers may include later uncommitted invalidations and are not
+    /// authoritative for this replica generation.
     ///
     /// # Errors
     /// Catalog init, table listing/creation, or shared-validity load failures.
@@ -736,89 +806,35 @@ impl IcebergSink {
             crate::catalog::Catalog::load(data_dir).context("init replica catalog")?;
         let namespace = self.namespace.to_url_string();
         for table in self.list_owned_tables().await? {
-            let Some(schema) = self.table_arrow_schema(&table).await else {
-                continue; // unreadable schema — skip.
-            };
+            let snapshot = self
+                .capture_committed_snapshot(&table)
+                .await?
+                .with_context(|| format!("replica: owned table '{table}' disappeared"))?;
             catalog
-                .create_table(&table, schema)
+                .create_table(&table, Arc::clone(&snapshot.schema))
                 .with_context(|| format!("replica: create table '{table}'"))?;
-            if let Some(cfg) = self.get_table_star_tree_config(&table).await {
+            if let Some(cfg) = &snapshot.star_tree_config {
                 catalog
                     .set_star_tree_config(&table, cfg.clone())
                     .with_context(|| format!("replica: set star-tree config for '{table}'"))?;
-                // Rebuild the registry's readiness from the shared index store so
-                // the planner serves committed cold data from the owned star-tree.
                 registry
-                    .discover_ready_artifact(OWNED_CATALOG_NAME, &namespace, &table, cfg)
+                    .discover_ready_artifact(OWNED_CATALOG_NAME, &namespace, &table, cfg.clone())
                     .await
                     .with_context(|| format!("replica: discover star-tree for '{table}'"))?;
             }
-
-            let upsert_pk_cols: Option<Vec<String>> =
-                if let Some(upsert_cfg) = self.get_table_upsert_config(&table).await {
-                    let pk = upsert_cfg.primary_key_columns.clone();
-                    catalog
-                        .set_upsert_config(&table, upsert_cfg)
-                        .with_context(|| format!("replica: set upsert config for '{table}'"))?;
-                    Some(pk)
-                } else {
-                    None
-                };
-
-            let committed = self.committed_data_files(&table).await?;
-
-            // UPSERT replica validity (Phase 5a, fix B): reconstruct each segment's
-            // validity from GROUND TRUTH rather than the shared/published bitmaps
-            // (which are only published at flush and can lag the writer's live
-            // state — a stale shared bitmap would resurrect superseded rows). We
-            // rebuild the PK index from the committed data (PK columns streamed
-            // from Iceberg, oldest-first so newer versions win — the same primitive
-            // the writer runs on restart), then derive each segment's
-            // still-current doc-ids. Robust regardless of shared-store freshness.
-            if let Some(ref pk_cols) = upsert_pk_cols {
-                let tbl = self
-                    .catalog
-                    .load_table(&self.table_ident(&table))
-                    .await
-                    .with_context(|| format!("replica: load table '{table}' for PK rebuild"))?;
-                let mut ordered: Vec<&CommittedDataFile> = committed.iter().collect();
-                ordered.sort_by_key(|df| segment_offset(&df.segment_id));
-                let mut mgr = crate::upsert::manager::PartitionUpsertManager::new(pk_cols.clone());
-                for df in ordered {
-                    let batches = read_pk_columns_via_file_io(&tbl, &df.url, pk_cols)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "replica: read PK columns for '{}' from Iceberg",
-                                df.segment_id
-                            )
-                        })?;
-                    mgr.index_segment_batches(&df.segment_id, &batches, None)
-                        .with_context(|| {
-                            format!("replica: index PK batches for '{}'", df.segment_id)
-                        })?;
-                }
-                // Register EVERY committed segment's valid set — including the
-                // EMPTY set for fully-superseded segments. `valid_doc_ids_by_segment`
-                // only returns segments with ≥1 current row, so a segment whose rows
-                // are ALL superseded by later segments is absent from it; without an
-                // explicit empty bitmap the scan finds no validity and serves all of
-                // its (dead) rows. The empty bitmap makes the scan emit zero.
-                let by_segment = mgr.valid_doc_ids_by_segment();
-                for df in &committed {
-                    let bitmap = by_segment.get(&df.segment_id).cloned().unwrap_or_default();
+            if let Some(config) = &snapshot.upsert_config {
+                catalog.set_upsert_config(&table, config.clone())?;
+                let recovered = snapshot.rebuild_upsert(&config.primary_key_columns).await?;
+                for (segment_id, bitmap) in recovered.validity {
                     crate::bitmap_registry::register_bitmap(
                         bitmap_registry,
                         &table,
-                        &df.segment_id,
+                        &segment_id,
                         bitmap,
-                    )
-                    .with_context(|| {
-                        format!("replica: register validity for '{}'", df.segment_id)
-                    })?;
+                    )?;
                 }
             }
-
+            let committed = snapshot.data_files;
             // Single-copy step 2/4.4b: register one native-scan segment per
             // committed Iceberg data file (append-only AND upsert).
             for df in committed {
@@ -845,6 +861,138 @@ impl IcebergSink {
         }
         Ok(catalog)
     }
+}
+
+/// Resolve offsets and append identities from this captured snapshot's ancestry,
+/// excluding detached snapshots. Owned upsert reconstruction requires complete
+/// append history; unsupported deletion/expiration must fail before offsets move.
+fn committed_ancestry(table: &Table) -> Result<(Vec<String>, Option<OffsetWatermark>)> {
+    let mut ids = Vec::new();
+    let mut visited = HashSet::new();
+    let mut segment_ids = HashSet::new();
+    let mut watermark: Option<OffsetWatermark> = None;
+    let mut next = table.metadata().current_snapshot_id();
+    while let Some(id) = next {
+        anyhow::ensure!(visited.insert(id), "cycle in owned snapshot ancestry");
+        let snapshot = table
+            .metadata()
+            .snapshot_by_id(id)
+            .with_context(|| format!("owned snapshot ancestry is missing snapshot {id}"))?;
+        anyhow::ensure!(
+            snapshot.summary().operation == iceberg::spec::Operation::Append,
+            "owned recovery requires append-only snapshot history"
+        );
+        let properties = &snapshot.summary().additional_properties;
+        let segment_id = properties
+            .get(PROP_SEGMENT_ID)
+            .context("owned snapshot is missing its segment identity")?;
+        anyhow::ensure!(
+            segment_ids.insert(segment_id.clone()),
+            "duplicate segment identity in owned snapshot ancestry"
+        );
+        ids.push(segment_id.clone());
+        let encoded = properties
+            .get(PROP_KAFKA_OFFSETS)
+            .context("owned snapshot is missing its Kafka watermark")?;
+        merge_ancestry_watermark(&mut watermark, OffsetWatermark::decode(encoded)?)?;
+        next = snapshot.parent_snapshot_id();
+    }
+    ids.reverse();
+    Ok((ids, watermark))
+}
+
+fn merge_ancestry_watermark(
+    merged: &mut Option<OffsetWatermark>,
+    incoming: OffsetWatermark,
+) -> Result<()> {
+    let Some(current) = merged else {
+        *merged = Some(incoming);
+        return Ok(());
+    };
+    anyhow::ensure!(
+        current.topic == incoming.topic,
+        "owned snapshot ancestry contains different Kafka topics"
+    );
+    for (partition, offset) in incoming.offsets {
+        if let Some((_, prior)) = current.offsets.iter_mut().find(|(p, _)| *p == partition) {
+            *prior = (*prior).max(offset);
+        } else {
+            current.offsets.push((partition, offset));
+        }
+    }
+    current
+        .offsets
+        .sort_unstable_by_key(|(partition, _)| *partition);
+    Ok(())
+}
+
+async fn committed_files_in_table(
+    table: &Table,
+    segment_ids: &[String],
+) -> Result<Vec<CommittedDataFile>> {
+    let Some(snapshot_id) = table.metadata().current_snapshot_id() else {
+        return Ok(Vec::new());
+    };
+    let positions: HashMap<&str, usize> = segment_ids
+        .iter()
+        .enumerate()
+        .map(|(position, id)| (id.as_str(), position))
+        .collect();
+    let mut files = vec![None; segment_ids.len()];
+    let mut tasks = table
+        .scan()
+        .snapshot_id(snapshot_id)
+        .build()?
+        .plan_files()
+        .await?;
+    while let Some(task) = tasks.next().await {
+        let task = task.context("plan committed owned data file")?;
+        anyhow::ensure!(
+            task.deletes().is_empty(),
+            "owned recovery cannot ignore Iceberg deletes"
+        );
+        let url = task.data_file_path();
+        let basename = url
+            .rsplit('/')
+            .next()
+            .context("data file has no basename")?;
+        let (segment_id, _) = basename
+            .strip_suffix(".parquet")
+            .and_then(|name| name.rsplit_once('-'))
+            .context("owned data file has no segment identity")?;
+        let position = *positions
+            .get(segment_id)
+            .context("owned data file is outside the captured append ancestry")?;
+        anyhow::ensure!(
+            files[position].is_none(),
+            "owned segment must have exactly one physical data file"
+        );
+        files[position] = Some(CommittedDataFile {
+            segment_id: segment_id.to_owned(),
+            url: url.to_owned(),
+            record_count: task
+                .record_count()
+                .context("owned file has no physical row count")?,
+            size_bytes: task.file_size_in_bytes(),
+        });
+    }
+    files
+        .into_iter()
+        .map(|file| file.context("owned append ancestry references a missing data file"))
+        .collect()
+}
+
+fn declared_arrow_schema(table: &Table) -> Result<SchemaRef> {
+    let arrow: ArrowSchema = table.metadata().current_schema().as_ref().try_into()?;
+    let declared = table
+        .metadata()
+        .properties()
+        .get(PROP_TS_UNITS)
+        .map_or_else(
+            || arrow.clone(),
+            |units| crate::iceberg_schema::denormalize_arrow_schema(&arrow, units),
+        );
+    Ok(Arc::new(declared))
 }
 
 /// Read a committed Iceberg data file's primary-key columns (in physical row
@@ -889,17 +1037,6 @@ async fn read_pk_columns_via_file_io(
         batches.push(b.with_context(|| format!("read batch from '{url}'"))?);
     }
     Ok(batches)
-}
-
-/// Parse the Kafka offset encoded in a deterministic segment id
-/// (`{table}__p{part}__o{offset}`), for ordering segments oldest-first. Returns
-/// `u64::MAX` for an unparseable id so it sorts last (a malformed id never
-/// silently wins last-writer-wins over a well-formed older segment).
-fn segment_offset(segment_id: &str) -> u64 {
-    segment_id
-        .rsplit_once("__o")
-        .and_then(|(_, off)| off.parse::<u64>().ok())
-        .unwrap_or(u64::MAX)
 }
 
 /// Phase-4 hybrid classifier: return a table's **local-tail** sealed segments.
@@ -1004,6 +1141,223 @@ async fn write_batches_as_data_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn recovery_sink() -> (tempfile::TempDir, IcebergSink, SchemaRef) {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+
+        let directory = tempfile::tempdir().expect("warehouse");
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "owned",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_owned(),
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("warehouse path")
+                        .to_owned(),
+                )]),
+            )
+            .await
+            .expect("memory catalog");
+        let sink = IcebergSink::with_catalog(Arc::new(catalog), "recovery");
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        (directory, sink, schema)
+    }
+
+    fn recovery_upsert_config() -> UpsertConfig {
+        UpsertConfig {
+            mode: crate::upsert::UpsertMode::Full,
+            primary_key_columns: vec!["id".to_owned()],
+            comparison_column: None,
+            max_entries: None,
+        }
+    }
+
+    async fn commit_recovery_rows(
+        sink: &IcebergSink,
+        schema: &SchemaRef,
+        partition: i32,
+        offset: i64,
+        keys: Vec<i64>,
+    ) {
+        use datafusion::arrow::array::Int64Array;
+
+        let batch =
+            RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(keys))])
+                .expect("PK batch");
+        sink.commit_segment(SegmentCommit {
+            table: "events",
+            arrow_schema: schema,
+            batches: &[batch],
+            segment_id: &format!("events__p{partition}__o{offset}"),
+            watermark: &OffsetWatermark::new("source", vec![(partition, offset)]),
+            schema_id: 0,
+            write_config: SegmentWriteConfig::default(),
+        })
+        .await
+        .expect("commit physical PK rows");
+    }
+
+    #[tokio::test]
+    async fn upsert_configuration_is_durable_before_first_data_publication() {
+        let (_directory, sink, schema) = recovery_sink().await;
+        let config = recovery_upsert_config();
+        sink.prepare_upsert_table("events", &schema, &config)
+            .await
+            .expect("prepare required upsert property");
+        let empty = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty.upsert_config, Some(config.clone()));
+        assert!(empty.snapshot_id.is_none());
+        assert!(empty.data_files.is_empty());
+        assert!(empty.watermark.is_none());
+        commit_recovery_rows(&sink, &schema, 0, 10, vec![1]).await;
+        let committed = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.upsert_config, Some(config));
+        assert!(committed.snapshot_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_upsert_configuration_cannot_prepare_data_publication() {
+        let (_directory, sink, schema) = recovery_sink().await;
+        let mut config = recovery_upsert_config();
+        config.primary_key_columns = vec!["missing".to_owned()];
+        assert!(
+            sink.prepare_upsert_table("events", &schema, &config)
+                .await
+                .is_err()
+        );
+        assert!(
+            sink.capture_committed_snapshot("events")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn captured_recovery_preserves_generation_and_all_partition_offsets() {
+        let (_directory, sink, schema) = recovery_sink().await;
+        let config = recovery_upsert_config();
+        sink.prepare_upsert_table("events", &schema, &config)
+            .await
+            .unwrap();
+        commit_recovery_rows(&sink, &schema, 0, 10, vec![1]).await;
+        commit_recovery_rows(&sink, &schema, 1, 7, vec![2]).await;
+        let captured = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .unwrap();
+        // Interleave publication after capturing metadata, before PK I/O. Both
+        // recovery and replica hydration must still reconstruct the old generation.
+        commit_recovery_rows(&sink, &schema, 0, 20, vec![1]).await;
+        let before = captured
+            .rebuild_upsert(&config.primary_key_columns)
+            .await
+            .unwrap();
+        assert_eq!(captured.data_files.len(), 2);
+        assert_eq!(
+            captured.watermark,
+            Some(OffsetWatermark::new("source", vec![(0, 10), (1, 7)]))
+        );
+        assert_eq!(before.manager.len(), 2);
+        assert!(before.validity.iter().all(|(_, bitmap)| bitmap.len() == 1));
+
+        let current = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(captured.snapshot_id, current.snapshot_id);
+        assert_eq!(
+            current.watermark,
+            Some(OffsetWatermark::new("source", vec![(0, 20), (1, 7)]))
+        );
+        let after = current
+            .rebuild_upsert(&config.primary_key_columns)
+            .await
+            .unwrap();
+        assert_eq!(after.manager.len(), 2);
+        assert_eq!(after.validity.len(), 3);
+        assert_eq!(after.validity[0].0, "events__p0__o10");
+        assert!(
+            after.validity[0].1.is_empty(),
+            "fully superseded segment requires explicit empty validity"
+        );
+        assert_eq!(after.validity[1].0, "events__p1__o7");
+        assert_eq!(after.validity[1].1.len(), 1);
+        assert_eq!(after.validity[2].0, "events__p0__o20");
+        assert_eq!(after.validity[2].1.len(), 1);
+
+        let replica_dir = tempfile::tempdir().unwrap();
+        let registry = crate::iceberg_startree::IcebergStarTreeRegistry::new();
+        let bitmaps = crate::bitmap_registry::new_bitmap_registry();
+        let replica = sink
+            .hydrate_replica_catalog(&registry, &bitmaps, replica_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(replica.get_table("events").unwrap().segments().len(), 3);
+        let old_validity =
+            crate::bitmap_registry::get_bitmap(&bitmaps, "events", "events__p0__o10")
+                .expect("replica registers fully superseded segment validity");
+        assert!(old_validity.read().unwrap().is_empty());
+        assert!(
+            captured
+                .read_pk_batches(&current.data_files[2], &config.primary_key_columns)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_validity_uses_physical_positions_and_read_failure_is_fatal() {
+        let (_directory, sink, schema) = recovery_sink().await;
+        let config = recovery_upsert_config();
+        sink.prepare_upsert_table("events", &schema, &config)
+            .await
+            .unwrap();
+        commit_recovery_rows(&sink, &schema, 0, 10, vec![20, 10]).await;
+        commit_recovery_rows(&sink, &schema, 0, 20, vec![20]).await;
+        let captured = sink
+            .capture_committed_snapshot("events")
+            .await
+            .unwrap()
+            .unwrap();
+        let recovered = captured
+            .rebuild_upsert(&config.primary_key_columns)
+            .await
+            .unwrap();
+        assert_eq!(captured.data_files[0].record_count, 2);
+        assert_eq!(recovered.validity[0].1.iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(recovered.validity[1].1.iter().collect::<Vec<_>>(), vec![0]);
+        captured
+            .table
+            .file_io()
+            .delete(&captured.data_files[1].url)
+            .await
+            .unwrap();
+        assert!(
+            captured
+                .rebuild_upsert(&config.primary_key_columns)
+                .await
+                .is_err(),
+            "missing committed data must fail recovery, never become all-valid"
+        );
+    }
 
     #[test]
     fn watermark_round_trips_single_partition() {

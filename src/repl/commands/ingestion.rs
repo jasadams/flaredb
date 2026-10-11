@@ -5,11 +5,7 @@ use anyhow::{Context, Result, bail};
 use datafusion::prelude::SessionContext;
 
 use rust_olap::catalog::Catalog;
-use rust_olap::ingestion::checkpoint::OffsetCheckpoint;
 use rust_olap::ingestion::config::IngestionConfig;
-use rust_olap::ingestion::flush::flush_batches;
-use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::table_provider::SegmentTable;
 
 use crate::recovery::start_ingestion_pipeline;
 use crate::repl::ReplState;
@@ -36,6 +32,10 @@ pub fn handle_ingest(
         }
     }
 
+    if let Some(runtime) = &repl_state.ingestion_runtime {
+        runtime.check_registration(1)?;
+    }
+
     let config = IngestionConfig::new(
         brokers,
         topic.to_owned(),
@@ -47,17 +47,56 @@ pub fn handle_ingest(
         .validate()
         .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
 
-    {
+    let previous_config = catalog
+        .read()
+        .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?
+        .get_table(table_name)
+        .and_then(|table| table.ingestion_config())
+        .cloned();
+    let previous_runtime = repl_state.ingestion_runtime.clone();
+    let prepared =
+        crate::recovery::preflight_ingestion_start(catalog, repl_state, table_name, &config)?;
+    let restore_registrations = capture_table_registrations(ctx, repl_state, table_name)?;
+    let started = (|| -> Result<()> {
+        {
+            let mut cat = catalog
+                .write()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            cat.set_ingestion_config(table_name, config.clone())
+                .context("failed to save ingestion config to catalog")?;
+            cat.save()
+                .context("failed to save catalog after setting ingestion config")?;
+        }
+        if previous_runtime.is_none() {
+            repl_state.ingestion_runtime = Some(Arc::clone(&prepared));
+        }
+        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &config)?;
+        if previous_runtime.is_none() {
+            prepared.start()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = started {
+        // No dispatcher survives failed native preparation. Retire pending
+        // contexts before restoring any registry they reference.
+        prepared.unregister_pending_source(&config)?;
+        repl_state.active_ingestions.remove(table_name);
+        repl_state.ingestion_runtime = previous_runtime;
+        let restored = restore_registrations();
         let mut cat = catalog
             .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.set_ingestion_config(table_name, config.clone())
-            .context("failed to save ingestion config to catalog")?;
+            .map_err(|e| anyhow::anyhow!("catalog rollback poisoned: {e}"))?;
+        if let Some(previous) = previous_config {
+            cat.set_ingestion_config(table_name, previous)?;
+        } else {
+            cat.clear_ingestion_config(table_name)?;
+        }
         cat.save()
-            .context("failed to save catalog after setting ingestion config")?;
+            .context("failed to restore ingestion configuration after refused startup")?;
+        drop(cat);
+        restored.context("failed to restore table registrations after refused startup")?;
+        return Err(error);
     }
-
-    start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &config)?;
 
     let partition_count = repl_state
         .active_ingestions
@@ -66,6 +105,94 @@ pub fn handle_ingest(
     println!("Ingestion started: {topic} ({partition_count} partitions) -> {table_name}");
 
     Ok(())
+}
+
+/// Capture only the table being started. Registry values are cloned handles, so
+/// refusal restores the exact previously published provider/validity identities.
+fn capture_table_registrations(
+    ctx: &SessionContext,
+    state: &ReplState,
+    table: &str,
+) -> Result<impl FnOnce() -> Result<()> + use<>> {
+    let table_ref = format!("public.{table}");
+    let provider = if ctx.table_exist(&table_ref)? {
+        Some(tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(ctx.table_provider(&table_ref))
+        })?)
+    } else {
+        None
+    };
+    let mutable = capture_entry(&state.mutable_segments_registry, table)?;
+    let published = capture_entry(&state.table_provider_registry, table)?;
+    let pk = capture_entry(&state.pk_index_registry, table)?;
+    let bitmaps = capture_entry(&state.bitmap_registry, table)?;
+    let health = capture_health(&state.health_registry, table)?;
+    let ctx = ctx.clone();
+    Ok(move || {
+        // Execute every restore even if one poisoned registry reports an error.
+        let restored = [mutable(), published(), pk(), bitmaps(), health()];
+        let provider_restored = (|| -> Result<()> {
+            ctx.deregister_table(&table_ref)?;
+            if let Some(provider) = provider {
+                ctx.register_table(table_ref, provider)?;
+            }
+            Ok(())
+        })();
+        for result in restored {
+            result?;
+        }
+        provider_restored
+    })
+}
+
+fn capture_health(
+    registry: &rust_olap::health::HealthRegistry,
+    table: &str,
+) -> Result<impl FnOnce() -> Result<()> + use<>> {
+    let prefix = format!("{table}:p");
+    let previous: Vec<_> = registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("ingestion health snapshot poisoned: {e}"))?
+        .iter()
+        .filter(|(name, _)| name.as_str() == table || name.starts_with(&prefix))
+        .map(|(name, health)| (name.clone(), health.clone()))
+        .collect();
+    let table = table.to_owned();
+    let registry = Arc::clone(registry);
+    Ok(move || {
+        let mut registry = registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion health rollback poisoned: {e}"))?;
+        registry.retain(|name, _| name != &table && !name.starts_with(&prefix));
+        registry.extend(previous);
+        drop(registry);
+        Ok(())
+    })
+}
+
+fn capture_entry<T: Clone>(
+    registry: &Arc<RwLock<std::collections::HashMap<String, T>>>,
+    table: &str,
+) -> Result<impl FnOnce() -> Result<()> + use<T>> {
+    let previous = registry
+        .read()
+        .map_err(|e| anyhow::anyhow!("ingestion registration snapshot poisoned: {e}"))?
+        .get(table)
+        .cloned();
+    let registry = Arc::clone(registry);
+    let table = table.to_owned();
+    Ok(move || {
+        let mut registry = registry
+            .write()
+            .map_err(|e| anyhow::anyhow!("ingestion registration rollback poisoned: {e}"))?;
+        if let Some(previous) = previous {
+            registry.insert(table, previous);
+        } else {
+            registry.remove(&table);
+        }
+        drop(registry);
+        Ok(())
+    })
 }
 
 pub async fn handle_stop(
@@ -79,6 +206,9 @@ pub async fn handle_stop(
         .remove(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
 
+    for task in &active.tasks {
+        task.request_shutdown();
+    }
     for (i, task) in active.tasks.iter_mut().enumerate() {
         task.shutdown()
             .await
@@ -93,12 +223,25 @@ pub async fn handle_stop(
         registry.remove(table_name);
     }
 
-    rust_olap::bitmap_registry::remove_table_bitmaps(&repl_state.bitmap_registry, table_name)?;
-
-    rust_olap::ingestion::mutable_table_provider::deregister_table_provider(
+    // Retain the published provider and validity generation for queries and
+    // compaction after stop; rebuilding a local-only SegmentTable would lose
+    // object-store identity and upsert validity.
+    let provider = rust_olap::ingestion::mutable_table_provider::get_table_provider(
         &repl_state.table_provider_registry,
         table_name,
-    )?;
+    )
+    .context("published ingestion provider missing during stop")?;
+    {
+        let _publication = provider
+            .publication_fence()
+            .lock()
+            .map_err(|e| anyhow::anyhow!("publication fence poisoned during stop: {e}"))?;
+        active
+            .mutable_segments
+            .write()
+            .map_err(|e| anyhow::anyhow!("mutable registry poisoned during stop: {e}"))?
+            .clear();
+    }
 
     {
         let mut cat = catalog
@@ -110,51 +253,12 @@ pub async fn handle_stop(
             .context("failed to save catalog after clearing ingestion config")?;
     }
 
-    let (table_schema, segment_dirs) = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .with_context(|| format!("table '{table_name}' not found in catalog after stop"))?;
-        let dirs: Vec<(std::path::PathBuf, usize)> = table_meta
-            .segments()
-            .iter()
-            .map(|seg| {
-                (
-                    cat.data_dir().join("tables").join(table_name).join(&seg.id),
-                    seg.row_count,
-                )
-            })
-            .collect();
-        let s = Arc::clone(table_meta.schema());
-        drop(cat);
-        (s, dirs)
-    };
-
-    let table_ref = format!("public.{table_name}");
-    if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister table '{table_name}' during stop: {e:#}");
+    if repl_state.active_ingestions.is_empty()
+        && let Some(runtime) = repl_state.ingestion_runtime.take()
+    {
+        runtime.shutdown().await?;
     }
-    let segments: Vec<Arc<rust_olap::parquet_segment::ParquetSegment>> = segment_dirs
-        .iter()
-        .map(|(dir, row_count)| {
-            Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
-                dir.clone(),
-                Arc::clone(&table_schema),
-                None,
-                None,
-                *row_count,
-            ))
-        })
-        .collect();
-    let segment_table = SegmentTable::new(
-        table_schema,
-        segments,
-        Arc::clone(&repl_state.parquet_metadata_cache),
-    );
-    ctx.register_table(table_ref, Arc::new(segment_table))
-        .context("failed to re-register SegmentTable after ingestion stop")?;
+    let _ = ctx;
 
     println!("Ingestion stopped for '{table_name}'");
 
@@ -163,110 +267,29 @@ pub async fn handle_stop(
 
 pub async fn handle_flush(
     table_name: &str,
-    data_dir: &Path,
-    catalog: &Arc<RwLock<Catalog>>,
+    _data_dir: &Path,
+    _catalog: &Arc<RwLock<Catalog>>,
     repl_state: &ReplState,
 ) -> Result<()> {
     let active = repl_state
         .active_ingestions
         .get(table_name)
         .with_context(|| format!("no active ingestion for table '{table_name}'"))?;
-
-    let segments_snapshot: Vec<Arc<MutableSegment>> = {
-        let guard = active
-            .mutable_segments
-            .read()
-            .map_err(|e| anyhow::anyhow!("mutable segments lock poisoned: {e}"))?;
-        guard.clone()
-    };
-
-    let (
-        schema,
-        star_tree_config,
-        inverted_index_columns,
-        bloom_filter_columns,
-        sorted_column,
-        no_dictionary_columns,
-    ) = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table_meta = cat
-            .get_table(table_name)
-            .context("table disappeared from catalog during flush")?;
-        let s = Arc::clone(table_meta.schema());
-        let stc = table_meta.star_tree_config().cloned();
-        let inv = table_meta.inverted_index_columns().map(<[_]>::to_vec);
-        let bloom = table_meta.bloom_filter_columns().map(<[_]>::to_vec);
-        let sc = table_meta.sorted_column().map(String::from);
-        let ndc = table_meta.no_dictionary_columns().map(<[_]>::to_vec);
-        drop(cat);
-        (s, stc, inv, bloom, sc, ndc)
-    };
-
-    let mut total_flushed: usize = 0;
-
-    for seg in &segments_snapshot {
-        let (frozen, latest_offset) = seg
-            .freeze()
-            .context("failed to freeze mutable segment during manual flush")?;
-
-        if frozen.is_empty() {
-            continue;
-        }
-
-        let row_count: usize = frozen
-            .iter()
-            .map(datafusion::arrow::array::RecordBatch::num_rows)
-            .sum();
-        total_flushed += row_count;
-
-        let segment_meta = flush_batches(
-            frozen,
-            table_name,
-            data_dir,
-            Arc::clone(&schema),
-            star_tree_config.as_ref(),
-            inverted_index_columns.as_deref(),
-            bloom_filter_columns.as_deref(),
-            None,
-            sorted_column.as_deref(),
-            no_dictionary_columns.as_deref(),
-            seg.partition(),
-            latest_offset,
-            repl_state.object_store_config.as_deref(),
-        )
-        .await
-        .context("failed to flush batches to Parquet during manual flush")?;
-
-        if let Some(meta) = segment_meta {
-            let mut cat = catalog
-                .write()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            cat.add_segment(table_name, meta)
-                .context("failed to add flushed segment to catalog")?;
-            cat.save()
-                .context("failed to save catalog after manual flush")?;
-        }
-
-        let checkpoint_path = data_dir
-            .join("tables")
-            .join(table_name)
-            .join("offsets.json");
-        let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &active.topic)
-            .context("failed to load offset checkpoint during manual flush")?;
-        checkpoint.update(seg.partition(), latest_offset);
-        checkpoint
-            .save(&checkpoint_path)
-            .context("failed to save offset checkpoint during manual flush")?;
+    for task in &active.tasks {
+        task.flush().await?;
     }
-
-    println!("Flushed {total_flushed} rows for '{table_name}'");
-
+    println!("Flushed admitted rows for '{table_name}'");
     Ok(())
 }
 
 pub fn handle_status(repl_state: &ReplState) {
+    if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
+        match runtime.diagnostics() {
+            Ok(diagnostics) => println!("  {diagnostics}"),
+            Err(error) => eprintln!("Ingestion ledger temporarily unavailable: {error}"),
+        }
+    }
+
     if repl_state.active_ingestions.is_empty() {
         println!("No active ingestion tasks.");
         return;
@@ -306,6 +329,14 @@ pub fn handle_status(repl_state: &ReplState) {
         );
         println!("    rows: {total_rows}  errors: {total_errors}  flushes: {total_flushes}");
         println!("    mutable segments: {seg_rows} rows ({seg_age_secs:.1}s old)");
+        for task in &active.tasks {
+            println!(
+                "    source offset: {}  durable offset: {}  capacity pauses: {}",
+                task.stats().source_offset(),
+                task.stats().durable_offset(),
+                task.stats().capacity_pauses()
+            );
+        }
     }
 }
 

@@ -234,6 +234,49 @@ pub struct ResolveInput {
     pub registrations: [Option<Registration>; 6],
     pub overrides: [ValueSources; 6],
 }
+/// Supported ingestion overhead policy; exact schema/registry feasibility is
+/// checked by the ingestion runtime before accepting input.
+pub const MIN_INGESTION_BYTES: usize = 64 << 20;
+
+/// Register retained ingestion input only. Neighboring groups remain unmanaged.
+pub const fn ingestion_registration(role: RuntimeRole, envelope: usize) -> Registration {
+    Registration {
+        group: Group::Ingestion,
+        state: match role {
+            RuntimeRole::Writer => RegistrationState::Managed {
+                default: Some(DefaultCap::Fixed(envelope / 4)),
+                minimum: MIN_INGESTION_BYTES,
+            },
+            RuntimeRole::Replica => RegistrationState::Disabled,
+        },
+    }
+}
+
+/// Pure startup adoption helper. Explicit headroom overrides the documented
+/// default of max(64 MiB, 10% of the effective envelope).
+pub fn resolve_ingestion_profile(
+    envelope: NodeEnvelope,
+    mut headroom: ValueSources,
+    role: RuntimeRole,
+    ingestion: ValueSources,
+) -> Result<ResolvedProfile, ConfigError> {
+    let mut terms = Vec::new();
+    let effective =
+        resolve_envelope(&envelope, &mut terms).map_err(|error| error.with_terms(&terms))?;
+    headroom.default = Some(MIN_INGESTION_BYTES.max(effective / 10));
+    let mut overrides = std::array::from_fn(|_| ValueSources::default());
+    overrides[Group::Ingestion.index()] = ingestion;
+    let mut registrations = [None; 6];
+    registrations[Group::Ingestion.index()] = Some(ingestion_registration(role, effective));
+    resolve_profile(&ResolveInput {
+        envelope,
+        headroom,
+        role,
+        registrations,
+        overrides,
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedGroup {
     pub group: Group,
@@ -517,6 +560,149 @@ mod tests {
         assert_eq!(
             parse_memory_size(&format!("{}0", usize::MAX)),
             Err(SizeError::Overflow)
+        );
+    }
+    #[test]
+    fn ingestion_defaults_roles_and_limits() {
+        let envelope = NodeEnvelope {
+            explicit: ValueSources::fixed(1 << 30),
+            ..NodeEnvelope::default()
+        };
+        let profile = resolve_ingestion_profile(
+            envelope.clone(),
+            ValueSources::default(),
+            RuntimeRole::Writer,
+            ValueSources::default(),
+        )
+        .unwrap();
+        assert_eq!(profile.groups()[0].coverage, Coverage::Managed);
+        assert_eq!(profile.groups()[0].cap.as_ref().unwrap().bytes, 256 << 20);
+        assert_eq!(profile.headroom().bytes, (1 << 30) / 10);
+        assert_eq!(profile.unmanaged().count(), 5);
+        let profile = resolve_ingestion_profile(
+            envelope.clone(),
+            ValueSources::default(),
+            RuntimeRole::Replica,
+            ValueSources::default(),
+        )
+        .unwrap();
+        assert_eq!(profile.groups()[0].coverage, Coverage::Disabled);
+        let override_cap = ValueSources {
+            cli: Some("64M".to_owned()),
+            ..ValueSources::default()
+        };
+        assert_eq!(
+            resolve_ingestion_profile(
+                envelope.clone(),
+                ValueSources::default(),
+                RuntimeRole::Writer,
+                override_cap.clone()
+            )
+            .unwrap()
+            .groups()[0]
+                .cap
+                .as_ref()
+                .unwrap()
+                .source,
+            Provenance::Cli
+        );
+        assert_eq!(
+            resolve_ingestion_profile(
+                envelope.clone(),
+                ValueSources::default(),
+                RuntimeRole::Replica,
+                override_cap
+            )
+            .unwrap_err()
+            .kind,
+            ConfigErrorKind::UnsupportedOverride(Group::Ingestion)
+        );
+        for invalid in [
+            "0",
+            "63M",
+            "bad",
+            "999999999999999999999999999999999999999999T",
+            "1G",
+        ] {
+            assert!(
+                resolve_ingestion_profile(
+                    envelope.clone(),
+                    ValueSources::default(),
+                    RuntimeRole::Writer,
+                    ValueSources {
+                        cli: Some(invalid.to_owned()),
+                        ..ValueSources::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        let small = NodeEnvelope {
+            explicit: ValueSources::fixed(128 << 20),
+            ..NodeEnvelope::default()
+        };
+        assert!(
+            resolve_ingestion_profile(
+                small,
+                ValueSources::default(),
+                RuntimeRole::Writer,
+                ValueSources::default()
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn ingestion_sources_use_effective_envelope_and_checked_headroom() {
+        let envelope = NodeEnvelope {
+            host_bytes: Some(8 << 30),
+            cgroup_bytes: Some(256 << 20),
+            explicit: ValueSources::fixed(1 << 30),
+        };
+        let profile = resolve_ingestion_profile(
+            envelope.clone(),
+            ValueSources::default(),
+            RuntimeRole::Writer,
+            ValueSources::default(),
+        )
+        .unwrap();
+        assert_eq!(profile.envelope(), 256 << 20);
+        assert_eq!(profile.headroom().bytes, MIN_INGESTION_BYTES);
+        assert_eq!(
+            profile.groups()[0].cap.as_ref().unwrap().bytes,
+            MIN_INGESTION_BYTES
+        );
+        let cap = ValueSources {
+            cli: Some("64M".to_owned()),
+            environment: Some("bad".to_owned()),
+            default: None,
+        };
+        let headroom = ValueSources {
+            cli: None,
+            environment: Some("32M".to_owned()),
+            default: None,
+        };
+        let profile =
+            resolve_ingestion_profile(envelope.clone(), headroom, RuntimeRole::Writer, cap)
+                .unwrap();
+        assert_eq!(profile.headroom().source, Provenance::Environment);
+        assert_eq!(
+            profile.groups()[0].cap.as_ref().unwrap().source,
+            Provenance::Cli
+        );
+        let headroom = ValueSources {
+            cli: Some(usize::MAX.to_string()),
+            ..ValueSources::default()
+        };
+        assert_eq!(
+            resolve_ingestion_profile(
+                envelope,
+                headroom,
+                RuntimeRole::Writer,
+                ValueSources::default()
+            )
+            .unwrap_err()
+            .kind,
+            ConfigErrorKind::ArithmeticOverflow
         );
     }
     fn context_fixture() -> ResolveInput {

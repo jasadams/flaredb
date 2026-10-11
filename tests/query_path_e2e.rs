@@ -415,12 +415,9 @@ impl HarnessBuilder {
             let empty_immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
                 SegmentTable::new(Arc::clone(&full_schema), Vec::new(), Arc::clone(&pq_cache)),
             );
-            let provider = Arc::new(MutableTableProvider::new(
-                full_schema,
-                empty_immutable,
-                list,
-                pq_cache,
-            ));
+            let provider = Arc::new(
+                MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache).unwrap(),
+            );
             provider
                 .refresh_immutable_from_catalog(&catalog, &self.table_name)
                 .expect("refresh immutable snapshot from catalog");

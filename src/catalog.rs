@@ -915,6 +915,10 @@ impl Catalog {
             format!("failed to write temp catalog file: {}", temp_path.display())
         })?;
 
+        std::fs::File::open(&temp_path)?
+            .sync_all()
+            .context("failed to sync catalog before publication")?;
+
         std::fs::rename(&temp_path, &catalog_path).with_context(|| {
             format!(
                 "failed to rename temp catalog file {} -> {}",
@@ -922,6 +926,10 @@ impl Catalog {
                 catalog_path.display()
             )
         })?;
+
+        std::fs::File::open(&self.data_dir)?
+            .sync_all()
+            .context("failed to sync catalog directory")?;
 
         Ok(())
     }
