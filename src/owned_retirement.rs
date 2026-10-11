@@ -52,8 +52,9 @@ impl RetirementAuthority for OwnedRetirementAuthority {
     fn observe(
         &self,
         root: &RetirementRoot,
-        _native: &crate::catalog::Catalog,
+        native: &crate::catalog::Catalog,
     ) -> Result<AuthorityObservation> {
+        native.ensure_publication_ready()?;
         tokio::runtime::Handle::current().block_on(self.observe_unlocked(root))
     }
 }

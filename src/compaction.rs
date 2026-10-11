@@ -513,6 +513,25 @@ impl BackgroundCompactionTask {
         self
     }
 
+    /// Drive the same production pass deterministically in concurrency fixtures.
+    #[cfg(test)]
+    pub(crate) fn run_test_pass(&self) {
+        let context = CompactionContext {
+            catalog: &self.catalog,
+            data_dir: &self.data_dir,
+            bitmap_registry: &self.bitmap_registry,
+            pk_index_registry: &self.pk_index_registry,
+            provider_registry: &self.provider_registry,
+            parquet_metadata_cache: &self.parquet_metadata_cache,
+            decoded_column_cache: self.decoded_column_cache.as_deref(),
+            object_store_config: self.object_store_config.as_deref(),
+            deferred_deletes: &self.deferred_deletes,
+            orphan_grace: self.orphan_grace,
+            retirement_mode: RetirementMode::Managed,
+        };
+        scan_and_compact(&context, &self.policy);
+    }
+
     /// Spawn the background scanning loop if it is not already running.
     ///
     /// The loop scans all upsert tables for compaction candidates at the
@@ -1035,11 +1054,25 @@ fn delete_dead_segment(
     segment_id: &str,
     parquet_location: Option<&str>,
 ) -> Result<()> {
+    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
+        ctx.provider_registry,
+        table_name,
+    );
+    let _publication = provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
+        })
+        .transpose()?;
     {
         let mut cat = ctx
             .catalog
             .write()
             .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.ensure_publication_ready()?;
         journal_segment_root(
             ctx.data_dir,
             &cat,
@@ -1062,6 +1095,9 @@ fn delete_dead_segment(
             .cloned();
         cat.remove_segment(table_name, segment_id)?;
         if let Err(error) = cat.save() {
+            if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+                return Err(error);
+            }
             if let Some(original) = original {
                 cat.add_segment(table_name, original)?;
             }
@@ -1118,7 +1154,7 @@ fn delete_dead_segment(
         table_name,
     ) {
         provider
-            .refresh_immutable_from_catalog(ctx.catalog, table_name)
+            .refresh_immutable_from_catalog_unfenced(ctx.catalog, table_name)
             .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
     }
 
@@ -1468,6 +1504,19 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
 
     // ---- Phase 2: critical section ----
 
+    let provider = crate::ingestion::mutable_table_provider::get_table_provider(
+        ctx.provider_registry,
+        table_name,
+    );
+    let publication = provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
+        })
+        .transpose()?;
     let committed = commit_segment_rewrite(
         ctx,
         table_name,
@@ -1508,9 +1557,11 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
         table_name,
     ) {
         provider
-            .refresh_immutable_from_catalog(ctx.catalog, table_name)
+            .refresh_immutable_from_catalog_unfenced(ctx.catalog, table_name)
             .with_context(|| format!("failed to refresh live provider for table '{table_name}'"))?;
     }
+
+    drop(publication);
 
     tracing::info!(
         "compaction: compacted segment {segment_id} in table {table_name}: \
@@ -1897,6 +1948,7 @@ fn swap_segment_and_live_state(
     let mut cat = catalog
         .write()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+    cat.ensure_publication_ready()?;
 
     // Optimistic re-check: the Phase 1 snapshot is only valid if no upsert
     // invalidated further rows while the staging files were written.
@@ -1969,6 +2021,15 @@ fn swap_segment_and_live_state(
             cat.save()
         })();
         if let Err(error) = publication {
+            if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+                if registry_entry.is_some() {
+                    bitmaps
+                        .entry(table_name.to_owned())
+                        .or_default()
+                        .insert(segment_id.to_owned(), Arc::new(RwLock::new(fresh)));
+                }
+                return Err(error);
+            }
             cat.remove_segment(table_name, segment_id)?;
             cat.add_segment(table_name, original)?;
             std::fs::rename(staged.segment_dir, staged.staging_dir)
@@ -2915,6 +2976,86 @@ mod tests {
                     .is_ok(),
                 "uncommitted rewrite cannot delete original data"
             );
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_publication_sync_failure_preserves_matching_restart_generation() {
+        tokio::task::block_in_place(|| {
+            for failures in [1, 3, 2] {
+                let uncertain = failures != 1;
+                let fixture = RemoteRewriteFixture::new();
+                let original = fixture.metadata();
+                let prepared = fixture.prepare();
+                let error = crate::catalog::with_directory_sync_failures(failures, || {
+                    swap_segment_and_live_state(
+                        &fixture.catalog,
+                        "users",
+                        "remote",
+                        &fixture.bitmaps,
+                        &prepared.staged(),
+                    )
+                })
+                .unwrap_err();
+                assert_eq!(
+                    error.is::<crate::catalog::CatalogPublicationUncertain>(),
+                    uncertain
+                );
+                let bitmap =
+                    crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+                        .unwrap();
+                if uncertain {
+                    assert!(prepared.segment.exists() && prepared.backup.exists());
+                    assert_eq!(
+                        fixture.metadata().parquet_location.as_deref(),
+                        Some(prepared.remote.location.as_str())
+                    );
+                    assert_eq!(*bitmap.read().unwrap(), [0, 1].into_iter().collect());
+                    assert!(
+                        fixture
+                            .catalog
+                            .read()
+                            .unwrap()
+                            .ensure_publication_ready()
+                            .is_err()
+                    );
+                    if failures == 3 {
+                        assert!(Catalog::load(fixture.root.path()).is_err());
+                    } else {
+                        // Cleanup-only failure follows a durable NEW publication.
+                        let restarted = Catalog::load(fixture.root.path()).unwrap();
+                        let metadata = &restarted.get_table("users").unwrap().segments()[0];
+                        assert_eq!(metadata.row_count, 2);
+                        assert_eq!(
+                            metadata.parquet_location.as_deref(),
+                            Some(prepared.remote.location.as_str())
+                        );
+                        assert_eq!(
+                            ParquetSegment::load_bitmap(&prepared.segment)
+                                .unwrap()
+                                .unwrap(),
+                            [0, 1].into_iter().collect()
+                        );
+                    }
+                } else {
+                    assert!(!prepared.backup.exists());
+                    assert_eq!(
+                        fixture.metadata().parquet_location,
+                        original.parquet_location
+                    );
+                    assert_eq!(*bitmap.read().unwrap(), [1, 3].into_iter().collect());
+                    let restarted = Catalog::load(fixture.root.path()).unwrap();
+                    let metadata = &restarted.get_table("users").unwrap().segments()[0];
+                    assert_eq!(metadata.row_count, original.row_count);
+                    assert_eq!(metadata.parquet_location, original.parquet_location);
+                    assert_eq!(
+                        ParquetSegment::load_bitmap(&prepared.segment)
+                            .unwrap()
+                            .unwrap(),
+                        [1, 3].into_iter().collect()
+                    );
+                }
+            }
         });
     }
 
@@ -4050,12 +4191,15 @@ mod tests {
             0,
             0,
         ))]));
-        let provider = Arc::new(MutableTableProvider::new(
-            Arc::clone(&schema),
-            immutable,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                immutable,
+                mutable_segments,
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
 
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("events", Arc::clone(&provider) as _)
@@ -4420,12 +4564,15 @@ mod tests {
             0,
             0,
         ))]));
-        let provider = Arc::new(MutableTableProvider::new(
-            Arc::clone(&schema),
-            immutable,
-            mutable_segments,
-            Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
-        ));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                Arc::clone(&schema),
+                immutable,
+                mutable_segments,
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            )
+            .unwrap(),
+        );
 
         let ctx = SessionContext::new_with_config(crate::default_session_config());
         ctx.register_table("users", Arc::clone(&provider) as _)

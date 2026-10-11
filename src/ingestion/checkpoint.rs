@@ -73,6 +73,10 @@ impl OffsetCheckpoint {
             )
         })?;
 
+        std::fs::File::open(&temp_path)?
+            .sync_all()
+            .context("failed to sync replay checkpoint")?;
+
         std::fs::rename(&temp_path, path).with_context(|| {
             format!(
                 "failed to rename temp checkpoint file {} -> {}",
@@ -80,6 +84,13 @@ impl OffsetCheckpoint {
                 path.display()
             )
         })?;
+
+        let parent = path
+            .parent()
+            .context("checkpoint has no parent directory")?;
+        std::fs::File::open(parent)?
+            .sync_all()
+            .context("failed to sync replay checkpoint directory")?;
 
         Ok(())
     }

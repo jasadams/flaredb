@@ -228,6 +228,45 @@ pub fn recover_ingestions_tracked(
         return Ok(());
     }
 
+    let budget = repl_state
+        .ingestion_budget
+        .as_ref()
+        .context("writer ingestion budget missing")?
+        .clone();
+    let mut partition_capacity = 0usize;
+    let mut minimum_input_capture = 0usize;
+    let mut source_baseline_bytes = 0usize;
+    for (table, config) in &tables_to_recover {
+        let partitions =
+            usize::try_from(rust_olap::ingestion::task::fetch_partition_count(config)?)?;
+        let schema = {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog sizing poisoned: {e}"))?;
+            Arc::clone(
+                cat.get_table(table)
+                    .context("configured table disappeared during startup")?
+                    .schema(),
+            )
+        };
+        partition_capacity = partition_capacity
+            .checked_add(partitions)
+            .context("startup partition count overflow")?;
+        minimum_input_capture =
+            minimum_input_capture.max(MutableSegment::minimum_managed_input_capture(&schema)?);
+        source_baseline_bytes = MutableSegment::managed_baseline_bytes(&schema)?
+            .checked_mul(partitions)
+            .and_then(|bytes| source_baseline_bytes.checked_add(bytes))
+            .context("source baseline overflow")?;
+    }
+    repl_state.ingestion_runtime =
+        Some(Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
+            budget,
+            partition_capacity,
+            source_baseline_bytes,
+            minimum_input_capture,
+        )?));
+
     let total = tables_to_recover.len();
     println!("Recovering {total} ingestion(s)...");
 
@@ -255,6 +294,10 @@ pub fn recover_ingestions_tracked(
                 failures += 1;
             }
         }
+    }
+
+    if let Some(runtime) = &repl_state.ingestion_runtime {
+        runtime.start()?;
     }
 
     if failures > 0 {
@@ -416,6 +459,84 @@ fn shared_validity_namespace(
     })
 }
 
+/// Admit the complete first-start fixed layout before publishing a command's
+/// ingestion configuration. The temporary sources validate actual baseline
+/// allocation under existing reader pins; they are released before intake.
+pub fn preflight_ingestion_start(
+    catalog: &Arc<RwLock<Catalog>>,
+    repl_state: &ReplState,
+    table_name: &str,
+    config: &IngestionConfig,
+) -> Result<Arc<rust_olap::ingestion::task::IngestionRuntime>> {
+    let schema = {
+        let cat = catalog
+            .read()
+            .map_err(|e| anyhow::anyhow!("catalog preflight poisoned: {e}"))?;
+        Arc::clone(
+            cat.get_table(table_name)
+                .context("ingestion table missing")?
+                .schema(),
+        )
+    };
+    let count = usize::try_from(rust_olap::ingestion::task::fetch_partition_count(config)?)?;
+    if let Some(runtime) = repl_state.ingestion_runtime.as_ref() {
+        runtime.check_registration(count)?;
+        return Ok(Arc::clone(runtime));
+    }
+    let budget = repl_state
+        .ingestion_budget
+        .as_ref()
+        .context("writer ingestion budget missing")?
+        .clone();
+    let baseline = MutableSegment::managed_baseline_bytes(&schema)?
+        .checked_mul(count)
+        .context("source baseline overflow")?;
+    let runtime = Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
+        budget.clone(),
+        count,
+        baseline,
+        MutableSegment::minimum_managed_input_capture(&schema)?,
+    )?);
+    let probe_bytes = count
+        .checked_mul(std::mem::size_of::<Arc<MutableSegment>>())
+        .context("startup probe directory overflow")?;
+    let _probe_credit = budget.try_reserve_class(
+        probe_bytes,
+        rust_olap::memory_budget::AllocationClass::RuntimeOverhead,
+    )?;
+    let mut sources = Vec::new();
+    sources.try_reserve_exact(count)?;
+    for partition in 0..count {
+        sources.push(Arc::new(MutableSegment::new_managed(
+            Arc::clone(&schema),
+            i32::try_from(partition)?,
+            0,
+            budget.clone(),
+            false,
+        )?));
+    }
+    drop(sources);
+    Ok(runtime)
+}
+
+fn recovery_segment_position(table: &str, id: &str) -> Result<(i32, i64)> {
+    let (prefix, offset) = id
+        .rsplit_once("__o")
+        .context("mixed committed/local history has no replay offset identity")?;
+    let (name, partition) = prefix
+        .rsplit_once("__p")
+        .context("mixed committed/local history has no partition identity")?;
+    let partition: i32 = partition
+        .parse()
+        .context("invalid recovery partition identity")?;
+    let offset: i64 = offset.parse().context("invalid recovery offset identity")?;
+    anyhow::ensure!(
+        name == table && partition >= 0 && offset >= 0,
+        "ambiguous mixed committed/local history identity {id}"
+    );
+    Ok((partition, offset))
+}
+
 #[allow(clippy::significant_drop_tightening, clippy::too_many_lines)]
 pub fn start_ingestion_pipeline(
     ctx: &SessionContext,
@@ -425,6 +546,246 @@ pub fn start_ingestion_pipeline(
     table_name: &str,
     config: &IngestionConfig,
 ) -> Result<()> {
+    // A committed watermark is usable only after its physical generation has
+    // been reconciled. This also closes crashes between sink commit and local
+    // catalog/validity publication. Existing local tails remain independently
+    // present and their valid rows are applied after the committed history.
+    let committed = if let Some(sink) = repl_state.iceberg_sink.as_ref() {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(sink.capture_committed_snapshot(table_name))
+        })?
+    } else {
+        None
+    };
+    let mut recovered_manager = None;
+    let mut recovered_validity_ids = std::collections::HashSet::new();
+    if let Some(view) = committed.as_ref() {
+        if let Some(watermark) = view.watermark.as_ref() {
+            anyhow::ensure!(
+                watermark.topic == config.topic,
+                "committed watermark topic differs from configured replay source"
+            );
+        }
+        let committed_ids: std::collections::HashSet<_> = view
+            .data_files
+            .iter()
+            .map(|file| file.segment_id.clone())
+            .collect();
+        let (upsert, tails) = {
+            let cat = catalog
+                .read()
+                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+            let table = cat
+                .get_table(table_name)
+                .context("recovery table missing")?;
+            (
+                table
+                    .upsert_config()
+                    .cloned()
+                    .or_else(|| view.upsert_config.clone()),
+                table
+                    .segments()
+                    .iter()
+                    .filter(|segment| !committed_ids.contains(&segment.id))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if let Some(upsert) = upsert.as_ref() {
+            let mut manager = PartitionUpsertManager::new(upsert.primary_key_columns.clone());
+            let mut ordered = Vec::with_capacity(view.data_files.len() + tails.len());
+            if tails.is_empty() {
+                for (index, _) in view.data_files.iter().enumerate() {
+                    ordered.push((0, i64::try_from(index)?, false, index));
+                }
+            } else {
+                for (index, file) in view.data_files.iter().enumerate() {
+                    let (partition, offset) =
+                        recovery_segment_position(table_name, &file.segment_id)?;
+                    ordered.push((partition, offset, false, index));
+                }
+                for (index, tail) in tails.iter().enumerate() {
+                    let (partition, offset) = recovery_segment_position(table_name, &tail.id)?;
+                    ordered.push((partition, offset, true, index));
+                }
+                ordered.sort_by_key(|(partition, offset, _, _)| (*partition, *offset));
+            }
+            let mut key_partitions = std::collections::HashMap::new();
+            for (partition, _, is_tail, index) in ordered {
+                if is_tail {
+                    let tail = &tails[index];
+                    let dir = data_dir.join("tables").join(table_name).join(&tail.id);
+                    let bitmap = load_validity_with_shared_fallback(
+                        repl_state
+                            .iceberg_startree_registry
+                            .shared_index_store()
+                            .as_ref(),
+                        table_name,
+                        &tail.id,
+                        &dir,
+                    )?;
+                    if let Some(url) = tail.parquet_location.as_ref() {
+                        let storage = repl_state
+                            .object_store_config
+                            .as_ref()
+                            .context("local tail object storage configuration missing")?;
+                        let (_, batches) = tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(
+                                rust_olap::object_storage::read_record_batches(
+                                    storage,
+                                    url,
+                                    Some(&upsert.primary_key_columns),
+                                ),
+                            )
+                        })?;
+                        validate_recovery_key_partition(
+                            &manager,
+                            &batches,
+                            bitmap.as_ref(),
+                            partition,
+                            &mut key_partitions,
+                        )?;
+                        manager.index_segment_batches(&tail.id, &batches, bitmap.as_ref())?;
+                    } else {
+                        let batches = tokio::task::block_in_place(
+                            || -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+                                let file = std::fs::File::open(dir.join("data.parquet"))?;
+                                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?
+                                .build()?.map(|batch| batch.map_err(anyhow::Error::from)).collect()
+                            },
+                        )?;
+                        validate_recovery_key_partition(
+                            &manager,
+                            &batches,
+                            bitmap.as_ref(),
+                            partition,
+                            &mut key_partitions,
+                        )?;
+                        manager.index_segment_batches(&tail.id, &batches, bitmap.as_ref())?;
+                    }
+                } else {
+                    let file = &view.data_files[index];
+                    let batches = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(view.read_pk_batches(file, &upsert.primary_key_columns))
+                    })?;
+                    if !tails.is_empty() {
+                        validate_recovery_key_partition(
+                            &manager,
+                            &batches,
+                            None,
+                            partition,
+                            &mut key_partitions,
+                        )?;
+                    }
+                    manager.index_segment_batches(&file.segment_id, &batches, None)?;
+                }
+            }
+            let mut winners = manager.valid_doc_ids_by_segment();
+            for id in committed_ids
+                .iter()
+                .chain(tails.iter().map(|tail| &tail.id))
+            {
+                rust_olap::bitmap_registry::register_bitmap(
+                    &repl_state.bitmap_registry,
+                    table_name,
+                    id,
+                    winners.remove(id).unwrap_or_default(),
+                )?;
+                recovered_validity_ids.insert(id.clone());
+            }
+            recovered_manager = Some(manager);
+        }
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        if let Some(upsert) = upsert {
+            cat.set_upsert_config(table_name, upsert)?;
+        }
+        for file in &view.data_files {
+            let existing = cat
+                .get_table(table_name)
+                .and_then(|table| {
+                    table
+                        .segments()
+                        .iter()
+                        .find(|segment| segment.id == file.segment_id)
+                })
+                .cloned();
+            let mut meta = existing.unwrap_or_else(|| rust_olap::catalog::SegmentMetadata {
+                id: file.segment_id.clone(),
+                row_count: 0,
+                size_bytes: file.size_bytes,
+                created_at: chrono::Utc::now(),
+                index_config_hash: None,
+                index_size_bytes: None,
+                indexed_at: None,
+                invalid_row_count: None,
+                inverted_index_hash: None,
+                bloom_filter_hash: None,
+                range_index_hash: None,
+                parquet_location: None,
+            });
+            if meta.parquet_location.as_deref() != Some(file.url.as_str())
+                || u64::try_from(meta.row_count)? != file.record_count
+            {
+                meta.index_config_hash = None;
+                meta.index_size_bytes = None;
+                meta.indexed_at = None;
+                meta.inverted_index_hash = None;
+                meta.bloom_filter_hash = None;
+                meta.range_index_hash = None;
+                let segment_dir = data_dir
+                    .join("tables")
+                    .join(table_name)
+                    .join(&file.segment_id);
+                if segment_dir.exists() {
+                    for entry in std::fs::read_dir(&segment_dir)? {
+                        let path = entry?.path();
+                        if path.extension().is_some_and(|extension| extension == "idx")
+                            || path.file_name().is_some_and(|name| name == "data.parquet")
+                        {
+                            repl_state.parquet_metadata_cache.invalidate(&path);
+                            repl_state.star_tree_cache.invalidate(&path);
+                            repl_state.inverted_cache.invalidate(&path);
+                            repl_state.bloom_cache.invalidate(&path);
+                            if let Some(cache) = repl_state.range_cache.as_ref() {
+                                cache.invalidate(&path);
+                            }
+                            std::fs::remove_file(&path).with_context(|| {
+                                format!(
+                                    "failed to retire stale physical index binding {}",
+                                    path.display()
+                                )
+                            })?;
+                        }
+                    }
+                }
+            }
+            meta.row_count =
+                usize::try_from(file.record_count).context("committed row count exceeds usize")?;
+            meta.size_bytes = file.size_bytes;
+            meta.parquet_location = Some(file.url.clone());
+            if cat.get_table(table_name).is_some_and(|table| {
+                table
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.id == file.segment_id)
+            }) {
+                cat.remove_segment(table_name, &file.segment_id)?;
+            }
+            std::fs::create_dir_all(
+                data_dir
+                    .join("tables")
+                    .join(table_name)
+                    .join(&file.segment_id),
+            )?;
+            cat.add_segment(table_name, meta)?;
+        }
+        cat.save()
+            .context("failed to persist reconciled committed catalog")?;
+    }
+
     let (schema, transform_configs, upsert_config, segment_dirs, row_counts, segment_locations) = {
         let cat = catalog
             .read()
@@ -467,18 +828,10 @@ pub fn start_ingestion_pipeline(
     let mut checkpoint = OffsetCheckpoint::load(&checkpoint_path, &config.topic)
         .context("failed to load offset checkpoint")?;
 
-    // Phase 5b: catalog-driven recovery. Seed the resume point from the shared
-    // Iceberg offset watermark merged with the local `offsets.json` cache. This
-    // lets a fresh/failover node recover its resume offsets from Iceberg alone
-    // (no `offsets.json`). The watermark fetch runs on the multi-threaded
-    // runtime's main worker — the same context as the PK-index rebuild below —
-    // where `block_in_place` + `block_on` is valid.
-    if let Some(sink) = repl_state.iceberg_sink.as_ref() {
-        let watermark = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(sink.current_watermark(table_name))
-        });
-        merge_resume_offsets(&mut checkpoint, watermark.as_ref());
-    }
+    merge_resume_offsets(
+        &mut checkpoint,
+        committed.as_ref().and_then(|view| view.watermark.as_ref()),
+    );
 
     let partition_count =
         rust_olap::ingestion::task::fetch_partition_count(config).with_context(|| {
@@ -488,16 +841,46 @@ pub fn start_ingestion_pipeline(
             )
         })?;
 
+    let start_runtime = repl_state.ingestion_runtime.is_none();
+    if start_runtime {
+        let budget = repl_state
+            .ingestion_budget
+            .as_ref()
+            .context("writer ingestion budget missing")?
+            .clone();
+        repl_state.ingestion_runtime =
+            Some(Arc::new(rust_olap::ingestion::task::IngestionRuntime::new(
+                budget,
+                usize::try_from(partition_count)?,
+                MutableSegment::managed_baseline_bytes(&schema)?
+                    .checked_mul(usize::try_from(partition_count)?)
+                    .context("source baseline overflow")?,
+                MutableSegment::minimum_managed_input_capture(&schema)?,
+            )?));
+    }
+
+    repl_state
+        .ingestion_runtime
+        .as_ref()
+        .context("ingestion runtime missing")?
+        .check_registration(usize::try_from(partition_count)?)?;
+
     let mut partition_segments: Vec<Arc<MutableSegment>> = Vec::with_capacity(
         usize::try_from(partition_count).context("partition count exceeds usize")?,
     );
     for p in 0..partition_count {
         let start_offset = checkpoint.get(p).map_or(0, |o| o + 1);
-        let seg = Arc::new(if upsert_config.is_some() {
-            MutableSegment::new_with_upsert(Arc::clone(&schema), p, start_offset)
-        } else {
-            MutableSegment::new(Arc::clone(&schema), p, start_offset)
-        });
+        let runtime = repl_state
+            .ingestion_runtime
+            .as_ref()
+            .context("ingestion runtime not initialized")?;
+        let seg = Arc::new(MutableSegment::new_managed(
+            Arc::clone(&schema),
+            p,
+            start_offset,
+            runtime.budget(),
+            upsert_config.is_some(),
+        )?);
         partition_segments.push(seg);
     }
     let mutable_segments: Arc<RwLock<Vec<Arc<MutableSegment>>>> = Arc::new(RwLock::new(
@@ -529,7 +912,7 @@ pub fn start_ingestion_pipeline(
             immutable_table,
             Arc::clone(&mutable_segments),
             Arc::clone(&repl_state.parquet_metadata_cache),
-        )
+        )?
         .with_upsert_registry(Arc::clone(&repl_state.pk_index_registry))
         .with_object_store_config(repl_state.object_store_config.clone())
         // Share the process-wide index LRU caches so the live native-scan path's
@@ -561,6 +944,9 @@ pub fn start_ingestion_pipeline(
     // (local cache first, shared store fallback for a fresh/failover node).
     if upsert_config.is_some() {
         for (seg_id, seg_dir) in &segment_dirs {
+            if recovered_validity_ids.contains(seg_id) {
+                continue;
+            }
             match load_validity_with_shared_fallback(
                 validity_store.as_ref(),
                 &validity_namespace,
@@ -603,37 +989,6 @@ pub fn start_ingestion_pipeline(
         .refresh_immutable_from_catalog(catalog, table_name)
         .context("failed to build immutable snapshot for live provider")?;
 
-    // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
-    // its immutable snapshot has been refreshed above. The HTTP server serves
-    // during background recovery, and `seed_recovery_registry` gates ONLY
-    // ingestion+upsert tables as `Recovering` — an append-only S3-backed table is
-    // `Ready` immediately, so any window between registration and refresh would
-    // let a query hit the initial local-only ParquetSegment::new snapshot and
-    // resolve an S3 segment to a removed local data.parquet (FLA-108), and (for
-    // an upsert table) serve without validity (FLA-127). Registering after the
-    // refresh closes that window. Nothing between the old registration site and
-    // the refresh depended on the ctx-registered table: the hydration loop uses
-    // `bitmap_registry` directly, and the PK rebuild below uses
-    // `pk_index_registry` — neither touches the SessionContext-registered table.
-    let table_ref = format!("public.{table_name}");
-    if let Err(e) = ctx.deregister_table(&table_ref) {
-        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
-    }
-    ctx.register_table(
-        table_ref,
-        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
-    )
-    .context("failed to register MutableTableProvider with DataFusion")?;
-
-    // Register the live provider so background tasks (compaction) can refresh
-    // its immutable snapshot when the segment set changes outside the flush
-    // path.
-    rust_olap::ingestion::mutable_table_provider::register_table_provider(
-        &repl_state.table_provider_registry,
-        table_name,
-        Arc::clone(&mutable_provider),
-    )?;
-
     let topic = config.topic.clone();
 
     // For upsert tables, create ONE shared PartitionUpsertManager outside the
@@ -641,8 +996,11 @@ pub fn start_ingestion_pipeline(
     // the clobber bug where N partitions each insert() into the registry and
     // only the last partition's manager survives.
     let shared_upsert_manager = if let Some(ref uc) = upsert_config {
-        let mut mgr = PartitionUpsertManager::new(uc.primary_key_columns.clone());
-        if !segment_dirs.is_empty() {
+        let restored = recovered_manager.is_some();
+        let mut mgr = recovered_manager
+            .take()
+            .unwrap_or_else(|| PartitionUpsertManager::new(uc.primary_key_columns.clone()));
+        if !restored && !segment_dirs.is_empty() {
             // Rebuild the PK index oldest-first (last-writer-wins). Local
             // segments read their Parquet from disk; S3-backed segments stream
             // their PK columns from object storage into memory — no local copy
@@ -690,6 +1048,23 @@ pub fn start_ingestion_pipeline(
                     .context("failed to rebuild PK index from existing segments")?;
                 }
             }
+            // A catalog entry may have survived a crash before old-row validity
+            // was durable. Reconcile every visible immutable winner before Ready.
+            let mut winners = mgr.valid_doc_ids_by_segment();
+            for (segment_id, _) in &segment_dirs {
+                rust_olap::bitmap_registry::register_bitmap(
+                    &repl_state.bitmap_registry,
+                    table_name,
+                    segment_id,
+                    winners.remove(segment_id).unwrap_or_default(),
+                )?;
+            }
+            rust_olap::bitmap_registry::flush_dirty_bitmaps(
+                &repl_state.bitmap_registry,
+                catalog,
+                data_dir,
+                table_name,
+            )?;
             println!(
                 "Rebuilt PK index for '{table_name}': {} entries from {} segments",
                 mgr.len(),
@@ -706,6 +1081,40 @@ pub fn start_ingestion_pipeline(
     } else {
         None
     };
+
+    mutable_provider
+        .refresh_immutable_from_catalog(catalog, table_name)
+        .context("failed to publish reconciled immutable validity")?;
+    // INVARIANT: the provider is registered (and thus query-visible) ONLY AFTER
+    // its immutable snapshot has been refreshed above. The HTTP server serves
+    // during background recovery, and `seed_recovery_registry` gates ONLY
+    // ingestion+upsert tables as `Recovering` — an append-only S3-backed table is
+    // `Ready` immediately, so any window between registration and refresh would
+    // let a query hit the initial local-only ParquetSegment::new snapshot and
+    // resolve an S3 segment to a removed local data.parquet (FLA-108), and (for
+    // an upsert table) serve without validity (FLA-127). Registering after the
+    // refresh closes that window. Nothing between the old registration site and
+    // the refresh depended on the ctx-registered table: the hydration loop uses
+    // `bitmap_registry` directly, and the PK rebuild below uses
+    // `pk_index_registry` — neither touches the SessionContext-registered table.
+    let table_ref = format!("public.{table_name}");
+    if let Err(e) = ctx.deregister_table(&table_ref) {
+        eprintln!("Warning: failed to deregister existing table '{table_name}': {e:#}");
+    }
+    ctx.register_table(
+        table_ref,
+        Arc::clone(&mutable_provider) as Arc<dyn datafusion::catalog::TableProvider>,
+    )
+    .context("failed to register MutableTableProvider with DataFusion")?;
+
+    // Register the live provider so background tasks (compaction) can refresh
+    // its immutable snapshot when the segment set changes outside the flush
+    // path.
+    rust_olap::ingestion::mutable_table_provider::register_table_provider(
+        &repl_state.table_provider_registry,
+        table_name,
+        Arc::clone(&mutable_provider),
+    )?;
 
     let mut tasks = Vec::with_capacity(partition_segments.len());
     for (idx, mutable_segment) in partition_segments.into_iter().enumerate() {
@@ -729,6 +1138,10 @@ pub fn start_ingestion_pipeline(
             repl_state.object_store_config.clone(),
             repl_state.iceberg_sink.clone(),
             validity_store.clone(),
+            repl_state
+                .ingestion_runtime
+                .as_ref()
+                .context("ingestion runtime missing")?,
         )
         .with_context(|| format!("failed to start ingestion task for partition {partition}"))?;
         tasks.push(task);
@@ -752,6 +1165,41 @@ pub fn start_ingestion_pipeline(
         },
     );
 
+    if start_runtime {
+        repl_state
+            .ingestion_runtime
+            .as_ref()
+            .context("ingestion runtime missing")?
+            .start()?;
+    }
+    Ok(())
+}
+
+/// Mixed committed and local history has comparable offsets only within a partition.
+fn validate_recovery_key_partition(
+    manager: &PartitionUpsertManager,
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    bitmap: Option<&roaring::RoaringBitmap>,
+    partition: i32,
+    key_partitions: &mut std::collections::HashMap<u64, i32>,
+) -> Result<()> {
+    let mut doc_id = 0u32;
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            if bitmap.is_none_or(|validity| validity.contains(doc_id)) {
+                let key = manager.hash_primary_key(batch, row)?;
+                if let Some(previous) = key_partitions.insert(key, partition) {
+                    anyhow::ensure!(
+                        previous == partition,
+                        "mixed committed/local recovery has incomparable primary-key history across partitions"
+                    );
+                }
+            }
+            doc_id = doc_id
+                .checked_add(1)
+                .context("recovery document id overflow")?;
+        }
+    }
     Ok(())
 }
 
@@ -916,3 +1364,7 @@ mod tests {
         assert_eq!(resume(&checkpoint, 3), 100, "p3: local-only, untouched");
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_acceptance.rs"]
+mod acceptance;

@@ -1053,6 +1053,7 @@ pub fn collect_writer_roots<F>(
 where
     F: FnMut(&str) -> Result<()>,
 {
+    catalog.ensure_publication_ready()?;
     let observer = {
         let gates = GATES
             .get_or_init(Default::default)
@@ -1147,6 +1148,7 @@ impl RetirementAuthority for NativeRetirementAuthority {
         root: &RetirementRoot,
         catalog: &crate::catalog::Catalog,
     ) -> Result<AuthorityObservation> {
+        catalog.ensure_publication_ready()?;
         let mut observation = AuthorityObservation {
             table_uuid: root.table_uuid.clone(),
             authority: self.data_dir.to_string_lossy().into_owned(),

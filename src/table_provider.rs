@@ -107,6 +107,24 @@ impl SegmentTable {
         self
     }
 
+    /// Capture all immutable validity versions under the caller's table fence.
+    pub(crate) fn publication_snapshot(&self) -> anyhow::Result<Self> {
+        let segments = self
+            .segments
+            .iter()
+            .map(|segment| segment.publication_snapshot().map(Arc::new))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            schema: Arc::clone(&self.schema),
+            segments,
+            parquet_metadata_cache: Arc::clone(&self.parquet_metadata_cache),
+            index_pushdown: self.index_pushdown,
+            reader_policy: self.reader_policy.clone(),
+            admitted_lifetime: self.admitted_lifetime.clone(),
+            scan_policy: self.scan_policy,
+        })
+    }
+
     /// The immutable segments backing this table. Exposed so callers (and tests)
     /// can inspect per-segment state such as upsert validity bitmaps without
     /// going through the scan path.

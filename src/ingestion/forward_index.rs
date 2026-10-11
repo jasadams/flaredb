@@ -78,6 +78,7 @@ impl MutableDictionary {
 /// tail (`active_keys`) holds rows since the last freeze.
 #[derive(Debug, Default)]
 pub(crate) struct DictColumn {
+    managed: Option<super::managed_dictionary::ManagedDictionary>,
     dict: MutableDictionary,
     /// Frozen key chunks, each produced by [`Self::freeze_active`].
     frozen_keys: Vec<Arc<Int32Array>>,
@@ -88,6 +89,85 @@ pub(crate) struct DictColumn {
 }
 
 impl DictColumn {
+    pub(crate) fn truncate_managed(&mut self, rows: usize) {
+        self.managed
+            .as_mut()
+            .expect("managed dictionary")
+            .truncate(rows);
+    }
+    pub(crate) fn managed_value_view(&self, value: &str) -> bytes::Bytes {
+        self.managed
+            .as_ref()
+            .expect("managed dictionary")
+            .value_view(value)
+    }
+    pub(crate) fn managed_value_at(&self, row: usize) -> Option<&str> {
+        self.managed
+            .as_ref()
+            .expect("managed dictionary")
+            .value_at(row)
+    }
+    pub(crate) fn managed(budget: crate::memory_budget::Budget) -> Self {
+        Self {
+            managed: Some(super::managed_dictionary::ManagedDictionary::new(budget)),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn prepare_managed(
+        &self,
+        arr: &StringArray,
+    ) -> Result<super::managed_dictionary::PreparedDictionary> {
+        self.managed
+            .as_ref()
+            .context("managed dictionary required")?
+            .prepare(arr)
+    }
+    pub(crate) fn commit_managed_values(
+        &mut self,
+        prepared: &mut super::managed_dictionary::PreparedDictionary,
+    ) {
+        self.managed
+            .as_mut()
+            .expect("managed dictionary")
+            .commit_values(prepared);
+    }
+    pub(crate) fn append_managed_window(
+        &mut self,
+        arr: &StringArray,
+        start: usize,
+        len: usize,
+        prepared: &mut super::managed_dictionary::PreparedDictionary,
+    ) {
+        self.managed
+            .as_mut()
+            .expect("managed dictionary")
+            .append_window(arr, start, len, prepared);
+    }
+    pub(crate) fn freeze_managed(&mut self) -> Result<()> {
+        self.managed
+            .as_mut()
+            .context("managed dictionary required")?
+            .freeze()
+    }
+    pub(crate) fn try_keys_slice(&self, start: usize, len: usize) -> Result<Arc<Int32Array>> {
+        self.managed.as_ref().map_or_else(
+            || Ok(self.keys_slice(start, len)),
+            |managed| managed.keys_slice(start, len),
+        )
+    }
+    pub(crate) fn lookup_id(&self, value: &str) -> Option<i32> {
+        self.managed.as_ref().map_or_else(
+            || self.dict.value_to_id.get(value).copied(),
+            |managed| managed.lookup_id(value),
+        )
+    }
+    pub(crate) fn try_values_array(&self) -> Result<ArrayRef> {
+        self.managed.as_ref().map_or_else(
+            || Ok(self.values_array()),
+            super::managed_dictionary::ManagedDictionary::values_array,
+        )
+    }
+
     /// Append every row of an Arrow `StringArray` (nulls preserved), interning
     /// values into the segment dictionary.
     pub(crate) fn append_string_array(&mut self, arr: &StringArray) -> Result<()> {
@@ -105,6 +185,10 @@ impl DictColumn {
 
     /// Reset to empty (used when the segment is frozen/flushed).
     pub(crate) fn clear(&mut self) {
+        if let Some(managed) = self.managed.as_mut() {
+            managed.clear();
+            return;
+        }
         self.dict = MutableDictionary::default();
         self.frozen_keys.clear();
         self.frozen_row_count = 0;
@@ -220,6 +304,9 @@ impl DictColumn {
     /// allocating an intermediate array — O(rows) time, O(1) extra memory
     /// (beyond the bitmap itself).
     pub(crate) fn matching_row_ids(&self, target_id: i32) -> roaring::RoaringBitmap {
+        if let Some(managed) = self.managed.as_ref() {
+            return managed.matching_row_ids(target_id);
+        }
         let mut bitmap = roaring::RoaringBitmap::new();
         let mut row_offset = 0u32;
 
@@ -245,6 +332,9 @@ impl DictColumn {
 
     /// Approximate in-memory size: frozen chunks + active keys + dictionary.
     pub(crate) fn memory_bytes(&self) -> usize {
+        if let Some(managed) = self.managed.as_ref() {
+            return managed.memory_bytes();
+        }
         let frozen: usize = self
             .frozen_keys
             .iter()
@@ -269,7 +359,7 @@ impl DictColumn {
         len: usize,
         values: &ArrayRef,
     ) -> Result<DictionaryArray<Int32Type>> {
-        let keys_arc = self.keys_slice(start, len);
+        let keys_arc = self.try_keys_slice(start, len)?;
         // Clone is O(1) — Arrow arrays share underlying `Arc<Buffer>`s.
         let keys = (*keys_arc).clone();
         DictionaryArray::try_new(keys, Arc::clone(values))

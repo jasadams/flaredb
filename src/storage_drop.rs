@@ -57,6 +57,9 @@ fn publish_native_drop(
 ) -> Result<()> {
     catalog.drop_table(name)?;
     if let Err(error) = catalog.save() {
+        if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+            return Err(error);
+        }
         catalog.insert_table_snapshot(name.to_owned(), table);
         if archive.try_exists()? {
             crate::file_lifetime::with_local_mutation(|| {
@@ -113,6 +116,7 @@ pub async fn drop_table(
         let mut catalog = catalog
             .write()
             .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        catalog.ensure_publication_ready()?;
         let table = catalog
             .get_table(&name)
             .with_context(|| format!("table '{name}' not found"))?

@@ -11,6 +11,139 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
+/// Generic allocation lifecycle classes; every admitted byte has exactly one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum AllocationClass {
+    Unclassified,
+    MutableInput,
+    DecodedInput,
+    CaptureReservation,
+    FrozenInput,
+    SnapshotCache,
+    RetiredInput,
+    RuntimeOverhead,
+}
+impl AllocationClass {
+    pub const ALL: [Self; 8] = [
+        Self::Unclassified,
+        Self::MutableInput,
+        Self::DecodedInput,
+        Self::CaptureReservation,
+        Self::FrozenInput,
+        Self::SnapshotCache,
+        Self::RetiredInput,
+        Self::RuntimeOverhead,
+    ];
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unclassified => "unclassified",
+            Self::MutableInput => "mutable_input",
+            Self::DecodedInput => "decoded_input",
+            Self::CaptureReservation => "capture_reservation",
+            Self::FrozenInput => "frozen_input",
+            Self::SnapshotCache => "snapshot_cache",
+            Self::RetiredInput => "retired_input",
+            Self::RuntimeOverhead => "runtime_overhead",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComponentSnapshot {
+    pub class: AllocationClass,
+    pub used: usize,
+}
+/// One admission/transfer/classification-coherent component sample. Its reported
+/// group usage is the component sum; concurrent refunds may lower it while read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ComponentGroupSnapshot {
+    pub group: GroupSnapshot,
+    pub components: [ComponentSnapshot; 8],
+}
+const RELEASED_CLASS: usize = AllocationClass::ALL.len();
+
+/// An owner identity independent of payload addresses. This handle does not pin
+/// backing or credit; final backing destruction retires it permanently.
+#[derive(Clone, Debug)]
+pub struct AllocationTag {
+    state: Arc<Classification>,
+}
+#[derive(Debug)]
+struct Classification {
+    ledger: Arc<Ledger>,
+    group: AtomicUsize,
+    bytes: AtomicUsize,
+    class: AtomicUsize,
+}
+impl AllocationTag {
+    /// Metadata-only lifecycle transition. Released owners stay inert. Atomic
+    /// updates need no ledger gate, allocation, parking or deferred refund.
+    pub fn set_class(&self, class: AllocationClass) {
+        self.state.ledger.classifying.fetch_add(1, Ordering::AcqRel);
+        let group = self.state.group.load(Ordering::Acquire);
+        let bytes = self.state.bytes.load(Ordering::Acquire);
+        let previous = self
+            .state
+            .class
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old != RELEASED_CLASS).then_some(class as usize)
+            });
+        if let Ok(old) = previous
+            && old != class as usize
+        {
+            self.state.ledger.groups[group].components[old].fetch_sub(bytes, Ordering::AcqRel);
+            self.state.ledger.groups[group].components[class as usize]
+                .fetch_add(bytes, Ordering::AcqRel);
+        }
+        self.state
+            .ledger
+            .classification_epoch
+            .fetch_add(1, Ordering::Release);
+        self.state
+            .ledger
+            .classifying
+            .fetch_sub(1, Ordering::Release);
+    }
+    /// Mark logically removed backing as reader-held without changing credit.
+    pub fn retire(&self) {
+        self.set_class(AllocationClass::RetiredInput);
+    }
+    fn new(ledger: &Arc<Ledger>, group: Group, bytes: usize, class: AllocationClass) -> Self {
+        Self {
+            state: Arc::new(Classification {
+                ledger: Arc::clone(ledger),
+                group: AtomicUsize::new(group.index()),
+                bytes: AtomicUsize::new(bytes),
+                class: AtomicUsize::new(class as usize),
+            }),
+        }
+    }
+    /// Reclassify immutable backing once its source lifecycle changes. Admission
+    /// is unchanged, aliases are charged once, and released tags stay inert.
+    pub fn reclassify(&self, class: AllocationClass) -> Result<(), CapacityError> {
+        let group = Group::ALL[self.state.group.load(Ordering::Acquire)];
+        let bytes = self.state.bytes.load(Ordering::Acquire);
+        let _gate = self.state.ledger.gate(group, 0)?;
+        let old = self.state.class.load(Ordering::Acquire);
+        if old == RELEASED_CLASS || old == class as usize {
+            return Ok(());
+        }
+        // Drop can mark RELEASED without the gate. If it wins, no credit moves.
+        if self
+            .state
+            .class
+            .compare_exchange(old, class as usize, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        self.state.ledger.groups[group.index()].components[old].fetch_sub(bytes, Ordering::AcqRel);
+        self.state.ledger.groups[group.index()].components[class as usize]
+            .fetch_add(bytes, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CapacityErrorKind {
     Overflow,
@@ -45,11 +178,14 @@ struct Counters {
     peak: AtomicUsize,
     limit: usize,
     coverage: Coverage,
+    components: [AtomicUsize; 8],
 }
 #[derive(Debug)]
 struct Ledger {
     groups: [Counters; 6],
     gate: Mutex<()>,
+    classifying: AtomicUsize,
+    classification_epoch: AtomicUsize,
 }
 impl Ledger {
     fn error(&self, group: Group, requested: usize, kind: CapacityErrorKind) -> CapacityError {
@@ -74,7 +210,13 @@ impl Ledger {
             )
         })
     }
-    fn admit(&self, group: Group, increment: usize, existing: usize) -> Result<(), CapacityError> {
+    fn admit(
+        &self,
+        group: Group,
+        class: AllocationClass,
+        increment: usize,
+        existing: usize,
+    ) -> Result<(), CapacityError> {
         let counter = &self.groups[group.index()];
         let reservation_size = existing
             .checked_add(increment)
@@ -98,6 +240,7 @@ impl Ledger {
         }
         let actual_post = counter.used.fetch_add(increment, Ordering::AcqRel) + increment;
         counter.peak.fetch_max(actual_post, Ordering::AcqRel);
+        counter.components[class as usize].fetch_add(increment, Ordering::AcqRel);
         Ok(())
     }
     fn release(&self, group: Group, bytes: usize) {
@@ -123,9 +266,12 @@ impl MemoryBudgets {
                         peak: AtomicUsize::new(0),
                         limit: group.cap.as_ref().map_or(0, |v| v.bytes),
                         coverage: group.coverage,
+                        components: std::array::from_fn(|_| AtomicUsize::new(0)),
                     }
                 }),
                 gate: Mutex::new(()),
+                classifying: AtomicUsize::new(0),
+                classification_epoch: AtomicUsize::new(0),
             }),
         }
     }
@@ -133,6 +279,7 @@ impl MemoryBudgets {
         (self.ledger.groups[group.index()].coverage != Coverage::Unmanaged).then(|| Budget {
             ledger: Arc::clone(&self.ledger),
             group,
+            class: AllocationClass::Unclassified,
         })
     }
     /// Transfer/admission-coherent reads, but concurrent releases can lower usage
@@ -169,21 +316,102 @@ pub struct Snapshot {
 pub struct Budget {
     ledger: Arc<Ledger>,
     group: Group,
+    class: AllocationClass,
 }
 impl Budget {
+    /// Select the default allocation class on this handle; limits stay shared.
+    #[must_use]
+    pub const fn with_class(mut self, class: AllocationClass) -> Self {
+        self.class = class;
+        self
+    }
+
     pub const fn group(&self) -> Group {
         self.group
     }
     pub fn limit(&self) -> usize {
         self.ledger.groups[self.group.index()].limit
     }
+    /// Admission-coherent reporting; concurrent Drop can lower usage.
+    pub fn try_snapshot(&self) -> Result<GroupSnapshot, CapacityError> {
+        let _gate = self.ledger.gate(self.group, 0)?;
+        let counter = &self.ledger.groups[self.group.index()];
+        Ok(GroupSnapshot {
+            group: self.group,
+            coverage: counter.coverage,
+            limit: counter.limit,
+            used: counter.used.load(Ordering::Acquire),
+            peak: counter.peak.load(Ordering::Acquire),
+        })
+    }
+    /// Classes reconcile at quiescence; concurrent nonblocking releases can
+    /// lower individual components during this admission-coherent snapshot.
+    pub fn try_component_snapshot(&self) -> Result<ComponentGroupSnapshot, CapacityError> {
+        let _gate = self.ledger.gate(self.group, 0)?;
+        let epoch = self.ledger.classification_epoch.load(Ordering::Acquire);
+        if self.ledger.classifying.load(Ordering::Acquire) != 0 {
+            return Err(self
+                .ledger
+                .error(self.group, 0, CapacityErrorKind::Contended));
+        }
+        let counter = &self.ledger.groups[self.group.index()];
+        let components: [ComponentSnapshot; 8] = std::array::from_fn(|index| ComponentSnapshot {
+            class: AllocationClass::ALL[index],
+            used: counter.components[index].load(Ordering::Acquire),
+        });
+        if self.ledger.classifying.load(Ordering::Acquire) != 0
+            || self.ledger.classification_epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(self
+                .ledger
+                .error(self.group, 0, CapacityErrorKind::Contended));
+        }
+        let used = components.iter().map(|component| component.used).sum();
+        Ok(ComponentGroupSnapshot {
+            group: GroupSnapshot {
+                group: self.group,
+                coverage: counter.coverage,
+                limit: counter.limit,
+                used,
+                peak: counter.peak.load(Ordering::Acquire),
+            },
+            components,
+        })
+    }
+    pub fn try_components(&self) -> Result<[ComponentSnapshot; 8], CapacityError> {
+        self.try_component_snapshot()
+            .map(|snapshot| snapshot.components)
+    }
     pub fn try_reserve(&self, bytes: usize) -> Result<Reservation, CapacityError> {
-        self.ledger.admit(self.group, bytes, 0)?;
+        self.try_reserve_class(bytes, self.class)
+    }
+    pub fn try_reserve_class(
+        &self,
+        bytes: usize,
+        class: AllocationClass,
+    ) -> Result<Reservation, CapacityError> {
+        self.ledger.admit(self.group, class, bytes, 0)?;
         Ok(Reservation {
             ledger: Arc::clone(&self.ledger),
             group: self.group,
             bytes,
+            tag: AllocationTag::new(&self.ledger, self.group, bytes, class),
         })
+    }
+    pub fn try_allocate_mutable_class(
+        &self,
+        bytes: usize,
+        class: AllocationClass,
+    ) -> Result<OwnedMutableBytes, AllocationError> {
+        self.try_reserve_class(bytes, class)
+            .map_err(AllocationError::Capacity)?
+            .into_mutable_backing()
+    }
+    /// Admit before allocating exclusive, fixed-size, zero-filled backing.
+    pub fn try_allocate_mutable(&self, bytes: usize) -> Result<OwnedMutableBytes, AllocationError> {
+        self.try_reserve(bytes)
+            .map_err(AllocationError::Capacity)?
+            .into_mutable_backing()
     }
     /// Admit before allocating immutable, zero-filled owned backing.
     pub fn try_allocate(&self, bytes: usize) -> Result<OwnedBytes, AllocationError> {
@@ -198,6 +426,7 @@ pub struct Reservation {
     ledger: Arc<Ledger>,
     group: Group,
     bytes: usize,
+    tag: AllocationTag,
 }
 impl Reservation {
     pub const fn bytes(&self) -> usize {
@@ -206,9 +435,21 @@ impl Reservation {
     pub const fn group(&self) -> Group {
         self.group
     }
+    pub fn class(&self) -> AllocationClass {
+        AllocationClass::ALL[self.tag.state.class.load(Ordering::Acquire)]
+    }
+    pub fn reclassify(&mut self, class: AllocationClass) -> Result<(), CapacityError> {
+        self.tag.reclassify(class)
+    }
+    pub fn set_class(&mut self, class: AllocationClass) {
+        self.tag.set_class(class);
+    }
+
     pub fn try_grow(&mut self, increment: usize) -> Result<(), CapacityError> {
-        self.ledger.admit(self.group, increment, self.bytes)?;
+        self.ledger
+            .admit(self.group, self.class(), increment, self.bytes)?;
         self.bytes += increment;
+        self.tag.state.bytes.store(self.bytes, Ordering::Release);
         Ok(())
     }
     pub fn shrink(&mut self, release: usize) -> Result<(), CapacityError> {
@@ -217,6 +458,9 @@ impl Reservation {
                 .error(self.group, release, CapacityErrorKind::Misuse)
         })?;
         self.bytes = remaining;
+        self.tag.state.bytes.store(remaining, Ordering::Release);
+        self.ledger.groups[self.group.index()].components[self.class() as usize]
+            .fetch_sub(release, Ordering::AcqRel);
         self.ledger.release(self.group, release);
         Ok(())
     }
@@ -226,10 +470,12 @@ impl Reservation {
                 .error(self.group, bytes, CapacityErrorKind::Misuse)
         })?;
         self.bytes = remaining;
+        self.tag.state.bytes.store(remaining, Ordering::Release);
         Ok(Self {
             ledger: Arc::clone(&self.ledger),
             group: self.group,
             bytes,
+            tag: AllocationTag::new(&self.ledger, self.group, bytes, self.class()),
         })
     }
     /// On success consume the other reservation's credit, leaving it empty.
@@ -243,8 +489,13 @@ impl Reservation {
             self.ledger
                 .error(self.group, other.bytes, CapacityErrorKind::Overflow)
         })?;
+        if self.class() != other.class() {
+            other.set_class(self.class());
+        }
         self.bytes = sum;
+        self.tag.state.bytes.store(sum, Ordering::Release);
         other.bytes = 0;
+        other.tag.state.bytes.store(0, Ordering::Release);
         Ok(())
     }
     /// Exclusive ownership handoff; failure retains the original reservation.
@@ -287,14 +538,43 @@ impl Reservation {
         }
         let actual_post = counter.used.fetch_add(self.bytes, Ordering::AcqRel) + self.bytes;
         counter.peak.fetch_max(actual_post, Ordering::AcqRel);
+        let class = self.class() as usize;
+        self.ledger.groups[self.group.index()].components[class]
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        counter.components[class].fetch_add(self.bytes, Ordering::AcqRel);
         self.ledger.release(self.group, self.bytes);
         self.group = destination.group;
+        self.tag
+            .state
+            .group
+            .store(destination.group.index(), Ordering::Release);
         Ok(())
     }
     /// Finalize exact logical backing capacity. No credit can be detached from
     /// this immutable owner, including through a Bytes/Arrow slice.
     pub fn into_backing(self) -> Result<OwnedBytes, AllocationError> {
         self.allocate_with(allocate_zeroed)
+    }
+    /// Allocate exclusive 8-byte-aligned backing, admitting rounding before
+    /// allocation. Logical length stays unchanged; all rounded capacity is charged.
+    pub fn into_mutable_backing(self) -> Result<OwnedMutableBytes, AllocationError> {
+        self.allocate_mutable_with(|words| {
+            let mut data = Vec::new();
+            data.try_reserve_exact(words)
+                .map_err(|_| AllocationError::AllocationFailed)?;
+            data.resize(words, 0_u64);
+            Ok(data.into_boxed_slice())
+        })
+    }
+    /// Allocate exclusive backing while preserving admitted credit on failure.
+    pub fn try_into_mutable_backing(self) -> Result<OwnedMutableBytes, (Self, AllocationError)> {
+        self.try_allocate_mutable_with(|words| {
+            let mut data = Vec::new();
+            data.try_reserve_exact(words)
+                .map_err(|_| AllocationError::AllocationFailed)?;
+            data.resize(words, 0_u64);
+            Ok(data.into_boxed_slice())
+        })
     }
     fn allocate_with(
         self,
@@ -304,16 +584,51 @@ impl Reservation {
         if data.len() != self.bytes {
             return Err(AllocationError::AllocationFailed);
         }
+        let tag = self.tag.clone();
         Ok(OwnedBytes {
+            tag,
             bytes: Bytes::from_owner(Backing {
                 data,
                 reservation: self,
             }),
         })
     }
+    fn allocate_mutable_with(
+        self,
+        allocate: impl FnOnce(usize) -> Result<Box<[u64]>, AllocationError>,
+    ) -> Result<OwnedMutableBytes, AllocationError> {
+        self.try_allocate_mutable_with(allocate)
+            .map_err(|(_, error)| error)
+    }
+    fn try_allocate_mutable_with(
+        mut self,
+        allocate: impl FnOnce(usize) -> Result<Box<[u64]>, AllocationError>,
+    ) -> Result<OwnedMutableBytes, (Self, AllocationError)> {
+        let len = self.bytes;
+        let increment = (8 - len % 8) % 8;
+        if let Err(error) = self.try_grow(increment) {
+            return Err((self, AllocationError::Capacity(error)));
+        }
+        let data = match allocate(self.bytes / 8) {
+            Ok(data) => data,
+            Err(error) => return Err((self, error)),
+        };
+        if data.len() != self.bytes / 8 {
+            return Err((self, AllocationError::AllocationFailed));
+        }
+        Ok(OwnedMutableBytes {
+            data,
+            len,
+            reservation: self,
+        })
+    }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
+        let class = self.tag.state.class.swap(RELEASED_CLASS, Ordering::AcqRel);
+        self.ledger.groups[self.group.index()].components[class]
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        self.tag.state.bytes.store(0, Ordering::Release);
         self.ledger.release(self.group, self.bytes);
     }
 }
@@ -357,13 +672,84 @@ impl AsRef<[u8]> for Backing {
         &self.data
     }
 }
+/// Required charged capacity for 8-byte-aligned mutable backing. Consumers use
+/// this before admission to include rounding in complete-record feasibility.
+pub const fn mutable_backing_capacity(bytes: usize) -> Option<usize> {
+    bytes.checked_add((8 - bytes % 8) % 8)
+}
+
+/// Exclusive 8-byte-aligned backing. Logical length excludes admitted padding.
+/// Data drops before credit. Freezing moves the
+/// same backing and credit into the immutable shared owner without copying data.
+#[derive(Debug)]
+pub struct OwnedMutableBytes {
+    data: Box<[u64]>,
+    len: usize,
+    reservation: Reservation,
+}
+impl AsRef<[u8]> for OwnedMutableBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+impl OwnedMutableBytes {
+    pub fn set_class(&mut self, class: AllocationClass) {
+        self.reservation.set_class(class);
+    }
+    pub fn reclassify(&mut self, class: AllocationClass) -> Result<(), CapacityError> {
+        self.reservation.reclassify(class)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        debug_assert_eq!(self.data.len() * 8, self.reservation.bytes);
+        &bytemuck::cast_slice(&self.data)[..self.len]
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut bytemuck::cast_slice_mut(&mut self.data)[..self.len]
+    }
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Destroy unpublished exclusive backing while retaining its admission.
+    pub fn into_reservation(self) -> Reservation {
+        let Self {
+            data, reservation, ..
+        } = self;
+        drop(data);
+        reservation
+    }
+    pub fn freeze(self) -> OwnedBytes {
+        let tag = self.reservation.tag.clone();
+        OwnedBytes {
+            tag,
+            bytes: Bytes::from_owner(self),
+        }
+    }
+}
 /// A non-cloneable finalized owner exposing only immutable shared backing views.
 /// Copying/materializing any view requires separate admission for its new backing.
 #[derive(Debug)]
 pub struct OwnedBytes {
     bytes: Bytes,
+    tag: AllocationTag,
 }
 impl OwnedBytes {
+    pub fn set_class(&self, class: AllocationClass) {
+        self.tag.set_class(class);
+    }
+    pub fn allocation_tag(&self) -> AllocationTag {
+        self.tag.clone()
+    }
+    pub fn reclassify(&self, class: AllocationClass) -> Result<(), CapacityError> {
+        self.tag.reclassify(class)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
     pub fn bytes_view(&self) -> Bytes {
         self.bytes.clone()
     }
@@ -406,6 +792,176 @@ mod tests {
         })
         .unwrap();
         MemoryBudgets::new(&profile)
+    }
+    fn class_bytes(budget: &Budget, class: AllocationClass) -> usize {
+        budget.try_components().unwrap()[class as usize].used
+    }
+    fn assert_components_reconcile(budget: &Budget) {
+        assert_eq!(
+            budget
+                .try_components()
+                .unwrap()
+                .iter()
+                .map(|component| component.used)
+                .sum::<usize>(),
+            budget.try_snapshot().unwrap().used
+        );
+    }
+    #[test]
+    fn component_tags_follow_shared_backing_retirement_and_final_drop() {
+        let budgets = budgets(64);
+        let budget = budgets
+            .budget(Group::Ingestion)
+            .unwrap()
+            .with_class(AllocationClass::MutableInput);
+        let source = budget.try_allocate_mutable(32).unwrap().freeze();
+        let child = source.arrow_view().slice_with_length(1, 1);
+        let tag = source.allocation_tag();
+        assert_eq!(class_bytes(&budget, AllocationClass::MutableInput), 32);
+        source.reclassify(AllocationClass::RetiredInput).unwrap();
+        assert_eq!(class_bytes(&budget, AllocationClass::MutableInput), 0);
+        assert_eq!(class_bytes(&budget, AllocationClass::RetiredInput), 32);
+        drop(source);
+        let replacement = budget.try_allocate_mutable(32).unwrap().freeze();
+        assert_eq!(budget.try_snapshot().unwrap().used, 64);
+        assert_components_reconcile(&budget);
+        drop(child);
+        assert_eq!(class_bytes(&budget, AllocationClass::RetiredInput), 0);
+        tag.reclassify(AllocationClass::FrozenInput).unwrap();
+        assert_eq!(class_bytes(&budget, AllocationClass::FrozenInput), 0);
+        assert_components_reconcile(&budget);
+        drop(replacement);
+        assert_eq!(budget.try_snapshot().unwrap().used, 0);
+    }
+    #[test]
+    fn component_credit_preserves_growth_split_merge_and_transfer() {
+        let budgets = budgets(64);
+        let source = budgets
+            .budget(Group::Ingestion)
+            .unwrap()
+            .with_class(AllocationClass::CaptureReservation);
+        let destination = budgets.budget(Group::Sealing).unwrap();
+        let mut credit = source.try_reserve(16).unwrap();
+        credit.try_grow(16).unwrap();
+        let mut part = credit.split(8).unwrap();
+        part.reclassify(AllocationClass::FrozenInput).unwrap();
+        assert_eq!(
+            class_bytes(&source, AllocationClass::CaptureReservation),
+            24
+        );
+        assert_eq!(class_bytes(&source, AllocationClass::FrozenInput), 8);
+        credit.merge(&mut part).unwrap();
+        assert_eq!(
+            class_bytes(&source, AllocationClass::CaptureReservation),
+            32
+        );
+        assert_eq!(class_bytes(&source, AllocationClass::FrozenInput), 0);
+        credit.transfer(&destination).unwrap();
+        assert_eq!(class_bytes(&source, AllocationClass::CaptureReservation), 0);
+        assert_eq!(
+            class_bytes(&destination, AllocationClass::CaptureReservation),
+            32
+        );
+        credit.shrink(8).unwrap();
+        assert_components_reconcile(&source);
+        assert_components_reconcile(&destination);
+        drop(part);
+        drop(credit);
+        assert_eq!(destination.try_snapshot().unwrap().used, 0);
+    }
+    #[test]
+    fn retirement_is_nonblocking_even_when_admission_gate_is_held() {
+        let budgets = budgets(64);
+        let budget = budgets
+            .budget(Group::Ingestion)
+            .unwrap()
+            .with_class(AllocationClass::MutableInput);
+        let owner = budget.try_allocate(32).unwrap();
+        let child = owner.bytes_view();
+        let tag = owner.allocation_tag();
+        let guard = budgets.ledger.gate.try_lock().unwrap();
+        tag.retire();
+        drop(owner);
+        assert_eq!(
+            budgets.ledger.groups[Group::Ingestion.index()].components
+                [AllocationClass::RetiredInput as usize]
+                .load(Ordering::Acquire),
+            32
+        );
+        drop(guard);
+        assert_components_reconcile(&budget);
+        drop(child);
+        assert_eq!(budget.try_snapshot().unwrap().used, 0);
+        assert_components_reconcile(&budget);
+    }
+    #[test]
+    fn component_snapshot_rejects_in_progress_lifecycle_change() {
+        let budgets = budgets(64);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        budgets.ledger.classifying.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            budget.try_component_snapshot().unwrap_err().kind,
+            CapacityErrorKind::Contended
+        );
+        budgets.ledger.classifying.fetch_sub(1, Ordering::AcqRel);
+        assert_components_reconcile(&budget);
+    }
+    #[test]
+    fn component_reclassification_contention_leaves_owner_intact() {
+        let budgets = budgets(64);
+        let budget = budgets
+            .budget(Group::Ingestion)
+            .unwrap()
+            .with_class(AllocationClass::MutableInput);
+        let owner = budget.try_allocate(32).unwrap();
+        let tag = owner.allocation_tag();
+        let guard = budgets.ledger.gate.try_lock().unwrap();
+        assert_eq!(
+            tag.reclassify(AllocationClass::RetiredInput)
+                .unwrap_err()
+                .kind,
+            CapacityErrorKind::Contended
+        );
+        drop(owner);
+        assert_eq!(
+            budgets.ledger.groups[Group::Ingestion.index()].components
+                [AllocationClass::MutableInput as usize]
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            budgets.ledger.groups[Group::Ingestion.index()]
+                .used
+                .load(Ordering::Acquire),
+            0
+        );
+        drop(guard);
+        assert_components_reconcile(&budget);
+    }
+    #[test]
+    fn final_drop_and_shared_tag_reclassification_can_race() {
+        for _ in 0..64 {
+            let budgets = budgets(64);
+            let budget = budgets
+                .budget(Group::Ingestion)
+                .unwrap()
+                .with_class(AllocationClass::MutableInput);
+            let source = budget.try_allocate(32).unwrap();
+            let tag = source.allocation_tag();
+            let child = source.bytes_view();
+            drop(source);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let drop_barrier = Arc::clone(&barrier);
+            let release = std::thread::spawn(move || {
+                drop_barrier.wait();
+                drop(child);
+            });
+            barrier.wait();
+            tag.retire();
+            release.join().unwrap();
+            assert_eq!(budget.try_snapshot().unwrap().used, 0);
+            assert_components_reconcile(&budget);
+        }
     }
     #[test]
     fn contended_gate_never_blocks_refund() {
@@ -456,6 +1012,107 @@ mod tests {
             budgets.try_snapshot().unwrap().groups[Group::Storage.index()].used,
             0
         );
+    }
+    #[test]
+    fn mutable_freeze_preserves_backing_and_child_credit() {
+        let budgets = budgets(64);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let mut backing = budget.try_allocate_mutable(32).unwrap();
+        backing.as_mut_slice()[3] = 7;
+        let original = backing.as_slice().as_ptr();
+        let frozen = backing.freeze();
+        let view = frozen.bytes_view();
+        assert_eq!(view.as_ptr(), original);
+        assert_eq!(view[3], 7);
+        let child = frozen.arrow_view().slice_with_length(3, 1);
+        drop(frozen);
+        drop(view);
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 32);
+        assert_eq!(
+            budget.try_allocate_mutable(33).unwrap_err(),
+            AllocationError::Capacity(CapacityError {
+                kind: CapacityErrorKind::Saturated,
+                group: Group::Ingestion,
+                requested: 33,
+                used: 32,
+                limit: 64,
+            })
+        );
+        let replacement = budget.try_allocate_mutable(32).unwrap();
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 64);
+        drop(child);
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 32);
+        drop(replacement);
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 0);
+    }
+    #[test]
+    fn mutable_alignment_rounding_is_preadmitted() {
+        let budgets = budgets(16);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        assert_eq!(mutable_backing_capacity(9), Some(16));
+        assert_eq!(mutable_backing_capacity(usize::MAX), None);
+        let backing = budget.try_allocate_mutable(9).unwrap();
+        assert_eq!(backing.len(), 9);
+        assert_eq!(backing.as_slice().as_ptr().align_offset(8), 0);
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 16);
+        drop(backing);
+        let held = budget.try_reserve(8).unwrap();
+        assert!(budget.try_allocate_mutable(9).is_err());
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 8);
+        drop(held);
+    }
+    #[test]
+    fn unpublished_mutable_allocation_restores_credit_for_retry() {
+        let budgets = budgets(32);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let (credit, error) = budget
+            .try_reserve(9)
+            .unwrap()
+            .try_allocate_mutable_with(|_| Err(AllocationError::AllocationFailed))
+            .unwrap_err();
+        assert_eq!(error, AllocationError::AllocationFailed);
+        assert_eq!(credit.bytes(), 16);
+        assert_eq!(budget.try_snapshot().unwrap().used, 16);
+        let backing = credit.try_into_mutable_backing().unwrap();
+        let restored = backing.into_reservation();
+        assert_eq!(restored.bytes(), 16);
+        assert_eq!(budget.try_snapshot().unwrap().used, 16);
+        let other = budget.try_allocate_mutable(16).unwrap();
+        drop(restored);
+        assert_eq!(budget.try_snapshot().unwrap().used, 16);
+        drop(other);
+        assert_eq!(budget.try_snapshot().unwrap().used, 0);
+    }
+    #[test]
+    fn rounding_failure_returns_original_credit() {
+        let budgets = budgets(16);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let held = budget.try_reserve(1).unwrap();
+        let (credit, error) = budget
+            .try_reserve(9)
+            .unwrap()
+            .try_into_mutable_backing()
+            .unwrap_err();
+        assert!(matches!(error, AllocationError::Capacity(_)));
+        assert_eq!(credit.bytes(), 9);
+        assert_eq!(budget.try_snapshot().unwrap().used, 10);
+        drop(credit);
+        drop(held);
+        assert_eq!(budget.try_snapshot().unwrap().used, 0);
+    }
+    #[test]
+    fn mutable_failed_allocation_refunds_credit() {
+        let budgets = budgets(64);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        assert_eq!(
+            budget
+                .try_reserve(32)
+                .unwrap()
+                .allocate_mutable_with(|_| Err(AllocationError::AllocationFailed))
+                .unwrap_err(),
+            AllocationError::AllocationFailed
+        );
+        assert_eq!(budgets.try_snapshot().unwrap().groups[0].used, 0);
     }
     #[test]
     fn poison_is_internal_error() {
