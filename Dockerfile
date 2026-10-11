@@ -1,10 +1,10 @@
 # Build stage
-FROM docker.io/library/rust:latest AS builder
+FROM docker.io/library/rust:1.98.0-trixie@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959 AS builder
 
 WORKDIR /usr/src/flaredb
 
 # Install build dependencies for rdkafka (cmake + libssl)
-RUN apt-get update && apt-get install -y cmake libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends cmake libssl-dev pkg-config ca-certificates python3 binutils && rm -rf /var/lib/apt/lists/*
 
 ARG IMAGE_TAG=unknown
 ENV FLAREDB_IMAGE_TAG=${IMAGE_TAG}
@@ -12,16 +12,27 @@ ENV FLAREDB_IMAGE_TAG=${IMAGE_TAG}
 COPY . .
 # iceberg-rust is git-pinned (Cargo.toml rev b4c73df); force the git-CLI fetcher
 # so the dependency resolves reliably inside the build (matches the host build).
-RUN CARGO_NET_GIT_FETCH_WITH_CLI=true FLAREDB_IMAGE_TAG=${IMAGE_TAG} cargo build --release --bin rust-olap
+RUN CARGO_NET_GIT_FETCH_WITH_CLI=true FLAREDB_IMAGE_TAG=${IMAGE_TAG} cargo build --locked --release --bin rust-olap
 
-# Runtime stage — must match builder's glibc (rust:latest → Debian trixie)
-FROM debian:trixie-slim
+# Collect the native GNU/glibc closure in the exact environment that built it.
+# TARGETARCH is supplied by BuildKit/Podman for native amd64 and arm64 builds.
+ARG TARGETARCH
+RUN python3 scripts/package-runtime.py target/release/rust-olap /runtime-rootfs \
+    --target-arch "${TARGETARCH}" \
+    && chown 10001:10001 /runtime-rootfs/data /runtime-rootfs/config \
+    && mkdir /runtime-writable \
+    && mv /runtime-rootfs/data /runtime-rootfs/config /runtime-writable/
 
-RUN apt-get update && apt-get install -y ca-certificates libssl3t64 && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system flaredb && useradd --system --gid flaredb flaredb \
-    && mkdir -p /data /config && chown flaredb:flaredb /data
+FROM scratch
 
-COPY --from=builder /usr/src/flaredb/target/release/rust-olap /usr/local/bin/flaredb
+COPY --from=builder /runtime-rootfs/ /
+# Copy data/config as child directories so their 0750 metadata is retained.
+# Empty-directory COPY to /data itself does not reliably retain mode/ownership.
+COPY --from=builder --chown=10001:10001 /runtime-writable/ /
+
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    HOME=/tmp \
+    TMPDIR=/tmp
 
 # Cap glibc malloc arenas. The default (8 × CPU cores) lets the seal path's
 # Iceberg-write allocation churn (Parquet encode + opendal S3 multipart upload,
@@ -35,5 +46,5 @@ ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 8099 8815
 
-USER flaredb
-ENTRYPOINT ["flaredb"]
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/flaredb"]
