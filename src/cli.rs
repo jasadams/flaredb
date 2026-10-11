@@ -135,54 +135,7 @@ pub struct Cli {
 /// (e.g. "1.5G"). All arithmetic uses integer math (u128) to avoid
 /// floating-point precision loss.
 pub fn parse_memory_size(s: &str) -> Result<usize> {
-    let s = s.trim();
-    if s.is_empty() {
-        bail!("empty memory size string");
-    }
-
-    let last = s.as_bytes()[s.len() - 1];
-    let (num_str, multiplier) = if last.is_ascii_digit() {
-        (s, 1_u128)
-    } else {
-        let suffix = last.to_ascii_uppercase();
-        let mult: u128 = match suffix {
-            b'K' => 1024,
-            b'M' => 1024 * 1024,
-            b'G' => 1024 * 1024 * 1024,
-            b'T' => 1024 * 1024 * 1024 * 1024,
-            _ => bail!(
-                "unknown memory size suffix '{}': expected K, M, G, or T",
-                last as char
-            ),
-        };
-        (&s[..s.len() - 1], mult)
-    };
-
-    let bytes_u128 = if let Some((int_part, frac_part)) = num_str.split_once('.') {
-        let whole: u128 = if int_part.is_empty() {
-            0
-        } else {
-            int_part
-                .parse()
-                .with_context(|| format!("invalid memory size number: '{num_str}'"))?
-        };
-        let frac_val: u128 = frac_part
-            .parse()
-            .with_context(|| format!("invalid memory size number: '{num_str}'"))?;
-        let frac_digits: u32 = frac_part
-            .len()
-            .try_into()
-            .context("fractional part too long")?;
-        let divisor: u128 = 10_u128.pow(frac_digits);
-        whole * multiplier + (frac_val * multiplier) / divisor
-    } else {
-        let value: u128 = num_str
-            .parse()
-            .with_context(|| format!("invalid memory size number: '{num_str}'"))?;
-        value * multiplier
-    };
-
-    usize::try_from(bytes_u128).with_context(|| format!("memory size too large: '{s}'"))
+    rust_olap::memory_config::parse_memory_size(s).map_err(anyhow::Error::from)
 }
 
 /// The cgroup v1 sentinel value for "no limit" (`LONG_MAX` page-aligned down to 4096 bytes).
