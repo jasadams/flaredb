@@ -874,7 +874,7 @@ async fn physical_gc_admission(
 ///      segment and, on the fixed code, uploads to a NEW versioned key while the
 ///      old object is left intact for in-flight readers);
 ///   4. Physically plan logical queries retained at admission, asserting raw and
-///      metadata paths, then execute both old and newly built physical plans.
+///      bitmap-aware count paths, then execute old and newly built physical plans.
 ///
 /// On in-place-overwrite `main`, step 3 truncates the object the step-2 plan
 /// holds, so step 4 fails with a Parquet range/decode error (the 500). The fix
@@ -1074,10 +1074,20 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         .plan(deferred_count)
         .await
         .expect("original optimized count must plan after publication");
+    // Metadata COUNT requires exact statistics from the admitted scan plan.
+    // This lifetime-bound provider has no exact count snapshot, so COUNT must
+    // retain the admitted raw scan and apply its original validity selection;
+    // using the replacement catalog's physical row count would bypass that view.
+    let count_path = rust_olap::query_path::extract_query_path(&deferred_count);
     assert_eq!(
-        rust_olap::query_path::extract_query_path(&deferred_count).path,
-        rust_olap::query_path::QueryPath::MetadataOnly,
-        "unfiltered count must preserve the optimized metadata path"
+        count_path.path,
+        rust_olap::query_path::QueryPath::SegmentQuery,
+        "count must preserve bitmap-aware segment execution"
+    );
+    assert_eq!(count_path.indexed_segments, 0);
+    assert_eq!(
+        count_path.scan_segments, 1,
+        "count must scan the admitted view"
     );
     for (plan, count_column) in [(deferred_group, 1), (deferred_count, 0)] {
         let batches = lifetime
