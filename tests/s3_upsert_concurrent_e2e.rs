@@ -863,7 +863,7 @@ async fn physical_gc_admission(
     }
 }
 
-/// DETERMINISTIC reproduction of FLA-117 (red on in-place-overwrite `main`).
+/// Deterministic regressions for FLA-117 object retention and FLA-175 admission.
 ///
 /// Forces the exact bug interleave instead of racing for it:
 ///   1. flush an S3-backed upsert segment, invalidate enough rows to make it a
@@ -873,7 +873,8 @@ async fn physical_gc_admission(
 ///   3. run the REAL `BackgroundCompactionTask` to completion (it rewrites the
 ///      segment and, on the fixed code, uploads to a NEW versioned key while the
 ///      old object is left intact for in-flight readers);
-///   4. EXECUTE the plan from step 2.
+///   4. Physically plan logical queries retained at admission, asserting raw and
+///      bitmap-aware count paths, then execute old and newly built physical plans.
 ///
 /// On in-place-overwrite `main`, step 3 truncates the object the step-2 plan
 /// holds, so step 4 fails with a Parquet range/decode error (the 500). The fix
@@ -1002,6 +1003,22 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         .await
         .expect("freeze exact original live rows");
 
+    // Admission is the first deterministic barrier: retain logical inputs from
+    // this generation, but defer physical planning until publication completes.
+    let deferred_group = query
+        .sql("SELECT country, COUNT(*) AS c FROM profiles GROUP BY country ORDER BY country")
+        .await
+        .expect("capture original aggregate before publication");
+    let deferred_count = query
+        .sql("SELECT COUNT(*) FROM profiles")
+        .await
+        .expect("capture original optimized count before publication");
+    assert_eq!(
+        rust_olap::query_path::extract_query_path(&planned_rows).path,
+        rust_olap::query_path::QueryPath::DataFusionScan,
+        "exact row IDs must exercise the raw scan path"
+    );
+
     // Real compaction journals and swaps the immutable object; the enabled
     // production collector must retain the original key throughout legal H.
     let mut task = BackgroundCompactionTask::new(
@@ -1035,6 +1052,67 @@ async fn compaction_swap_does_not_fault_in_flight_scan_and_eventually_deletes_ol
         compacted,
         "compaction must rewrite the segment to the live row count within 10s"
     );
+
+    // The observed catalog row-count replacement is the second barrier: the
+    // real publisher has committed a new data/bitmap generation. Planning the
+    // original admission now must use its matching frozen catalog and validity.
+    let deferred_group = query
+        .plan(deferred_group)
+        .await
+        .expect("original admission must plan after actual compaction publication");
+    let group_path = rust_olap::query_path::extract_query_path(&deferred_group);
+    assert_eq!(
+        group_path.path,
+        rust_olap::query_path::QueryPath::SegmentQuery
+    );
+    assert_eq!(group_path.indexed_segments, 0);
+    assert_eq!(
+        group_path.scan_segments, 1,
+        "group aggregate must read raw data"
+    );
+    let deferred_count = query
+        .plan(deferred_count)
+        .await
+        .expect("original optimized count must plan after publication");
+    // Metadata COUNT requires exact statistics from the admitted scan plan.
+    // This lifetime-bound provider has no exact count snapshot, so COUNT must
+    // retain the admitted raw scan and apply its original validity selection;
+    // using the replacement catalog's physical row count would bypass that view.
+    let count_path = rust_olap::query_path::extract_query_path(&deferred_count);
+    assert_eq!(
+        count_path.path,
+        rust_olap::query_path::QueryPath::SegmentQuery,
+        "count must preserve bitmap-aware segment execution"
+    );
+    assert_eq!(count_path.indexed_segments, 0);
+    assert_eq!(
+        count_path.scan_segments, 1,
+        "count must scan the admitted view"
+    );
+    for (plan, count_column) in [(deferred_group, 1), (deferred_count, 0)] {
+        let batches = lifetime
+            .run(datafusion::physical_plan::collect(
+                plan,
+                query.ctx.task_ctx(),
+            ))
+            .await
+            .expect("original deadline after publication")
+            .expect("post-publication planning and collection must succeed");
+        let count: i64 = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(count_column)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("count Int64")
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .sum();
+        assert_eq!(count, live_rows, "admitted validity matches original data");
+    }
 
     // ── Old-key survival: immediately after the swap, before full H,
     //    the pre-swap object must still exist so an in-flight reader can
