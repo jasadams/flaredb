@@ -79,3 +79,13 @@ hosted CI, production defaults or delivery. Backend/decoder/operator feasibility
 gates must remain explicit before a complete subsystem is labelled agent-ready.
 Regular implementation tests are future obligations, not a prerequisite claim
 that they already exist. Historical ticket acceptance and failed evidence remain.
+
+## Allocation prerequisite handoffs
+
+The [allocation gate work queue](investigations/README.md) supplements these
+parent designs with three independently cross-reviewed source investigations.
+It defines fifteen scoped adapter/foundation/proof deliveries, including three
+separate query context/parser/operator slices. Source findings now identify exact
+patch boundaries and executable acceptance fixtures rather than generic audit
+requests. Parent readiness remains distinct from those narrower scopes and their
+dependency completion; full hard-cap claims await implementation evidence.
