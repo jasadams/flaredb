@@ -260,7 +260,7 @@ impl OlapSchema {
                 let provider = override_provider.clone();
                 let sink = sink.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    let result = tokio::task::spawn_blocking(move || {
                         worker_lifetime.check()?;
                         storage.capture_native(
                             &name,
@@ -273,18 +273,22 @@ impl OlapSchema {
                     .await
                     .map_err(|error| {
                         datafusion::common::DataFusionError::Execution(error.to_string())
-                    })?
-                    .map_err(|error: anyhow::Error| {
-                        match error.downcast::<datafusion::common::DataFusionError>() {
-                            Ok(error) => error,
-                            Err(error) => {
-                                datafusion::common::DataFusionError::External(error.into())
-                            }
+                    })?;
+                    match result {
+                        Err(error)
+                            if error
+                                .downcast_ref::<DataFusionError>()
+                                .is_some_and(crate::query_exec::is_publication_conflict) =>
+                        {
+                            error
+                                .downcast::<DataFusionError>()
+                                .map_or_else(|error| Ok(Err(error)), Err)
                         }
-                    })
+                        result => Ok(result),
+                    }
                 }
             }))
-            .await??;
+            .await???;
         lifetime.check()?;
         Ok(admitted)
     }

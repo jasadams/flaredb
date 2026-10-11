@@ -1574,7 +1574,7 @@ mod tests {
         assert!(
             !sink
                 .catalog()
-                .table_exists(&sink.table_ident("events"))
+                .namespace_exists(sink.namespace())
                 .await
                 .unwrap()
         );

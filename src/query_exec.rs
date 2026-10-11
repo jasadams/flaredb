@@ -44,6 +44,10 @@ pub(crate) fn publication_conflict(message: impl Into<String>) -> DataFusionErro
     DataFusionError::External(Box::new(PublicationConflict(message.into())))
 }
 
+pub(crate) fn is_publication_conflict(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(error) if error.is::<PublicationConflict>())
+}
+
 /// Only conflicts produced by the capture checks retry; storage/query failures
 /// remain errors. Each attempt prepares outside the publication fence and owns
 /// its buffers until the attempt ends. Awaiting backoff allows cancellation.
@@ -55,7 +59,7 @@ where
     const MAX_ATTEMPTS: u32 = 128;
     for attempt in 0..MAX_ATTEMPTS - 1 {
         match capture().await {
-            Err(DataFusionError::External(error)) if error.is::<PublicationConflict>() => {
+            Err(error) if is_publication_conflict(&error) => {
                 tokio::time::sleep(std::time::Duration::from_millis(u64::from(
                     (attempt + 1).min(10),
                 )))
