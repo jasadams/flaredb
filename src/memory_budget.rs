@@ -947,9 +947,11 @@ mod tests {
             None,
             Arc::clone(&cache),
         ));
-        let cold = Arc::new(datafusion::datasource::empty::EmptyTable::new(Arc::clone(
-            &schema,
-        )));
+        let cold = Arc::new(crate::table_provider::SegmentTable::new(
+            Arc::clone(&schema),
+            Vec::new(),
+            Arc::clone(&cache),
+        ));
         let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
             schema,
             cold,
