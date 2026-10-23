@@ -1094,6 +1094,7 @@ async fn shutdown_repl_state(repl_state: &mut ReplState) {
 
 #[cfg(test)]
 mod tests {
+    use super::{record_startup_error, seed_unstarted_tables};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::{Arc, RwLock};
