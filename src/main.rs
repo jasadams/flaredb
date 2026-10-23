@@ -1004,23 +1004,34 @@ fn seed_unstarted_tables(
     registry: &rust_olap::health::RecoveryRegistry,
     catalog: &Arc<RwLock<Catalog>>,
 ) -> Result<()> {
-    let catalog = catalog
-        .read()
-        .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-    let mut statuses = registry
-        .write()
-        .map_err(|error| anyhow::anyhow!("recovery statuses poisoned: {error}"))?;
-    for name in catalog.list_tables() {
-        let table = catalog
-            .get_table(name)
-            .context("listed table disappeared")?;
-        let status = if table.ingestion_config().is_some() {
-            rust_olap::health::RecoveryStatus::Failed
-        } else {
-            rust_olap::health::RecoveryStatus::Ready
-        };
-        // Successful and failed source starts already published an explicit status.
-        statuses.entry(name.to_owned()).or_insert(status);
+    let pending = {
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        catalog
+            .list_tables()
+            .into_iter()
+            .map(|name| {
+                let table = catalog
+                    .get_table(name)
+                    .context("listed table disappeared")?;
+                let status = if table.ingestion_config().is_some() {
+                    rust_olap::health::RecoveryStatus::Failed
+                } else {
+                    rust_olap::health::RecoveryStatus::Ready
+                };
+                Ok((name.to_owned(), status))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    {
+        let mut statuses = registry
+            .write()
+            .map_err(|error| anyhow::anyhow!("recovery statuses poisoned: {error}"))?;
+        for (name, status) in pending {
+            // Preserve explicit successful and failed source-start statuses.
+            statuses.entry(name).or_insert(status);
+        }
     }
     Ok(())
 }
