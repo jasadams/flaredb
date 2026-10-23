@@ -404,6 +404,29 @@ fn column_to_json_values(col: &dyn Array) -> Vec<serde_json::Value> {
                 })
                 .collect()
         }
+        DataType::List(field) if field.data_type() == &DataType::Utf8 => {
+            let lists = array::cast::as_list_array(col);
+            (0..len)
+                .map(|row| {
+                    if lists.is_null(row) {
+                        return serde_json::Value::Null;
+                    }
+                    // Arrow slicing shares the child buffers; only the response's
+                    // JSON strings and array are materialized, never an intermediate
+                    // display string or a copy of the complete child column.
+                    let child = lists.value(row);
+                    let strings = array::cast::as_string_array(child.as_ref());
+                    serde_json::Value::Array(
+                        strings
+                            .iter()
+                            .map(|value| {
+                                value.map_or(serde_json::Value::Null, serde_json::Value::from)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
+        }
         DataType::Null => vec![serde_json::Value::Null; len],
         _ => fallback_column_to_json(col),
     }
@@ -778,6 +801,59 @@ mod tests {
         assert_eq!(table.rows[2][2], serde_json::json!("charlie"));
         assert_eq!(table.rows[2][3], serde_json::Value::Null);
         assert_eq!(table.rows[2][4], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn native_string_lists_preserve_typed_http_json() {
+        use datafusion::arrow::array::builder::{ListBuilder, StringBuilder};
+
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        lists.values().append_value("discarded prefix");
+        lists.append(true);
+        for value in ["a,b", "quote\"", "slash\\", "☃", "", "null"] {
+            lists.values().append_value(value);
+        }
+        lists.values().append_null();
+        lists.append(true);
+        lists.append(true);
+        // A null parent may still own child values; these must never leak.
+        lists.values().append_value("hidden by null parent");
+        lists.append(false);
+        lists.values().append_value("tail");
+        lists.append(true);
+        let lists = lists.finish().slice(1, 4);
+        let batch = RecordBatch::try_from_iter([("rankings", Arc::new(lists) as array::ArrayRef)])
+            .expect("valid sliced list batch");
+        let ctx = SessionContext::new();
+        ctx.register_batch("native_lists", batch)
+            .expect("register native lists");
+        let router = create_router(test_state_with_ctx(ctx));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query/sql")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "sql": "SELECT rankings FROM native_lists"
+                }))
+                .expect("serialize query"),
+            ))
+            .expect("build request");
+        let response = router.oneshot(request).await.expect("HTTP response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read HTTP bytes");
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON response");
+        assert_eq!(
+            raw["result_table"]["rows"],
+            serde_json::json!([
+                [["a,b", "quote\"", "slash\\", "☃", "", "null", null]],
+                [[]],
+                [null],
+                [["tail"]]
+            ])
+        );
     }
 
     #[test]

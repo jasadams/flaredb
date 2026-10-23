@@ -395,6 +395,14 @@ async fn old_current_age_restart_lost_journal_and_drop_recreate_use_installed_ga
         "lost journal rebuild preserves authoritative current"
     );
     let replay = RetirementCatalog::open(fixture.root.path(), fixture.policy.clone(), true)?;
+    // Object removal precedes the collector's durable Done journal write.
+    // Synchronize on that write rather than treating file absence as completion.
+    until(|| {
+        replay
+            .roots()
+            .any(|root| root.is_ok_and(|root| root.state == RetirementState::Done))
+    })
+    .await?;
     ensure!(
         replay
             .roots()

@@ -291,6 +291,7 @@ pub fn recover_ingestions_tracked(
                 ) {
                     eprintln!("Warning: failed to mark '{table_name}' failed: {me}");
                 }
+                record_ingestion_failure(&repl_state.health_registry, &table_name, &e)?;
                 failures += 1;
             }
         }
@@ -304,6 +305,28 @@ pub fn recover_ingestions_tracked(
         eprintln!("{failures} of {total} ingestion(s) failed to recover — run .status for details");
     }
 
+    Ok(())
+}
+
+fn record_ingestion_failure(
+    registry: &rust_olap::health::HealthRegistry,
+    table_name: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    registry
+        .write()
+        .map_err(|error| anyhow::anyhow!("ingestion health poisoned: {error}"))?
+        .insert(
+            table_name.to_owned(),
+            rust_olap::health::TableHealth {
+                status: "error".to_owned(),
+                last_flush_at: None,
+                flush_count: 0,
+                latest_offset: None,
+                partition: None,
+                error: Some(format!("{error:#}")),
+            },
+        );
     Ok(())
 }
 

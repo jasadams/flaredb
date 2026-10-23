@@ -27,7 +27,8 @@ use roaring::RoaringBitmap;
 
 use super::managed_backing::{Directory, array_tag_count, copy_array_tagged, copy_batch_tagged};
 use super::managed_dictionary::PreparedDictionary;
-use super::managed_primitive::{CHUNK_ROWS, PreparedPrimitive, Primitive};
+use super::managed_list::ListSize;
+use super::managed_primitive::{CHUNK_ROWS, PreparedPrimitive, Primitive, PrimitiveTags};
 use crate::ingestion::forward_index::DictColumn;
 use crate::memory_budget::{
     AllocationClass, AllocationTag, Budget, OwnedBytes, OwnedMutableBytes, Reservation,
@@ -44,13 +45,13 @@ pub(crate) struct PreparedAppend {
 #[derive(Debug)]
 struct PrimitiveBatch {
     batch: RecordBatch,
-    source_tags: Vec<[AllocationTag; 2]>,
+    source_tags: Vec<PrimitiveTags>,
     _column_credit: Option<Reservation>,
 }
 impl Drop for PrimitiveBatch {
     fn drop(&mut self) {
         for tags in &self.source_tags {
-            for tag in tags {
+            for tag in tags.iter() {
                 tag.retire();
             }
         }
@@ -58,7 +59,7 @@ impl Drop for PrimitiveBatch {
 }
 fn primitive_column_directory_bytes(columns: usize) -> Result<usize> {
     columns
-        .checked_mul(std::mem::size_of::<ArrayRef>() + std::mem::size_of::<[AllocationTag; 2]>())
+        .checked_mul(std::mem::size_of::<ArrayRef>() + std::mem::size_of::<PrimitiveTags>())
         .context("source column directory overflow")
 }
 impl std::ops::Deref for PrimitiveBatch {
@@ -139,6 +140,8 @@ struct CaptureColumn {
     frozen_values: Option<OwnedBytes>,
     frozen_nulls: Option<OwnedBytes>,
     frozen_offsets: Option<OwnedBytes>,
+    child: Option<Box<Self>>,
+    child_len: usize,
 }
 impl CaptureColumn {
     fn build(&mut self, datatype: DataType, rows: usize) -> Result<ArrayRef> {
@@ -161,6 +164,11 @@ impl CaptureColumn {
         if let Some(offsets) = self.offsets.take() {
             self.frozen_offsets = Some(offsets.freeze());
         }
+        let list_field = if let DataType::List(field) = &datatype {
+            Some(field.clone())
+        } else {
+            None
+        };
         let mut builder = ArrayData::builder(datatype).len(rows).null_bit_buffer(Some(
             self.frozen_nulls
                 .as_ref()
@@ -169,6 +177,14 @@ impl CaptureColumn {
         ));
         if let Some(offsets) = &self.frozen_offsets {
             builder = builder.add_buffer(offsets.arrow_view());
+        }
+        if let Some(field) = list_field {
+            let child = self
+                .child
+                .as_mut()
+                .context("capture List child missing")?
+                .build(field.data_type().clone(), self.child_len)?;
+            return Ok(make_array(builder.add_child_data(child.to_data()).build()?));
         }
         Ok(make_array(
             builder
@@ -181,7 +197,25 @@ impl CaptureColumn {
                 .build()?,
         ))
     }
+    fn collect_tags(&self, tags: &mut Vec<AllocationTag>) {
+        for owner in [
+            &self.frozen_values,
+            &self.frozen_nulls,
+            &self.frozen_offsets,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tags.push(owner.allocation_tag());
+        }
+        if let Some(child) = &self.child {
+            child.collect_tags(tags);
+        }
+    }
     fn recover(self, credit: &mut Reservation) -> Result<()> {
+        if let Some(child) = self.child {
+            child.recover(credit)?;
+        }
         for backing in [self.values, self.nulls, self.offsets]
             .into_iter()
             .flatten()
@@ -210,7 +244,7 @@ struct CapturePlan<'a> {
 #[derive(Debug)]
 struct PreparedPrimitiveBatch {
     columns: Vec<ArrayRef>,
-    source_tags: Vec<[AllocationTag; 2]>,
+    source_tags: Vec<PrimitiveTags>,
     credit: Reservation,
 }
 #[derive(Debug)]
@@ -222,6 +256,7 @@ struct PreparedManagedAppend {
     row_directory: Option<Directory<usize>>,
     capture: Reservation,
     expanded_strings: Vec<usize>,
+    expanded_lists: Vec<ListSize>,
 }
 
 enum PrimitiveBuilder {
@@ -283,6 +318,10 @@ fn make_builder(dt: &DataType) -> Result<Box<dyn ArrayBuilder>> {
         DataType::Boolean => Ok(Box::new(BooleanBuilder::with_capacity(
             INITIAL_BUILDER_CAPACITY,
         ))),
+        DataType::List(field) if field.data_type() == &DataType::Utf8 => Ok(Box::new(
+            datafusion::arrow::array::ListBuilder::new(StringBuilder::new())
+                .with_field(field.clone()),
+        )),
         other => bail!("unsupported column type for builder: {other}"),
     }
 }
@@ -313,6 +352,33 @@ where
 #[allow(clippy::too_many_lines)]
 fn append_array_to_builder(builder: &mut dyn ArrayBuilder, array: &dyn Array) -> Result<()> {
     match array.data_type() {
+        DataType::List(field) if field.data_type() == &DataType::Utf8 => {
+            let array = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::ListArray>()
+                .context("expected List array")?;
+            let builder = builder
+                .as_any_mut()
+                .downcast_mut::<datafusion::arrow::array::ListBuilder<StringBuilder>>()
+                .context("expected Utf8 List builder")?;
+            let strings = array
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("expected Utf8 child")?;
+            for row in 0..array.len() {
+                if array.is_valid(row) {
+                    let start = usize::try_from(array.value_offsets()[row])?;
+                    let end = usize::try_from(array.value_offsets()[row + 1])?;
+                    for child in start..end {
+                        builder
+                            .values()
+                            .append_option(strings.is_valid(child).then(|| strings.value(child)));
+                    }
+                }
+                builder.append(array.is_valid(row));
+            }
+        }
         DataType::Int64 => {
             let arr = array
                 .as_any()
@@ -652,6 +718,7 @@ struct SegmentBuffer {
     budget: Option<Budget>,
     capture_credit: Option<Reservation>,
     expanded_strings: Vec<usize>,
+    expanded_lists: Vec<ListSize>,
     captured: Option<CapturedInput>,
     _descriptor_credit: Option<Reservation>,
     pending_capture: Option<PendingCapture>,
@@ -737,6 +804,7 @@ impl SegmentBuffer {
 
         let dicts = (0..dict_count).map(|_| DictColumn::default()).collect();
 
+        let primitive_count = ns_builders.len();
         Ok(Self {
             output_schema: Arc::new(Schema::new(output_fields)),
             ns_schema: Arc::new(Schema::new(ns_fields)),
@@ -751,6 +819,7 @@ impl SegmentBuffer {
             budget: None,
             capture_credit: None,
             expanded_strings: vec![0; dict_count],
+            expanded_lists: vec![ListSize::default(); primitive_count],
             captured: None,
             _descriptor_credit: None,
             pending_capture: None,
@@ -799,17 +868,29 @@ impl SegmentBuffer {
             .filter(|field| field.data_type() == &DataType::Utf8)
             .count();
         let primitives = schema.fields().len() - strings;
+        let lists = schema
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.data_type(), DataType::List(_)))
+            .count();
         schema
             .fields()
             .len()
             .checked_mul(std::mem::size_of::<ColSource>())
             .and_then(|bytes| {
-                bytes.checked_add(primitives.checked_mul(std::mem::size_of::<PrimitiveBuilder>())?)
+                bytes.checked_add(primitives.checked_mul(
+                    std::mem::size_of::<PrimitiveBuilder>() + std::mem::size_of::<ListSize>(),
+                )?)
             })
             .and_then(|bytes| {
                 bytes.checked_add(strings.checked_mul(
                     std::mem::size_of::<DictColumn>() + std::mem::size_of::<usize>(),
                 )?)
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    lists.checked_mul(std::mem::size_of::<super::managed_list::ManagedList>())?,
+                )
             })
             .context("source descriptor size overflow")
     }
@@ -817,21 +898,51 @@ impl SegmentBuffer {
     fn capture_tag_count(&self) -> usize {
         self.sources
             .iter()
-            .map(|source| {
-                if matches!(source, ColSource::Dict(_)) {
-                    3
-                } else {
-                    2
+            .map(|source| match source {
+                ColSource::Dict(_) => 3,
+                ColSource::Primitive(index)
+                    if matches!(self.ns_schema.field(*index).data_type(), DataType::List(_)) =>
+                {
+                    5
                 }
+                ColSource::Primitive(_) => 2,
             })
             .sum()
     }
 
-    fn expanded_capture_bytes(&self, rows: usize, strings: &[usize]) -> Result<usize> {
+    fn expanded_capture_bytes(
+        &self,
+        rows: usize,
+        strings: &[usize],
+        lists: &[ListSize],
+    ) -> Result<usize> {
         use crate::memory_budget::mutable_backing_capacity;
         let rounded = |bytes| mutable_backing_capacity(bytes).context("capture capacity overflow");
         let mut bytes = 0_usize;
         for source in &self.sources {
+            if let ColSource::Primitive(index) = *source
+                && matches!(self.ns_schema.field(index).data_type(), DataType::List(_))
+            {
+                for size in [
+                    (rows + 1)
+                        .checked_mul(4)
+                        .context("List capture offsets overflow")?,
+                    rows.div_ceil(8),
+                    (lists[index].children + 1)
+                        .checked_mul(4)
+                        .context("List capture offsets overflow")?,
+                    lists[index].children.div_ceil(8),
+                    lists[index].bytes,
+                ] {
+                    bytes = bytes
+                        .checked_add(rounded(size)?)
+                        .context("List capture overflow")?;
+                }
+                bytes = bytes
+                    .checked_add(std::mem::size_of::<CaptureColumn>())
+                    .context("List capture descriptor overflow")?;
+                continue;
+            }
             let values = match *source {
                 ColSource::Primitive(index) => {
                     if self.ns_schema.field(index).data_type() == &DataType::Boolean {
@@ -883,6 +994,7 @@ impl SegmentBuffer {
             .context("row count overflow")?;
         u32::try_from(rows).context("row count exceeds u32")?;
         let mut expanded_strings = self.expanded_strings.clone();
+        let mut expanded_lists = self.expanded_lists.clone();
         let mut primitives = Vec::with_capacity(self.ns_builders.len());
         let mut dictionaries = Vec::with_capacity(self.dicts.len());
         for (index, source) in self.sources.iter().enumerate() {
@@ -892,7 +1004,15 @@ impl SegmentBuffer {
                     let PrimitiveBuilder::Managed(builder) = &self.ns_builders[index] else {
                         bail!("mixed mutable ownership")
                     };
-                    primitives.push(builder.prepare(batch.num_rows())?);
+                    if matches!(array.data_type(), DataType::List(_)) {
+                        expanded_lists[index] =
+                            expanded_lists[index].add(ListSize::input(array.as_ref())?)?;
+                        i32::try_from(expanded_lists[index].children)
+                            .context("capture List offsets exceed i32")?;
+                        i32::try_from(expanded_lists[index].bytes)
+                            .context("capture child offsets exceed i32")?;
+                    }
+                    primitives.push(builder.prepare(array.as_ref())?);
                 }
                 ColSource::Dict(index) => {
                     let array = array
@@ -936,7 +1056,7 @@ impl SegmentBuffer {
                 });
             }
         }
-        let required = self.expanded_capture_bytes(rows, &expanded_strings)?;
+        let required = self.expanded_capture_bytes(rows, &expanded_strings, &expanded_lists)?;
         let previous = self.capture_credit.as_ref().map_or(0, Reservation::bytes);
         let capture = budget.try_reserve_class(
             required.saturating_sub(previous),
@@ -950,6 +1070,7 @@ impl SegmentBuffer {
             row_directory,
             capture,
             expanded_strings,
+            expanded_lists,
         })
     }
 
@@ -965,6 +1086,8 @@ impl SegmentBuffer {
         }
         self.expanded_strings
             .copy_from_slice(&prepared.expanded_strings);
+        self.expanded_lists
+            .copy_from_slice(&prepared.expanded_lists);
         self.ns_frozen.install_growth(prepared.primitive_directory);
         self.frozen_lens.install_growth(prepared.row_directory);
         for (index, dictionary) in self.dicts.iter_mut().enumerate() {
@@ -1106,18 +1229,10 @@ impl SegmentBuffer {
         }
         if pending.tags.is_empty() {
             for column in &pending.columns {
-                for owner in [
-                    &column.frozen_values,
-                    &column.frozen_nulls,
-                    &column.frozen_offsets,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    pending.tags.push(owner.allocation_tag());
-                }
+                column.collect_tags(&mut pending.tags);
             }
         }
+
         // Clone column Arcs into the preallocated final directory only after
         // validation. The temporary validation batch owns query/flush metadata.
         let options =
@@ -1139,7 +1254,9 @@ impl SegmentBuffer {
         let batch = RecordBatch::try_new_with_options(Arc::clone(schema), arrays, &options)
             .expect("identical capture arrays and schema validated");
         batches.push(batch);
-        let preparation_bytes = columns.capacity() * std::mem::size_of::<CaptureColumn>();
+        let preparation_bytes = (columns.capacity()
+            + columns.iter().filter(|c| c.child.is_some()).count())
+            * std::mem::size_of::<CaptureColumn>();
         drop(columns);
         drop(directory.split(preparation_bytes)?);
         let captured = CapturedInput(Arc::new(CapturedBacking {
@@ -1167,7 +1284,13 @@ impl SegmentBuffer {
             .capture_credit
             .take()
             .context("capture credit missing")?;
-        let directory_bytes = std::mem::size_of::<RecordBatch>()
+        let list_count = schema
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.data_type(), DataType::List(_)))
+            .count();
+        let directory_bytes = list_count * std::mem::size_of::<CaptureColumn>()
+            + std::mem::size_of::<RecordBatch>()
             + self.sources.len()
                 * (std::mem::size_of::<ArrayRef>() + std::mem::size_of::<CaptureColumn>())
             + self.capture_tag_count() * std::mem::size_of::<AllocationTag>();
@@ -1183,6 +1306,32 @@ impl SegmentBuffer {
                 columns.push(CaptureColumn::default());
                 let column = columns.last_mut().expect("capture descriptor prepared");
                 let datatype = schema.field(index).data_type();
+                if let DataType::List(_) = datatype {
+                    let ColSource::Primitive(list_index) = *source else {
+                        bail!("List source is not native")
+                    };
+                    let size = self.expanded_lists[list_index];
+                    column.nulls =
+                        Some(Self::allocate_capture(&mut credit, plan.rows.div_ceil(8))?);
+                    column.offsets =
+                        Some(Self::allocate_capture(&mut credit, (plan.rows + 1) * 4)?);
+                    column.child = Some(Box::default());
+                    let child = column
+                        .child
+                        .as_mut()
+                        .context("List child descriptor missing")?;
+                    child.values = Some(Self::allocate_capture(&mut credit, size.bytes)?);
+                    child.nulls = Some(Self::allocate_capture(
+                        &mut credit,
+                        size.children.div_ceil(8),
+                    )?);
+                    child.offsets = Some(Self::allocate_capture(
+                        &mut credit,
+                        (size.children + 1) * 4,
+                    )?);
+                    self.fill_capture_list(list_index, plan, column)?;
+                    continue;
+                }
                 let value_bytes = match *source {
                     ColSource::Dict(index) => self.expanded_strings[index],
                     ColSource::Primitive(_) if datatype == &DataType::Boolean => {
@@ -1235,6 +1384,100 @@ impl SegmentBuffer {
                 Err(error.into())
             }
         }
+    }
+
+    fn fill_capture_list(
+        &self,
+        index: usize,
+        plan: &CapturePlan<'_>,
+        column: &mut CaptureColumn,
+    ) -> Result<()> {
+        use super::managed_backing::bitmap_set;
+        let child = column
+            .child
+            .as_mut()
+            .context("List capture child missing")?;
+        let mut target = 0;
+        let mut children = 0;
+        let mut bytes = 0;
+        let mut chunk = 0;
+        let mut base = 0;
+        for row in 0..plan.rows {
+            if plan.bitmap.is_some_and(|bitmap| {
+                !bitmap.contains(u32::try_from(row).expect("row count validated"))
+            }) {
+                continue;
+            }
+            while chunk < self.frozen_lens.len() && row >= base + self.frozen_lens[chunk] {
+                base += self.frozen_lens[chunk];
+                chunk += 1;
+            }
+            let mut visit = |value: Option<&str>| -> Result<()> {
+                bitmap_set(
+                    child.nulls.as_mut().context("child null backing missing")?,
+                    children,
+                    value.is_some(),
+                );
+                if let Some(value) = value {
+                    let end = bytes + value.len();
+                    child
+                        .values
+                        .as_mut()
+                        .context("child values missing")?
+                        .as_mut_slice()[bytes..end]
+                        .copy_from_slice(value.as_bytes());
+                    bytes = end;
+                }
+                children += 1;
+                child
+                    .offsets
+                    .as_mut()
+                    .context("child offsets missing")?
+                    .as_mut_slice()[children * 4..(children + 1) * 4]
+                    .copy_from_slice(&i32::try_from(bytes)?.to_ne_bytes());
+                Ok(())
+            };
+            let valid = if chunk < self.frozen_lens.len() {
+                let array = self.ns_frozen[chunk]
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::ListArray>()
+                    .context("expected frozen List")?;
+                let local = row - base;
+                if array.is_valid(local) {
+                    let strings = array
+                        .values()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .context("expected Utf8 child")?;
+                    for c in usize::try_from(array.value_offsets()[local])?
+                        ..usize::try_from(array.value_offsets()[local + 1])?
+                    {
+                        visit(strings.is_valid(c).then(|| strings.value(c)))?;
+                    }
+                }
+                array.is_valid(local)
+            } else {
+                let PrimitiveBuilder::Managed(builder) = &self.ns_builders[index] else {
+                    bail!("expected managed List")
+                };
+                builder.visit_list_row(row - self.frozen_rows, &mut visit)?
+            };
+            bitmap_set(
+                column.nulls.as_mut().context("List null backing missing")?,
+                target,
+                valid,
+            );
+            target += 1;
+            column
+                .offsets
+                .as_mut()
+                .context("List offsets missing")?
+                .as_mut_slice()[target * 4..(target + 1) * 4]
+                .copy_from_slice(&i32::try_from(children)?.to_ne_bytes());
+        }
+        column.child_len = children;
+        Ok(())
     }
 
     fn fill_capture_column(
@@ -1759,6 +2002,7 @@ impl SegmentBuffer {
         self.captured = None;
         self.pending_capture = None;
         self.expanded_strings.fill(0);
+        self.expanded_lists.fill(ListSize::default());
         if self.budget.is_some() {
             for builder in &mut self.ns_builders {
                 if let PrimitiveBuilder::Managed(builder) = builder {
@@ -1987,10 +2231,17 @@ impl MutableSegment {
             .map_err(|e| anyhow::anyhow!("sizing buffer poisoned: {e}"))?;
         let mut bytes = 0_usize;
         let mut expanded = vec![0; buffer.dicts.len()];
+        let mut lists = vec![ListSize::default(); buffer.ns_builders.len()];
         for (column, source) in buffer.sources.iter().enumerate() {
             let required = match *source {
-                ColSource::Primitive(_) => {
-                    Primitive::empty_required(batch.column(column).data_type(), batch.num_rows())?
+                ColSource::Primitive(index) => {
+                    let array = batch.column(column);
+                    if matches!(array.data_type(), DataType::List(_)) {
+                        lists[index] = ListSize::input(array.as_ref())?;
+                        super::managed_list::ManagedList::empty_required(array.as_ref())?
+                    } else {
+                        Primitive::empty_required(array.data_type(), batch.num_rows())?
+                    }
                 }
                 ColSource::Dict(index) => {
                     let array = batch
@@ -2044,7 +2295,7 @@ impl MutableSegment {
             }
         }
         bytes
-            .checked_add(buffer.expanded_capture_bytes(batch.num_rows(), &expanded)?)
+            .checked_add(buffer.expanded_capture_bytes(batch.num_rows(), &expanded, &lists)?)
             .context("append capture peak overflow")
     }
     pub fn managed_baseline_bytes(schema: &SchemaRef) -> Result<usize> {
@@ -2084,6 +2335,16 @@ impl MutableSegment {
                     field.data_type(),
                 )
                 .map_err(Into::into),
+                DataType::List(field) if field.data_type() == &DataType::Utf8 => {
+                    let child = Arc::new(StringArray::from(Vec::<Option<&str>>::new())) as ArrayRef;
+                    let array = datafusion::arrow::array::ListArray::try_new(
+                        field.clone(),
+                        datafusion::arrow::buffer::OffsetBuffer::new(vec![0_i32, 0].into()),
+                        child,
+                        None,
+                    )?;
+                    Ok(Arc::new(array) as ArrayRef)
+                }
                 other => bail!("unsupported managed input type {other}"),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -6304,6 +6565,239 @@ mod managed_tests {
         DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
         ValueSources, resolve_profile,
     };
+
+    fn list_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )]))
+    }
+    fn list_batch(schema: &SchemaRef, rows: &[Option<Vec<Option<&str>>>]) -> RecordBatch {
+        let mut builder = datafusion::arrow::array::ListBuilder::new(StringBuilder::new());
+        for row in rows {
+            if let Some(items) = row {
+                for item in items {
+                    builder.values().append_option(*item);
+                }
+            }
+            builder.append(row.is_some());
+        }
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(builder.finish())]).unwrap()
+    }
+    fn list_values(batches: &[RecordBatch]) -> Vec<Option<Vec<Option<String>>>> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::ListArray>()
+                .unwrap();
+            for index in 0..array.len() {
+                rows.push(if array.is_null(index) {
+                    None
+                } else {
+                    Some(
+                        array
+                            .value(index)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap()
+                            .iter()
+                            .map(|value| value.map(str::to_owned))
+                            .collect(),
+                    )
+                });
+            }
+        }
+        rows
+    }
+    #[test]
+    fn managed_native_list_capture_slice_nulls_and_child_owner_lifetime() {
+        let budgets = budgets(4 * 1024 * 1024);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let schema = list_schema();
+        let rows = vec![
+            Some(vec![Some("ignored")]),
+            Some(vec![]),
+            None,
+            Some(vec![
+                None,
+                Some(""),
+                Some("a,b"),
+                Some("quote\""),
+                Some("slash\\"),
+                Some("☃"),
+            ]),
+        ];
+        let batch = list_batch(&schema, &rows).slice(1, 3);
+        let expected = list_values(std::slice::from_ref(&batch));
+        let segment = MutableSegment::new_managed(schema, 0, 0, budget.clone(), true).unwrap();
+        segment.append(batch, 17).unwrap();
+        assert_eq!(segment.latest_offset(), 17);
+        assert_eq!(list_values(&segment.snapshot().unwrap()), expected);
+        let (capture, offset) = segment.freeze_capture().unwrap();
+        assert_eq!(offset, 17);
+        assert_eq!(list_values(&capture), expected);
+        let list = capture[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .unwrap();
+        let child = list.values().to_data().buffers()[1].clone();
+        let pinned = child.len();
+        assert!(pinned > 0);
+        drop(capture);
+        segment.drop_flushed().unwrap();
+        drop(segment);
+        assert!(
+            used(&budget) >= pinned,
+            "child alone retains its actual parent backing charge"
+        );
+        drop(child);
+        assert_eq!(used(&budget), 0);
+    }
+    #[test]
+    fn managed_native_list_growth_refusal_retry_rollback_and_frozen_chunks() {
+        let budgets = budgets(8 * 1024 * 1024);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let schema = list_schema();
+        let segment =
+            MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), true).unwrap();
+        segment
+            .append(list_batch(&schema, &[Some(vec![Some("first")])]), 3)
+            .unwrap();
+        let before = used(&budget);
+        let available = budget.try_snapshot().unwrap().limit - before;
+        let pressure = budget.try_reserve(available).unwrap();
+        let long = "x".repeat(8192);
+        assert!(
+            segment
+                .append(list_batch(&schema, &[Some(vec![Some(&long), None])]), 4)
+                .is_err()
+        );
+        assert_eq!(segment.latest_offset(), 3);
+        assert_eq!(segment.num_rows(), 1);
+        drop(pressure);
+        assert_eq!(used(&budget), before);
+        segment
+            .append(list_batch(&schema, &[Some(vec![Some(&long), None])]), 4)
+            .unwrap();
+        segment.rollback_append_unfenced(1, 3).unwrap();
+        assert_eq!(segment.latest_offset(), 3);
+        segment
+            .append(list_batch(&schema, &[Some(vec![Some("short")])]), 5)
+            .unwrap();
+        let rows = vec![Some(vec![]); CHUNK_ROWS];
+        segment.append(list_batch(&schema, &rows), 6).unwrap();
+        let expected = list_values(&segment.snapshot().unwrap());
+        assert_eq!(expected[0], Some(vec![Some("first".into())]));
+        assert_eq!(expected[1], Some(vec![Some("short".into())]));
+        assert_eq!(expected.len(), CHUNK_ROWS + 2);
+        segment.invalidate_row(0).unwrap();
+        let capture = segment.freeze_capture().unwrap().0;
+        assert_eq!(list_values(&capture), expected[1..]);
+        drop(capture);
+        segment.drop_flushed().unwrap();
+        drop(segment);
+        assert_eq!(used(&budget), 0);
+    }
+    #[test]
+    fn managed_native_list_capture_allocation_failure_keeps_credit_and_values() {
+        for failure in [CaptureFailure::Allocate, CaptureFailure::Build] {
+            let budgets = budgets(2 * 1024 * 1024);
+            let budget = budgets.budget(Group::Ingestion).unwrap();
+            let schema = list_schema();
+            let segment =
+                MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), false).unwrap();
+            segment
+                .append(
+                    list_batch(
+                        &schema,
+                        &[Some(vec![Some("value"), None]), None, Some(vec![])],
+                    ),
+                    9,
+                )
+                .unwrap();
+            CAPTURE_FAILURE.with(|slot| {
+                slot.set(Some((
+                    failure,
+                    if failure == CaptureFailure::Build {
+                        0
+                    } else {
+                        2
+                    },
+                )))
+            });
+            let failed = segment.freeze_capture();
+            assert!(failed.is_err());
+            CAPTURE_FAILURE.with(|slot| slot.set(None));
+            let capture = segment.freeze_capture().unwrap().0;
+            assert_eq!(
+                list_values(&capture),
+                vec![Some(vec![Some("value".into()), None]), None, Some(vec![])]
+            );
+            drop(capture);
+            segment.drop_flushed().unwrap();
+            drop(segment);
+            assert_eq!(used(&budget), 0);
+        }
+    }
+    #[tokio::test]
+    async fn managed_native_list_flush_and_reload_preserves_native_arrays() {
+        let budgets = budgets(4 * 1024 * 1024);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let schema = list_schema();
+        let segment =
+            MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), false).unwrap();
+        let batch = list_batch(
+            &schema,
+            &[Some(vec![Some("a,b"), None, Some("☃")]), None, Some(vec![])],
+        );
+        let expected = list_values(std::slice::from_ref(&batch));
+        segment.append(batch, 2).unwrap();
+        let capture = segment.freeze_capture().unwrap().0;
+        let temp = tempfile::tempdir().unwrap();
+        let metadata = crate::ingestion::flush::flush_batches(
+            capture.iter().cloned().collect(),
+            "native_lists",
+            temp.path(),
+            schema,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let file = std::fs::File::open(
+            temp.path()
+                .join("tables/native_lists")
+                .join(metadata.id)
+                .join("data.parquet"),
+        )
+        .unwrap();
+        let batches =
+            datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                file,
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(list_values(&batches), expected);
+        drop(capture);
+        segment.drop_flushed().unwrap();
+        drop(segment);
+        assert_eq!(used(&budget), 0);
+    }
 
     fn budgets(limit: usize) -> MemoryBudgets {
         let profile = resolve_profile(&ResolveInput {

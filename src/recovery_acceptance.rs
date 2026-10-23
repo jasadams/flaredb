@@ -610,6 +610,7 @@ async fn iceberg_crash_recovery_installs_winners_before_ready_and_replay() {
         .expect("isolated recovery broker");
     let brokers = format!("127.0.0.1:{port}");
     seed_kafka(&brokers).await;
+    fresh_config_sources_start_as_one_pool(&brokers).await;
     command_admission_refusals_preserve_state(&brokers).await;
     command_partial_install_failure_restores_registrations(&brokers).await;
     recover_crash_and_tail_history(&brokers).await;
@@ -1453,4 +1454,57 @@ async fn committed_partition_history_preserves_commit_order(brokers: &str) {
     startup.assert_start_offsets("events", &[(0, 27), (1, 8)]);
     assert_sql_keys(&startup, "events", &[20]).await;
     stop_command(&mut startup, "events").await;
+}
+
+async fn fresh_config_sources_start_as_one_pool(brokers: &str) {
+    let mut startup = Startup::new(brokers, &[]).await;
+    let configs = tempfile::tempdir().unwrap();
+    for name in ["events", "profiles", "sessions"] {
+        std::fs::write(configs.path().join(format!("{name}.json")),serde_json::to_vec(&serde_json::json!({
+            "tableName":name,"schema":[{"name":"id","type":"Int64","nullable":false}],
+            "ingestionConfig":{"topic":TOPIC,"brokers":brokers,"groupId":format!("fresh-{name}")}
+        })).unwrap()).unwrap();
+    }
+    crate::table_config_loader::load_table_configs(configs.path(), &startup.catalog, None).unwrap();
+    assert!(
+        startup.state.active_ingestions.is_empty(),
+        "no source may start while files are being staged"
+    );
+    assert!(
+        startup.state.ingestion_runtime.is_none(),
+        "pool is not finalized by the first file"
+    );
+    startup.recover();
+    assert_eq!(startup.state.active_ingestions.len(), 3);
+    assert_eq!(
+        startup
+            .state
+            .ingestion_runtime
+            .as_ref()
+            .unwrap()
+            .native_queue_counts(),
+        (3, 6)
+    );
+    for name in ["events", "profiles", "sessions"] {
+        assert_eq!(
+            rust_olap::health::status_nonblocking(&startup.recovery, name),
+            Some(RecoveryStatus::Ready)
+        );
+        assert_eq!(
+            startup
+                .catalog
+                .read()
+                .unwrap()
+                .get_table(name)
+                .unwrap()
+                .ingestion_config()
+                .unwrap()
+                .group_id,
+            format!("fresh-{name}")
+        );
+    }
+    for name in ["events", "profiles", "sessions"] {
+        stop_command(&mut startup, name).await;
+    }
+    crate::shutdown_repl_state(&mut startup.state).await;
 }

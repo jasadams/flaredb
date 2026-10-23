@@ -69,12 +69,7 @@ pub struct ReplState {
     pub compaction_task: BackgroundCompactionTask,
     pub mutable_segments_registry: rust_olap::query_exec::MutableSegmentsRegistry,
     pub health_registry: HealthRegistry,
-    /// Keeps the `Arc` alive so task monitors and `AppState` share the same
-    /// registry. Not read directly from `ReplState`.
-    #[expect(
-        dead_code,
-        reason = "ownership anchor for Arc shared with AppState and task monitors"
-    )]
+    /// Shared startup and background-task failures exposed by `AppState`.
     pub task_health: TaskHealthRegistry,
     /// Optional memory pressure monitor (only active when `--memory-limit` is
     /// set). Kept alive so the background polling task continues running and
