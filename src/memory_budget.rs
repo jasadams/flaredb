@@ -186,6 +186,8 @@ struct Ledger {
     gate: Mutex<()>,
     classifying: AtomicUsize,
     classification_epoch: AtomicUsize,
+    #[cfg(test)]
+    observed_contention: AtomicUsize,
 }
 impl Ledger {
     fn error(&self, group: Group, requested: usize, kind: CapacityErrorKind) -> CapacityError {
@@ -204,7 +206,11 @@ impl Ledger {
                 group,
                 requested,
                 match error {
-                    TryLockError::WouldBlock => CapacityErrorKind::Contended,
+                    TryLockError::WouldBlock => {
+                        #[cfg(test)]
+                        self.observed_contention.fetch_add(1, Ordering::Release);
+                        CapacityErrorKind::Contended
+                    }
                     TryLockError::Poisoned(_) => CapacityErrorKind::Internal,
                 },
             )
@@ -272,6 +278,8 @@ impl MemoryBudgets {
                 gate: Mutex::new(()),
                 classifying: AtomicUsize::new(0),
                 classification_epoch: AtomicUsize::new(0),
+                #[cfg(test)]
+                observed_contention: AtomicUsize::new(0),
             }),
         }
     }
@@ -869,6 +877,179 @@ mod tests {
         drop(credit);
         assert_eq!(destination.try_snapshot().unwrap().used, 0);
     }
+    #[tokio::test]
+    async fn query_capture_retries_real_ledger_collision_without_leaking_credit() {
+        let budgets = budgets(64);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let owner = crate::query_exec::retry_publication_capture(|| {
+            attempts.set(attempts.get() + 1);
+            assert_eq!(budget.try_snapshot().unwrap().used, 0);
+            let partial = budget.try_reserve(8).unwrap();
+            let collision = (attempts.get() == 1).then(|| budgets.ledger.gate.try_lock().unwrap());
+            let result = budget
+                .try_reserve(16)
+                .map_err(|error| crate::query_exec::capture_admission_error(error.into()));
+            drop(collision);
+            drop(partial);
+            std::future::ready(result)
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(budget.try_snapshot().unwrap().used, 16);
+        drop(owner);
+        assert_eq!(budget.try_snapshot().unwrap().used, 0);
+        assert_components_reconcile(&budget);
+    }
+
+    #[tokio::test]
+    async fn native_schema_admission_retries_snapshot_ledger_contention() {
+        use datafusion::arrow::{
+            array::Int64Array,
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use datafusion::catalog::SchemaProvider;
+        use datafusion::prelude::SessionContext;
+        use std::sync::RwLock;
+        let budgets = budgets(1024 * 1024);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let segment = Arc::new(
+            crate::ingestion::mutable_segment::MutableSegment::new_managed(
+                Arc::clone(&schema),
+                0,
+                0,
+                budget.clone(),
+                false,
+            )
+            .unwrap(),
+        );
+        segment
+            .append(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+                )
+                .unwrap(),
+                2,
+            )
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = crate::catalog::Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", Arc::clone(&schema)).unwrap();
+        let cache = Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0));
+        let native = Arc::new(crate::schema_provider::OlapSchema::new(
+            Arc::new(RwLock::new(catalog)),
+            Arc::new(crate::index_cache::InvertedIndexCache::new(0)),
+            Arc::new(crate::index_cache::BloomFilterCache::new(0)),
+            None,
+            Arc::clone(&cache),
+        ));
+        let cold = Arc::new(datafusion::datasource::empty::EmptyTable::new(Arc::clone(
+            &schema,
+        )));
+        let provider = crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+            schema,
+            cold,
+            Arc::new(RwLock::new(vec![segment])),
+            cache,
+        )
+        .unwrap();
+        native
+            .register_table("items".into(), Arc::new(provider))
+            .unwrap();
+        let ledger = Arc::clone(&budgets.ledger);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = ledger.gate.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(5)).unwrap();
+        let query_token = Arc::clone(&token);
+        let mut capture = tokio::spawn(async move {
+            native
+                .admit_native("items", token, std::time::Duration::from_secs(5))
+                .await
+        });
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while budgets.ledger.observed_contention.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut capture).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            observed.is_ok(),
+            "native admission never attempted a contended reservation"
+        );
+        assert!(
+            pending.is_err(),
+            "transient capture contention became a terminal query failure"
+        );
+        let admitted = capture.await.unwrap().unwrap().unwrap();
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_extension(query_token),
+        );
+        ctx.register_table("items", admitted.provider).unwrap();
+        let rows = ctx
+            .sql("SELECT id FROM items ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let values: Vec<_> = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(values, vec![1, 2, 3]);
+        assert_components_reconcile(&budget);
+    }
+
+    #[tokio::test]
+    async fn query_capture_ledger_contention_obeys_cancellation() {
+        let budgets = budgets(64);
+        let budget = budgets.budget(Group::Ingestion).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(15),
+            crate::query_exec::retry_publication_capture(|| {
+                attempts.set(attempts.get() + 1);
+                let partial = budget.try_reserve(8).unwrap();
+                let collision = budgets.ledger.gate.try_lock().unwrap();
+                let result = budget
+                    .try_reserve(16)
+                    .map_err(|error| crate::query_exec::capture_admission_error(error.into()));
+                drop(collision);
+                drop(partial);
+                std::future::ready(result)
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!((1..128).contains(&attempts.get()));
+        assert_eq!(budget.try_snapshot().unwrap().used, 0);
+        assert_components_reconcile(&budget);
+    }
+
     #[test]
     fn retirement_is_nonblocking_even_when_admission_gate_is_held() {
         let budgets = budgets(64);
