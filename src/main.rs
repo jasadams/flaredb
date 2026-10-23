@@ -529,20 +529,13 @@ async fn main() -> Result<()> {
         // Seed every table `Ready` so the local REPL itself is never gated; the
         // production serve-during-recovery target is the server branch below.
         mark_all_ready(&recovery_registry, &catalog_arc);
-        if let Err(e) = recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state) {
-            eprintln!("Recovery error (continuing): {e:#}");
-        }
         if let Some(ref tables_dir) = cli.load_tables
-            && let Err(e) = load_table_configs(
-                &ctx,
-                tables_dir,
-                &data_dir,
-                &catalog_arc,
-                &mut repl_state,
-                cli.brokers.as_deref(),
-            )
+            && let Err(e) = load_table_configs(tables_dir, &catalog_arc, cli.brokers.as_deref())
         {
-            eprintln!("Table config load error (continuing): {e:#}");
+            record_startup_error(&repl_state.task_health, "table-config-loader", &e);
+        }
+        if let Err(e) = recover_ingestions(&ctx, &data_dir, &catalog_arc, &mut repl_state) {
+            record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
         }
         if let Err(e) = recover_indexes(&catalog_arc, &data_dir, &repl_state) {
             eprintln!("Index recovery error (continuing): {e:#}");
@@ -990,6 +983,48 @@ fn mark_all_ready(registry: &rust_olap::health::RecoveryRegistry, catalog: &Arc<
     }
 }
 
+fn record_startup_error(registry: &TaskHealthRegistry, name: &str, error: &anyhow::Error) {
+    eprintln!("{name} error (continuing): {error:#}");
+    match registry.write() {
+        Ok(mut health) => {
+            health.insert(
+                name.to_owned(),
+                rust_olap::health::BackgroundTaskHealth {
+                    name: name.to_owned(),
+                    status: "error".to_owned(),
+                    error: Some(format!("{error:#}")),
+                },
+            );
+        }
+        Err(poisoned) => eprintln!("failed to record startup error: {poisoned}"),
+    }
+}
+
+fn seed_unstarted_tables(
+    registry: &rust_olap::health::RecoveryRegistry,
+    catalog: &Arc<RwLock<Catalog>>,
+) -> Result<()> {
+    let catalog = catalog
+        .read()
+        .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+    let mut statuses = registry
+        .write()
+        .map_err(|error| anyhow::anyhow!("recovery statuses poisoned: {error}"))?;
+    for name in catalog.list_tables() {
+        let table = catalog
+            .get_table(name)
+            .context("listed table disappeared")?;
+        let status = if table.ingestion_config().is_some() {
+            rust_olap::health::RecoveryStatus::Failed
+        } else {
+            rust_olap::health::RecoveryStatus::Ready
+        };
+        // Successful and failed source starts already published an explicit status.
+        statuses.entry(name.to_owned()).or_insert(status);
+    }
+    Ok(())
+}
+
 /// Run startup recovery in the background, flipping each table to `Ready` as its
 /// ingestion pipeline resumes (`Failed` on a per-table error). A single table's
 /// failure never aborts the others or process startup (FLA-121).
@@ -1002,20 +1037,20 @@ fn run_background_recovery(
     load_tables: Option<&std::path::Path>,
     brokers: Option<&str>,
 ) {
+    // All new and persisted sources must be known before sizing/finalizing intake.
+    if let Some(tables_dir) = load_tables
+        && let Err(e) = load_table_configs(tables_dir, catalog, brokers)
+    {
+        record_startup_error(&repl_state.task_health, "table-config-loader", &e);
+    }
     if let Err(e) =
         recovery::recover_ingestions_tracked(ctx, data_dir, catalog, repl_state, recovery_registry)
     {
-        eprintln!("Recovery error (continuing): {e:#}");
+        record_startup_error(&repl_state.task_health, "ingestion-recovery", &e);
     }
-
-    if let Some(tables_dir) = load_tables
-        && let Err(e) = load_table_configs(ctx, tables_dir, data_dir, catalog, repl_state, brokers)
-    {
-        eprintln!("Table config load error (continuing): {e:#}");
+    if let Err(e) = seed_unstarted_tables(recovery_registry, catalog) {
+        record_startup_error(&repl_state.task_health, "recovery-status", &e);
     }
-    // Tables newly created from configs are not gated (absent from the registry
-    // is treated as Ready), but seed them explicitly so /health reports Ready.
-    mark_all_ready(recovery_registry, catalog);
 
     if let Err(e) = recover_indexes(catalog, data_dir, repl_state) {
         eprintln!("Index recovery error (continuing): {e:#}");
@@ -1953,6 +1988,43 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], serde_json::json!(42));
         server_handle.abort();
+    }
+
+    #[test]
+    fn startup_failure_health_and_failed_recovery_status_are_preserved() {
+        let task_health = Arc::new(RwLock::new(HashMap::new()));
+        record_startup_error(
+            &task_health,
+            "table-config-loader",
+            &anyhow::anyhow!("source registration failed"),
+        );
+        assert_eq!(
+            task_health.read().unwrap()["table-config-loader"].status,
+            "error"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = Catalog::load(dir.path()).unwrap();
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+        ]));
+        cat.create_table("failed", schema).unwrap();
+        let cat = Arc::new(RwLock::new(cat));
+        let registry = rust_olap::health::new_recovery_registry();
+        rust_olap::health::mark(
+            &registry,
+            "failed",
+            rust_olap::health::RecoveryStatus::Failed,
+        )
+        .unwrap();
+        seed_unstarted_tables(&registry, &cat).unwrap();
+        assert_eq!(
+            rust_olap::health::status_nonblocking(&registry, "failed"),
+            Some(rust_olap::health::RecoveryStatus::Failed)
+        );
     }
 
     #[test]

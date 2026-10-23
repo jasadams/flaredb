@@ -33,6 +33,44 @@ pub fn apply_parsed_table_config(
     catalog: &Arc<RwLock<Catalog>>,
     repl_state: &mut ReplState,
 ) -> Result<()> {
+    register_table_config(config, catalog)?;
+    if let Some(ic) = ingestion_config(config)? {
+        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, &config.table_name, &ic)?;
+    }
+    Ok(())
+}
+
+fn ingestion_config(config: &TableConfig) -> Result<Option<IngestionConfig>> {
+    config
+        .ingestion_config
+        .as_ref()
+        .map(|ingestion| {
+            let ic = IngestionConfig::new(
+                ingestion.brokers.clone(),
+                ingestion.topic.clone(),
+                config.table_name.clone(),
+                ingestion
+                    .group_id
+                    .clone()
+                    .unwrap_or_else(|| format!("rust-olap-{}", config.table_name)),
+            )
+            .with_table_overrides(
+                ingestion.max_rows_per_segment,
+                ingestion.max_segment_bytes,
+                ingestion.max_segment_duration_secs,
+            );
+            ic.validate().with_context(|| {
+                format!("invalid ingestion config for table '{}'", config.table_name)
+            })?;
+            Ok(ic)
+        })
+        .transpose()
+}
+
+/// Register configuration without finalizing or starting the node's intake pool.
+fn register_table_config(config: &TableConfig, catalog: &Arc<RwLock<Catalog>>) -> Result<()> {
+    // Validate before creating/persisting any part of this table.
+    let ingestion = ingestion_config(config)?;
     let table_name = &config.table_name;
     println!("Creating table '{table_name}'");
 
@@ -106,43 +144,22 @@ pub fn apply_parsed_table_config(
         println!("  Upsert: PK({})", uc.primary_key_columns.join(", "));
     }
 
-    if let Some(ref ingestion) = config.ingestion_config {
-        let ic = IngestionConfig::new(
-            ingestion.brokers.clone(),
-            ingestion.topic.clone(),
-            table_name.clone(),
-            format!("rust-olap-{table_name}"),
-        )
-        .with_table_overrides(
-            ingestion.max_rows_per_segment,
-            ingestion.max_segment_bytes,
-            ingestion.max_segment_duration_secs,
-        );
-        ic.validate()
-            .with_context(|| format!("invalid ingestion config for table '{table_name}'"))?;
-
-        {
-            let mut cat = catalog
-                .write()
-                .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-            cat.set_ingestion_config(table_name, ic.clone())?;
-            cat.save()?;
-        }
-
-        start_ingestion_pipeline(ctx, data_dir, catalog, repl_state, table_name, &ic)?;
-        println!("  Ingestion: {} → {table_name}", ingestion.topic);
+    if let Some(ic) = ingestion {
+        let mut cat = catalog
+            .write()
+            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
+        cat.set_ingestion_config(table_name, ic)?;
+        cat.save()?;
     }
 
-    println!("Table '{table_name}' ready.");
+    println!("Table '{table_name}' registered.");
     Ok(())
 }
 
+/// Stage every file before startup recovery sizes and starts the shared pool.
 pub fn load_table_configs(
-    ctx: &SessionContext,
     tables_dir: &Path,
-    data_dir: &Path,
     catalog: &Arc<RwLock<Catalog>>,
-    repl_state: &mut ReplState,
     broker_override: Option<&str>,
 ) -> Result<()> {
     let mut configs: Vec<PathBuf> = std::fs::read_dir(tables_dir)
@@ -211,14 +228,12 @@ pub fn load_table_configs(
             continue;
         }
 
-        apply_parsed_table_config(ctx, &config, data_dir, catalog, repl_state).with_context(
-            || {
-                format!(
-                    "failed to apply table config from {}",
-                    config_path.display()
-                )
-            },
-        )?;
+        register_table_config(&config, catalog).with_context(|| {
+            format!(
+                "failed to apply table config from {}",
+                config_path.display()
+            )
+        })?;
         loaded += 1;
     }
 
@@ -305,4 +320,64 @@ pub fn sync_index_config_from_file(
     drop(cat);
 
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(name: &str, group: Option<&str>) -> TableConfig {
+        let mut value = serde_json::json!({
+            "tableName":name,"schema":[{"name":"id","type":"Int64","nullable":false}],
+            "ingestionConfig":{"topic":"shared-events","brokers":"broker:9092"}
+        });
+        if let Some(group) = group {
+            value["ingestionConfig"]["groupId"] = serde_json::json!(group);
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn configured_sources_register_and_restore_all_groups_before_intake() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        for (table, group) in [
+            ("events", None),
+            ("profiles", Some("test-profiles")),
+            ("sessions", Some("test-sessions")),
+        ] {
+            register_table_config(&config(table, group), &catalog).unwrap();
+        }
+        let restored = Catalog::load(dir.path()).unwrap();
+        assert_eq!(restored.list_tables().len(), 3);
+        for (table, group) in [
+            ("events", "rust-olap-events"),
+            ("profiles", "test-profiles"),
+            ("sessions", "test-sessions"),
+        ] {
+            let actual = restored
+                .get_table(table)
+                .unwrap()
+                .ingestion_config()
+                .unwrap();
+            assert_eq!(actual.group_id, group);
+            assert_eq!(actual.topic, "shared-events");
+        }
+    }
+
+    #[test]
+    fn invalid_ingestion_config_does_not_persist_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(dir.path()).unwrap()));
+        let mut config = config("invalid", Some("valid-group"));
+        config.ingestion_config.as_mut().unwrap().topic.clear();
+        assert!(register_table_config(&config, &catalog).is_err());
+        assert!(catalog.read().unwrap().get_table("invalid").is_none());
+        assert!(
+            Catalog::load(dir.path())
+                .unwrap()
+                .get_table("invalid")
+                .is_none()
+        );
+    }
 }

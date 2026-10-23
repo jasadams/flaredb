@@ -291,6 +291,21 @@ pub fn recover_ingestions_tracked(
                 ) {
                     eprintln!("Warning: failed to mark '{table_name}' failed: {me}");
                 }
+                repl_state
+                    .health_registry
+                    .write()
+                    .map_err(|error| anyhow::anyhow!("ingestion health poisoned: {error}"))?
+                    .insert(
+                        table_name.clone(),
+                        rust_olap::health::TableHealth {
+                            status: "error".to_owned(),
+                            last_flush_at: None,
+                            flush_count: 0,
+                            latest_offset: None,
+                            partition: None,
+                            error: Some(format!("{e:#}")),
+                        },
+                    );
                 failures += 1;
             }
         }

@@ -26,6 +26,9 @@ pub struct TableConfig {
 #[serde(rename_all = "camelCase")]
 pub struct IngestionSource {
     pub topic: String,
+    /// Independent consumer membership for this source; absent preserves legacy naming.
+    #[serde(default, deserialize_with = "deserialize_group_id")]
+    pub group_id: Option<String>,
     #[serde(default = "default_brokers")]
     pub brokers: String,
     #[serde(default)]
@@ -36,6 +39,19 @@ pub struct IngestionSource {
     /// `None` means byte-size–based flushing is disabled for this table.
     #[serde(default)]
     pub max_segment_bytes: Option<u64>,
+}
+
+fn deserialize_group_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let group = String::deserialize(deserializer)?;
+    if group.trim().is_empty() {
+        return Err(serde::de::Error::custom(
+            "ingestion groupId must not be empty or whitespace",
+        ));
+    }
+    Ok(Some(group))
 }
 
 fn default_brokers() -> String {
@@ -73,5 +89,35 @@ impl IndexConfig {
                 })
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_group_id_is_optional_explicit_and_nonempty() {
+        let omitted: IngestionSource =
+            serde_json::from_value(serde_json::json!({"topic":"events"})).unwrap();
+        assert_eq!(omitted.group_id, None);
+        let explicit: IngestionSource = serde_json::from_value(
+            serde_json::json!({"topic":"events","groupId":"isolated-events"}),
+        )
+        .unwrap();
+        assert_eq!(explicit.group_id.as_deref(), Some("isolated-events"));
+        for group in [
+            serde_json::json!(""),
+            serde_json::json!("  "),
+            serde_json::Value::Null,
+            serde_json::json!(42),
+        ] {
+            assert!(
+                serde_json::from_value::<IngestionSource>(
+                    serde_json::json!({"topic":"events","groupId":group})
+                )
+                .is_err()
+            );
+        }
     }
 }
