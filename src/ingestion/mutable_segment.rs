@@ -2167,6 +2167,7 @@ pub struct MutableSegment {
     valid_doc_ids: Option<RwLock<RoaringBitmap>>,
     query_ctx: std::sync::OnceLock<SessionContext>,
     snapshot_generation: AtomicU64,
+    destructive_epoch: AtomicU64,
     snapshot_cache: RwLock<Option<SnapshotCache>>,
     /// Counts from-scratch builds of aggregation-shaped snapshots (fan-out
     /// query path). Always compiled: it is one relaxed atomic increment per
@@ -2177,6 +2178,8 @@ pub struct MutableSegment {
     /// Rows presented to full-schema snapshot casts, excluding memoized returns.
     #[cfg(test)]
     snapshot_cast_row_counter: AtomicUsize,
+    #[cfg(test)]
+    preparation_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for MutableSegment {
@@ -2212,7 +2215,21 @@ impl MutableSegment {
         projection: Option<&[usize]>,
     ) -> Result<(u64, Vec<RecordBatch>)> {
         let generation = self.publication_generation();
-        Ok((generation, self.snapshot_projected_unfenced(projection)?))
+        let batches = self.snapshot_projected_unfenced(projection)?;
+        #[cfg(test)]
+        self.run_preparation_hook();
+        Ok((generation, batches))
+    }
+    #[cfg(test)]
+    pub(crate) fn set_preparation_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.preparation_hook.lock().unwrap() = hook;
+    }
+    #[cfg(test)]
+    fn run_preparation_hook(&self) {
+        let hook = self.preparation_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
     pub(crate) fn prepare_publication_snapshot(
         &self,
@@ -2223,6 +2240,20 @@ impl MutableSegment {
     }
     pub(crate) fn publication_generation(&self) -> u64 {
         self.snapshot_generation.load(Ordering::Acquire)
+    }
+    pub(crate) fn destructive_epoch(&self) -> u64 {
+        self.destructive_epoch.load(Ordering::Acquire)
+    }
+    pub(crate) fn schema_matches(&self, schema: &SchemaRef) -> bool {
+        self.schema.fields() == schema.fields()
+    }
+    fn invalidate_append_prefixes(&self) -> Result<()> {
+        self.destructive_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .map(|_| ())
+            .map_err(|_| anyhow::anyhow!("mutable destructive publication epoch exhausted"))
     }
     pub(crate) fn required_append_peak(&self, batch: &RecordBatch) -> Result<usize> {
         let buffer = self
@@ -2441,6 +2472,7 @@ impl MutableSegment {
             .clone())
     }
     pub(crate) fn rollback_append_unfenced(&self, start: u32, previous_offset: i64) -> Result<()> {
+        self.invalidate_append_prefixes()?;
         let rows = usize::try_from(start)?;
         let mut buffer = self
             .buffer
@@ -2548,12 +2580,15 @@ impl MutableSegment {
             valid_doc_ids: None,
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
+            destructive_epoch: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_cast_row_counter: AtomicUsize::new(0),
+            #[cfg(test)]
+            preparation_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -2573,12 +2608,15 @@ impl MutableSegment {
             valid_doc_ids: Some(RwLock::new(RoaringBitmap::new())),
             query_ctx: std::sync::OnceLock::new(),
             snapshot_generation: AtomicU64::new(0),
+            destructive_epoch: AtomicU64::new(0),
             snapshot_cache: RwLock::new(None),
             agg_snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_build_counter: AtomicU64::new(0),
             #[cfg(test)]
             snapshot_cast_row_counter: AtomicUsize::new(0),
+            #[cfg(test)]
+            preparation_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -2688,6 +2726,7 @@ impl MutableSegment {
     }
     pub(crate) fn invalidate_row_unfenced(&self, row_index: u32) -> Result<()> {
         if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            self.invalidate_append_prefixes()?;
             {
                 let mut bitmap = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on invalidate: {e}")
@@ -2710,6 +2749,7 @@ impl MutableSegment {
     }
     pub(crate) fn restore_row_unfenced(&self, row_index: u32) -> Result<()> {
         if let Some(ref bitmap_lock) = self.valid_doc_ids {
+            self.invalidate_append_prefixes()?;
             {
                 let mut bitmap = bitmap_lock.write().map_err(|e| {
                     anyhow::anyhow!("valid_doc_ids lock poisoned on mark_valid: {e}")
@@ -3048,6 +3088,7 @@ impl MutableSegment {
         self.drop_flushed_unfenced()
     }
     pub(crate) fn drop_flushed_unfenced(&self) -> Result<()> {
+        self.invalidate_append_prefixes()?;
         {
             let mut guard = self
                 .buffer

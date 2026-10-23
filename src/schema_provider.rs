@@ -331,8 +331,19 @@ impl OlapSchema {
                 .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
         });
         // Capacity admission precedes all publication/storage locks.
+        let prefix = mutable
+            .map(|provider| {
+                provider.prepare_native_append_prefix(
+                    &self.catalog,
+                    name,
+                    self.bitmap_registry.as_ref(),
+                    sink.is_none(),
+                )
+            })
+            .transpose()?
+            .flatten();
         let prepared = mutable
-            .map(crate::ingestion::mutable_table_provider::MutableTableProvider::prepare_native_publication)
+            .map(|provider| provider.prepare_native_publication(prefix))
             .transpose()?;
         let fence = mutable.map(crate::ingestion::mutable_table_provider::MutableTableProvider::publication_fence_handle);
         let publication = fence
@@ -451,11 +462,15 @@ impl OlapSchema {
         table: &mut crate::catalog::TableMetadata,
         data_dir: &std::path::Path,
     ) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
-        if let (Some(mutable), Some((sources, prepared))) = (mutable, prepared) {
-            let published =
-                mutable.validate_native_publication_unfenced(&sources, &prepared, table)?;
+        if let (Some(mutable), Some((sources, prepared, prefix))) = (mutable, prepared) {
+            let published = mutable.validate_native_publication_unfenced(
+                &sources,
+                &prepared,
+                table,
+                prefix.as_ref(),
+            )?;
             let mut filtered = Catalog::empty(data_dir);
-            filtered.insert_table_snapshot(name.to_owned(), table.clone());
+            filtered.insert_table_snapshot(name.to_owned(), table.clone())?;
             for segment in table.segments() {
                 if !published.contains(&segment.id) {
                     filtered.remove_segment(name, &segment.id)?;
@@ -490,7 +505,7 @@ impl OlapSchema {
         } = capture;
         let bitmaps = self.capture_bitmaps(name, table, data_dir, lifetime)?;
         let mut snapshot = Catalog::empty(data_dir);
-        snapshot.insert_table_snapshot(name.to_owned(), table.clone());
+        snapshot.insert_table_snapshot(name.to_owned(), table.clone())?;
         let snapshot = Arc::new(RwLock::new(snapshot));
         let admitted_storage = Self {
             catalog: Arc::clone(&snapshot),
@@ -1059,6 +1074,299 @@ mod tests {
                 .unwrap()
                 .value(0),
             1
+        );
+    }
+
+    fn append_prefix_batch(
+        schema: &SchemaRef,
+        ids: &[i64],
+    ) -> datafusion::arrow::array::RecordBatch {
+        use datafusion::arrow::array::{Int64Array, ListBuilder, StringArray, StringBuilder};
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        let mut cities = Vec::new();
+        for id in ids {
+            cities.push(match id {
+                0 => Some("SEA"),
+                1 => Some("NY"),
+                2 => None,
+                3 => Some("LA"),
+                _ => Some("suffix"),
+            });
+            match id {
+                0 => {
+                    lists.values().append_value("cold");
+                    lists.append(true);
+                }
+                1 => {
+                    lists.values().append_value("alpha");
+                    lists.values().append_null();
+                    lists.append(true);
+                }
+                2 => lists.append(false),
+                3 => lists.append(true),
+                _ => {
+                    lists.values().append_value("tail");
+                    lists.append(true);
+                }
+            }
+        }
+        datafusion::arrow::array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(cities)),
+                Arc::new(lists.finish()),
+            ],
+        )
+        .unwrap()
+    }
+
+    type AppendPrefixRow = (i64, Option<String>, Option<Vec<Option<String>>>);
+    async fn append_prefix_rows(ctx: &SessionContext) -> Vec<AppendPrefixRow> {
+        let rows = ctx
+            .sql("SELECT id, city, tags FROM items ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        use datafusion::arrow::array::{Array, Int64Array, ListArray, StringArray};
+        let mut actual = Vec::new();
+        for batch in rows {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let cities = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let tags = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let values = if tags.is_null(row) {
+                    None
+                } else {
+                    Some(
+                        tags.value(row)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.map(str::to_owned))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                actual.push((
+                    ids.value(row),
+                    cities.is_valid(row).then(|| cities.value(row).to_owned()),
+                    values,
+                ));
+            }
+        }
+        actual
+    }
+
+    #[tokio::test]
+    async fn native_append_prefix_finishes_when_writer_mutates_after_every_preparation() {
+        use crate::memory_budget::{Group, MemoryBudgets};
+        use crate::memory_config::{
+            DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
+            ValueSources, resolve_profile,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let limit = 32 * 1024 * 1024;
+        let profile = resolve_profile(&ResolveInput {
+            envelope: NodeEnvelope {
+                explicit: ValueSources::fixed(limit * 6),
+                ..NodeEnvelope::default()
+            },
+            headroom: ValueSources::fixed(0),
+            role: RuntimeRole::Writer,
+            registrations: std::array::from_fn(|i| {
+                Some(Registration {
+                    group: Group::ALL[i],
+                    state: RegistrationState::Managed {
+                        default: Some(DefaultCap::Fixed(limit)),
+                        minimum: 1,
+                    },
+                })
+            }),
+            overrides: std::array::from_fn(|_| ValueSources::default()),
+        })
+        .unwrap();
+        let budgets = MemoryBudgets::new(&profile);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("city", DataType::Utf8, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]));
+        let directory = TempDir::new().unwrap();
+        let cold_dir = directory.path().join("tables/items/cold");
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        let cold_file = cold_dir.join("data.parquet");
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            std::fs::File::create(&cold_file).unwrap(),
+            schema.clone(),
+            None,
+        )
+        .unwrap();
+        writer.write(&append_prefix_batch(&schema, &[0])).unwrap();
+        writer.close().unwrap();
+        let mut metadata = test_segment("cold");
+        metadata.row_count = 1;
+        metadata.size_bytes = cold_file.metadata().unwrap().len();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", schema.clone()).unwrap();
+        catalog.add_segment("items", metadata).unwrap();
+        catalog
+            .create_table_with_config(
+                "profiles",
+                schema.clone(),
+                None,
+                Some(crate::upsert::UpsertConfig {
+                    mode: crate::upsert::UpsertMode::Full,
+                    primary_key_columns: vec!["id".into()],
+                    comparison_column: None,
+                    max_entries: None,
+                }),
+            )
+            .unwrap();
+        let catalog = Arc::new(RwLock::new(catalog));
+        let registry = crate::bitmap_registry::new_bitmap_registry();
+        // Production always has this global registry, including unrelated upserts.
+        crate::bitmap_registry::register_bitmap(
+            &registry,
+            "profiles",
+            "profile-cold",
+            roaring::RoaringBitmap::from_iter([0]),
+        )
+        .unwrap();
+        let native = OlapSchema::new(
+            catalog.clone(),
+            test_inverted_cache(),
+            test_bloom_cache(),
+            None,
+            no_cache(),
+        )
+        .with_bitmap_registry(registry);
+        let source = Arc::new(
+            crate::ingestion::mutable_segment::MutableSegment::new_managed(
+                schema.clone(),
+                0,
+                0,
+                budgets.budget(Group::Ingestion).unwrap(),
+                false,
+            )
+            .unwrap(),
+        );
+        source
+            .append(append_prefix_batch(&schema, &[1, 2, 3]), 3)
+            .unwrap();
+        let immutable = native.build_native_table("items").unwrap().unwrap();
+        let provider = Arc::new(
+            crate::ingestion::mutable_table_provider::MutableTableProvider::new(
+                schema.clone(),
+                immutable,
+                Arc::new(RwLock::new(vec![source.clone()])),
+                no_cache(),
+            )
+            .unwrap(),
+        );
+        native
+            .register_table("items".into(), provider.clone())
+            .unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let appended = Arc::new(AtomicUsize::new(0));
+        let writer_source = source.clone();
+        let writer_count = appended.clone();
+        let writer_schema = schema.clone();
+        let writer_catalog = catalog.clone();
+        let writer = std::thread::spawn(move || {
+            while ready_rx.recv().is_ok() {
+                let id = 4 + i64::try_from(writer_count.fetch_add(1, Ordering::SeqCst)).unwrap();
+                writer_source
+                    .append(append_prefix_batch(&writer_schema, &[id]), id)
+                    .unwrap();
+                writer_catalog
+                    .write()
+                    .unwrap()
+                    .clear_ingestion_config("profiles")
+                    .unwrap();
+                done_tx.send(()).unwrap();
+            }
+        });
+        let done_rx = std::sync::Mutex::new(done_rx);
+        source.set_preparation_hook(Some(Arc::new(move || {
+            ready_tx.send(()).unwrap();
+            done_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+        })));
+        let token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(10)).unwrap();
+        let captured = native
+            .admit_native("items", token.clone(), std::time::Duration::from_secs(10))
+            .await;
+        source.set_preparation_hook(None);
+        writer.join().unwrap();
+        let view = captured.unwrap().unwrap();
+        assert_eq!(
+            provider.append_prefix_selections(),
+            1,
+            "typed append-prefix admission was not selected"
+        );
+        assert_eq!(
+            appended.load(Ordering::SeqCst),
+            1,
+            "a copied append prefix must not need an idle writer"
+        );
+        assert_eq!(view.local_leases.len(), 1);
+        let ctx =
+            SessionContext::new_with_config(crate::default_session_config().with_extension(token));
+        ctx.register_table("items", view.provider).unwrap();
+        let initial = vec![
+            (0, Some("SEA".into()), Some(vec![Some("cold".into())])),
+            (1, Some("NY".into()), Some(vec![Some("alpha".into()), None])),
+            (2, None, None),
+            (3, Some("LA".into()), Some(vec![])),
+        ];
+        assert_eq!(append_prefix_rows(&ctx).await, initial);
+        let fresh_token =
+            crate::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(10)).unwrap();
+        let fresh_view = native
+            .admit_native(
+                "items",
+                fresh_token.clone(),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = SessionContext::new_with_config(
+            crate::default_session_config().with_extension(fresh_token),
+        );
+        fresh.register_table("items", fresh_view.provider).unwrap();
+        let mut expected_fresh = initial.clone();
+        expected_fresh.push((4, Some("suffix".into()), Some(vec![Some("tail".into())])));
+        assert_eq!(append_prefix_rows(&fresh).await, expected_fresh);
+        assert_eq!(provider.append_prefix_selections(), 2);
+        assert_eq!(
+            append_prefix_rows(&ctx).await,
+            initial,
+            "later appends/fresh admission must not change an older owned snapshot"
         );
     }
 

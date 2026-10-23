@@ -92,6 +92,8 @@ pub fn get_table_provider(
 /// add or remove segments concurrently with query execution.
 pub struct MutableTableProvider {
     schema: SchemaRef,
+    #[cfg(test)]
+    append_prefix_selections: std::sync::atomic::AtomicUsize,
     publication_fence: Arc<Mutex<()>>,
     staged_flushes: Mutex<Vec<(i32, Option<String>)>>,
     immutable_table: RwLock<Arc<dyn TableProvider>>,
@@ -139,8 +141,40 @@ impl fmt::Debug for MutableTableProvider {
     }
 }
 
-pub(crate) type PreparedNativePublication =
-    (Vec<Arc<MutableSegment>>, Vec<(u64, Vec<RecordBatch>)>);
+#[derive(Debug)]
+struct NativeCatalogStamp {
+    uuid: String,
+    revision: u64,
+    schema: SchemaRef,
+}
+impl NativeCatalogStamp {
+    fn matches(&self, table: &crate::catalog::TableMetadata) -> bool {
+        self.uuid == table.table_uuid()
+            && self.revision == table.publication_revision()
+            && Arc::ptr_eq(&self.schema, table.schema())
+            && table.upsert_config().is_none()
+            && table
+                .segments()
+                .iter()
+                .all(|segment| segment.parquet_location.is_none())
+    }
+}
+#[derive(Debug)]
+pub(crate) struct NativeAppendPrefix {
+    table_name: String,
+    catalog: NativeCatalogStamp,
+    immutable: Arc<dyn TableProvider>,
+    source: Arc<MutableSegment>,
+    start_generation: u64,
+    start_rows: usize,
+    destructive_epoch: u64,
+    bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+}
+pub(crate) type PreparedNativePublication = (
+    Vec<Arc<MutableSegment>>,
+    Vec<(u64, Vec<RecordBatch>)>,
+    Option<NativeAppendPrefix>,
+);
 
 impl MutableTableProvider {
     /// Create a new `MutableTableProvider` from the table schema, an immutable
@@ -166,6 +200,8 @@ impl MutableTableProvider {
         }
         Ok(Self {
             schema,
+            #[cfg(test)]
+            append_prefix_selections: std::sync::atomic::AtomicUsize::new(0),
             publication_fence,
             staged_flushes: Mutex::new(staged_flushes),
             immutable_table: RwLock::new(immutable_table),
@@ -283,7 +319,188 @@ impl MutableTableProvider {
         Ok(())
     }
 
-    pub(crate) fn prepare_native_publication(&self) -> Result<PreparedNativePublication> {
+    fn table_has_validity(
+        registry: Option<&crate::bitmap_registry::BitmapRegistry>,
+        name: &str,
+    ) -> Result<bool> {
+        let Some(registry) = registry else {
+            return Ok(false);
+        };
+        let registry = registry
+            .read()
+            .map_err(|error| anyhow::anyhow!("bitmap registry poisoned: {error}"))?;
+        Ok(registry
+            .get(name)
+            .is_some_and(|entries| !entries.is_empty()))
+    }
+    fn append_only_immutable(&self, immutable: &Arc<dyn TableProvider>) -> bool {
+        use crate::segment_query::Segment as _;
+        immutable
+            .downcast_ref::<crate::table_provider::SegmentTable>()
+            .is_some_and(|table| {
+                table.schema().fields() == self.schema.fields()
+                    && table
+                        .segments()
+                        .iter()
+                        .all(|segment| !segment.has_validity_bitmap())
+            })
+    }
+    pub(crate) fn prepare_native_append_prefix(
+        &self,
+        catalog: &Arc<RwLock<Catalog>>,
+        name: &str,
+        registry: Option<&crate::bitmap_registry::BitmapRegistry>,
+        allowed: bool,
+    ) -> Result<Option<NativeAppendPrefix>> {
+        if !allowed {
+            return Ok(None);
+        }
+        // Only small identity metadata is copied here, outside publication fences.
+        let stamp = {
+            let catalog = catalog
+                .read()
+                .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+            let Some(table) = catalog.get_table(name) else {
+                return Ok(None);
+            };
+            if table.upsert_config().is_some()
+                || table
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.parquet_location.is_some())
+                || table.schema().fields() != self.schema.fields()
+            {
+                return Ok(None);
+            }
+            let stamp = NativeCatalogStamp {
+                uuid: table.table_uuid().to_owned(),
+                revision: table.publication_revision(),
+                schema: table.schema().clone(),
+            };
+            drop(catalog);
+            stamp
+        };
+        let table_name = name.to_owned();
+        let _publication = self
+            .publication_fence
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    crate::query_exec::publication_conflict("native prefix publication busy")
+                }
+                std::sync::TryLockError::Poisoned(error) => {
+                    datafusion::common::DataFusionError::Execution(error.to_string())
+                }
+            })?;
+        let catalog = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        catalog.ensure_publication_ready()?;
+        let table = catalog
+            .get_table(name)
+            .context("native prefix table disappeared")?;
+        if !stamp.matches(table) {
+            return Err(crate::query_exec::publication_conflict(
+                "native prefix catalog changed before capture",
+            )
+            .into());
+        }
+        let source = {
+            let sources = self
+                .mutable_segments
+                .read()
+                .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?;
+            if sources.len() != 1
+                || sources[0].is_upsert()
+                || !sources[0].schema_matches(&self.schema)
+            {
+                return Ok(None);
+            }
+            sources[0].clone()
+        };
+        let immutable = self
+            .immutable_table
+            .read()
+            .map_err(|error| anyhow::anyhow!("immutable table poisoned: {error}"))?
+            .clone();
+        if !self.append_only_immutable(&immutable)
+            || Self::table_has_validity(registry, name)?
+            || Self::table_has_validity(self.bitmap_registry.as_ref(), name)?
+        {
+            return Ok(None);
+        }
+        self.validate_published_catalog_unfenced(table)?;
+        drop(catalog);
+        Ok(Some(NativeAppendPrefix {
+            table_name,
+            catalog: stamp,
+            immutable,
+            start_generation: source.publication_generation(),
+            start_rows: source.num_rows(),
+            destructive_epoch: source.destructive_epoch(),
+            source,
+            bitmap_registry: registry.cloned(),
+        }))
+    }
+    fn validate_append_prefix(
+        &self,
+        prefix: &NativeAppendPrefix,
+        sources: &[Arc<MutableSegment>],
+        prepared: &[(u64, Vec<RecordBatch>)],
+        table: &crate::catalog::TableMetadata,
+    ) -> Result<()> {
+        let current_matches = {
+            let current = self
+                .mutable_segments
+                .read()
+                .map_err(|error| anyhow::anyhow!("mutable list poisoned: {error}"))?;
+            current.len() == 1 && Arc::ptr_eq(&current[0], &prefix.source)
+        };
+        let immutable = self
+            .immutable_table
+            .read()
+            .map_err(|error| anyhow::anyhow!("immutable table poisoned: {error}"))?
+            .clone();
+        let identity_matches = sources.len() == 1
+            && prepared.len() == 1
+            && current_matches
+            && Arc::ptr_eq(&sources[0], &prefix.source)
+            && Arc::ptr_eq(&immutable, &prefix.immutable)
+            && prefix.catalog.matches(table)
+            && !prefix.source.is_upsert()
+            && prefix.source.schema_matches(&prefix.catalog.schema)
+            && prefix.source.destructive_epoch() == prefix.destructive_epoch
+            && self.append_only_immutable(&immutable);
+        if !identity_matches
+            || Self::table_has_validity(prefix.bitmap_registry.as_ref(), &prefix.table_name)?
+            || Self::table_has_validity(self.bitmap_registry.as_ref(), &prefix.table_name)?
+        {
+            return Err(crate::query_exec::publication_conflict(
+                "native append prefix publication changed",
+            )
+            .into());
+        }
+        let rows = prepared[0].1.iter().try_fold(0_usize, |rows, batch| {
+            rows.checked_add(batch.num_rows())
+                .context("native prefix row count overflow")
+        })?;
+        if prepared[0].0 < prefix.start_generation || rows < prefix.start_rows {
+            return Err(crate::query_exec::publication_conflict(
+                "native append prefix predates capture",
+            )
+            .into());
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn append_prefix_selections(&self) -> usize {
+        self.append_prefix_selections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(crate) fn prepare_native_publication(
+        &self,
+        prefix: Option<NativeAppendPrefix>,
+    ) -> Result<PreparedNativePublication> {
         let sources = self
             .mutable_segments
             .read()
@@ -293,7 +510,7 @@ impl MutableTableProvider {
             .iter()
             .map(|source| source.prepare_projected_snapshot(None))
             .collect::<Result<Vec<_>>>()?;
-        Ok((sources, prepared))
+        Ok((sources, prepared, prefix))
     }
 
     pub(crate) fn validate_native_publication_unfenced(
@@ -301,7 +518,16 @@ impl MutableTableProvider {
         sources: &[Arc<MutableSegment>],
         prepared: &[(u64, Vec<RecordBatch>)],
         metadata: &crate::catalog::TableMetadata,
+        prefix: Option<&NativeAppendPrefix>,
     ) -> Result<std::collections::HashSet<String>> {
+        if let Some(prefix) = prefix {
+            self.validate_append_prefix(prefix, sources, prepared, metadata)?;
+            let published = self.validate_published_catalog_unfenced(metadata)?;
+            #[cfg(test)]
+            self.append_prefix_selections
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(published);
+        }
         let current = self
             .mutable_segments
             .read()
@@ -921,6 +1147,284 @@ mod tests {
             ],
         )
         .expect("failed to create test RecordBatch")
+    }
+
+    struct AppendPrefixFixture {
+        _directory: TempDir,
+        catalog: Arc<RwLock<Catalog>>,
+        provider: MutableTableProvider,
+        source: Arc<MutableSegment>,
+        registry: crate::bitmap_registry::BitmapRegistry,
+    }
+    impl AppendPrefixFixture {
+        fn new(upsert: bool, sources: usize) -> Self {
+            use crate::memory_budget::{Group, MemoryBudgets};
+            use crate::memory_config::{
+                DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput,
+                RuntimeRole, ValueSources, resolve_profile,
+            };
+            let limit = 32 * 1024 * 1024;
+            let profile = resolve_profile(&ResolveInput {
+                envelope: NodeEnvelope {
+                    explicit: ValueSources::fixed(limit * 6),
+                    ..NodeEnvelope::default()
+                },
+                headroom: ValueSources::fixed(0),
+                role: RuntimeRole::Writer,
+                registrations: std::array::from_fn(|i| {
+                    Some(Registration {
+                        group: Group::ALL[i],
+                        state: RegistrationState::Managed {
+                            default: Some(DefaultCap::Fixed(limit)),
+                            minimum: 1,
+                        },
+                    })
+                }),
+                overrides: std::array::from_fn(|_| ValueSources::default()),
+            })
+            .unwrap();
+            let budget = MemoryBudgets::new(&profile)
+                .budget(Group::Ingestion)
+                .unwrap();
+            let directory = TempDir::new().unwrap();
+            let schema = test_schema();
+            let mut catalog = Catalog::load(directory.path()).unwrap();
+            catalog.create_table("cities", schema.clone()).unwrap();
+            let source = Arc::new(
+                MutableSegment::new_managed(schema.clone(), 0, 0, budget.clone(), upsert).unwrap(),
+            );
+            source
+                .append(make_batch(&schema, &["Tokyo"], &["Japan"], &[1]), 1)
+                .unwrap();
+            let mut mutable = vec![source.clone()];
+            for partition in 1..sources {
+                mutable.push(Arc::new(
+                    MutableSegment::new_managed(
+                        schema.clone(),
+                        i32::try_from(partition).unwrap(),
+                        0,
+                        budget.clone(),
+                        false,
+                    )
+                    .unwrap(),
+                ));
+            }
+            let provider = MutableTableProvider::new(
+                schema.clone(),
+                Arc::new(SegmentTable::new(
+                    schema,
+                    vec![],
+                    Arc::new(ParquetMetadataCache::new(0)),
+                )),
+                Arc::new(RwLock::new(mutable)),
+                Arc::new(ParquetMetadataCache::new(0)),
+            )
+            .unwrap();
+            let registry = crate::bitmap_registry::new_bitmap_registry();
+            crate::bitmap_registry::register_bitmap(
+                &registry,
+                "profiles",
+                "p0",
+                roaring::RoaringBitmap::from_iter([0]),
+            )
+            .unwrap();
+            Self {
+                _directory: directory,
+                catalog: Arc::new(RwLock::new(catalog)),
+                provider,
+                source,
+                registry,
+            }
+        }
+        fn prepare(&self) -> PreparedNativePublication {
+            let prefix = self
+                .provider
+                .prepare_native_append_prefix(&self.catalog, "cities", Some(&self.registry), true)
+                .unwrap();
+            assert!(prefix.is_some());
+            self.provider.prepare_native_publication(prefix).unwrap()
+        }
+        fn validate(&self, prepared: &PreparedNativePublication) -> Result<()> {
+            let _fence = self.provider.publication_fence.lock().unwrap();
+            let catalog = self.catalog.read().unwrap();
+            self.provider
+                .validate_native_publication_unfenced(
+                    &prepared.0,
+                    &prepared.1,
+                    catalog.get_table("cities").unwrap(),
+                    prepared.2.as_ref(),
+                )
+                .map(|_| ())
+        }
+        fn assert_conflict(&self, prepared: &PreparedNativePublication) {
+            let error = self.validate(prepared).unwrap_err();
+            assert!(crate::query_exec::is_publication_conflict(
+                error
+                    .downcast_ref::<datafusion::common::DataFusionError>()
+                    .unwrap()
+            ));
+            assert_eq!(self.provider.append_prefix_selections(), 0);
+        }
+    }
+
+    #[test]
+    fn append_prefix_guard_rejects_destructive_same_row_count_replacement() {
+        for rollback in [false, true] {
+            let fixture = AppendPrefixFixture::new(false, 1);
+            let prepared = fixture.prepare();
+            if rollback {
+                let _fence = fixture.provider.publication_fence.lock().unwrap();
+                fixture.source.rollback_append_unfenced(0, 0).unwrap();
+            } else {
+                fixture.source.drop_flushed().unwrap();
+            }
+            fixture
+                .source
+                .append(
+                    make_batch(&fixture.provider.schema, &["Osaka"], &["Japan"], &[2]),
+                    2,
+                )
+                .unwrap();
+            assert_eq!(
+                fixture.source.num_rows(),
+                1,
+                "row count restored, but the old data prefix was destroyed"
+            );
+            fixture.assert_conflict(&prepared);
+        }
+    }
+
+    #[test]
+    fn append_prefix_guard_rejects_selected_catalog_remove_restore_aba() {
+        let fixture = AppendPrefixFixture::new(false, 1);
+        let prepared = fixture.prepare();
+        {
+            let _fence = fixture.provider.publication_fence.lock().unwrap();
+            let mut catalog = fixture.catalog.write().unwrap();
+            let stale = catalog.get_table("cities").unwrap().clone();
+            catalog.clear_ingestion_config("cities").unwrap();
+            catalog.drop_table("cities").unwrap();
+            catalog
+                .insert_table_snapshot("cities".into(), stale)
+                .unwrap();
+        }
+        fixture.assert_conflict(&prepared);
+    }
+
+    #[test]
+    fn append_prefix_guard_rejects_source_and_provider_replacement() {
+        for replace_source in [true, false] {
+            let fixture = AppendPrefixFixture::new(false, 1);
+            let prepared = fixture.prepare();
+            {
+                let _fence = fixture.provider.publication_fence.lock().unwrap();
+                if replace_source {
+                    let replacement =
+                        Arc::new(MutableSegment::new(fixture.provider.schema.clone(), 0, 0));
+                    replacement
+                        .attach_publication_fence(fixture.provider.publication_fence_handle())
+                        .unwrap();
+                    *fixture.provider.mutable_segments.write().unwrap() = vec![replacement];
+                } else {
+                    *fixture.provider.immutable_table.write().unwrap() =
+                        Arc::new(SegmentTable::new(
+                            fixture.provider.schema.clone(),
+                            vec![],
+                            Arc::new(ParquetMetadataCache::new(0)),
+                        ));
+                }
+            }
+            fixture.assert_conflict(&prepared);
+        }
+    }
+
+    #[test]
+    fn append_prefix_guard_rejects_actual_selected_table_bitmap_owner() {
+        let fixture = AppendPrefixFixture::new(false, 1);
+        let prepared = fixture.prepare();
+        crate::bitmap_registry::register_bitmap(
+            &fixture.registry,
+            "cities",
+            "cold",
+            roaring::RoaringBitmap::from_iter([0]),
+        )
+        .unwrap();
+        fixture.assert_conflict(&prepared);
+    }
+
+    #[test]
+    fn append_prefix_guard_excludes_upsert_multiple_sources_owned_and_remote() {
+        for (upsert, count) in [(true, 1), (false, 2)] {
+            let fixture = AppendPrefixFixture::new(upsert, count);
+            assert!(
+                fixture
+                    .provider
+                    .prepare_native_append_prefix(
+                        &fixture.catalog,
+                        "cities",
+                        Some(&fixture.registry),
+                        true
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            let prepared = fixture.provider.prepare_native_publication(None).unwrap();
+            fixture
+                .source
+                .append(
+                    make_batch(&fixture.provider.schema, &["Osaka"], &["Japan"], &[2]),
+                    2,
+                )
+                .unwrap();
+            fixture.assert_conflict(&prepared);
+        }
+        let fixture = AppendPrefixFixture::new(false, 1);
+        assert!(
+            fixture
+                .provider
+                .prepare_native_append_prefix(
+                    &fixture.catalog,
+                    "cities",
+                    Some(&fixture.registry),
+                    false
+                )
+                .unwrap()
+                .is_none(),
+            "owned-sink participation retains the old strict contract"
+        );
+        let mut catalog = fixture.catalog.write().unwrap();
+        catalog
+            .add_segment(
+                "cities",
+                crate::catalog::SegmentMetadata {
+                    id: "remote".into(),
+                    row_count: 1,
+                    size_bytes: 1,
+                    created_at: chrono::Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                    range_index_hash: None,
+                    parquet_location: Some("s3://bucket/immutable.parquet".into()),
+                },
+            )
+            .unwrap();
+        drop(catalog);
+        assert!(
+            fixture
+                .provider
+                .prepare_native_append_prefix(
+                    &fixture.catalog,
+                    "cities",
+                    Some(&fixture.registry),
+                    true
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
