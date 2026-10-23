@@ -400,6 +400,8 @@ impl SegmentMetadata {
 /// Metadata for a table: its Arrow schema plus the list of segments.
 #[derive(Debug, Clone)]
 pub struct TableMetadata {
+    // Runtime publication identity; intentionally absent from TableMetadataDef.
+    publication_revision: u64,
     table_uuid: String,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     schema: SchemaRef,
@@ -417,6 +419,9 @@ pub struct TableMetadata {
 }
 
 impl TableMetadata {
+    pub(crate) const fn publication_revision(&self) -> u64 {
+        self.publication_revision
+    }
     pub fn table_uuid(&self) -> &str {
         &self.table_uuid
     }
@@ -587,6 +592,8 @@ impl std::error::Error for CatalogPublicationUncertain {}
 /// followed by a `save()` call to persist changes.
 #[derive(Debug)]
 pub struct Catalog {
+    // Independent scalar in read-view Catalogs; readers compare their table stamp only.
+    publication_allocator: u64,
     publication_uncertain: std::sync::atomic::AtomicBool,
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     tables: HashMap<String, TableMetadata>,
@@ -600,14 +607,48 @@ fn new_table_uuid() -> String {
 impl Catalog {
     pub(crate) fn empty(data_dir: &Path) -> Self {
         Self {
+            publication_allocator: 0,
             publication_uncertain: std::sync::atomic::AtomicBool::new(false),
             reader_policy: None,
             tables: HashMap::new(),
             data_dir: data_dir.to_path_buf(),
         }
     }
-    pub fn insert_table_snapshot(&mut self, name: String, table: TableMetadata) {
+    fn allocate_publication_revision(&mut self, floor: u64) -> Result<u64> {
+        let next = self
+            .publication_allocator
+            .max(floor)
+            .checked_add(1)
+            .context("catalog publication revision exhausted")?;
+        self.publication_allocator = next;
+        Ok(next)
+    }
+    fn table_for_mutation(&mut self, name: &str) -> Result<&mut TableMetadata> {
+        let current = self
+            .tables
+            .get(name)
+            .with_context(|| format!("table '{name}' not found"))?
+            .publication_revision;
+        let next = self.allocate_publication_revision(current)?;
+        let table = self
+            .tables
+            .get_mut(name)
+            .context("validated catalog table disappeared")?;
+        table.publication_revision = next;
+        Ok(table)
+    }
+    pub fn insert_table_snapshot(&mut self, name: String, mut table: TableMetadata) -> Result<()> {
+        let floor = self
+            .tables
+            .get(&name)
+            .map_or(table.publication_revision, |previous| {
+                previous
+                    .publication_revision
+                    .max(table.publication_revision)
+            });
+        table.publication_revision = self.allocate_publication_revision(floor)?;
         self.tables.insert(name, table);
+        Ok(())
     }
     pub(crate) fn set_table_storage_identity(
         &mut self,
@@ -615,10 +656,7 @@ impl Catalog {
         uuid: String,
         policy: crate::read_lifetime::ReaderPolicy,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(name)
-            .context("admitted table missing")?;
+        let table = self.table_for_mutation(name)?;
         table.table_uuid = uuid;
         table.reader_policy = Some(policy);
         Ok(())
@@ -628,16 +666,31 @@ impl Catalog {
         if let Some(previous) = &self.reader_policy {
             anyhow::ensure!(previous == policy, "reader policy cannot be hot edited");
         }
-        self.reader_policy = Some(policy.clone());
-        for table in self.tables.values_mut() {
+        for table in self.tables.values() {
             if let Some(previous) = &table.reader_policy {
                 anyhow::ensure!(
                     previous == policy,
                     "reader policy cannot be hot edited; use coordinated rollout"
                 );
             }
+        }
+        let base = self
+            .tables
+            .values()
+            .fold(self.publication_allocator, |revision, table| {
+                revision.max(table.publication_revision)
+            });
+        let last = base
+            .checked_add(u64::try_from(self.tables.len())?)
+            .context("catalog publication revision exhausted")?;
+        let mut next = base;
+        for table in self.tables.values_mut() {
+            next += 1; // Entire range checked before any mutation.
+            table.publication_revision = next;
             table.reader_policy = Some(policy.clone());
         }
+        self.publication_allocator = last;
+        self.reader_policy = Some(policy.clone());
         Ok(())
     }
     /// Load the catalog from `{data_dir}/catalog.json`.
@@ -653,6 +706,7 @@ impl Catalog {
 
         if !catalog_path.exists() {
             return Ok(Self {
+                publication_allocator: 0,
                 publication_uncertain: std::sync::atomic::AtomicBool::new(false),
                 reader_policy: None,
                 tables: HashMap::new(),
@@ -708,6 +762,7 @@ impl Catalog {
             tables.insert(
                 name,
                 TableMetadata {
+                    publication_revision: 0,
                     table_uuid: def.table_uuid,
                     reader_policy: def.reader_policy,
                     schema: runtime_schema,
@@ -736,6 +791,7 @@ impl Catalog {
         let corrections = Self::reconcile_invalid_row_counts(data_dir, &mut tables);
 
         let catalog = Self {
+            publication_allocator: 0,
             publication_uncertain: std::sync::atomic::AtomicBool::new(false),
             reader_policy: catalog_file.reader_policy,
             tables,
@@ -1171,9 +1227,11 @@ impl Catalog {
                 .with_context(|| format!("invalid upsert config for table '{name}'"))?;
         }
 
+        let publication_revision = self.allocate_publication_revision(0)?;
         self.tables.insert(
             name.to_owned(),
             TableMetadata {
+                publication_revision,
                 table_uuid: new_table_uuid(),
                 reader_policy: self.reader_policy.clone(),
                 schema,
@@ -1203,10 +1261,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn add_segment(&mut self, table_name: &str, segment: SegmentMetadata) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         if table.segments.iter().any(|s| s.id == segment.id) {
             tracing::info!(
@@ -1226,9 +1281,13 @@ impl Catalog {
     /// Returns an error if the table does not exist.
     /// Does NOT delete segment files on disk — the caller is responsible for that.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
-        if self.tables.remove(name).is_none() {
-            bail!("table '{name}' not found");
-        }
+        let previous = self
+            .tables
+            .get(name)
+            .with_context(|| format!("table '{name}' not found"))?
+            .publication_revision;
+        self.allocate_publication_revision(previous)?;
+        self.tables.remove(name);
         Ok(())
     }
 
@@ -1342,10 +1401,7 @@ impl Catalog {
             .with_context(|| format!("invalid star-tree config for table '{table_name}'"))?;
 
         // Re-borrow mutably after validation (validation only needed shared ref).
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .context("table disappeared during set_star_tree_config")?;
+        let table = self.table_for_mutation(table_name)?;
         table.star_tree_config = Some(config);
         Ok(())
     }
@@ -1358,10 +1414,7 @@ impl Catalog {
         table_name: &str,
         config: IngestionConfig,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.ingestion_config = Some(config);
         Ok(())
     }
@@ -1370,10 +1423,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn clear_ingestion_config(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.ingestion_config = None;
         Ok(())
     }
@@ -1407,10 +1457,7 @@ impl Catalog {
 
         let full_schema = compute_full_schema(&base_schema, &configs);
 
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .expect("table must exist — checked above in the same &mut self call");
+        let table = self.table_for_mutation(table_name)?;
         table.schema = Arc::new(full_schema);
         table.transform_configs = Some(configs);
         Ok(())
@@ -1421,10 +1468,7 @@ impl Catalog {
     /// Reverts the runtime schema back to the base schema (without any derived
     /// columns).  Returns an error if the table does not exist.
     pub fn clear_transform_configs(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         if let Some(ref configs) = table.transform_configs {
             let derived_names: HashSet<&str> = configs
@@ -1459,10 +1503,7 @@ impl Catalog {
         size_bytes: u64,
         indexed_at: DateTime<Utc>,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         let segment = table
             .segments
@@ -1486,10 +1527,7 @@ impl Catalog {
         segment_id: &str,
         invalid_count: usize,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         let segment = table
             .segments
@@ -1507,10 +1545,7 @@ impl Catalog {
     /// Resets `index_config_hash`, `index_size_bytes`, and `indexed_at` to
     /// `None`. Returns an error if the table or segment does not exist.
     pub fn clear_segment_index(&mut self, table_name: &str, segment_id: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         let segment = table
             .segments
@@ -1534,10 +1569,7 @@ impl Catalog {
         segment_id: &str,
         hash: &str,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         let segment = table
             .segments
@@ -1559,10 +1591,7 @@ impl Catalog {
         segment_id: &str,
         hash: &str,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         let segment = table
             .segments
@@ -1584,10 +1613,7 @@ impl Catalog {
         segment_id: &str,
         hash: &str,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
 
         let segment = table
             .segments
@@ -1604,10 +1630,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn clear_star_tree_config(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.star_tree_config = None;
         Ok(())
     }
@@ -1617,10 +1640,7 @@ impl Catalog {
     /// Does NOT delete segment files on disk — the caller is responsible for
     /// that. Returns an error if the table or segment does not exist.
     pub fn remove_segment(&mut self, table_name: &str, segment_id: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         let pos = table
             .segments
             .iter()
@@ -1639,10 +1659,7 @@ impl Catalog {
         table_name: &str,
         period: chrono::Duration,
     ) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.retention_period = Some(period);
         Ok(())
     }
@@ -1651,10 +1668,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn clear_retention_period(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.retention_period = None;
         Ok(())
     }
@@ -1681,10 +1695,7 @@ impl Catalog {
             }
         }
 
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .context("table disappeared during set_inverted_index_columns")?;
+        let table = self.table_for_mutation(table_name)?;
         table.inverted_index_columns = Some(columns);
         Ok(())
     }
@@ -1693,10 +1704,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn clear_inverted_index_columns(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.inverted_index_columns = None;
         Ok(())
     }
@@ -1722,10 +1730,7 @@ impl Catalog {
             }
         }
 
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .context("table disappeared during set_range_index_columns")?;
+        let table = self.table_for_mutation(table_name)?;
         table.range_index_columns = Some(columns);
         Ok(())
     }
@@ -1755,10 +1760,7 @@ impl Catalog {
             }
         }
 
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .context("table disappeared during set_bloom_filter_columns")?;
+        let table = self.table_for_mutation(table_name)?;
         table.bloom_filter_columns = Some(configs);
         Ok(())
     }
@@ -1767,10 +1769,7 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn clear_bloom_filter_columns(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.bloom_filter_columns = None;
         Ok(())
     }
@@ -1797,10 +1796,7 @@ impl Catalog {
             .validate(table.schema())
             .with_context(|| format!("invalid upsert config for table '{table_name}'"))?;
 
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .context("table disappeared during set_upsert_config")?;
+        let table = self.table_for_mutation(table_name)?;
         table.upsert_config = Some(config);
         Ok(())
     }
@@ -1809,19 +1805,13 @@ impl Catalog {
     ///
     /// Returns an error if the table does not exist.
     pub fn clear_upsert_config(&mut self, table_name: &str) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         table.upsert_config = None;
         Ok(())
     }
 
     pub fn set_sorted_column(&mut self, table_name: &str, column: String) -> Result<()> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .with_context(|| format!("table '{table_name}' not found"))?;
+        let table = self.table_for_mutation(table_name)?;
         anyhow::ensure!(
             table.schema.column_with_name(&column).is_some(),
             "column '{column}' not found in table '{table_name}'"
@@ -1846,6 +1836,115 @@ mod tests {
     use crate::star_tree::config::{AggregationFunction, MetricAggregation};
     use chrono::TimeZone;
     use tempfile::TempDir;
+
+    #[test]
+    fn publication_revision_is_per_table_and_shadow_catalog_isolated() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new(
+            "id",
+            datafusion::arrow::datatypes::DataType::Int64,
+            false,
+        )]));
+        let mut live = Catalog::load(directory.path()).unwrap();
+        live.create_table("items", schema.clone()).unwrap();
+        live.create_table("profiles", schema).unwrap();
+        let incoming = live.get_table("items").unwrap().clone();
+        let item_revision = incoming.publication_revision();
+        live.clear_ingestion_config("profiles").unwrap();
+        assert_eq!(
+            live.get_table("items").unwrap().publication_revision(),
+            item_revision
+        );
+        let allocator = live.publication_allocator;
+        let mut shadow = Catalog::empty(directory.path());
+        shadow
+            .insert_table_snapshot("items".into(), incoming)
+            .unwrap();
+        shadow.clear_ingestion_config("items").unwrap();
+        assert!(shadow.get_table("items").unwrap().publication_revision() > item_revision);
+        assert_eq!(
+            live.get_table("items").unwrap().publication_revision(),
+            item_revision
+        );
+        assert_eq!(live.publication_allocator, allocator);
+    }
+
+    #[test]
+    fn publication_revision_stale_empty_restore_cannot_reuse_removed_stamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::empty());
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog.create_table("items", schema.clone()).unwrap();
+        let stale = catalog.get_table("items").unwrap().clone();
+        catalog.clear_ingestion_config("items").unwrap();
+        let removed_revision = catalog.get_table("items").unwrap().publication_revision();
+        catalog.drop_table("items").unwrap();
+        catalog.create_table("profiles", schema).unwrap();
+        let prior_allocator = catalog.publication_allocator;
+        catalog
+            .insert_table_snapshot("items".into(), stale.clone())
+            .unwrap();
+        let restored = catalog.get_table("items").unwrap();
+        assert_eq!(restored.table_uuid(), stale.table_uuid());
+        assert!(restored.publication_revision() > removed_revision);
+        assert!(restored.publication_revision() > prior_allocator);
+        let prior_revision = restored.publication_revision();
+        catalog
+            .insert_table_snapshot("items".into(), stale)
+            .unwrap();
+        assert!(catalog.get_table("items").unwrap().publication_revision() > prior_revision);
+    }
+
+    #[test]
+    fn publication_revision_overflow_leaves_allocator_and_tables_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog
+            .create_table("items", Arc::new(Schema::empty()))
+            .unwrap();
+        let before = catalog.get_table("items").unwrap().clone();
+        catalog.publication_allocator = u64::MAX;
+        assert!(catalog.clear_ingestion_config("items").is_err());
+        assert!(
+            catalog
+                .insert_table_snapshot("other".into(), before.clone())
+                .is_err()
+        );
+        assert!(catalog.drop_table("items").is_err());
+        assert_eq!(catalog.publication_allocator, u64::MAX);
+        assert!(catalog.get_table("other").is_none());
+        let after = catalog.get_table("items").unwrap();
+        assert_eq!(after.publication_revision(), before.publication_revision());
+        assert_eq!(after.table_uuid(), before.table_uuid());
+        assert!(after.ingestion_config().is_none());
+    }
+
+    #[test]
+    fn publication_revision_reader_policy_range_failure_is_atomic() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog
+            .create_table("items", Arc::new(Schema::empty()))
+            .unwrap();
+        catalog
+            .create_table("profiles", Arc::new(Schema::empty()))
+            .unwrap();
+        let before: Vec<_> = ["items", "profiles"]
+            .map(|name| catalog.get_table(name).unwrap().publication_revision())
+            .to_vec();
+        catalog.publication_allocator = u64::MAX - 1;
+        let policy =
+            crate::read_lifetime::ReaderPolicy::production_defaults("revision-policy-test".into())
+                .unwrap();
+        assert!(catalog.set_reader_policy(&policy).is_err());
+        assert_eq!(catalog.publication_allocator, u64::MAX - 1);
+        assert!(catalog.reader_policy.is_none());
+        for (index, name) in ["items", "profiles"].iter().enumerate() {
+            let table = catalog.get_table(name).unwrap();
+            assert_eq!(table.publication_revision(), before[index]);
+            assert!(table.reader_policy().is_none());
+        }
+    }
 
     #[test]
     fn directory_sync_failure_restores_prior_durable_catalog() {

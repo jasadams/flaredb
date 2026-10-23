@@ -134,7 +134,7 @@ fn save_loaded_membership(
         .is_err_and(|error| !error.is::<rust_olap::catalog::CatalogPublicationUncertain>())
     {
         if let Some(previous) = previous {
-            catalog.insert_table_snapshot(table_name.to_owned(), previous);
+            catalog.insert_table_snapshot(table_name.to_owned(), previous)?;
         } else {
             catalog.drop_table(table_name)?;
         }

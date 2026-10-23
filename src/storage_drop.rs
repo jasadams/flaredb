@@ -60,7 +60,7 @@ fn publish_native_drop(
         if error.is::<crate::catalog::CatalogPublicationUncertain>() {
             return Err(error);
         }
-        catalog.insert_table_snapshot(name.to_owned(), table);
+        catalog.insert_table_snapshot(name.to_owned(), table)?;
         if archive.try_exists()? {
             crate::file_lifetime::with_local_mutation(|| {
                 std::fs::rename(archive, source)?;
@@ -252,4 +252,66 @@ pub async fn recover_pending_drops(
         completed += 1;
     }
     Ok(completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_native_drop_restoration_advances_runtime_publication_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::load(directory.path()).unwrap();
+        catalog
+            .create_table(
+                "items",
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            )
+            .unwrap();
+        catalog.save().unwrap();
+        let durable_before = std::fs::read(directory.path().join("catalog.json")).unwrap();
+        let table = catalog.get_table("items").unwrap().clone();
+        let before_revision = table.publication_revision();
+        let before_uuid = table.table_uuid().to_owned();
+        let source = directory.path().join("tables/items");
+        let archive = directory
+            .path()
+            .join("reader-retirement/data")
+            .join(&before_uuid);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("row-owner"), b"preserved").unwrap();
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::rename(&source, &archive).unwrap();
+        let descriptor = directory
+            .path()
+            .join("reader-pending-drops")
+            .join(format!("{before_uuid}.json"));
+        persist_pending(
+            &descriptor,
+            &PendingDrop {
+                name: "items".into(),
+                native_uuid: before_uuid.clone(),
+                owned_uuid: None,
+            },
+        )
+        .unwrap();
+        // Real filesystem failure occurs before durable catalog publication.
+        std::fs::create_dir(directory.path().join("catalog.json.tmp")).unwrap();
+        assert!(
+            publish_native_drop(&mut catalog, "items", table, &source, &archive, &descriptor)
+                .is_err()
+        );
+        let restored = catalog.get_table("items").unwrap();
+        assert_eq!(restored.table_uuid(), before_uuid);
+        assert!(restored.publication_revision() > before_revision);
+        assert_eq!(
+            std::fs::read(source.join("row-owner")).unwrap(),
+            b"preserved"
+        );
+        assert!(!archive.exists());
+        assert!(!descriptor.exists());
+        assert_eq!(
+            std::fs::read(directory.path().join("catalog.json")).unwrap(),
+            durable_before
+        );
+    }
 }
