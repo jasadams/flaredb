@@ -1,5 +1,6 @@
 //! Fixed-capacity primitive ingestion chunks.
 use super::managed_backing::{Directory, bitmap_set, copy_buffer};
+use super::managed_list::{ManagedList, PreparedList};
 use crate::memory_budget::{AllocationClass, AllocationTag, Budget, OwnedMutableBytes};
 use anyhow::{Context, Result, ensure};
 use datafusion::arrow::array::ArrayData;
@@ -18,10 +19,25 @@ pub struct Primitive {
     data_type: DataType,
     budget: Budget,
     active: Option<Chunk>,
+    list: Option<Box<ManagedList>>,
 }
 #[derive(Debug)]
 pub struct PreparedPrimitive {
     chunks: Directory<Chunk>,
+    list: Option<PreparedList>,
+}
+#[derive(Debug)]
+pub enum PrimitiveTags {
+    Fixed([AllocationTag; 2]),
+    List([AllocationTag; 5]),
+}
+impl PrimitiveTags {
+    pub fn iter(&self) -> std::slice::Iter<'_, AllocationTag> {
+        match self {
+            Self::Fixed(tags) => tags.iter(),
+            Self::List(tags) => tags.iter(),
+        }
+    }
 }
 impl Primitive {
     pub(crate) fn empty_required(data_type: &DataType, rows: usize) -> Result<usize> {
@@ -45,6 +61,15 @@ impl Primitive {
             .context("primitive capacity overflow")
     }
     pub(crate) fn new(data_type: DataType, budget: Budget) -> Result<Self> {
+        if let DataType::List(field) = &data_type {
+            return Ok(Self {
+                data_type: data_type.clone(),
+                budget: budget.clone(),
+                active: None,
+                // SegmentBuffer preadmits this fixed schema descriptor before construction.
+                list: Some(Box::new(ManagedList::new(field.clone(), budget)?)),
+            });
+        }
         ensure!(
             matches!(
                 data_type,
@@ -56,6 +81,7 @@ impl Primitive {
             data_type,
             budget: budget.with_class(AllocationClass::MutableInput),
             active: None,
+            list: None,
         })
     }
     fn value_bytes(&self) -> usize {
@@ -65,7 +91,14 @@ impl Primitive {
             CHUNK_ROWS * 8
         }
     }
-    pub(crate) fn prepare(&self, rows: usize) -> Result<PreparedPrimitive> {
+    pub(crate) fn prepare(&self, source: &dyn Array) -> Result<PreparedPrimitive> {
+        if let Some(list) = &self.list {
+            return Ok(PreparedPrimitive {
+                chunks: Directory::default(),
+                list: Some(list.prepare(source)?),
+            });
+        }
+        let rows = source.len();
         let available = self
             .active
             .as_ref()
@@ -81,7 +114,7 @@ impl Primitive {
                 len: 0,
             });
         }
-        Ok(PreparedPrimitive { chunks })
+        Ok(PreparedPrimitive { chunks, list: None })
     }
     pub(crate) fn append_window(
         &mut self,
@@ -90,6 +123,15 @@ impl Primitive {
         len: usize,
         prepared: &mut PreparedPrimitive,
     ) {
+        if let Some(list) = self.list.as_mut() {
+            list.append_window(
+                source,
+                start,
+                len,
+                prepared.list.as_mut().expect("prepared managed List"),
+            );
+            return;
+        }
         if self.active.is_none() {
             self.active = Some(prepared.chunks.pop_last());
         }
@@ -117,7 +159,12 @@ impl Primitive {
     pub(crate) fn freeze(&mut self) -> Result<ArrayRef> {
         self.freeze_owned().map(|(array, _)| array)
     }
-    pub(crate) fn freeze_owned(&mut self) -> Result<(ArrayRef, [AllocationTag; 2])> {
+    pub(crate) fn freeze_owned(&mut self) -> Result<(ArrayRef, PrimitiveTags)> {
+        if let Some(list) = self.list.as_mut() {
+            return list
+                .freeze()
+                .map(|(array, tags)| (array, PrimitiveTags::List(tags)));
+        }
         let chunk = self
             .active
             .take()
@@ -132,9 +179,12 @@ impl Primitive {
                 .null_bit_buffer(Some(nulls.arrow_view()))
                 .build()?,
         );
-        Ok((array, tags))
+        Ok((array, PrimitiveTags::Fixed(tags)))
     }
     pub(crate) fn snapshot(&self) -> Result<ArrayRef> {
+        if let Some(list) = &self.list {
+            return list.snapshot();
+        }
         let chunk = self
             .active
             .as_ref()
@@ -158,6 +208,16 @@ impl Primitive {
                 .build()?,
         ))
     }
+    pub(crate) fn visit_list_row(
+        &self,
+        row: usize,
+        visitor: &mut dyn FnMut(Option<&str>) -> Result<()>,
+    ) -> Result<bool> {
+        self.list
+            .as_ref()
+            .context("expected managed List")?
+            .visit_row(row, visitor)
+    }
     pub(crate) fn write_value(
         &self,
         row: usize,
@@ -176,15 +236,25 @@ impl Primitive {
                 .copy_from_slice(&chunk.values.as_slice()[row * 8..(row + 1) * 8]);
         }
     }
-    pub(crate) const fn truncate(&mut self, len: usize) {
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if let Some(list) = self.list.as_mut() {
+            list.truncate(len);
+            return;
+        }
         if let Some(chunk) = self.active.as_mut() {
             chunk.len = len;
         }
     }
     pub(crate) fn reset(&mut self) {
+        if let Some(list) = self.list.as_mut() {
+            list.reset();
+        }
         self.active = None;
     }
     pub(crate) fn memory_bytes(&self) -> usize {
+        if let Some(list) = &self.list {
+            return list.memory_bytes();
+        }
         self.active
             .as_ref()
             .map_or(0, |chunk| chunk.values.len() + chunk.nulls.len())

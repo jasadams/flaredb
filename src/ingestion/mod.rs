@@ -7,6 +7,7 @@ pub mod flush;
 pub mod forward_index;
 pub(crate) mod managed_backing;
 pub(crate) mod managed_dictionary;
+pub(crate) mod managed_list;
 pub(crate) mod managed_primitive;
 pub mod memory_pressure;
 pub mod mutable_segment;
