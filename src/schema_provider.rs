@@ -275,14 +275,8 @@ impl OlapSchema {
                         datafusion::common::DataFusionError::Execution(error.to_string())
                     })?;
                     match result {
-                        Err(error)
-                            if error
-                                .downcast_ref::<DataFusionError>()
-                                .is_some_and(crate::query_exec::is_publication_conflict) =>
-                        {
-                            error
-                                .downcast::<DataFusionError>()
-                                .map_or_else(|error| Ok(Err(error)), Err)
+                        Err(error) if crate::query_exec::is_retryable_admission_error(&error) => {
+                            Err(crate::query_exec::capture_admission_error(error))
                         }
                         result => Ok(result),
                     }

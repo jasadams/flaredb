@@ -48,7 +48,53 @@ pub(crate) fn is_publication_conflict(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(error) if error.is::<PublicationConflict>())
 }
 
-/// Only conflicts produced by the capture checks retry; storage/query failures
+/// Preserve typed admission failures while allowing only transient bookkeeping
+/// contention to take the same bounded fresh-capture path as publication races.
+pub(crate) fn capture_admission_error(error: anyhow::Error) -> DataFusionError {
+    if let Some(datafusion) = error.downcast_ref::<DataFusionError>()
+        && is_publication_conflict(datafusion)
+    {
+        return error
+            .downcast::<DataFusionError>()
+            .expect("checked error type");
+    }
+    if let Some(capacity) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::memory_budget::CapacityError>())
+    {
+        return DataFusionError::External(Box::new(*capacity));
+    }
+    DataFusionError::External(error.into_boxed_dyn_error())
+}
+
+pub(crate) fn is_retryable_admission_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DataFusionError>()
+        .is_some_and(is_retryable_capture_error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::memory_budget::CapacityError>()
+                .is_some_and(|capacity| {
+                    capacity.kind == crate::memory_budget::CapacityErrorKind::Contended
+                })
+        })
+}
+
+pub(crate) fn is_retryable_capture_error(error: &DataFusionError) -> bool {
+    is_publication_conflict(error)
+        || std::iter::successors(Some(error as &dyn std::error::Error), |error| {
+            error.source()
+        })
+        .any(|error| {
+            error
+                .downcast_ref::<crate::memory_budget::CapacityError>()
+                .is_some_and(|error| {
+                    error.kind == crate::memory_budget::CapacityErrorKind::Contended
+                })
+        })
+}
+
+/// Only typed transient capture conflicts retry; storage/query failures
 /// remain errors. Each attempt prepares outside the publication fence and owns
 /// its buffers until the attempt ends. Awaiting backoff allows cancellation.
 pub(crate) async fn retry_publication_capture<T, F, Fut>(mut capture: F) -> Result<T>
@@ -59,7 +105,7 @@ where
     const MAX_ATTEMPTS: u32 = 128;
     for attempt in 0..MAX_ATTEMPTS - 1 {
         match capture().await {
-            Err(error) if is_publication_conflict(&error) => {
+            Err(error) if is_retryable_capture_error(&error) => {
                 tokio::time::sleep(std::time::Duration::from_millis(u64::from(
                     (attempt + 1).min(10),
                 )))
@@ -3061,6 +3107,74 @@ mod tests {
         .unwrap_err();
         assert_eq!(attempts.get(), 1);
         assert!(error.to_string().contains("actual storage failure"));
+    }
+
+    #[tokio::test]
+    async fn capture_retries_typed_contention_but_not_capacity_refusal() {
+        use crate::memory_budget::{CapacityError, CapacityErrorKind, Group};
+        for kind in [
+            CapacityErrorKind::Contended,
+            CapacityErrorKind::Saturated,
+            CapacityErrorKind::Oversized,
+            CapacityErrorKind::Disabled,
+            CapacityErrorKind::Internal,
+            CapacityErrorKind::Overflow,
+            CapacityErrorKind::Misuse,
+        ] {
+            let attempts = std::cell::Cell::new(0);
+            let result = retry_publication_capture(|| {
+                attempts.set(attempts.get() + 1);
+                let result = if attempts.get() == 1 {
+                    Err(capture_admission_error(
+                        anyhow::Error::new(CapacityError {
+                            kind,
+                            group: Group::Ingestion,
+                            requested: 4,
+                            used: 16,
+                            limit: 1024,
+                        })
+                        .context("snapshot backing admission"),
+                    ))
+                } else {
+                    Ok(42)
+                };
+                std::future::ready(result)
+            })
+            .await;
+            if kind == CapacityErrorKind::Contended {
+                assert_eq!(result.unwrap(), 42);
+                assert_eq!(attempts.get(), 2);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(attempts.get(), 1);
+                let DataFusionError::External(error) = error else {
+                    panic!("typed capacity error lost")
+                };
+                assert_eq!(error.downcast_ref::<CapacityError>().unwrap().kind, kind);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_contention_keeps_type_through_datafusion_and_anyhow_context() {
+        use crate::memory_budget::{CapacityError, CapacityErrorKind, Group};
+        let capacity = CapacityError {
+            kind: CapacityErrorKind::Contended,
+            group: Group::Ingestion,
+            requested: 4,
+            used: 16,
+            limit: 1024,
+        };
+        let nested = anyhow::Error::new(crate::memory_budget::AllocationError::Capacity(capacity))
+            .context("backing allocation");
+        assert!(is_retryable_admission_error(&nested));
+        assert!(is_retryable_capture_error(&capture_admission_error(nested)));
+        let wrapped = anyhow::Error::new(DataFusionError::External(Box::new(capacity)))
+            .context("snapshot preparation");
+        let error = capture_admission_error(wrapped);
+        assert!(is_retryable_capture_error(&error));
+        let lookalike = DataFusionError::Execution(capacity.to_string());
+        assert!(!is_retryable_capture_error(&lookalike));
     }
 
     #[tokio::test]
