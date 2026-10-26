@@ -1,6 +1,9 @@
 //! Broker-backed acceptance drives the production pooled dispatcher and local
 //! seal APIs. Native compressed receive/decompression remains outside the ledger.
 use super::*;
+
+#[path = "task_polling_acceptance.rs"]
+mod polling;
 use crate::memory_budget::{CapacityErrorKind, Group, MemoryBudgets};
 use crate::memory_config::{
     DefaultCap, NodeEnvelope, Registration, RegistrationState, ResolveInput, RuntimeRole,
