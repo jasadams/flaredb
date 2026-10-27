@@ -40,6 +40,10 @@ use rdkafka::error::KafkaError;
 use rdkafka::topic_partition_list::Offset;
 use tokio::task::JoinHandle;
 
+#[path = "task_polling.rs"]
+mod polling;
+use polling::{Probe, ReceiverProbe};
+
 use super::checkpoint::OffsetCheckpoint;
 use super::config::IngestionConfig;
 use super::deserialize::deserialize_json_batch;
@@ -965,8 +969,8 @@ impl IngestionTask {
         runtime: &IngestionRuntime,
     ) {
         let mut stopped = vec![false; contexts.len()];
-        let mut cursor = 0usize;
-        Self::drain_startup_main(&contexts, &queues, &consumers, &mut stopped).await;
+        let probe = ReceiverProbe::new();
+        Self::drain_startup_main(&contexts, &queues, &consumers, &mut stopped, &probe).await;
 
         loop {
             release_stopped_sources(&contexts, &stopped, &mut queues, &mut consumers);
@@ -979,56 +983,78 @@ impl IngestionTask {
             if stopped.iter().all(|value| *value) {
                 break;
             }
-            let index = cursor;
-            cursor = (cursor + 1) % contexts.len();
-            if stopped[index] {
-                continue;
-            }
-            let ctx = &contexts[index];
-            let Some((consumer, queue)) = &queues[index] else {
-                continue;
-            };
-            if !Self::service_partition(&contexts, index, consumer, &mut stopped).await {
-                continue;
-            }
-            // Main queues can retain records fetched before partition splitting.
-            // Serve one control delivery before this partition without retaining
-            // an extra application queue or borrowed message.
-            if Self::service_main_queue(&contexts, consumer, &queues, &mut stopped).await {
-                continue;
-            }
-            let record = match tokio::time::timeout(Duration::from_millis(1), queue.recv()).await {
-                Ok(Ok(record)) => record,
-                Ok(Err(KafkaError::PartitionEOF(_))) | Err(_) => continue,
-                Ok(Err(error)) => {
-                    Self::update_health(ctx, |h| h.error = Some(error.to_string()));
+            let mut processed_data = false;
+            for index in 0..contexts.len() {
+                if stopped[index] {
                     continue;
                 }
-            };
-            let offset = record.offset();
-            ctx.stats.source_offset.store(offset, Ordering::Relaxed);
-            Self::update_health(ctx, |h| h.latest_offset = Some(offset));
-            Self::process_delivered_record(
-                &contexts,
-                index,
-                consumer,
-                &mut stopped,
-                record.payload().unwrap_or_default(),
-                offset,
-            )
-            .await;
-            drop(record);
-            if stopped[index] {
-                Self::pause(ctx, consumer, true);
-                continue;
+                let ctx = &contexts[index];
+                let Some((consumer, queue)) = &queues[index] else {
+                    continue;
+                };
+                if !Self::service_partition(&contexts, index, consumer, &mut stopped).await {
+                    continue;
+                }
+                // Main queues can retain records fetched before partition splitting.
+                // Serve one control delivery before this partition without retaining
+                // an extra application queue or borrowed message.
+                match Self::service_main_queue(
+                    &contexts,
+                    consumer,
+                    &queues,
+                    &mut stopped,
+                    &probe,
+                    false,
+                )
+                .await
+                {
+                    Probe::Empty => {}
+                    Probe::Ready(()) => {
+                        processed_data = true;
+                        continue;
+                    }
+                    Probe::Retry => continue,
+                }
+                if stopped[index] {
+                    continue;
+                }
+                let record = match probe.poll(queue.recv()) {
+                    Probe::Ready(Ok(record)) => record,
+                    Probe::Ready(Err(KafkaError::PartitionEOF(_)))
+                    | Probe::Empty
+                    | Probe::Retry => continue,
+                    Probe::Ready(Err(error)) => {
+                        Self::update_health(ctx, |h| h.error = Some(error.to_string()));
+                        continue;
+                    }
+                };
+                processed_data = true;
+                let offset = record.offset();
+                ctx.stats.source_offset.store(offset, Ordering::Relaxed);
+                Self::update_health(ctx, |h| h.latest_offset = Some(offset));
+                Self::process_delivered_record(
+                    &contexts,
+                    index,
+                    consumer,
+                    &mut stopped,
+                    record.payload().unwrap_or_default(),
+                    offset,
+                )
+                .await;
+                drop(record);
+                if stopped[index] {
+                    Self::pause(ctx, consumer, true);
+                    continue;
+                }
+                Self::pause(ctx, consumer, false);
+                if Self::flush_due(ctx)
+                    && let Err(error) = Self::flush_segment(ctx).await
+                {
+                    Self::fail(ctx, "persistence_failed", &error);
+                    stop_table(&contexts, &mut stopped, &ctx.config.table_name);
+                }
             }
-            Self::pause(ctx, consumer, false);
-            if Self::flush_due(ctx)
-                && let Err(error) = Self::flush_segment(ctx).await
-            {
-                Self::fail(ctx, "persistence_failed", &error);
-                stop_table(&contexts, &mut stopped, &ctx.config.table_name);
-            }
+            polling::finish_sweep(processed_data).await;
         }
         // Await real native queue/consumer destruction before announcing stop.
         drop(queues);
@@ -1043,15 +1069,27 @@ impl IngestionTask {
         queues: &NativeQueues,
         consumers: &NativeConsumers,
         stopped: &mut [bool],
+        probe: &ReceiverProbe,
     ) {
         loop {
-            let mut delivered = false;
+            let mut quiescent = true;
+            let mut processed_data = false;
             for consumer in consumers.iter().flatten() {
-                delivered |= Self::service_main_queue(contexts, consumer, queues, stopped).await;
+                match Self::service_main_queue(contexts, consumer, queues, stopped, probe, true)
+                    .await
+                {
+                    Probe::Empty => {}
+                    Probe::Ready(()) => {
+                        quiescent = false;
+                        processed_data = true;
+                    }
+                    Probe::Retry => quiescent = false,
+                }
             }
-            if !delivered {
+            if quiescent {
                 break;
             }
+            polling::finish_sweep(processed_data).await;
         }
     }
 
@@ -1060,13 +1098,15 @@ impl IngestionTask {
         consumer: &Arc<StreamConsumer>,
         queues: &NativeQueues,
         stopped: &mut [bool],
-    ) -> bool {
+        probe: &ReceiverProbe,
+        startup: bool,
+    ) -> Probe<()> {
         for (index, queue) in queues.iter().enumerate() {
             if !stopped[index]
                 && queue
                     .as_ref()
                     .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
-                && contexts[index].shutdown.load(Ordering::Acquire)
+                && (startup || contexts[index].shutdown.load(Ordering::Acquire))
             {
                 Self::service_partition(contexts, index, consumer, stopped).await;
             }
@@ -1077,17 +1117,18 @@ impl IngestionTask {
                     .as_ref()
                     .is_some_and(|(source, _)| Arc::ptr_eq(source, consumer))
         }) {
-            return false;
+            return Probe::Empty;
         }
-        let record = match tokio::time::timeout(Duration::from_millis(1), consumer.recv()).await {
-            Ok(Ok(record)) => record,
-            Ok(Err(error)) => {
+        let record = match polling::main_probe(|| probe.poll(consumer.recv())) {
+            Probe::Ready(Ok(record)) => record,
+            Probe::Ready(Err(error)) => {
                 tracing::warn!("Kafka control queue: {error}");
                 // A consumed error/EOF is progress, not an empty queue. Older
                 // data may follow it and must precede split-queue delivery.
-                return true;
+                return Probe::Retry;
             }
-            Err(_) => return false,
+            Probe::Retry => return Probe::Retry,
+            Probe::Empty => return Probe::Empty,
         };
         let index = contexts.iter().enumerate().position(|(index, context)| {
             context.partition == record.partition()
@@ -1133,7 +1174,7 @@ impl IngestionTask {
                 }
             }
         }
-        true
+        Probe::Ready(())
     }
 
     async fn service_partition(
