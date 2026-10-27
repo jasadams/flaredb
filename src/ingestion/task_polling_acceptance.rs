@@ -7,7 +7,10 @@
 //! All production APIs used here exist at baseline bb819b0.
 use super::*;
 use crate::memory_budget::{CapacityError, CapacityErrorKind, Snapshot};
-use datafusion::arrow::array::{Array, Int64Array, StringArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Int64Array, LargeStringArray, StringArray, StringViewArray,
+};
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionConfig;
@@ -29,6 +32,14 @@ const GIB: usize = 1024 * MIB;
 const PROCESSING_LIMIT: Duration = Duration::from_millis(599_500);
 const CHILD_TEST: &str = "ingestion::task::acceptance::polling::polling_capacity_child";
 const MARKER: &str = "FLA187:";
+const AUDIT_SQL: &str = "SELECT CAST(event_id AS VARCHAR) AS event_id, CAST(tenant_id AS VARCHAR) AS tenant_id, CAST(canonical_id AS VARCHAR) AS canonical_id, CAST(event_time AS VARCHAR) AS event_time, CAST(payload AS VARCHAR) AS payload, sequence FROM events ORDER BY sequence";
+const TEXT_FIELDS: [&str; 5] = [
+    "event_id",
+    "tenant_id",
+    "canonical_id",
+    "event_time",
+    "payload",
+];
 const FRAME_LIMIT: usize = 64 * 1024;
 const CONTROL_LIMIT: Duration = Duration::from_secs(10);
 
@@ -306,57 +317,16 @@ impl CapacityFixture {
     }
 
     async fn audit(&self, expected: usize) -> Result<Value> {
-        let rows = self.query.sql("SELECT CAST(event_id AS VARCHAR) AS event_id, CAST(tenant_id AS VARCHAR) AS tenant_id, CAST(canonical_id AS VARCHAR) AS canonical_id, CAST(event_time AS VARCHAR) AS event_time, CAST(payload AS VARCHAR) AS payload, sequence FROM events ORDER BY sequence").await?.collect().await?;
-        let mut index = 0;
-        for batch in &rows {
-            let strings = (0..5)
-                .map(|column| {
-                    batch
-                        .column(column)
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .context("audit string column")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let sequences = batch
-                .column(5)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .context("audit sequence column")?;
-            for row in 0..batch.num_rows() {
-                let wanted = literal(index);
-                for (column, name) in [
-                    "event_id",
-                    "tenant_id",
-                    "canonical_id",
-                    "event_time",
-                    "payload",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    anyhow::ensure!(
-                        !strings[column].is_null(row)
-                            && Some(strings[column].value(row)) == wanted[*name].as_str(),
-                        "literal audit differs sequence={index} field={name}"
-                    );
-                }
-                anyhow::ensure!(
-                    !sequences.is_null(row) && sequences.value(row) == i64::try_from(index)?,
-                    "ordered sequence differs"
-                );
-                index += 1;
-            }
-        }
-        anyhow::ensure!(
-            index == expected,
-            "literal rows {index} != expected {expected}"
-        );
+        let rows = self.query.sql(AUDIT_SQL).await?.collect().await?;
+        audit_literal_batches(&rows, expected)?;
         anyhow::ensure!(
             self.count("idle_a").await? == 0 && self.count("idle_b").await? == 0,
             "idle source received DATA"
         );
-        Ok(json!({"literal_rows":index,"fields":6,"idle_counts":[0,0],"exact":true}))
+        Ok(
+            json!({"literal_rows":expected,"fields":6,"idle_counts":[0,0],"exact":true,
+            "batch_types":audit_batch_types(&rows)}),
+        )
     }
 
     fn stats(&self) -> Result<Value> {
@@ -390,6 +360,124 @@ impl CapacityFixture {
         );
         Ok(json!({"kind":"stopped","native_counts":[0,0],"stats":self.stats()?}))
     }
+}
+
+// SQL VARCHAR is a logical string; Arrow may represent it with offsets or views.
+// Read only these exact textual types. Do not cast or stringify unsupported data.
+fn audit_text<'a>(array: &'a dyn Array, row: usize, field: &str) -> Result<&'a str> {
+    anyhow::ensure!(
+        !array.is_null(row),
+        "literal audit null field={field} actual_type={:?} row={row}",
+        array.data_type()
+    );
+    match array.data_type() {
+        DataType::Utf8 => Ok(array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .with_context(|| {
+                format!(
+                    "invalid Utf8 backing field={field} actual_type={:?}",
+                    array.data_type()
+                )
+            })?
+            .value(row)),
+        DataType::LargeUtf8 => Ok(array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .with_context(|| {
+                format!(
+                    "invalid LargeUtf8 backing field={field} actual_type={:?}",
+                    array.data_type()
+                )
+            })?
+            .value(row)),
+        DataType::Utf8View => Ok(array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .with_context(|| {
+                format!(
+                    "invalid Utf8View backing field={field} actual_type={:?}",
+                    array.data_type()
+                )
+            })?
+            .value(row)),
+        actual => anyhow::bail!("unsupported literal text field={field} actual_type={actual:?}"),
+    }
+}
+
+fn audit_batch_types(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+    batches
+        .iter()
+        .map(|batch| {
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| format!("{}:{:?}", field.name(), field.data_type()))
+                .collect()
+        })
+        .collect()
+}
+
+fn audit_literal_batches(batches: &[RecordBatch], expected: usize) -> Result<()> {
+    let mut index = 0;
+    for batch in batches {
+        anyhow::ensure!(
+            batch.num_columns() == 6,
+            "literal audit expected6fields actual={}",
+            batch.num_columns()
+        );
+        for (column, name) in TEXT_FIELDS.iter().enumerate() {
+            anyhow::ensure!(
+                matches!(
+                    batch.column(column).data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ),
+                "unsupported literal text field={name} actual_type={:?}",
+                batch.column(column).data_type()
+            );
+            anyhow::ensure!(
+                batch.schema().field(column).name() == name,
+                "literal audit field order differs column={column} expected={name}"
+            );
+        }
+        anyhow::ensure!(
+            batch.schema().field(5).name() == "sequence",
+            "literal audit sequence field differs"
+        );
+        let sequence_array = batch.column(5);
+        let sequences = sequence_array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .with_context(|| {
+                format!(
+                    "literal audit sequence actual_type={:?}, required Int64",
+                    sequence_array.data_type()
+                )
+            })?;
+        for row in 0..batch.num_rows() {
+            let wanted = literal(index);
+            for (column, name) in TEXT_FIELDS.iter().enumerate() {
+                let actual = audit_text(batch.column(column).as_ref(), row, name)?;
+                anyhow::ensure!(
+                    Some(actual) == wanted[*name].as_str(),
+                    "literal audit differs sequence={index} field={name} actual_type={:?}",
+                    batch.column(column).data_type()
+                );
+            }
+            anyhow::ensure!(
+                !sequences.is_null(row) && sequences.value(row) == i64::try_from(index)?,
+                "ordered sequence differs row={index} field=sequence actual_type={:?}",
+                sequence_array.data_type()
+            );
+            index += 1;
+        }
+    }
+    anyhow::ensure!(
+        index == expected,
+        "literal rows {index} != expected {expected}"
+    );
+    Ok(())
 }
 
 fn process_snapshot() -> Result<Value> {
@@ -640,6 +728,158 @@ async fn polling_capacity_child() -> Result<()> {
         )?;
     }
     result
+}
+
+fn literal_test_batch(order: &[usize], text_type: &DataType) -> Result<RecordBatch> {
+    let fields: Vec<_> = TEXT_FIELDS
+        .iter()
+        .map(|name| Field::new(*name, text_type.clone(), true))
+        .chain(std::iter::once(Field::new(
+            "sequence",
+            DataType::Int64,
+            true,
+        )))
+        .collect();
+    let mut columns: Vec<ArrayRef> = TEXT_FIELDS
+        .iter()
+        .map(|name| {
+            let values: Vec<String> = order
+                .iter()
+                .map(|n| literal(*n)[*name].as_str().unwrap().to_owned())
+                .collect();
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            match text_type {
+                DataType::Utf8 => Arc::new(StringArray::from(refs)) as ArrayRef,
+                DataType::LargeUtf8 => Arc::new(LargeStringArray::from(refs)) as ArrayRef,
+                DataType::Utf8View => Arc::new(StringViewArray::from(refs)) as ArrayRef,
+                _ => panic!("test requires an explicit supported string type"),
+            }
+        })
+        .collect();
+    columns.push(Arc::new(Int64Array::from(
+        order
+            .iter()
+            .map(|n| i64::try_from(*n))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+    )));
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+fn replace_test_column(batch: &RecordBatch, column: usize, value: ArrayRef) -> Result<RecordBatch> {
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields[column] = Field::new(fields[column].name(), value.data_type().clone(), true);
+    let mut columns = batch.columns().to_vec();
+    columns[column] = value;
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+#[test]
+fn polling_literal_oracle_accepts_native_text_representations() -> Result<()> {
+    for datatype in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        let first = literal_test_batch(&[0, 1], &datatype)?;
+        let next = literal_test_batch(&[2, 3], &datatype)?;
+        audit_literal_batches(&[first, next], 4)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn polling_literal_oracle_rejects_null_type_value_count_and_order() -> Result<()> {
+    for datatype in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        let batch = literal_test_batch(&[0, 1], &datatype)?;
+        for column in 0..6 {
+            let nulls =
+                datafusion::arrow::array::new_null_array(batch.column(column).data_type(), 2);
+            let invalid = replace_test_column(&batch, column, nulls)?;
+            assert!(
+                audit_literal_batches(&[invalid], 2).is_err(),
+                "null field={column} accepted"
+            );
+        }
+        for column in 0..5 {
+            let invalid =
+                replace_test_column(&batch, column, Arc::new(Int64Array::from(vec![0, 1])))?;
+            assert!(
+                audit_literal_batches(&[invalid], 2).is_err(),
+                "nontext field={column} accepted"
+            );
+            let invalid = replace_test_column(
+                &batch,
+                column,
+                Arc::new(StringViewArray::from(vec!["wrong0", "wrong1"])),
+            )?;
+            assert!(
+                audit_literal_batches(&[invalid], 2).is_err(),
+                "wrong literal field={column} accepted"
+            );
+        }
+        let wrong_sequence_values =
+            replace_test_column(&batch, 5, Arc::new(Int64Array::from(vec![1, 0])))?;
+        assert!(audit_literal_batches(&[wrong_sequence_values], 2).is_err());
+        let wrong_sequence =
+            replace_test_column(&batch, 5, Arc::new(StringArray::from(vec!["0", "1"])))?;
+        assert!(audit_literal_batches(&[wrong_sequence], 2).is_err());
+        assert!(audit_literal_batches(&[batch], 3).is_err());
+        assert!(audit_literal_batches(&[literal_test_batch(&[1, 0], &datatype)?], 2).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn polling_literal_oracle_reads_real_parquet_cast_order_views() -> Result<()> {
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::prelude::ParquetReadOptions;
+    let directory = tempfile::tempdir()?;
+    // Interleaved files and unsorted rows force the real ORDER BY path.
+    for (file, order) in [("a.parquet", vec![4, 0, 2]), ("b.parquet", vec![3, 1])] {
+        let batch = literal_test_batch(&order, &DataType::Utf8)?;
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(directory.path().join(file))?,
+            batch.schema(),
+            None,
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+    let context = SessionContext::new_with_config(
+        SessionConfig::new().set_bool("datafusion.execution.parquet.schema_force_view_types", true),
+    );
+    context
+        .register_parquet(
+            "events",
+            directory.path().to_str().context("UTF8 test path")?,
+            ParquetReadOptions::default(),
+        )
+        .await?;
+    let batches = context.sql(AUDIT_SQL).await?.collect().await?;
+    anyhow::ensure!(!batches.is_empty(), "offline query produced no batches");
+    for batch in &batches {
+        for column in 0..5 {
+            assert_eq!(
+                batch.column(column).data_type(),
+                &DataType::Utf8View,
+                "offline SQL must exercise actual view output"
+            );
+        }
+    }
+    audit_literal_batches(&batches, 5)?;
+    // Retain real output schema in the focused test log; not inferred from SQL VARCHAR.
+    println!(
+        "FLA187_OFFLINE_LITERAL_SCHEMA:{}",
+        serde_json::to_string(&audit_batch_types(&batches))?
+    );
+    Ok(())
 }
 
 #[test]
