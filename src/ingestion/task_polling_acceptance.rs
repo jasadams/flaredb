@@ -6,6 +6,7 @@
 //! maintained runner owns the broker, CPU/memory scope and matched arm ordering.
 //! All production APIs used here exist at baseline bb819b0.
 use super::*;
+use crate::memory_budget::{CapacityError, CapacityErrorKind, Snapshot};
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -14,8 +15,12 @@ use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{
+    TcpListener, TcpStream,
+    tcp::{OwnedReadHalf, OwnedWriteHalf},
+};
+use tokio::process::{Child, Command};
 
 const ROWS: usize = 12_000;
 const SUFFIX_ROWS: usize = 4;
@@ -24,6 +29,8 @@ const GIB: usize = 1024 * MIB;
 const PROCESSING_LIMIT: Duration = Duration::from_millis(599_500);
 const CHILD_TEST: &str = "ingestion::task::acceptance::polling::polling_capacity_child";
 const MARKER: &str = "FLA187:";
+const FRAME_LIMIT: usize = 64 * 1024;
+const CONTROL_LIMIT: Duration = Duration::from_secs(10);
 
 fn required(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("required controlled-fixture setting {name}"))
@@ -353,7 +360,9 @@ impl CapacityFixture {
     }
 
     fn stats(&self) -> Result<Value> {
-        let snapshot = self.budgets.try_snapshot()?;
+        let Some(snapshot) = observe_snapshot(self.budgets.try_snapshot())? else {
+            return observation_gap();
+        };
         let managed = snapshot.groups[Group::Ingestion.index()];
         anyhow::ensure!(managed.peak <= GIB, "ingestion cap exceeded");
         let counts = self.runtime.native_queue_counts();
@@ -362,7 +371,8 @@ impl CapacityFixture {
             "errors":self.sources[0].task.stats().errors(),"source_offset":self.sources[0].task.stats().source_offset(),
             "durable_offset":self.sources[0].task.stats().durable_offset(),"flushes":self.sources[0].task.stats().flushes(),
             "managed_used":managed.used,"managed_peak":managed.peak,"managed_cap":GIB,
-            "consumers":counts.0,"partition_queues":counts.1,"processing_lanes":1}),
+            "consumers":counts.0,"partition_queues":counts.1,"processing_lanes":1,
+            "monotonic_seconds":monotonic()?.as_secs_f64()}),
         )
     }
 
@@ -397,78 +407,342 @@ fn process_snapshot() -> Result<Value> {
         "unix_nanos":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos().to_string()}))
 }
 
-async fn emit(writer: &mut tokio::io::Stdout, message: Value) -> Result<()> {
-    writer
-        .write_all(format!("\n{MARKER}{message}\n").as_bytes())
-        .await?;
-    writer.flush().await?;
+fn observe_snapshot(
+    snapshot: std::result::Result<Snapshot, CapacityError>,
+) -> Result<Option<Snapshot>> {
+    match snapshot {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind == CapacityErrorKind::Contended => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn observation_gap() -> Result<Value> {
+    Ok(
+        json!({"kind":"observation_gap","reason":"snapshot_contended",
+        "monotonic_seconds":monotonic()?.as_secs_f64()}),
+    )
+}
+
+// Stores partial frames across cancellation, with a hard allocation bound.
+struct Frames {
+    reader: BufReader<OwnedReadHalf>,
+    partial: Vec<u8>,
+}
+impl Frames {
+    fn new(reader: OwnedReadHalf) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            partial: Vec::new(),
+        }
+    }
+    async fn next(&mut self) -> Result<Value> {
+        loop {
+            let bytes = self.reader.fill_buf().await?;
+            anyhow::ensure!(!bytes.is_empty(), "control socket closed before response");
+            let count = bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |n| n + 1);
+            anyhow::ensure!(
+                self.partial.len() + count <= FRAME_LIMIT,
+                "control frame exceeds finite bound"
+            );
+            let complete = bytes[count - 1] == b'\n';
+            self.partial.extend_from_slice(&bytes[..count]);
+            self.reader.consume(count);
+            if complete {
+                let value = serde_json::from_slice(&self.partial);
+                self.partial.clear();
+                return value.context("control JSON frame");
+            }
+        }
+    }
+}
+
+async fn emit(writer: &mut (impl AsyncWrite + Unpin), message: Value) -> Result<()> {
+    let frame = format!("{message}\n");
+    anyhow::ensure!(
+        frame.len() <= FRAME_LIMIT,
+        "outgoing frame exceeds finite bound"
+    );
+    tokio::time::timeout(CONTROL_LIMIT, async {
+        writer.write_all(frame.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .context("control write deadline")??;
     Ok(())
 }
 
-/// Executed only in a fresh child process, never as a direct rate test.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "FLA-187 controlled external-broker child role; invoked by polling_capacity_arm"]
-async fn polling_capacity_child() -> Result<()> {
-    let role = required("FLA187_CHILD_ROLE")?;
-    anyhow::ensure!(
-        matches!(role.as_str(), "measure" | "recover"),
-        "unknown child role"
-    );
-    let fixture = CapacityFixture::open(role == "recover")?;
-    fixture.runtime.start()?;
+fn injected_error(kind: CapacityErrorKind) -> CapacityError {
+    CapacityError {
+        kind,
+        group: Group::Ingestion,
+        requested: 0,
+        used: 0,
+        limit: GIB,
+    }
+}
+
+async fn startup_stats(fixture: &CapacityFixture, writer: &mut OwnedWriteHalf) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(90), async {
-        while fixture.runtime.native_queue_counts() != (3, 3) {
-            tokio::task::yield_now().await;
+        loop {
+            let sample = fixture.stats()?;
+            if sample["kind"] == "stats" {
+                return Ok::<_, anyhow::Error>(sample);
+            }
+            emit(writer, sample).await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .context("native pool startup deadline")?;
-    let mut writer = tokio::io::stdout();
-    emit(&mut writer, json!({"kind":"ready","role":role,"identity":process_snapshot()?,
-        "stats":fixture.stats()?,"resources":{"envelope":6*GIB,"ingestion":GIB,"query":2*GIB,"headroom":GIB,
-        "column_cache":256*MIB,"global_star_tree_cache":128*MIB,"inverted_cache":128*MIB,"bloom_cache":64*MIB,
-        "native_scan_star_tree_cache":0,"range_cache_production_fixed":256*MIB,"parquet_metadata_entries":1024,
-        "segment_rows":1_000_000,"segment_duration_seconds":30,"tokio_workers":4},
-        "scope":"production dispatcher/provider library fixture; no HTTP/bootstrap/optimizer-stack claim"})).await?;
-    let mut commands = BufReader::new(tokio::io::stdin()).lines();
+    .context("startup accounting observation deadline")?
+}
+
+fn capacity_error_code(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<CapacityError>()
+        .map(|error| match error.kind {
+            CapacityErrorKind::Overflow => "overflow",
+            CapacityErrorKind::Oversized => "oversized",
+            CapacityErrorKind::Saturated => "saturated",
+            CapacityErrorKind::Contended => "contended",
+            CapacityErrorKind::Internal => "internal",
+            CapacityErrorKind::Disabled => "disabled",
+            CapacityErrorKind::Misuse => "misuse",
+        })
+}
+
+async fn child_loop(role: &str, writer: &mut OwnedWriteHalf, commands: &mut Frames) -> Result<()> {
+    let failure_probe = role == "failure_probe";
+    let fixture = if failure_probe {
+        None
+    } else {
+        Some(CapacityFixture::open(role == "recover")?)
+    };
+    if let Some(fixture) = &fixture {
+        fixture.runtime.start()?;
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while fixture.runtime.native_queue_counts() != (3, 3) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("native pool startup deadline")?;
+        // Emit startup gaps explicitly; ready requires an actual successful snapshot.
+        let stats = startup_stats(fixture, writer).await?;
+        emit(writer, json!({"kind":"ready","role":role,"identity":process_snapshot()?,
+            "stats":stats,"resources":{"envelope":6*GIB,"ingestion":GIB,"query":2*GIB,"headroom":GIB,
+            "column_cache":256*MIB,"global_star_tree_cache":128*MIB,"inverted_cache":128*MIB,"bloom_cache":64*MIB,
+            "native_scan_star_tree_cache":0,"range_cache_production_fixed":256*MIB,"parquet_metadata_entries":1024,
+            "segment_rows":1_000_000,"segment_duration_seconds":30,"tokio_workers":4},
+            "scope":"production dispatcher/provider library fixture; no HTTP/bootstrap/optimizer-stack claim"})).await?;
+    }
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut probe_gap_emitted = false;
     loop {
+        let read = commands.next();
+        tokio::pin!(read);
+        if failure_probe {
+            anyhow::ensure!(
+                matches!(futures::poll!(read.as_mut()), std::task::Poll::Pending),
+                "failure probe requires an actual pending control read"
+            );
+            emit(
+                writer,
+                json!({"kind":"failure_armed","control_read_pending":true}),
+            )
+            .await?;
+        }
         tokio::select! {
-            _ = tick.tick() => { emit(&mut writer,fixture.stats()?).await?; }
-            line = commands.next_line() => {
-                let Some(line) = line? else { break; };
-                let command: Value = serde_json::from_str(&line)?;
+            _ = tick.tick() => {
+                let message = if let Some(fixture) = &fixture { fixture.stats()? } else if !probe_gap_emitted {
+                    anyhow::ensure!(observe_snapshot(Err(injected_error(CapacityErrorKind::Contended)))?.is_none(), "contention was not classified as a gap");
+                    probe_gap_emitted = true;
+                    observation_gap()?
+                } else {
+                    // Exact observer classifier used above, with a deterministic hard error.
+                    observe_snapshot(Err(injected_error(CapacityErrorKind::Internal)))?;
+                    anyhow::bail!("hard error was not retained")
+                };
+                emit(writer, message).await?;
+            }
+            command = &mut read => {
+                let command = command?;
+                let fixture = fixture.as_ref().context("failure probe cannot process commands")?;
                 match command["op"].as_str().context("child command op")? {
-                    "start" => emit(&mut writer,json!({"kind":"started","identity":process_snapshot()?})).await?,
+                    "start" => emit(writer,json!({"kind":"started","identity":process_snapshot()?})).await?,
                     "visibility" => {
                         let rows = fixture.count("events").await?;
-                        emit(&mut writer,json!({"kind":"visible","rows":rows,"identity":process_snapshot()?})).await?;
+                        emit(writer,json!({"kind":"visible","rows":rows,"identity":process_snapshot()?})).await?;
                     }
                     "audit" => {
                         let expected = usize::try_from(command["rows"].as_u64().context("audit row count")?)?;
-                        let audit = fixture.audit(expected).await?;
-                        emit(&mut writer,json!({"kind":"audited","audit":audit})).await?;
+                        emit(writer,json!({"kind":"audited","audit":fixture.audit(expected).await?})).await?;
                     }
                     "flush" => {
                         for source in &fixture.sources { source.task.flush().await?; }
                         let saved = OffsetCheckpoint::load(&fixture.state.join("tables/events/offsets.json"), &fixture.topic)?;
-                        emit(&mut writer,json!({"kind":"flushed","durable_offset":saved.get(0),"stats":fixture.stats()?})).await?;
+                        emit(writer,json!({"kind":"flushed","durable_offset":saved.get(0),"stats":fixture.stats()?})).await?;
                     }
-                    "stop" => { break; }
+                    "stop" => break,
                     _ => anyhow::bail!("unknown child command"),
                 }
             }
         }
     }
-    emit(&mut writer, fixture.stop().await?).await?;
+    emit(
+        writer,
+        fixture
+            .context("stop requires actual fixture")?
+            .stop()
+            .await?,
+    )
+    .await?;
     Ok(())
+}
+
+/// Executed only in a fresh child process. Control reads use cancellable TCP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "FLA-187 controlled child role; invoked by parent acceptance tests"]
+async fn polling_capacity_child() -> Result<()> {
+    let role = required("FLA187_CHILD_ROLE")?;
+    anyhow::ensure!(
+        matches!(role.as_str(), "measure" | "recover" | "failure_probe"),
+        "unknown child role"
+    );
+    let evidence = PathBuf::from(required("FLA187_EVIDENCE_DIR")?);
+    let result = async {
+        let address: std::net::SocketAddr = required("FLA187_CONTROL_ADDRESS")?.parse()?;
+        anyhow::ensure!(address.ip().is_loopback(), "control address must be loopback");
+        let socket = tokio::time::timeout(CONTROL_LIMIT, TcpStream::connect(address)).await.context("control connect deadline")??;
+        let (reader, mut writer) = socket.into_split();
+        emit(&mut writer,json!({"kind":"authenticated","nonce":required("FLA187_CONTROL_NONCE")?,"role":role,"identity":process_snapshot()?})).await?;
+        let mut commands = Frames::new(reader);
+        let outcome = child_loop(&role, &mut writer, &mut commands).await;
+        if let Err(error) = &outcome {
+            let receipt = json!({"kind":"child_error","role":role,"identity":process_snapshot()?,
+                "error":format!("{error:#}"),"capacity_error_kind":capacity_error_code(error),"monotonic_seconds":monotonic()?.as_secs_f64()});
+            save(&evidence.join(format!("{role}-child-failure.json")), &receipt)?;
+            // Retained error receipt precedes best-effort notification; retain send error separately.
+            if let Err(send_error) = emit(&mut writer, receipt).await {
+                save(&evidence.join(format!("{role}-child-notification-error.json")), &json!({"error":format!("{send_error:#}")}))?;
+            }
+        }
+        outcome
+    }.await;
+    if let Err(error) = &result {
+        save(
+            &evidence.join(format!("{role}-child-return-error.json")),
+            &json!({"role":role,"pid":std::process::id(),"error":format!("{error:#}")}),
+        )?;
+    }
+    result
+}
+
+#[test]
+fn polling_observer_contention_is_a_gap_then_progresses() -> Result<()> {
+    let error = injected_error(CapacityErrorKind::Contended);
+    // The former `try_snapshot()?` observer would propagate exactly this typed error.
+    let legacy: Result<Snapshot> = Err(error).map_err(Into::into);
+    assert_eq!(
+        legacy
+            .unwrap_err()
+            .downcast_ref::<CapacityError>()
+            .unwrap()
+            .kind,
+        CapacityErrorKind::Contended
+    );
+    assert!(observe_snapshot(Err(error))?.is_none());
+    let gap = observation_gap()?;
+    assert_eq!(gap["kind"], "observation_gap");
+    assert!(gap.get("rows").is_none());
+    assert!(gap.get("managed_used").is_none());
+    let budgets = capacity_budgets()?;
+    let snapshot =
+        observe_snapshot(budgets.try_snapshot())?.context("next successful observation missing")?;
+    assert_eq!(snapshot.groups[Group::Ingestion.index()].used, 0);
+    assert!(monotonic()?.as_secs_f64() >= gap["monotonic_seconds"].as_f64().unwrap());
+    Ok(())
+}
+
+#[test]
+fn polling_observer_retains_every_non_contention_error() {
+    for kind in [
+        CapacityErrorKind::Overflow,
+        CapacityErrorKind::Oversized,
+        CapacityErrorKind::Saturated,
+        CapacityErrorKind::Internal,
+        CapacityErrorKind::Disabled,
+        CapacityErrorKind::Misuse,
+    ] {
+        let error = observe_snapshot(Err(injected_error(kind))).unwrap_err();
+        assert_eq!(error.downcast_ref::<CapacityError>().unwrap().kind, kind);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_child_failure_reaps_with_pending_control_read() -> Result<()> {
+    let evidence = tempfile::tempdir()?;
+    let mut child = ChildProcess::spawn("failure_probe", evidence.path()).await?;
+    let probe = async {
+        let armed = child.response("failure_armed", 5).await?;
+        anyhow::ensure!(
+            armed["control_read_pending"] == true,
+            "probe did not poll real control read"
+        );
+        let gap = child.response("observation_gap", 5).await?;
+        anyhow::ensure!(
+            gap.get("rows").is_none() && gap.get("managed_used").is_none(),
+            "gap synthesized data"
+        );
+        let continued = child.response("failure_armed", 5).await?;
+        anyhow::ensure!(
+            continued["control_read_pending"] == true,
+            "observer did not continue after contention"
+        );
+        let failure = tokio::time::timeout(Duration::from_secs(5), child.next())
+            .await
+            .context("error notification deadline")?;
+        anyhow::ensure!(
+            failure.is_err(),
+            "hard child error was accepted as progress"
+        );
+        let status = tokio::time::timeout(Duration::from_secs(5), child.child.wait())
+            .await
+            .context("failed child reap deadline")??;
+        anyhow::ensure!(!status.success(), "failed child exited successfully");
+        let receipt: Value = serde_json::from_slice(&std::fs::read(
+            evidence.path().join("failure_probe-child-failure.json"),
+        )?)?;
+        anyhow::ensure!(
+            receipt["identity"]["pid"] == child.pid
+                && receipt["role"] == "failure_probe"
+                && receipt["capacity_error_kind"] == "internal",
+            "retained typed error identity differs"
+        );
+        anyhow::ensure!(
+            evidence
+                .path()
+                .join("failure_probe-child-return-error.json")
+                .is_file(),
+            "return error receipt missing"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if probe.is_err() {
+        child.terminate().await?;
+    }
+    probe
 }
 
 struct ChildProcess {
     child: Child,
-    input: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    input: OwnedWriteHalf,
+    lines: Frames,
     log: Vec<u8>,
     log_path: PathBuf,
     pid: u32,
@@ -477,7 +751,10 @@ struct ChildProcess {
 
 impl ChildProcess {
     async fn spawn(role: &str, evidence: &Path) -> Result<Self> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let nonce = uuid::Uuid::new_v4().to_string();
         let stderr = std::fs::File::create(evidence.join(format!("{role}-child.stderr")))?;
+        let stdout = std::fs::File::create(evidence.join(format!("{role}-child-test.stdout")))?;
         let mut child = Command::new(std::env::current_exe()?)
             .args([
                 "--ignored",
@@ -487,18 +764,50 @@ impl ChildProcess {
                 "--test-threads=1",
             ])
             .env("FLA187_CHILD_ROLE", role)
+            .env("FLA187_EVIDENCE_DIR", evidence)
+            .env("FLA187_CONTROL_ADDRESS", listener.local_addr()?.to_string())
+            .env("FLA187_CONTROL_NONCE", &nonce)
             .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()?;
         let pid = child.id().context("owned child PID")?;
-        let input = child.stdin.take().context("child stdin")?;
-        let output = child.stdout.take().context("child stdout")?;
+        let connection = tokio::time::timeout(CONTROL_LIMIT, async {
+            let (socket, address) = listener.accept().await?;
+            anyhow::ensure!(address.ip().is_loopback(), "non-loopback control peer");
+            let (reader, input) = socket.into_split();
+            let mut lines = Frames::new(reader);
+            let auth = lines.next().await?;
+            anyhow::ensure!(
+                auth["kind"] == "authenticated"
+                    && auth["nonce"] == nonce
+                    && auth["role"] == role
+                    && auth["identity"]["pid"] == pid
+                    && auth["identity"]["parent_pid"] == std::process::id(),
+                "child control authentication differs"
+            );
+            Ok::<_, anyhow::Error>((input, lines))
+        })
+        .await
+        .context("control accept/authentication deadline")
+        .and_then(|x| x);
+        let (input, lines) = match connection {
+            Ok(value) => value,
+            Err(error) => {
+                if child.try_wait()?.is_none() {
+                    child.start_kill()?;
+                }
+                tokio::time::timeout(Duration::from_secs(30), child.wait())
+                    .await
+                    .context("failed spawn child reap deadline")??;
+                return Err(error);
+            }
+        };
         Ok(Self {
             child,
             input,
-            lines: BufReader::new(output).lines(),
+            lines,
             log: Vec::new(),
             log_path: evidence.join(format!("{role}-child.stdout")),
             pid,
@@ -507,32 +816,23 @@ impl ChildProcess {
     }
 
     async fn command(&mut self, command: Value) -> Result<()> {
-        self.input
-            .write_all(format!("{command}\n").as_bytes())
-            .await?;
-        self.input.flush().await?;
-        Ok(())
+        emit(&mut self.input, command).await
     }
 
     async fn next(&mut self) -> Result<Value> {
-        loop {
-            let line = self
-                .lines
-                .next_line()
-                .await?
-                .context("child stdout closed before response")?;
-            // No await after consuming a complete line: select cancellation
-            // cannot discard a one-shot visible response while logging it.
-            anyhow::ensure!(
-                self.log.len() + line.len() + 1 <= 128 * MIB,
-                "bounded observer log exhausted"
-            );
-            self.log.extend_from_slice(line.as_bytes());
-            self.log.push(b'\n');
-            if let Some(payload) = line.strip_prefix(MARKER) {
-                return Ok(serde_json::from_str(payload)?);
-            }
+        let value = self.lines.next().await?;
+        // No await after consuming a complete frame: cancellation cannot discard responses.
+        let line = format!("{MARKER}{value}\n");
+        anyhow::ensure!(
+            self.log.len() + line.len() <= 128 * MIB,
+            "bounded observer log exhausted"
+        );
+        self.log.extend_from_slice(line.as_bytes());
+        if value["kind"] == "child_error" {
+            std::fs::write(&self.log_path, &self.log)?;
+            anyhow::bail!("{} child reported error: {}", self.role, value["error"]);
         }
+        Ok(value)
     }
 
     async fn response(&mut self, kind: &str, seconds: u64) -> Result<Value> {
@@ -693,6 +993,7 @@ async fn rate_window(
                 message = child.next() => {
                     let message = message?;
                     match message["kind"].as_str() {
+                        Some("observation_gap") => {}
                         Some("stats") => {
                             result["last_stats"] = message.clone();
                             anyhow::ensure!(message["errors"] == 0, "ingestion rejected fixture DATA");
@@ -865,6 +1166,9 @@ async fn polling_capacity_arm() -> Result<()> {
         let suffix_ready = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 let stats = restarted.next().await?;
+                if stats["kind"] == "observation_gap" {
+                    continue;
+                }
                 anyhow::ensure!(stats["kind"] == "stats", "unexpected restart response");
                 anyhow::ensure!(
                     stats["rows"].as_u64().context("restart rows")? <= u64::try_from(SUFFIX_ROWS)?,

@@ -12,6 +12,9 @@ import time
 import uuid
 
 BROKER_IMAGE = 'docker.io/redpandadata/redpanda@sha256:cab4be29c87c6bd529aff6fcfe89f1e6d98307d167b3dcf121ab7b57b2cede32'
+PROC_ROOT = Path('/proc')
+DIAGNOSTIC_LIMITS = dict(processes=8, threads_per_process=64, threads=256,
+                         file_bytes=4096, payload_bytes=2 * 1024**2, seconds=5)
 
 SCOPE_EXEC = r"""
 import json, os, pathlib, sys, time
@@ -46,6 +49,7 @@ class Run:
         self.root, self.nonce = root, nonce
         self.commands, self.units = [], []
         self.unit_metadata, self.processes, self.frozen = {}, {}, {}
+        self.observed_processes = {}
         self.cid, self.volume = None, None
         self.cidfile = self.root / 'broker.cid'
         self.broker_name = 'fla187-broker-' + self.nonce
@@ -107,10 +111,10 @@ class Run:
         write(self.root / 'broker-inspect.json', info)
         return info
 
-    def unit_info(self, unit):
+    def unit_info(self, unit, timeout=10):
         args = ['systemctl', '--user', 'show', unit, '-p', 'LoadState',
                 '-p', 'InvocationID', '-p', 'ControlGroup', '-p', 'ActiveState']
-        result = subprocess.run(args, text=True, capture_output=True, timeout=10)
+        result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
         info = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
         if info.get('LoadState') == 'not-found':
             return info
@@ -176,12 +180,108 @@ class Run:
                     continue
             for proc in value['processes']:
                 proc['argv'] = [a.decode(errors='replace') for a in proc['argv']]
+            self.observed_processes[unit] = {
+                proc['pid']: proc['start'] for proc in value['processes'][:DIAGNOSTIC_LIMITS['processes']]}
         except FileNotFoundError:
             value['sample_gap'] = 'scope exited while sampled'
         value['loadavg'] = Path('/proc/loadavg').read_text()
         return value
 
+    def capture_diagnostics(self, unit, primary_error):
+        """Read only previously observed owners after credit ends, before cleanup."""
+        limits = DIAGNOSTIC_LIMITS
+        started = time.monotonic()
+        result = dict(unit=unit, utc=time.time(), primary_error=repr(primary_error)[:2048],
+                      scope='post-failure diagnostics; no processing credit', limits=limits,
+                      processes=[], errors=[], payload_bytes=0, threads=0)
+
+        def remaining():
+            return max(0, started + limits['seconds'] - time.monotonic())
+
+        def read_file(path):
+            if not remaining() or result['payload_bytes'] >= limits['payload_bytes']:
+                return {'skipped': 'diagnostic time/payload bound'}
+            bound = min(limits['file_bytes'], limits['payload_bytes'] - result['payload_bytes'])
+            try:
+                with path.open('rb') as source:
+                    data = source.read(bound + 1)
+                result['payload_bytes'] += min(len(data), bound)
+                return dict(text=data[:bound].decode(errors='replace'), truncated=len(data) > bound)
+            except OSError as error:
+                return {'error': repr(error)[:512]}
+
+        def identity(base, expected_start, group):
+            stat, cgroup = read_file(base / 'stat'), read_file(base / 'cgroup')
+            if 'text' not in stat or 'text' not in cgroup:
+                raise ValueError('owner identity unavailable: ' + repr((stat, cgroup)))
+            fields = stat['text'].rsplit(')', 1)[1].split()
+            if int(fields[19]) != expected_start or '0::' + group not in cgroup['text'].splitlines():
+                raise ValueError('PID start/cgroup differs from previously observed owner')
+
+        owner = self.unit_metadata.get(unit)
+        try:
+            if not owner or not owner.get('InvocationID') or not owner.get('ControlGroup'):
+                raise ValueError('no previously observed scope identity; skip unknown processes')
+            current = self.unit_info(unit, timeout=min(1, max(.001, remaining())))
+            if any(current.get(k) != owner[k] for k in ('InvocationID', 'ControlGroup')):
+                raise ValueError('scope identity changed or already exited')
+            group = owner['ControlGroup']
+            result['scope_identity'] = owner
+            expected = self.observed_processes.get(unit, {})
+            if not expected:
+                result['errors'].append('no previously observed PID/start identities')
+            for pid, start in list(expected.items())[:limits['processes']]:
+                if not remaining():
+                    break
+                base = PROC_ROOT / str(pid)
+                item = dict(pid=pid, start=start, files={}, threads=[])
+                result['processes'].append(item)
+                try:
+                    identity(base, start, group)
+                    item['files'] = {name: read_file(base / name)
+                                     for name in ('stat', 'status', 'wchan', 'stack')}
+                    for index, task in enumerate((base / 'task').iterdir()):
+                        if (index >= limits['threads_per_process'] or result['threads'] >= limits['threads']
+                                or not remaining()):
+                            item['threads_truncated'] = True
+                            break
+                        if not task.name.isdigit():
+                            continue
+                        thread = dict(tid=int(task.name), files={})
+                        item['threads'].append(thread)
+                        result['threads'] += 1
+                        thread['files'] = {name: read_file(task / name)
+                                           for name in ('stat', 'status', 'wchan', 'stack')}
+                    identity(base, start, group)
+                except (OSError, ValueError, IndexError) as error:
+                    # A raced/reused PID is not an owned diagnostic snapshot.
+                    item.update(skipped=repr(error)[:1024], files={}, threads=[])
+            current = self.unit_info(unit, timeout=min(1, max(.001, remaining())))
+            if any(current.get(k) != owner[k] for k in ('InvocationID', 'ControlGroup')):
+                result['processes'] = []
+                raise ValueError('scope changed while diagnostics were captured')
+        except Exception as error:
+            result['errors'].append(repr(error)[:1024])
+        result['elapsed_seconds'] = time.monotonic() - started
+        return result
+
     def arm(self, name, binary, input_path, brokers, test_filter):
+        try:
+            return self._arm(name, binary, input_path, brokers, test_filter)
+        except Exception as primary_error:
+            # Diagnostic failures must never replace the original arm failure.
+            try:
+                diagnostics = self.capture_diagnostics(f'fla187-{name}-{self.nonce}.scope', primary_error)
+                destination = self.root / name
+                destination = destination if destination.is_dir() else self.root
+                temporary = destination / 'failure-diagnostics.tmp'
+                write(temporary, diagnostics)
+                temporary.replace(destination / 'failure-diagnostics.json')
+            except Exception as diagnostic_error:
+                print('Failure diagnostics unavailable: ' + repr(diagnostic_error), flush=True)
+            raise
+
+    def _arm(self, name, binary, input_path, brokers, test_filter):
         self.verify_frozen()
         root = self.root / name
         root.mkdir()

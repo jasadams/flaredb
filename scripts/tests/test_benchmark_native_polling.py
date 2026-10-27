@@ -134,5 +134,94 @@ class RunnerOwnershipTests(unittest.TestCase):
                 run.verify_frozen()
 
 
+class FailureDiagnosticTests(unittest.TestCase):
+    unit = 'fla187-before-ours.scope'
+    owner = {'InvocationID': 'owned-invocation', 'ControlGroup': '/owned.scope'}
+
+    def fixture(self, root, start=123):
+        run = RUNNER.Run(root, 'ours')
+        run.unit_metadata[self.unit] = self.owner.copy()
+        run.observed_processes[self.unit] = {42: 123}
+        base = root / 'proc' / '42'
+        base.mkdir(parents=True)
+        fields = ['S'] + ['0'] * 21
+        fields[19] = str(start)
+        stat = '42 (worker name) ' + ' '.join(fields)
+        for path in (base, base / 'task' / '42', base / 'task' / '43'):
+            path.mkdir(parents=True, exist_ok=True)
+            for name, text in {'stat': stat, 'status': 'owned status', 'wchan': 'futex_wait',
+                               'stack': 'owned stack', 'cgroup': '0::/owned.scope\n'}.items():
+                (path / name).write_text(text)
+        return run, root / 'proc'
+
+    def test_owned_threads_and_permission_error_are_retained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, proc = self.fixture(Path(directory))
+            original = Path.open
+            def guarded(path, *args, **kwargs):
+                if path.name == 'stack':
+                    raise PermissionError('stack denied')
+                return original(path, *args, **kwargs)
+            with patch.object(RUNNER, 'PROC_ROOT', proc), patch.object(run, 'unit_info', return_value=self.owner), patch.object(Path, 'open', guarded):
+                result = run.capture_diagnostics(self.unit, RuntimeError('deadline'))
+            self.assertEqual(result['errors'], [])
+            self.assertEqual(len(result['processes'][0]['threads']), 2)
+            self.assertIn('PermissionError', result['processes'][0]['files']['stack']['error'])
+            self.assertIn('no processing credit', result['scope'])
+
+    def test_reused_pid_and_foreign_invocation_are_not_captured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, proc = self.fixture(Path(directory), start=999)
+            with patch.object(RUNNER, 'PROC_ROOT', proc), patch.object(run, 'unit_info', return_value=self.owner):
+                result = run.capture_diagnostics(self.unit, RuntimeError('exit'))
+            self.assertEqual(result['processes'][0]['files'], {})
+            self.assertIn('PID start/cgroup differs', result['processes'][0]['skipped'])
+            with patch.object(run, 'unit_info', return_value={**self.owner, 'InvocationID': 'foreign'}):
+                result = run.capture_diagnostics(self.unit, RuntimeError('exit'))
+            self.assertEqual(result['processes'], [])
+            self.assertIn('identity changed', result['errors'][0])
+
+    def test_thread_and_file_bounds_are_enforced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, proc = self.fixture(Path(directory))
+            (proc / '42' / 'status').write_text('x' * 10000)
+            limits = {**RUNNER.DIAGNOSTIC_LIMITS, 'threads_per_process': 1, 'file_bytes': 256}
+            with patch.object(RUNNER, 'PROC_ROOT', proc), patch.object(RUNNER, 'DIAGNOSTIC_LIMITS', limits), patch.object(run, 'unit_info', return_value=self.owner):
+                result = run.capture_diagnostics(self.unit, RuntimeError('timeout'))
+            item = result['processes'][0]
+            self.assertTrue(item['files']['status']['truncated'])
+            self.assertEqual(len(item['files']['status']['text']), 256)
+            self.assertEqual(len(item['threads']), 1)
+            self.assertTrue(item['threads_truncated'])
+            self.assertLessEqual(result['payload_bytes'], limits['payload_bytes'])
+
+    def test_expired_capture_and_payload_limit_stop_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run, proc = self.fixture(Path(directory))
+            limits = {**RUNNER.DIAGNOSTIC_LIMITS, 'payload_bytes': 32}
+            with patch.object(RUNNER, 'PROC_ROOT', proc), patch.object(RUNNER, 'DIAGNOSTIC_LIMITS', limits), patch.object(run, 'unit_info', return_value=self.owner):
+                result = run.capture_diagnostics(self.unit, RuntimeError('deadline'))
+            self.assertLessEqual(result['payload_bytes'], 32)
+            self.assertEqual(result['processes'][0]['files'], {})
+            with patch.object(RUNNER.time, 'monotonic', side_effect=[0, 10, 10, 10, 10]), patch.object(run, 'unit_info', return_value=self.owner):
+                result = run.capture_diagnostics(self.unit, RuntimeError('deadline'))
+            self.assertEqual(result['processes'], [])
+            self.assertEqual(result['payload_bytes'], 0)
+
+    def test_capture_precedes_cleanup_and_preserves_primary_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = RUNNER.Run(Path(directory), 'ours')
+            primary = RuntimeError('original processing deadline')
+            with patch.object(run, '_arm', side_effect=primary), patch.object(run, 'capture_diagnostics', return_value={'primary': str(primary)}):
+                with self.assertRaises(RuntimeError) as caught:
+                    run.arm('before', None, None, None, None)
+            self.assertIs(caught.exception, primary)
+            self.assertEqual(json.loads((Path(directory) / 'failure-diagnostics.json').read_text())['primary'], str(primary))
+            with patch.object(run, '_arm', side_effect=primary), patch.object(run, 'capture_diagnostics', side_effect=PermissionError('diagnostic failed')), patch('builtins.print'):
+                with self.assertRaises(RuntimeError) as caught:
+                    run.arm('before', None, None, None, None)
+            self.assertIs(caught.exception, primary)
+
+
 if __name__ == '__main__':
     unittest.main()
