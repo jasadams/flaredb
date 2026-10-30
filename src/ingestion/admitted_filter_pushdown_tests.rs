@@ -304,8 +304,8 @@ async fn fla193_admitted_volatile_evaluation_matches_residual_baseline() {
             .await
             .unwrap();
         fn has_filter(plan: &Arc<dyn ExecutionPlan>) -> bool {
-            plan.as_any()
-                .is::<datafusion::physical_plan::filter::FilterExec>()
+            plan.downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+                .is_some()
                 || plan.children().iter().any(|child| has_filter(child))
         }
         assert!(
