@@ -2141,3 +2141,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "admitted_filter_pushdown_tests.rs"]
+mod admitted_filter_pushdown_tests;

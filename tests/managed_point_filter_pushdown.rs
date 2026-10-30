@@ -1,0 +1,800 @@
+//! FLA-193: real managed native point scans retain cold Bloom hints and an
+//! exact upper residual over the same admitted cold/hot snapshot.
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::TableProvider;
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::logical_expr::TableProviderFilterPushDown;
+use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
+use datafusion::physical_plan::{ExecutionPlan, filter::FilterExec, union::UnionExec};
+use datafusion::prelude::*;
+use futures::stream::BoxStream;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    path::Path as ObjectPath,
+};
+use rust_olap::bitmap_registry::{self, BitmapRegistry};
+use rust_olap::bloom_filter::BloomFilterSet;
+use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
+use rust_olap::index_cache::{
+    BloomFilterCache, CacheableIndex, InvertedIndexCache, StarTreeIndexCache,
+};
+use rust_olap::ingestion::{
+    flush::flush_batches, mutable_segment::MutableSegment,
+    mutable_table_provider::MutableTableProvider,
+};
+use rust_olap::managed_query::ManagedQuery;
+use rust_olap::object_storage::{self, ObjectStorageConfig};
+use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+use rust_olap::read_lifetime::ReadLifetimeError;
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::table_provider::SegmentTable;
+use tempfile::TempDir;
+
+const TENANT: &str = "tenant-193";
+const DAY: &str = "2026-10-31";
+const OUTPUT: &str = "event_id,event_type,tenant_id,event_time,canonical_id,anonymous_id,user_id,page_url,device_type,browser,country";
+const FIELDS: [&str; 12] = [
+    "event_id",
+    "event_type",
+    "tenant_id",
+    "event_time",
+    "canonical_id",
+    "anonymous_id",
+    "user_id",
+    "page_url",
+    "device_type",
+    "browser",
+    "country",
+    "event_date",
+];
+
+type InputRow<'a> = (&'a str, &'a str, bool);
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(
+        FIELDS
+            .iter()
+            .map(|name| Field::new(*name, DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ))
+}
+fn row(event: &str, kind: &str, null_user: bool) -> Vec<Option<String>> {
+    [
+        Some(event.to_owned()),
+        Some(kind.to_owned()),
+        Some(TENANT.to_owned()),
+        Some("2026-10-31T12:00:00Z".to_owned()),
+        Some(format!("canonical-{event}")),
+        Some(format!("anonymous-{event}")),
+        (!null_user).then(|| format!("user-{event}")),
+        Some(format!("/events/{event}")),
+        Some("mobile".to_owned()),
+        Some("Firefox".to_owned()),
+        Some("AU".to_owned()),
+        Some(DAY.to_owned()),
+    ]
+    .into()
+}
+fn batch(rows: &[InputRow<'_>]) -> RecordBatch {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(event, kind, null_user)| row(event, kind, *null_user))
+        .collect();
+    let columns: Vec<ArrayRef> = (0..FIELDS.len())
+        .map(|column| {
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|row| row[column].as_deref())
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef
+        })
+        .collect();
+    RecordBatch::try_new(schema(), columns).unwrap()
+}
+fn output(event: &str, kind: &str, null_user: bool) -> Vec<String> {
+    row(event, kind, null_user)
+        .into_iter()
+        .take(11)
+        .map(|value| value.unwrap_or_default())
+        .collect()
+}
+fn rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(move |row| {
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        datafusion::arrow::util::display::array_value_to_string(
+                            column.as_ref(),
+                            row,
+                        )
+                        .unwrap()
+                    })
+                    .collect()
+            })
+        })
+        .collect()
+}
+fn point(event: &str) -> String {
+    format!(
+        "SELECT {OUTPUT} FROM events WHERE tenant_id = '{TENANT}' AND event_id = '{event}' AND event_date = '{DAY}' LIMIT 1"
+    )
+}
+fn bloom_config() -> Vec<BloomFilterColumnConfig> {
+    vec![BloomFilterColumnConfig {
+        column: "event_id".to_owned(),
+        fpp: 0.000_001,
+        ndv: None,
+    }]
+}
+
+struct Fixture {
+    ctx: SessionContext,
+    catalog: Arc<RwLock<Catalog>>,
+    bloom: Arc<BloomFilterCache>,
+    bitmaps: BitmapRegistry,
+    source: Arc<MutableSegment>,
+    provider: Arc<MutableTableProvider>,
+    cold: Vec<SegmentMetadata>,
+    remote: Option<Arc<ObjectStorageConfig>>,
+    io: Option<Arc<CountingStore>>,
+    tmp: TempDir,
+}
+impl Fixture {
+    async fn new(remote: bool, hot: bool) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
+        catalog
+            .write()
+            .unwrap()
+            .create_table("events", schema())
+            .unwrap();
+        catalog
+            .write()
+            .unwrap()
+            .set_bloom_filter_columns("events", bloom_config())
+            .unwrap();
+        let config = remote.then(|| {
+            Arc::new(ObjectStorageConfig {
+                endpoint: object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+                bucket: format!("fla193-{}", ulid::Ulid::new()),
+                access_key_id: "test".to_owned(),
+                secret_access_key: "test".to_owned(),
+                region: "us-east-1".to_owned(),
+                allow_http: true,
+            })
+        });
+        let bitmaps = bitmap_registry::new_bitmap_registry();
+        let mut cold = Vec::new();
+        for input in [
+            vec![
+                ("a000", "cold-negative-low", false),
+                ("z999", "cold-negative-high", false),
+            ],
+            vec![
+                ("a001", "cold-prefix", false),
+                ("m500", "cold-target", false),
+                ("q600", "null-user", true),
+                ("z998", "cold-suffix", false),
+            ],
+        ] {
+            let metadata = flush_batches(
+                vec![batch(&input)],
+                "events",
+                tmp.path(),
+                schema(),
+                None,
+                None,
+                Some(&bloom_config()),
+                None,
+                None,
+                None,
+                0,
+                i64::try_from(input.len()).unwrap(),
+                config.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            bitmap_registry::register_bitmap(
+                &bitmaps,
+                "events",
+                &metadata.id,
+                (0..u32::try_from(input.len()).unwrap()).collect(),
+            )
+            .unwrap();
+            catalog
+                .write()
+                .unwrap()
+                .add_segment("events", metadata.clone())
+                .unwrap();
+            cold.push(metadata);
+        }
+        catalog.write().unwrap().save().unwrap();
+        let bloom = Arc::new(BloomFilterCache::new(8 * 1024 * 1024));
+        let inverted = Arc::new(InvertedIndexCache::new(0));
+        let pq = Arc::new(ParquetMetadataCache::new(0));
+        let mut olap = OlapSchema::new(
+            Arc::clone(&catalog),
+            Arc::clone(&inverted),
+            Arc::clone(&bloom),
+            None,
+            Arc::clone(&pq),
+        )
+        .with_bitmap_registry(Arc::clone(&bitmaps));
+        if config.is_some() {
+            olap = olap.with_object_store_config(config.clone());
+        }
+        let ctx = SessionContext::new_with_config(rust_olap::default_session_config());
+        ctx.catalog("datafusion")
+            .unwrap()
+            .register_schema("public", Arc::new(olap))
+            .unwrap();
+        let source = Arc::new(MutableSegment::new_with_upsert(schema(), 0, 0));
+        if hot {
+            source
+                .append(
+                    batch(&[
+                        ("b010", "hot-prefix", false),
+                        ("h700", "hot-target", false),
+                        ("y900", "hot-suffix", false),
+                    ]),
+                    2,
+                )
+                .unwrap();
+        }
+        let empty = Arc::new(SegmentTable::new(schema(), Vec::new(), Arc::clone(&pq)));
+        let provider = Arc::new(
+            MutableTableProvider::new(
+                schema(),
+                empty,
+                Arc::new(RwLock::new(vec![Arc::clone(&source)])),
+                pq,
+            )
+            .unwrap()
+            .with_object_store_config(config.clone())
+            .with_bitmap_registry(Arc::clone(&bitmaps))
+            .with_index_caches(
+                Arc::new(StarTreeIndexCache::new(0)),
+                Some(inverted),
+                Some(Arc::clone(&bloom)),
+                None,
+            ),
+        );
+        provider
+            .refresh_immutable_from_catalog(&catalog, "events")
+            .unwrap();
+        ctx.register_table("public.events", provider.clone() as Arc<dyn TableProvider>)
+            .unwrap();
+        let io = config.as_ref().map(|config| {
+            let store = Arc::new(CountingStore {
+                inner: object_storage::build_object_store(config).unwrap(),
+                reads: Mutex::new(Vec::new()),
+            });
+            ctx.register_object_store(
+                &url::Url::parse(&format!("s3://{}", config.bucket)).unwrap(),
+                store.clone(),
+            );
+            store
+        });
+        let fixture = Self {
+            ctx,
+            catalog,
+            bloom,
+            bitmaps,
+            source,
+            provider,
+            cold,
+            remote: config,
+            io,
+            tmp,
+        };
+        fixture.assert_bloom_fixture().await;
+        fixture
+    }
+    async fn assert_bloom_fixture(&self) {
+        for (ordinal, metadata) in self.cold.iter().enumerate() {
+            let path = self
+                .tmp
+                .path()
+                .join("tables/events")
+                .join(&metadata.id)
+                .join("data.parquet");
+            let (bytes, filters) = if let Some(config) = &self.remote {
+                assert!(
+                    !path.exists(),
+                    "remote fixture must use the shared object-store reader"
+                );
+                let location = metadata.parquet_location.as_ref().unwrap();
+                let key = location
+                    .strip_prefix(&format!("s3://{}/", config.bucket))
+                    .unwrap();
+                let bytes = object_storage::build_object_store(config)
+                    .unwrap()
+                    .get(&ObjectPath::from(key))
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+                let filters = BloomFilterSet::load_from_object_store(
+                    config,
+                    location,
+                    Arc::new(reader.metadata().clone()),
+                )
+                .await
+                .unwrap();
+                (bytes, filters)
+            } else {
+                (
+                    bytes::Bytes::from(std::fs::read(&path).unwrap()),
+                    BloomFilterSet::load_from_path(&path).unwrap(),
+                )
+            };
+            let reader = SerializedFileReader::new(bytes).unwrap();
+            for group in reader.metadata().row_groups() {
+                let stats = group.column(0).statistics().unwrap();
+                for target in [b"m500".as_slice(), b"h700".as_slice(), b"n550".as_slice()] {
+                    assert!(
+                        stats.min_bytes_opt().unwrap() < target
+                            && target < stats.max_bytes_opt().unwrap(),
+                        "stats must straddle targets so candidate exclusion actually needs Bloom"
+                    );
+                }
+            }
+            assert_eq!(filters.is_absent("event_id", b"m500"), ordinal == 0);
+            assert!(filters.is_absent("event_id", b"h700"));
+            assert!(filters.is_absent("event_id", b"n550"));
+        }
+        assert_eq!(
+            self.bloom.miss_count(),
+            0,
+            "fixture witness must not prepopulate the production shared cache"
+        );
+    }
+    async fn managed(&self) -> ManagedQuery {
+        ManagedQuery::begin(&self.ctx, None).await.unwrap()
+    }
+    async fn plan(&self, sql: &str) -> (ManagedQuery, Arc<dyn ExecutionPlan>) {
+        let query = self.managed().await;
+        let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
+        (query, plan)
+    }
+}
+
+fn cold_scans<'a>(plan: &'a dyn ExecutionPlan, scans: &mut Vec<&'a FileScanConfig>) {
+    if let Some(source) = plan.downcast_ref::<DataSourceExec>() {
+        if let Some(config) = source.data_source().downcast_ref::<FileScanConfig>() {
+            scans.push(config);
+        }
+    }
+    for child in plan.children() {
+        cold_scans(child.as_ref(), scans);
+    }
+}
+fn columns(expr: &dyn PhysicalExpr, names: &mut BTreeSet<String>) {
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        names.insert(column.name().to_owned());
+    }
+    for child in expr.children() {
+        columns(child.as_ref(), names);
+    }
+}
+fn has_residual(plan: &dyn ExecutionPlan) -> bool {
+    plan.downcast_ref::<FilterExec>().is_some()
+        || plan
+            .children()
+            .iter()
+            .any(|child| has_residual(child.as_ref()))
+}
+fn has_union(plan: &dyn ExecutionPlan) -> bool {
+    plan.downcast_ref::<UnionExec>().is_some()
+        || plan
+            .children()
+            .iter()
+            .any(|child| has_union(child.as_ref()))
+}
+fn residual_above_union(plan: &dyn ExecutionPlan) -> bool {
+    plan.downcast_ref::<FilterExec>()
+        .is_some_and(|filter| has_union(filter.input().as_ref()))
+        || plan
+            .children()
+            .iter()
+            .any(|child| residual_above_union(child.as_ref()))
+}
+fn candidate_ids(plan: &dyn ExecutionPlan, expected_columns: &[&str]) -> Vec<String> {
+    let mut scans = Vec::new();
+    cold_scans(plan, &mut scans);
+    let mut ids = Vec::new();
+    for scan in scans {
+        let predicate = scan
+            .file_source
+            .filter()
+            .expect("actual cold FileSource must receive the pruning predicates");
+        let mut names = BTreeSet::new();
+        columns(predicate.as_ref(), &mut names);
+        for name in expected_columns {
+            assert!(
+                names.contains(*name),
+                "cold predicate delivery omitted {name}: {names:?}"
+            );
+        }
+        assert!(
+            scan.limit.is_none(),
+            "an inexact original filter must suppress cold child LIMIT"
+        );
+        for group in &scan.file_groups {
+            for file in group.iter() {
+                let location = file.object_meta.location.as_ref();
+                let path = PathBuf::from(format!("/{}", location.trim_start_matches('/')));
+                let original = rust_olap::file_lifetime::original_location(&path)
+                    .unwrap()
+                    .unwrap_or(path);
+                ids.push(
+                    original
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+async fn collect(query: &ManagedQuery, plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
+    datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        .await
+        .unwrap()
+}
+fn assert_terminal(error: anyhow::Error, expected: ReadLifetimeError) {
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.downcast_ref::<ReadLifetimeError>() == Some(&expected)),
+        "expected typed {expected:?}, got {error:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_managed_registered_provider_advertises_inexact() {
+    let h = Fixture::new(false, true).await;
+    let query = h.managed().await;
+    let provider = query.ctx.table_provider("events").await.unwrap();
+    let filters = [
+        col("tenant_id").eq(lit(TENANT)),
+        col("event_id").eq(lit("m500")),
+        col("event_date").eq(lit(DAY)),
+    ];
+    assert_eq!(
+        provider
+            .supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())
+            .unwrap(),
+        vec![TableProviderFilterPushDown::Inexact; 3],
+        "actual ManagedQuery admission must deliver nonvolatile pruning hints while retaining residuals"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_managed_point_projects_eleven_fields_prunes_bloom_and_keeps_hot() {
+    for (target, kind, expected_candidates) in [
+        ("m500", "cold-target", 1),
+        ("h700", "hot-target", 0),
+        ("n550", "missing", 0),
+    ] {
+        let h = Fixture::new(false, true).await;
+        let (query, plan) = h.plan(&point(target)).await;
+        let planned_bloom_loads = h.bloom.miss_count();
+        let result = collect(&query, Arc::clone(&plan)).await;
+        println!(
+            "FLA193 exact eleven-field row oracle target={target} rows={:?}",
+            rows(&result)
+        );
+        if target == "n550" {
+            assert!(rows(&result).is_empty());
+        } else {
+            assert_eq!(rows(&result), vec![output(target, kind, false)]);
+            assert_eq!(
+                result[0]
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                OUTPUT.split(',').collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            has_residual(plan.as_ref()),
+            "exact SQL residual must remain above inexact children"
+        );
+        if expected_candidates != 0 {
+            assert!(residual_above_union(plan.as_ref()));
+        }
+        let ids = candidate_ids(plan.as_ref(), &["tenant_id", "event_id", "event_date"]);
+        println!(
+            "FLA193 managed point target={target} cold_candidates={ids:?} shared_bloom_loads={} expected={expected_candidates}",
+            planned_bloom_loads
+        );
+        assert_eq!(
+            ids.len(),
+            expected_candidates,
+            "Bloom-negative cold files must be absent from the typed candidate scan"
+        );
+        if expected_candidates != 0 {
+            assert_eq!(ids, vec![h.cold[1].id.clone()]);
+        }
+        assert_eq!(
+            planned_bloom_loads, 2,
+            "both min/max-surviving candidates must actually consult shared Bloom files"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_residual_null_candidate_survivor_and_omitted_filter_projection() {
+    let h = Fixture::new(false, true).await;
+    for (sql, expected, candidates, expected_columns) in [
+        (format!("SELECT event_id FROM events WHERE event_id = 'q600' AND user_id IS NULL AND event_date = '{DAY}' LIMIT 1"), vec![vec!["q600".to_owned()]], 1, vec!["event_id", "event_date", "user_id"]),
+        ("SELECT event_id FROM events WHERE event_id = 'm500' AND event_type = 'no-match' LIMIT 1".to_owned(), vec![], 1, vec!["event_id", "event_type"]),
+        ("SELECT event_id FROM events WHERE strpos(page_url, '/never') > 0 LIMIT 1".to_owned(), vec![], 2, vec!["page_url"]),
+    ] {
+        let (query, plan) = h.plan(&sql).await;
+        assert!(has_residual(plan.as_ref()));
+        assert_eq!(candidate_ids(plan.as_ref(), &expected_columns).len(), candidates);
+        assert_eq!(rows(&collect(&query, plan).await), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_empty_hot_and_direct_filtered_limit_keep_late_cold_match() {
+    let h = Fixture::new(false, false).await;
+    let query = h.managed().await;
+    let provider = query.ctx.table_provider("events").await.unwrap();
+    let filters = [
+        col("event_id").eq(lit("m500")),
+        col("event_date").eq(lit(DAY)),
+    ];
+    let plan = provider
+        .scan(&query.ctx.state(), None, &filters, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        candidate_ids(plan.as_ref(), &["event_id", "event_date"]),
+        vec![h.cold[1].id.clone()]
+    );
+    let (query, plan) = h.plan(&point("m500")).await;
+    assert_eq!(
+        rows(&collect(&query, plan).await),
+        vec![output("m500", "cold-target", false)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
+    let h = Fixture::new(false, true).await;
+    let query = h.managed().await;
+    let old = query.sql(&point("m500")).await.unwrap();
+    h.source
+        .append(batch(&[("h700", "hot-replacement", false)]), 3)
+        .unwrap();
+    h.source.invalidate_row(1).unwrap();
+    bitmap_registry::register_bitmap(
+        &h.bitmaps,
+        "events",
+        &h.cold[1].id,
+        [0, 2, 3].into_iter().collect(),
+    )
+    .unwrap();
+    let plan = query.plan(old).await.unwrap();
+    assert_eq!(
+        rows(&collect(&query, plan).await),
+        vec![output("m500", "cold-target", false)]
+    );
+    let aliases = "SELECT a.event_type,b.event_type FROM events a CROSS JOIN events b WHERE a.event_id = 'h700' AND b.event_id = 'h700'";
+    assert_eq!(
+        rows(&query.collect(aliases).await.unwrap()),
+        vec![vec!["hot-target", "hot-target"]]
+    );
+    let (captured, offset) = h.source.freeze_capture().unwrap();
+    let metadata = flush_batches(
+        captured.to_vec(),
+        "events",
+        h.tmp.path(),
+        schema(),
+        None,
+        None,
+        Some(&bloom_config()),
+        None,
+        None,
+        None,
+        0,
+        offset,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let _publication = h.provider.publication_fence().lock().unwrap();
+        h.provider
+            .stage_flush_unfenced(&h.source, &metadata.id)
+            .unwrap();
+        bitmap_registry::register_bitmap(
+            &h.bitmaps,
+            "events",
+            &metadata.id,
+            (0..u32::try_from(metadata.row_count).unwrap()).collect(),
+        )
+        .unwrap();
+        let mut catalog = h.catalog.write().unwrap();
+        catalog.add_segment("events", metadata).unwrap();
+        catalog.save().unwrap();
+    }
+    h.provider
+        .finish_flush(&h.catalog, "events", &h.source, || Ok(()))
+        .unwrap();
+    assert_eq!(h.source.num_rows(), 0);
+    assert_eq!(
+        rows(&query.collect(aliases).await.unwrap()),
+        vec![vec!["hot-target", "hot-target"]]
+    );
+    let fresh = h.managed().await;
+    assert!(rows(&fresh.collect(&point("m500")).await.unwrap()).is_empty());
+    assert_eq!(
+        rows(&fresh.collect(&point("h700")).await.unwrap()),
+        vec![output("h700", "hot-replacement", false)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_managed_point_original_deadline_and_cancel_survive_task_context_change() {
+    let h = Fixture::new(false, true).await;
+    let query = h.managed().await;
+    let plan = query
+        .sql(&point("m500"))
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    query.lifetime.cancel();
+    assert_terminal(
+        datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
+            .await
+            .unwrap_err()
+            .into(),
+        ReadLifetimeError::Cancelled,
+    );
+    let query = ManagedQuery::begin(&h.ctx, Some(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    let plan = query
+        .sql(&point("h700"))
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_terminal(
+        datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
+            .await
+            .unwrap_err()
+            .into(),
+        ReadLifetimeError::DeadlineExceeded,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_reader() {
+    let h = Fixture::new(true, true).await;
+    let (query, plan) = h.plan(&point("m500")).await;
+    let planned_bloom_loads = h.bloom.miss_count();
+    let result = collect(&query, Arc::clone(&plan)).await;
+    let actual = rows(&result);
+    let reads = h.io.as_ref().unwrap().reads.lock().unwrap().clone();
+    println!(
+        "FLA193 remote exact eleven-field row oracle rows={actual:?} shared_raw_reads={reads:?}"
+    );
+    assert_eq!(actual, vec![output("m500", "cold-target", false)]);
+    assert_eq!(
+        candidate_ids(plan.as_ref(), &["tenant_id", "event_id", "event_date"]),
+        vec![h.cold[1].id.clone()]
+    );
+    assert_eq!(planned_bloom_loads, 2);
+
+    assert!(!reads.is_empty(), "real object-store reader must run");
+    assert!(
+        reads.iter().any(|(_, range)| *range),
+        "shared Parquet reader must issue actual ranged object reads"
+    );
+    assert!(
+        reads.iter().all(|(path, _)| !path.contains(&h.cold[0].id)),
+        "Bloom-negative candidate must never reach shared raw object IO: {reads:?}"
+    );
+}
+
+#[derive(Debug)]
+struct CountingStore {
+    inner: Arc<dyn ObjectStore>,
+    reads: Mutex<Vec<(String, bool)>>,
+}
+impl std::fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FLA193 shared counting object store")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        path: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(path, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+    async fn get_opts(
+        &self,
+        path: &ObjectPath,
+        opts: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if !opts.head {
+            self.reads
+                .lock()
+                .unwrap()
+                .push((path.to_string(), opts.range.is_some()));
+        }
+        self.inner.get_opts(path, opts).await
+    }
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        opts: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
