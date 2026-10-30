@@ -892,14 +892,14 @@ impl SegmentQueryExec {
         // columns in the same order but with different field names
         // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
         // string types (Utf8 vs Utf8View). Align all batches to the first
-        // non-empty schema so concat_batches in reaggregate succeeds.
+        // non-empty names/types, merging original field nullability, so
+        // concat_batches in reaggregate succeeds without rejecting NULL partials.
         let batch_count = per_segment_batches.len();
         let cpu_request = self.request.clone();
         let (final_batch, normalize_us, reagg_us, hll_us) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let t_normalize = std::time::Instant::now();
-                if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
-                    let canonical_schema = canonical.schema();
+                if let Some(canonical_schema) = Self::partial_state_schema(&per_segment_batches) {
                     for batch in &mut per_segment_batches {
                         if batch.schema() != canonical_schema
                             && batch.num_columns() == canonical_schema.fields().len()
@@ -1139,6 +1139,30 @@ impl SegmentQueryExec {
         })
     }
 
+    /// Indexed states can be nonnullable while another worker's legal SUM,
+    /// MIN or MAX partial is NULL. Preserve that original input nullability.
+    fn partial_state_schema(batches: &[RecordBatch]) -> Option<SchemaRef> {
+        let first = batches.iter().find(|batch| batch.num_rows() > 0)?.schema();
+        let fields: Vec<_> = first
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let nullable = batches.iter().any(|batch| {
+                    batch.num_columns() == first.fields().len()
+                        && batch.schema().field(index).is_nullable()
+                });
+                Arc::new(field.as_ref().clone().with_nullable(nullable))
+            })
+            .collect();
+        Some(Arc::new(
+            datafusion::arrow::datatypes::Schema::new_with_metadata(
+                fields,
+                first.metadata().clone(),
+            ),
+        ))
+    }
+
     async fn build_cube_context(
         cube_paths: &[crate::segment_query::CubeIndexInfo],
         request: &AggregationRequest,
@@ -1178,7 +1202,7 @@ impl SegmentQueryExec {
             ctx.register_parquet(
                 &format!("_cube{i}"),
                 path,
-                datafusion::prelude::ParquetReadOptions::default(),
+                crate::cube_index::query::cube_read_options(),
             )
             .await
             .map_err(|e| anyhow::anyhow!("register cube parquet {path}: {e}"))?;

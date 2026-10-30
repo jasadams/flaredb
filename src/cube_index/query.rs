@@ -65,7 +65,7 @@ impl CubeQuerier {
             .context("cube parquet path is not valid UTF-8")?;
 
         let ctx = cube_scan_context(execution)?;
-        ctx.register_parquet("cube", cube_str, ParquetReadOptions::default())
+        ctx.register_parquet("cube", cube_str, cube_read_options())
             .await
             .with_context(|| format!("failed to register cube parquet: {cube_str}"))?;
 
@@ -108,6 +108,12 @@ async fn acquire_count_lease(
     Ok(Some(
         tokio::task::spawn_blocking(move || crate::file_lifetime::acquire_local(&path)).await??,
     ))
+}
+
+/// Cube capability metadata is part of the stored aggregate-state contract.
+/// `DataFusion`'s raw-Parquet default strips it during schema inference.
+pub(crate) fn cube_read_options() -> ParquetReadOptions<'static> {
+    ParquetReadOptions::default().skip_metadata(false)
 }
 
 pub(crate) fn cube_scan_context(

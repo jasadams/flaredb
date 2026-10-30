@@ -58,14 +58,14 @@ async fn fla191_batched_cube_checks_each_original_schema_before_union() {
     ctx.register_parquet(
         "corrected",
         path.to_str().unwrap(),
-        ParquetReadOptions::default(),
+        ParquetReadOptions::default().skip_metadata(false),
     )
     .await
     .unwrap();
     ctx.register_parquet(
         "legacy",
         fixture("legacy-cube.parquet").to_str().unwrap(),
-        ParquetReadOptions::default(),
+        ParquetReadOptions::default().skip_metadata(false),
     )
     .await
     .unwrap();
@@ -114,7 +114,7 @@ async fn fla191_batched_cube_checks_each_original_schema_before_union() {
     ctx.register_parquet(
         "legacy_nonnull",
         fixture("legacy-nonnull-cube.parquet").to_str().unwrap(),
-        ParquetReadOptions::default(),
+        ParquetReadOptions::default().skip_metadata(false),
     )
     .await
     .unwrap();
@@ -175,10 +175,36 @@ async fn fla191_batched_cube_checks_each_original_schema_before_union() {
     ctx.register_parquet(
         "malformed",
         path.to_str().unwrap(),
-        ParquetReadOptions::default(),
+        ParquetReadOptions::default().skip_metadata(false),
     )
     .await
     .unwrap();
+    assert_eq!(
+        ctx.table("corrected")
+            .await
+            .unwrap()
+            .schema()
+            .field_with_unqualified_name("duration_ms_COUNT")
+            .unwrap()
+            .metadata()
+            .get("flaredb.count_column_semantics")
+            .map(String::as_str),
+        Some("non_null_v1"),
+        "the original registered corrected field must retain artifact metadata"
+    );
+    assert_eq!(
+        ctx.table("malformed")
+            .await
+            .unwrap()
+            .schema()
+            .field_with_unqualified_name("duration_ms_COUNT")
+            .unwrap()
+            .metadata()
+            .get("flaredb.count_column_semantics")
+            .map(String::as_str),
+        Some("unknown"),
+        "malformed marker must survive registration before guard validation"
+    );
     let mut malformed_proofs = proofs;
     malformed_proofs.insert(
         "malformed".to_owned(),

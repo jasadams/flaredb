@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int32Array, Int64Array, StringArray,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -37,7 +38,7 @@ impl CubeIndexBuilder {
         let num_dims = dimensions.len();
         let num_subsets = 1u32 << num_dims;
 
-        let metric_specs = resolve_metrics(config, &merged.schema());
+        let metric_specs = resolve_metrics(config, &merged);
         let output_schema = build_output_schema(dimensions, &metric_specs);
 
         let mut all_rows = CubeRows::new(dimensions.len(), metric_specs.len());
@@ -67,13 +68,16 @@ impl CubeIndexBuilder {
 
 struct ResolvedMetric {
     source_col_idx: Option<usize>,
+    count_nulls: Option<NullBuffer>,
     function: AggregationFunction,
     output_type: DataType,
     output_name: String,
 }
 
-fn resolve_metrics(config: &StarTreeConfig, schema: &SchemaRef) -> Vec<ResolvedMetric> {
+fn resolve_metrics(config: &StarTreeConfig, batch: &RecordBatch) -> Vec<ResolvedMetric> {
     let mut specs = Vec::new();
+    let schema = batch.schema();
+    let mut count_nulls = HashMap::new();
     for metric_agg in &config.metric_aggregations {
         for &func in &metric_agg.functions {
             let source_col_idx =
@@ -109,6 +113,16 @@ fn resolve_metrics(config: &StarTreeConfig, schema: &SchemaRef) -> Vec<ResolvedM
 
             specs.push(ResolvedMetric {
                 source_col_idx,
+                count_nulls: if func == AggregationFunction::Count {
+                    source_col_idx.and_then(|index| {
+                        count_nulls
+                            .entry(index)
+                            .or_insert_with(|| batch.column(index).logical_nulls())
+                            .clone()
+                    })
+                } else {
+                    None
+                },
                 function: func,
                 output_type,
                 output_name,
@@ -219,9 +233,8 @@ fn aggregate_group(
     for metric in metrics {
         let value = match metric.function {
             AggregationFunction::Count => {
-                let count = metric.source_col_idx.map_or(rows.len(), |index| {
-                    let column = batch.column(index);
-                    rows.iter().filter(|&&row| column.is_valid(row)).count()
+                let count = metric.count_nulls.as_ref().map_or(rows.len(), |nulls| {
+                    rows.iter().filter(|&&row| nulls.is_valid(row)).count()
                 });
                 MetricValue::Int64(i64::try_from(count)?)
             }

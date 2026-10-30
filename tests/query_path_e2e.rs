@@ -4215,6 +4215,38 @@ async fn fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed
     }
 }
 
+// The public writer accepts in-memory metric stores. Materialize the actual old
+// reader's states without replacing its provenance or rebuilding any aggregates.
+fn fla191_materialize_legacy(
+    mut index: rust_olap::star_tree::builder::StarTreeIndex,
+) -> rust_olap::star_tree::builder::StarTreeIndex {
+    use rust_olap::star_tree::builder::{
+        InMemoryMetrics, METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64, MetricStore,
+        MetricValue,
+    };
+    let columns = (0..index.metric_specs.len())
+        .map(|column| {
+            let tag = index.metric_store.metric_tag(column).unwrap();
+            (0..index.num_docs)
+                .map(|row| match tag {
+                    METRIC_TAG_INT64 => {
+                        MetricValue::Int64(index.metric_store.read_i64(column, row).unwrap())
+                    }
+                    METRIC_TAG_FLOAT64 => {
+                        MetricValue::Float64(index.metric_store.read_f64(column, row).unwrap())
+                    }
+                    METRIC_TAG_BINARY => {
+                        MetricValue::Binary(index.metric_store.read_bytes(column, row).unwrap())
+                    }
+                    other => panic!("unexpected actual legacy metric type tag: {other}"),
+                })
+                .collect()
+        })
+        .collect();
+    index.metric_store = MetricStore::InMemory(InMemoryMetrics { columns });
+    index
+}
+
 #[test]
 fn fla191_legacy_round_trip_never_certifies_and_atomic_cache_replacement_reloads() {
     use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
@@ -4232,7 +4264,9 @@ fn fla191_legacy_round_trip_never_certifies_and_atomic_cache_replacement_reloads
         2
     );
     let rewritten = root.path().join("legacy-rewritten.idx");
-    legacy.write_to(&rewritten).unwrap();
+    fla191_materialize_legacy(StarTreeIndex::read_from(&path).unwrap())
+        .write_to(&rewritten)
+        .unwrap();
     let reread = StarTreeIndex::read_from(&rewritten).unwrap();
     assert!(
         fla191_star_count(&reread, "duration_ms").is_err(),
@@ -4485,6 +4519,91 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
             expected
         );
     }
+    let grouped = datafusion::arrow::record_batch::RecordBatch::try_new(
+        source.schema(),
+        vec![
+            Arc::new(StringArray::from(vec!["US", "US", "DE", "DE", "JP"])),
+            Arc::new(StringArray::from(vec![
+                "mobile", "mobile", "mobile", "mobile", "desktop",
+            ])),
+            Arc::new(StringArray::from(vec!["Chrome"; 5])),
+            Arc::new(StringArray::from(vec!["/a", "/b", "/a", "/b", "/excluded"])),
+            Arc::new(Int64Array::from(vec![Some(10), None, None, None, Some(99)])),
+            Arc::new(StringArray::from(vec![
+                Some("a"),
+                None,
+                Some("b"),
+                None,
+                Some("x"),
+            ])),
+        ],
+    )
+    .unwrap();
+    let raw = SessionContext::new();
+    raw.register_batch("raw", grouped.clone()).unwrap();
+    let oracle = fla189_rows(&raw.sql("SELECT country,COUNT(duration_ms),COUNT(session),COUNT(*) FROM raw WHERE device = 'mobile' GROUP BY country ORDER BY country").await.unwrap().collect().await.unwrap());
+    assert_eq!(
+        oracle,
+        vec![vec!["DE", "0", "1", "2"], vec!["US", "1", "1", "2"]]
+    );
+    let index = StarTreeBuilder::build(&[grouped.clone()], &config).unwrap();
+    let path = root.path().join("corrected-grouped.idx");
+    index.write_to(&path).unwrap();
+    let index = StarTreeIndex::read_from(&path).unwrap();
+    let result = rust_olap::star_tree::query::StarTreeQuerier::new(&index)
+        .query(
+            &[rust_olap::star_tree::query::DimensionPredicate {
+                dimension: "device".to_owned(),
+                value: "mobile".to_owned(),
+            }],
+            &[],
+            &[],
+            &["country".to_owned()],
+            &[
+                ("duration_ms".to_owned(), AggregationFunction::Count),
+                ("session".to_owned(), AggregationFunction::Count),
+                ("*".to_owned(), AggregationFunction::Count),
+            ],
+        )
+        .unwrap();
+    let mut indexed = fla189_rows(&[result]);
+    indexed.sort();
+    assert_eq!(
+        indexed, oracle,
+        "persisted star-tree must answer grouped numeric/string counts including an all-NULL group"
+    );
+    let cube = rust_olap::cube_index::CubeIndexBuilder::build(&[grouped], &config).unwrap();
+    let path = root.path().join("corrected-grouped.parquet");
+    fla191_write_cube(&path, &cube);
+    let mut request = fla191_request("duration_ms");
+    request.group_by = vec!["country".to_owned()];
+    request
+        .predicates
+        .push(rust_olap::segment_query::EqualityPredicate {
+            column: "device".to_owned(),
+            value: "mobile".to_owned(),
+        });
+    request.aggregates.extend([
+        rust_olap::segment_query::AggregateExpr {
+            column: "session".to_owned(),
+            function: rust_olap::segment_query::AggFunction::Count,
+        },
+        rust_olap::segment_query::AggregateExpr {
+            column: "*".to_owned(),
+            function: rust_olap::segment_query::AggFunction::Count,
+        },
+    ]);
+    let mut indexed = fla189_rows(&[rust_olap::cube_index::CubeQuerier::query(
+        &path,
+        &request,
+        &config.dimensions_split_order,
+    )
+    .unwrap()]);
+    indexed.sort();
+    assert_eq!(
+        indexed, oracle,
+        "persisted cube must answer covered filtered GROUP BY using corrected states"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4691,7 +4810,9 @@ async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
                     "source proof must not mutate a legacy artifact's persistent certification"
                 );
                 let rewritten = root.path().join("rewritten.idx");
-                index.write_to(&rewritten).unwrap();
+                fla191_materialize_legacy(index)
+                    .write_to(&rewritten)
+                    .unwrap();
                 assert!(
                     fla191_star_count(
                         &StarTreeIndex::read_from(&rewritten).unwrap(),
@@ -4825,4 +4946,296 @@ async fn fla191_selected_cube_input_owns_generation_across_cache_refresh() {
         1,
         "cache refresh and segment drop must not retire another plan's old selected cube lease"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
+    use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int8Array, NullArray, StringArray};
+    use datafusion::arrow::datatypes::{Field, Int8Type, Schema};
+    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+    let dictionary = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![0_i8, 1_i8]),
+        Arc::new(StringArray::from(vec![Some("a"), None])),
+    )
+    .unwrap();
+    let null_key_dictionary = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![Some(0_i8), None]),
+        Arc::new(StringArray::from(vec!["a", "b"])),
+    )
+    .unwrap();
+    let variants: Vec<(&str, ArrayRef, i64)> = vec![
+        ("NullArray", Arc::new(NullArray::new(2)), 0),
+        ("DictionaryNullValue", Arc::new(dictionary), 1),
+        ("DictionaryNullKey", Arc::new(null_key_dictionary), 1),
+    ];
+    let config = StarTreeConfig {
+        dimensions_split_order: vec!["country".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 1,
+    };
+    let mut evidence = Vec::new();
+    let root = tempfile::tempdir().unwrap();
+    for (label, values, expected) in variants {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            Field::new("value", values.data_type().clone(), true),
+        ]));
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec!["US", "US"])), values],
+        )
+        .unwrap();
+        let raw = SessionContext::new();
+        raw.register_batch("raw", batch.clone()).unwrap();
+        let oracle = fla189_rows(
+            &raw.sql("SELECT COUNT(value),COUNT(*) FROM raw")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap(),
+        );
+        let index = StarTreeBuilder::build(&[batch.clone()], &config).unwrap();
+        let path = root.path().join(format!("{label}.idx"));
+        index.write_to(&path).unwrap();
+        let index = StarTreeIndex::read_from(&path).unwrap();
+        let star = fla189_rows(&[rust_olap::star_tree::query::StarTreeQuerier::new(&index)
+            .query(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[
+                    ("value".to_owned(), AggregationFunction::Count),
+                    ("*".to_owned(), AggregationFunction::Count),
+                ],
+            )
+            .unwrap()]);
+        let cube = rust_olap::cube_index::CubeIndexBuilder::build(&[batch], &config).unwrap();
+        let path = root.path().join(format!("{label}.parquet"));
+        fla191_write_cube(&path, &cube);
+        let mut request = fla191_request("value");
+        request
+            .aggregates
+            .push(rust_olap::segment_query::AggregateExpr {
+                column: "*".to_owned(),
+                function: rust_olap::segment_query::AggFunction::Count,
+            });
+        let cube = fla189_rows(&[rust_olap::cube_index::CubeQuerier::query(
+            &path,
+            &request,
+            &config.dimensions_split_order,
+        )
+        .unwrap()]);
+        println!(
+            "FLA191 logical NULL literal label={label} expected_count={expected} raw={oracle:?} indexed_star={star:?} indexed_cube={cube:?}"
+        );
+        evidence.push((label, expected, oracle, star, cube));
+    }
+    // Collect all three literal variants and both engines before any result assertion,
+    // so one physical-null bug cannot hide the other indexed engine's evidence.
+    for (label, expected, oracle, star, cube) in evidence {
+        assert_eq!(
+            oracle,
+            vec![vec![expected.to_string(), "2".to_owned()]],
+            "DataFusion logical-null oracle for {label}"
+        );
+        assert_eq!(
+            star, oracle,
+            "persisted star-tree must count logical non-NULL values for {label}"
+        );
+        assert_eq!(
+            cube, oracle,
+            "persisted cube must count logical non-NULL values for {label}"
+        );
+    }
+}
+
+fn fla189_fixture_file_hashes(h: &OptimizationTestHarness) -> Vec<(String, Option<String>)> {
+    use sha2::{Digest, Sha256};
+    let ids: Vec<_> = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect();
+    let mut files = Vec::new();
+    for id in ids {
+        for name in [
+            "data.parquet",
+            rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME,
+            "valid_docs.bitmap",
+            "metadata.json",
+        ] {
+            let path = h
+                ._tmp
+                .path()
+                .join("data/tables/events")
+                .join(&id)
+                .join(name);
+            let hash = path
+                .exists()
+                .then(|| format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())));
+            files.push((format!("{id}/{name}"), hash));
+        }
+    }
+    files.sort();
+    files
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_controlled_same_fixture_raw_index_ab() {
+    use rust_olap::managed_query::ManagedQuery;
+    use rust_olap::query_exec::{QUERY_STATS, QueryStatsSlot};
+    let h = fla189_harness(FLA189_HOT, true, false).await;
+    let config = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .star_tree_config()
+        .unwrap()
+        .clone();
+    let files_before = fla189_fixture_file_hashes(&h);
+    let source = h.mutable_segment.as_ref().unwrap();
+    let hot_before = fla189_rows(&source.snapshot().unwrap());
+    assert_eq!(source.num_rows(), 2);
+    println!(
+        "FLA189 serial fixture identity {}",
+        serde_json::json!({
+            "files_sha256_or_absent": files_before,
+            "hot_rows": source.num_rows(),
+            "hot_snapshot": hot_before,
+            "control": "same immutable files and hot rows; only in-memory catalog eligibility changes outside the clock",
+        })
+    );
+    let sql = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
+    // One warm-up per path, then four pairs with alternating order. All runs
+    // retain the same files, hot rows and physical indexes; only eligibility
+    // changes in this test's in-memory catalog, outside the timed interval.
+    let runs = [
+        (true, false),
+        (true, true),
+        (false, false),
+        (false, true),
+        (false, true),
+        (false, false),
+        (false, false),
+        (false, true),
+        (false, true),
+        (false, false),
+    ];
+    let mut samples = Vec::new();
+    for (ordinal, (warmup, indexed)) in runs.into_iter().enumerate() {
+        {
+            let mut catalog = h.catalog.write().unwrap();
+            if indexed {
+                catalog
+                    .set_star_tree_config("events", config.clone())
+                    .unwrap();
+            } else {
+                catalog.clear_star_tree_config("events").unwrap();
+            }
+        }
+        let sample = QUERY_STATS.scope(QueryStatsSlot::default(), async {
+            let started = std::time::Instant::now();
+            let query = ManagedQuery::begin(&h.ctx, None).await.unwrap();
+            let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
+            let plan_us = started.elapsed().as_micros();
+            let path = extract_query_path(&plan);
+            let execution_started = std::time::Instant::now();
+            // Execute exactly the plan whose typed path was inspected. Do not
+            // call execute_sql(), which would admit and plan another query.
+            let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx()).await.unwrap();
+            let execute_us = execution_started.elapsed().as_micros();
+            let total_us = started.elapsed().as_micros();
+            let stats = QUERY_STATS.with(QueryStatsSlot::snapshot).unwrap();
+            assert_eq!(fla189_rows(&batches), vec![
+                vec!["2026-10-29 13", "click", "2"], vec!["2026-10-29 13", "view", "1"],
+                vec!["2026-10-29 14", "click", "1"], vec!["2026-10-29 14", "view", "2"],
+                vec!["2026-10-29 15", "click", "1"],
+            ]);
+            let count: i64 = batches.iter().map(|batch| {
+                let counts = batch.column(2).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
+                (0..counts.len()).map(|row| counts.value(row)).sum::<i64>()
+            }).sum();
+            assert_eq!(count, 7, "sealed and hot contributions must both be present in each path");
+            if indexed {
+                assert_eq!(path.path, QueryPath::SegmentQuery);
+                assert_eq!((path.indexed_segments, path.scan_segments, path.total_segments), (2, 1, 3));
+                let actual = stats.as_ref().expect("indexed execution must publish its actual work statistics");
+                assert_eq!((actual.segments_indexed, actual.segments_total), (2, 3));
+            } else {
+                assert_eq!(path.path, QueryPath::DataFusionScan);
+                assert!(stats.is_none(), "raw DataFusion has no SegmentQuery statistics; absence is not measured zero work");
+            }
+            println!("FLA189 serial fixture sample {}", serde_json::json!({
+                "ordinal": ordinal, "warmup": warmup, "indexed": indexed,
+                "plan_us": plan_us, "execute_us": execute_us, "total_us": total_us,
+                "typed_path": if indexed { "SegmentQuery" } else { "DataFusionScan" },
+                "planned_indexed_segments": path.indexed_segments, "planned_scan_segments": path.scan_segments,
+                "captured_hot_rows": 2, "result_count": count, "runtime_stats": stats,
+            }));
+            (indexed, plan_us, execute_us, total_us)
+        }).await;
+        if !warmup {
+            samples.push(sample);
+        }
+    }
+    h.catalog
+        .write()
+        .unwrap()
+        .set_star_tree_config("events", config)
+        .unwrap();
+    assert_eq!(source.num_rows(), 2);
+    assert_eq!(fla189_rows(&source.snapshot().unwrap()), hot_before);
+    assert_eq!(
+        fla189_fixture_file_hashes(&h),
+        files_before,
+        "eligibility controls must not rebuild indexes or change files, validity, or sealed membership"
+    );
+    for indexed in [false, true] {
+        let selected: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample.0 == indexed)
+            .collect();
+        assert_eq!(selected.len(), 4);
+        for (label, position) in [("plan_us", 1), ("execute_us", 2), ("total_us", 3)] {
+            let mut values: Vec<_> = selected
+                .iter()
+                .map(|sample| match position {
+                    1 => sample.1,
+                    2 => sample.2,
+                    _ => sample.3,
+                })
+                .collect();
+            values.sort_unstable();
+            println!(
+                "FLA189 serial fixture summary {}",
+                serde_json::json!({
+                    "indexed": indexed, "measurement": label, "samples": values,
+                    "median": (values[1] + values[2]) / 2, "min": values[0], "max": values[3],
+                    "scope": "default-profile local same-fixture diagnostics; no speed threshold or production latency claim",
+                })
+            );
+        }
+    }
 }

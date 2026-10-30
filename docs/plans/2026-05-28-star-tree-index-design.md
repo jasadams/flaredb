@@ -330,8 +330,10 @@ indexer to schedule affected rebuilds. The hash is not a query-time capability.
 
 Corrected cubes certify each column-count field with Arrow field metadata
 `flaredb.count_column_semantics=non_null_v1`, retained in the Parquet Arrow schema.
-Missing metadata identifies a legacy field; an unknown value is an error. Every
-original registered cube schema is checked before projection or union. This marker
+Missing metadata identifies a legacy field; an unknown value is an error. Cube
+registration explicitly retains Arrow schema metadata instead of DataFusion's
+metadata-stripping raw-Parquet default. Every original registered cube schema is
+checked before projection or union. This marker
 certifies Count only, and makes no claim about legacy NULL behavior of other cube
 metrics. Older readers can consume corrected cube numeric states while ignoring
 this metadata.
