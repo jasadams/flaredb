@@ -25,7 +25,7 @@ use crate::segment_query::filter_batches_by_bitmap;
 use crate::upsert::PkIndexRegistry;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RetirementMode {
+pub(crate) enum RetirementMode {
     Managed,
     Unmanaged,
 }
@@ -44,7 +44,7 @@ type SegmentList = Vec<(String, String)>;
 /// only delete it after `eligible_after`, by which point any reader that planned
 /// against it has drained.
 #[derive(Clone, Debug)]
-struct DeferredDelete {
+pub(crate) struct DeferredDelete {
     /// The `s3://…` URL of the now-unreferenced object.
     s3_url: String,
     /// Wall-clock instant after which the object is safe to physically delete.
@@ -57,14 +57,18 @@ struct DeferredDelete {
 /// never touch it, so its lock never serializes the read path. The lock is held
 /// only to push or to swap out the drained batch — never across an `.await` of
 /// the actual `store.delete`.
-type DeferredDeleteQueue = Arc<Mutex<Vec<DeferredDelete>>>;
+pub(crate) type DeferredDeleteQueue = Arc<Mutex<Vec<DeferredDelete>>>;
 
 /// Enqueue an `s3://` object for deferred deletion `grace` from now.
 ///
 /// Non-S3 URLs (or `None`) are ignored — only object-storage objects need the
 /// drain-protection grace; local segment directories are swept separately by
 /// [`remove_orphan_segment_dirs`].
-fn enqueue_deferred_delete(queue: &DeferredDeleteQueue, s3_url: Option<&str>, grace: Duration) {
+pub(crate) fn enqueue_deferred_delete(
+    queue: &DeferredDeleteQueue,
+    s3_url: Option<&str>,
+    grace: Duration,
+) {
     let Some(url) = s3_url else { return };
     if !url.starts_with("s3://") {
         return;
@@ -89,7 +93,7 @@ fn enqueue_deferred_delete(queue: &DeferredDeleteQueue, s3_url: Option<&str>, gr
 /// that fails (e.g. the object is already gone) is non-fatal: it is logged and
 /// the entry is dropped, since a failed delete of an unreferenced object never
 /// affects correctness.
-fn drain_deferred_deletes(
+pub(crate) fn drain_deferred_deletes(
     queue: &DeferredDeleteQueue,
     config: Option<&ObjectStorageConfig>,
     now: DateTime<Utc>,
@@ -364,7 +368,7 @@ struct CompactionContext<'a> {
 /// provider snapshot referencing a just-deleted segment finish before the
 /// files disappear, and protects segment directories that a concurrent
 /// flush has written but not yet added to the catalog.
-const ORPHAN_DIR_MIN_AGE: Duration = Duration::from_hours(1);
+pub(crate) const ORPHAN_DIR_MIN_AGE: Duration = Duration::from_hours(1);
 
 // ---------------------------------------------------------------------------
 // CompactionPolicy
@@ -1298,8 +1302,13 @@ fn remove_orphan_segment_dirs(
     Ok(())
 }
 
-/// Per-column Parquet writer config extracted from the catalog for compaction.
-struct CompactionWriterConfig {
+/// The exact writer and index configuration used to stage one rewrite.
+#[derive(Clone, PartialEq)]
+struct CompactionConfig {
+    inverted_columns: Option<Vec<String>>,
+    range_columns: Option<Vec<String>>,
+    star_tree: Option<crate::star_tree::StarTreeConfig>,
+    transforms: Option<Vec<crate::ingestion::transform::TransformConfig>>,
     bloom_filter_columns: Option<Vec<crate::catalog::BloomFilterColumnConfig>>,
     sorted_column: Option<String>,
     no_dictionary_columns: Option<Vec<String>>,
@@ -1310,22 +1319,35 @@ struct CompactionWriterConfig {
 fn table_compaction_config(
     catalog: &Arc<RwLock<Catalog>>,
     table_name: &str,
-) -> Result<CompactionWriterConfig> {
+) -> Result<CompactionConfig> {
     let cat = catalog
         .read()
         .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
     let table = cat
         .get_table(table_name)
         .context("table disappeared during compaction")?;
+    let config = compaction_config_from_table(table);
+    drop(cat);
+    Ok(config)
+}
+
+fn compaction_config_from_table(table: &crate::catalog::TableMetadata) -> CompactionConfig {
     let bloom_filter_columns = table.bloom_filter_columns().map(<[_]>::to_vec);
     let sorted_column = table.sorted_column().map(String::from);
     let no_dictionary_columns = table.no_dictionary_columns().map(<[_]>::to_vec);
-    drop(cat);
-    Ok(CompactionWriterConfig {
+    let inverted_columns = table.inverted_index_columns().map(<[_]>::to_vec);
+    let range_columns = table.range_index_columns().map(<[_]>::to_vec);
+    let star_tree = table.star_tree_config().cloned();
+    let transforms = table.transform_configs().map(<[_]>::to_vec);
+    CompactionConfig {
+        inverted_columns,
+        range_columns,
+        star_tree,
+        transforms,
         bloom_filter_columns,
         sorted_column,
         no_dictionary_columns,
-    })
+    }
 }
 
 /// Read all batches from a Parquet file synchronously and return them with
@@ -1479,7 +1501,7 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
 
     // ---- Phase 1: snapshot, filter, and stage (no locks held) ----
 
-    let Some((bitmap_snapshot, live_row_count, new_size)) =
+    let Some((bitmap_snapshot, live_row_count, new_size, indexes)) =
         stage_live_rows(ctx, table_name, segment_id, &segment_dir, &staging_dir)?
     else {
         // No live rows remain — delete the segment entirely. A fully-dead
@@ -1529,6 +1551,7 @@ fn compact_segment(ctx: &CompactionContext<'_>, table_name: &str, segment_id: &s
             live_row_count,
             new_size,
             remote: remote.as_ref(),
+            indexes: &indexes,
         },
     );
     if let Some(remote) = &remote {
@@ -1602,13 +1625,21 @@ fn commit_segment_rewrite(
         None => None,
     };
 
-    let swapped = swap_segment_and_live_state(
+    let publication = swap_segment_and_live_state(
         ctx.catalog,
         table_name,
         segment_id,
         ctx.bitmap_registry,
         staged,
-    )?;
+    );
+    let swapped = match &publication {
+        Ok(swapped) => *swapped,
+        // The live directory, in-memory catalog and validity already select
+        // the new generation. Ingestion must use its doc IDs even while the
+        // catalog rejects new reader admissions pending restart/recovery.
+        Err(error) if error.is::<crate::catalog::CatalogPublicationUncertain>() => true,
+        Err(_) => return publication,
+    };
     if !swapped {
         // Upserts invalidated more rows while the staging files were being
         // written — the rewrite is stale. Abort; the segment remains a
@@ -1627,13 +1658,6 @@ fn commit_segment_rewrite(
         return Ok(false);
     }
 
-    // The Parquet file at segment_dir/data.parquet was just atomically
-    // replaced by the compacted version — evict the stale footer from the
-    // metadata cache so the next query loads the new file.
-    ctx.parquet_metadata_cache
-        .invalidate(&staged.segment_dir.join("data.parquet"));
-    invalidate_segment_columns(ctx, staged.segment_dir, None)?;
-
     // Still under the manager lock: repoint the PK index at the new doc_id
     // space by re-scanning the compacted file — the same correction the
     // flush path performs after freeze() compacts out invalidated rows.
@@ -1643,6 +1667,15 @@ fn commit_segment_rewrite(
                 format!("failed to rebuild PK index for compacted segment '{segment_id}'")
             })?;
     }
+    // The Parquet file at segment_dir/data.parquet was just atomically
+    // replaced by the compacted version — evict the stale footer from the
+    // metadata cache so the next query loads the new file.
+    ctx.parquet_metadata_cache
+        .invalidate(&staged.segment_dir.join("data.parquet"));
+    invalidate_segment_columns(ctx, staged.segment_dir, None)?;
+
+    // Preserve the uncertainty error after aligning all live row positions.
+    publication?;
     drop(manager_guard);
 
     // Clean up the backup directory.
@@ -1664,6 +1697,39 @@ struct PreparedRemoteRewrite {
     location: String,
 }
 
+/// Record an immutable remote object before upload or pointer replacement.
+/// The caller holds the catalog lock and pins active uploads with a remote lease.
+pub(crate) fn journal_remote_object(
+    data_dir: &Path,
+    table: &crate::catalog::TableMetadata,
+    location: &str,
+    retained_bytes: u64,
+) -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    let Some(policy) = table.reader_policy() else {
+        return Ok(());
+    };
+    let recorded = crate::reader_retirement::prepare_writer_root(
+        data_dir,
+        crate::reader_retirement::RetirementRoot {
+            root_id: format!("{:x}", Sha256::digest(location.as_bytes())),
+            table_uuid: table.table_uuid().to_owned(),
+            authority: data_dir.to_string_lossy().into_owned(),
+            identity: location.to_owned(),
+            policy_id: policy.policy_id.clone(),
+            objects: vec![location.to_owned()],
+            state: crate::reader_retirement::RetirementState::Prepared,
+            next_object: 0,
+            retained_bytes,
+        },
+    )?;
+    anyhow::ensure!(
+        recorded,
+        "managed catalog retirement journal is not installed"
+    );
+    Ok(())
+}
+
 /// Upload staged data without changing any live storage or catalog state.
 fn upload_staged_segment_to_s3(
     ctx: &CompactionContext<'_>,
@@ -1679,36 +1745,21 @@ fn upload_staged_segment_to_s3(
     let key = config.segment_key_versioned(table_name, segment_id, &version);
     let location = config.segment_url_versioned(table_name, segment_id, &version);
     {
-        use sha2::{Digest as _, Sha256};
         let catalog = ctx
             .catalog
             .read()
             .map_err(|error| anyhow::anyhow!("catalog lock poisoned: {error}"))?;
         let table = catalog
             .get_table(table_name)
-            .context("remote rewrite table missing")?
-            .clone();
+            .context("remote rewrite table missing")?;
+        let prepared = journal_remote_object(
+            ctx.data_dir,
+            table,
+            &location,
+            std::fs::metadata(staging_dir.join("data.parquet"))?.len(),
+        );
         drop(catalog);
-        if let Some(policy) = table.reader_policy() {
-            let recorded = crate::reader_retirement::prepare_writer_root(
-                ctx.data_dir,
-                crate::reader_retirement::RetirementRoot {
-                    root_id: format!("{:x}", Sha256::digest(location.as_bytes())),
-                    table_uuid: table.table_uuid().to_owned(),
-                    authority: ctx.data_dir.to_string_lossy().into_owned(),
-                    identity: location.clone(),
-                    policy_id: policy.policy_id.clone(),
-                    objects: vec![location.clone()],
-                    state: crate::reader_retirement::RetirementState::Prepared,
-                    next_object: 0,
-                    retained_bytes: std::fs::metadata(staging_dir.join("data.parquet"))?.len(),
-                },
-            )?;
-            anyhow::ensure!(
-                recorded,
-                "managed catalog retirement journal is not installed"
-            );
-        }
+        prepared?;
     }
     // Staging identity precedes dispatch, so the authoritative observer can
     // exclude active uploads from orphan collection even after interruption.
@@ -1795,7 +1846,7 @@ fn stage_live_rows(
     segment_id: &str,
     segment_dir: &std::path::Path,
     staging_dir: &std::path::Path,
-) -> Result<Option<(RoaringBitmap, usize, u64)>> {
+) -> Result<Option<(RoaringBitmap, usize, u64, StagedIndexes)>> {
     // Clean up any leftover staging directory from a previous interrupted attempt.
     if staging_dir.exists() {
         std::fs::remove_dir_all(staging_dir).with_context(|| {
@@ -1907,12 +1958,92 @@ fn stage_live_rows(
         writer_config.no_dictionary_columns.as_deref(),
     )?;
 
+    let indexes = build_compacted_indexes(staging_dir, &filtered, writer_config)?;
+
     // Size of the compacted file for the catalog update (rename-invariant).
     let new_size = std::fs::metadata(staging_dir.join("data.parquet"))
         .context("failed to read metadata for compacted staging file")?
         .len();
 
-    Ok(Some((bitmap_snapshot, live_row_count, new_size)))
+    Ok(Some((bitmap_snapshot, live_row_count, new_size, indexes)))
+}
+
+/// Artifacts built exclusively from the compacted rows, before publication.
+struct StagedIndexes {
+    config: CompactionConfig,
+    star_tree_size: Option<u64>,
+}
+
+fn build_compacted_indexes(
+    directory: &Path,
+    batches: &[RecordBatch],
+    config: CompactionConfig,
+) -> Result<StagedIndexes> {
+    if let Some(columns) = config
+        .inverted_columns
+        .as_deref()
+        .filter(|columns| !columns.is_empty())
+    {
+        for column in columns {
+            for batch in batches {
+                batch.schema().index_of(column).with_context(|| {
+                    format!(
+                        "compaction inverted index column '{column}' missing from physical data"
+                    )
+                })?;
+            }
+        }
+        crate::inverted_index::build_and_write(directory, batches, columns)?;
+    }
+    if let Some(columns) = config
+        .range_columns
+        .as_deref()
+        .filter(|columns| !columns.is_empty())
+    {
+        crate::ingestion::flush::build_range_indexes_from_batches(batches, directory, columns)?;
+    }
+    validate_compacted_bloom(directory, config.bloom_filter_columns.as_deref())?;
+    let star_tree_size = config
+        .star_tree
+        .as_ref()
+        .map(|star_tree| {
+            crate::segment::build_star_tree_from_batches(
+                directory,
+                batches.to_vec(),
+                star_tree,
+                config.transforms.as_deref(),
+            )
+        })
+        .transpose()?;
+    Ok(StagedIndexes {
+        config,
+        star_tree_size,
+    })
+}
+
+/// Hashes describe physical coverage, including columns added after sealing.
+pub(crate) fn validate_compacted_bloom(
+    directory: &Path,
+    configs: Option<&[crate::catalog::BloomFilterColumnConfig]>,
+) -> Result<()> {
+    let Some(configs) = configs.filter(|configs| !configs.is_empty()) else {
+        return Ok(());
+    };
+    let file = std::fs::File::open(directory.join("data.parquet"))?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    for config in configs {
+        anyhow::ensure!(
+            reader.metadata().row_groups().iter().all(|group| {
+                group.columns().iter().any(|column| {
+                    column.column_path().string() == config.column
+                        && column.bloom_filter_offset().is_some()
+                })
+            }),
+            "compacted Parquet has no bloom coverage for configured column '{}'",
+            config.column
+        );
+    }
+    Ok(())
 }
 
 /// A segment rewrite staged on disk by [`stage_live_rows`], ready for the
@@ -1926,6 +2057,38 @@ struct StagedRewrite<'a> {
     live_row_count: usize,
     new_size: u64,
     remote: Option<&'a PreparedRemoteRewrite>,
+    indexes: &'a StagedIndexes,
+}
+
+fn apply_compacted_index_metadata(
+    updated: &mut crate::catalog::SegmentMetadata,
+    indexes: &StagedIndexes,
+) {
+    updated.index_config_hash = indexes
+        .config
+        .star_tree
+        .as_ref()
+        .map(crate::star_tree::StarTreeConfig::config_hash);
+    updated.index_size_bytes = indexes.star_tree_size;
+    updated.indexed_at = indexes.star_tree_size.map(|_| Utc::now());
+    updated.inverted_index_hash = indexes
+        .config
+        .inverted_columns
+        .as_deref()
+        .filter(|columns| !columns.is_empty())
+        .map(crate::catalog::compute_inverted_index_hash);
+    updated.bloom_filter_hash = indexes
+        .config
+        .bloom_filter_columns
+        .as_deref()
+        .filter(|columns| !columns.is_empty())
+        .map(crate::catalog::compute_bloom_filter_hash);
+    updated.range_index_hash = indexes
+        .config
+        .range_columns
+        .as_deref()
+        .filter(|columns| !columns.is_empty())
+        .map(crate::catalog::compute_range_index_hash);
 }
 
 /// The atomic half of [`compact_segment`]: under the catalog write lock,
@@ -1977,6 +2140,13 @@ fn swap_segment_and_live_state(
             "remote compaction snapshot changed before publication"
         );
     }
+    let current_config = compaction_config_from_table(
+        cat.get_table(table_name)
+            .context("compaction table missing")?,
+    );
+    if current_config != staged.indexes.config {
+        return Ok(false);
+    }
     let data_dir = staged
         .segment_dir
         .parent()
@@ -1995,12 +2165,7 @@ fn swap_segment_and_live_state(
     updated.row_count = staged.live_row_count;
     updated.size_bytes = staged.new_size;
     updated.invalid_row_count = Some(0);
-    updated.index_config_hash = None;
-    updated.index_size_bytes = None;
-    updated.indexed_at = None;
-    updated.inverted_index_hash = None;
-    updated.bloom_filter_hash = None;
-    updated.range_index_hash = None;
+    apply_compacted_index_metadata(&mut updated, staged.indexes);
     if let Some(remote) = staged.remote {
         updated.parquet_location = Some(remote.location.clone());
     }
@@ -2721,6 +2886,7 @@ mod tests {
         rows: usize,
         size: u64,
         remote: PreparedRemoteRewrite,
+        indexes: StagedIndexes,
     }
 
     impl RemoteStage {
@@ -2733,6 +2899,7 @@ mod tests {
                 live_row_count: self.rows,
                 new_size: self.size,
                 remote: Some(&self.remote),
+                indexes: &self.indexes,
             }
         }
     }
@@ -2804,7 +2971,7 @@ mod tests {
             let segment = self.directory();
             let staging = segment.with_extension("compacting");
             let backup = segment.with_extension("old");
-            let (bitmap, rows, size) =
+            let (bitmap, rows, size, indexes) =
                 stage_live_rows(&self.context(), "users", "remote", &segment, &staging)
                     .expect("stage live rows")
                     .expect("live rows remain");
@@ -2824,6 +2991,7 @@ mod tests {
                 rows,
                 size,
                 remote,
+                indexes,
             }
         }
 
@@ -4685,4 +4853,5 @@ mod tests {
 
         task.shutdown().await;
     }
+    mod index_coverage_tests;
 }

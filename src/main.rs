@@ -1368,6 +1368,7 @@ mod tests {
 
         repl_state.indexer.shutdown().await;
         repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
             .with_object_store_config(None);
         repl_state.indexer.start();
 
@@ -1415,6 +1416,7 @@ mod tests {
 
         repl_state.indexer.shutdown().await;
         repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
             .with_object_store_config(None);
         repl_state.indexer.start();
 
@@ -1604,6 +1606,7 @@ mod tests {
 
         repl_state.indexer.shutdown().await;
         repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
             .with_object_store_config(None);
         repl_state.indexer.start();
 
@@ -1620,6 +1623,7 @@ mod tests {
 
         repl_state.indexer.shutdown().await;
         repl_state.indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.clone())
+            .with_provider_registry(Arc::clone(&repl_state.table_provider_registry))
             .with_object_store_config(None);
         repl_state.indexer.start();
 
