@@ -676,6 +676,13 @@ fn clear_deleted_star_tree(
         .find(|segment| segment.id == job.segment_id)
         .context("index segment missing")?
         .clone();
+    let unmanaged_index = table.reader_policy().is_none().then(|| {
+        cat.data_dir()
+            .join("tables")
+            .join(&job.table_name)
+            .join(&job.segment_id)
+            .join(STAR_TREE_INDEX_FILENAME)
+    });
     cat.clear_segment_index(&job.table_name, &job.segment_id)?;
     if let Err(error) = cat.save() {
         if !error.is::<crate::catalog::CatalogPublicationUncertain>() {
@@ -684,12 +691,27 @@ fn clear_deleted_star_tree(
         }
         return Err(error);
     }
+    if let Some(path) = unmanaged_index {
+        // Local reader generations retain hardlinks under the same barrier.
+        // Retiring the canonical name cannot remove their captured bytes.
+        crate::file_lifetime::with_local_mutation(|| {
+            anyhow::ensure!(
+                cat.get_table(&job.table_name)
+                    .is_some_and(|table| action_matches(table, &job.action)),
+                "index configuration changed before deletion"
+            );
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error).context("retire unmanaged star-tree index"),
+            }
+        })?;
+    }
     drop(cat);
     if let Some(provider) = provider.as_ref() {
         provider.refresh_immutable_from_catalog_unfenced(catalog, &job.table_name)?;
     }
-    // The single obsolete artifact remains bounded and supports captured readers.
-    // Compaction or segment retirement removes it with its owning generation.
+    // Managed artifacts remain with their owning generation until retirement.
     Ok(())
 }
 

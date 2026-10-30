@@ -2,41 +2,23 @@
 //! even when the catalog's recorded `size_bytes` has drifted from the actual S3
 //! object.
 //!
-//! ## The bug
+//! Current native writers publish immutable versioned objects and record their
+//! real sizes. This test first verifies those production paths, then exercises
+//! the legacy unmanaged-reader contract: a backend updates only standard Parquet
+//! key-value metadata at the selected key before any query is admitted. The data
+//! pages, bloom filters and page indexes remain byte-for-byte unchanged, while
+//! the real object grows and the persisted catalog size becomes stale.
 //!
-//! In split-storage (S3) mode a segment's Parquet object is rewritten IN PLACE
-//! at the same S3 key by two real in-tree paths:
-//!   * compaction (`BackgroundCompactionTask`) — rewrites with only live rows
-//!     (smaller object), and correctly updates the catalog `size_bytes`; and
-//!   * the bloom-filter rebuild (`BackgroundIndexer`) — re-uploads a
-//!     bloom-augmented Parquet (DIFFERENT size) to the SAME key, updating ONLY
-//!     the bloom-filter hash and leaving `size_bytes` untouched.
+//! The fixture never edits a catalog size or fabricates an invalid footer. After
+//! reloading the catalog and creating fresh footer caches, `SUM(score)` must read
+//! the real S3 column data using the object's actual size. Trusting the stale
+//! catalog size instead of HEAD would select the wrong footer suffix.
 //!
-//! After the bloom rewrite the catalog `size_bytes` no longer matches the live
-//! object. On a warm node an in-memory footer cache hides this. After a restart
-//! (warm cache gone) the cold footer-load path used to issue its Parquet footer
-//! suffix range from the stale catalog `size_bytes`, reading the wrong bytes (or
-//! past EOF → HTTP 416) → the whole table becomes unreadable.
-//!
-//! ## What this test does (real paths only — no faked sizes)
-//!
-//! 1. Ingest an upsert table into an in-memory S3 store.
-//! 2. Invalidate 75% of the rows and run the REAL `BackgroundCompactionTask` so
-//!    the segment object is genuinely rewritten + re-uploaded smaller in place.
-//! 3. Run the REAL `BackgroundIndexer` bloom-filter rebuild on the same segment,
-//!    which genuinely re-uploads a different-sized object to the same key while
-//!    leaving the catalog `size_bytes` stale. This produces the drift through a
-//!    real code path — the catalog is never hand-edited.
-//! 4. Simulate a restart by reloading the catalog and building a fresh session
-//!    (new per-segment footer `OnceLock`s AND a fresh `ParquetMetadataCache`), so
-//!    no warm footer survives.
-//! 5. Query the table through the real S3 segment scan path.
-//!
-//! On current `main` step 5 fails with a "load parquet metadata" footer error
-//! because the read path trusts the stale `size_bytes`. After the fix (the read
-//! path HEADs the object for its true size) the query succeeds and returns the
-//! correct upsert-deduped results.
+//! This legacy backend mutation is deliberately confined to a table without a
+//! managed reader policy; it is not an allowed publication path for modern owned
+//! immutable objects or for an already admitted reader.
 
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -44,6 +26,10 @@ use std::time::{Duration, Instant};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::parquet::file::metadata::{
+    FileMetaData, KeyValue, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
+};
+use datafusion::parquet::file::writer::TrackedWrite;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
@@ -260,6 +246,99 @@ fn catalog_bloom_hash(
         .and_then(|s| s.bloom_filter_hash.clone())
 }
 
+fn catalog_parquet_location(
+    catalog: &Arc<RwLock<Catalog>>,
+    table: &str,
+    segment_id: &str,
+) -> String {
+    catalog
+        .read()
+        .expect("catalog read")
+        .get_table(table)
+        .expect("table exists")
+        .segments()
+        .iter()
+        .find(|segment| segment.id == segment_id)
+        .expect("segment exists")
+        .parquet_location
+        .clone()
+        .expect("remote Parquet location")
+}
+
+/// Add valid footer metadata without changing any data, bloom, or index bytes.
+/// The public reader supplies the real footer boundary; the public writer
+/// serializes its replacement and maintains all embedded offsets.
+fn grow_legacy_footer(original: &bytes::Bytes) -> Vec<u8> {
+    let mut reader = ParquetMetaDataReader::new();
+    reader.try_parse(original).expect("parse original footer");
+    let prefix_length = original
+        .len()
+        .checked_sub(reader.metadata_size().expect("parsed footer size"))
+        .expect("footer is inside the object");
+    let metadata = reader.finish().expect("original metadata");
+    let file = metadata.file_metadata();
+    assert!(
+        metadata.row_groups().iter().all(|group| {
+            group.columns().iter().any(|column| {
+                column.column_path().string() == "country" && column.bloom_filter_offset().is_some()
+            })
+        }),
+        "the native object must contain real country bloom blocks"
+    );
+    let mut key_values = match file.key_value_metadata() {
+        Some(values) => values.clone(),
+        None => Vec::new(),
+    };
+    key_values.push(KeyValue::new(
+        "fla120.legacy.writer.annotation".to_owned(),
+        "metadata-only growth".repeat(256),
+    ));
+    let replacement = ParquetMetaData::new(
+        FileMetaData::new(
+            file.version(),
+            file.num_rows(),
+            file.created_by().map(str::to_owned),
+            Some(key_values),
+            file.schema_descr_ptr(),
+            file.column_orders().cloned(),
+        ),
+        metadata.row_groups().to_vec(),
+    );
+    let mut rewritten = Vec::new();
+    {
+        let mut output = TrackedWrite::new(&mut rewritten);
+        output
+            .write_all(&original[..prefix_length])
+            .expect("preserve all bytes before the footer");
+        ParquetMetaDataWriter::new_with_tracked(output, &replacement)
+            .finish()
+            .expect("write genuine replacement metadata and footer");
+    }
+    assert_eq!(
+        &rewritten[..prefix_length],
+        &original[..prefix_length],
+        "data pages, bloom blocks and page indexes must remain untouched"
+    );
+    assert!(rewritten.len() > original.len());
+    let changed_bytes = bytes::Bytes::from(rewritten.clone());
+    let changed = ParquetMetaDataReader::new()
+        .parse_and_finish(&changed_bytes)
+        .expect("replacement must be valid Parquet metadata");
+    assert_eq!(changed.file_metadata().num_rows(), file.num_rows());
+    assert_eq!(changed.num_row_groups(), metadata.num_row_groups());
+    for (before, after) in metadata.row_groups().iter().zip(changed.row_groups()) {
+        assert_eq!(before.num_rows(), after.num_rows());
+        assert_eq!(before.num_columns(), after.num_columns());
+        for (before, after) in before.columns().iter().zip(after.columns()) {
+            assert_eq!(before.data_page_offset(), after.data_page_offset());
+            assert_eq!(before.bloom_filter_offset(), after.bloom_filter_offset());
+            assert_eq!(before.bloom_filter_length(), after.bloom_filter_length());
+            assert_eq!(before.num_values(), after.num_values());
+        }
+    }
+    rewritten
+}
+
 async fn head_size(store: &Arc<dyn ObjectStore>, key: &str) -> u64 {
     store
         .head(&ObjPath::from(key))
@@ -304,8 +383,8 @@ async fn run_compaction_until<F: FnMut() -> bool>(
 }
 
 /// Drive the real `BackgroundIndexer` to rewrite the segment Parquet with a
-/// bloom filter on `country`, re-uploading a different-sized object to the same
-/// S3 key. Returns once the catalog records the bloom-filter hash.
+/// bloom filter on `country`, publishing a new versioned native object.
+/// Returns once the catalog records the bloom-filter hash.
 async fn run_bloom_rewrite(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -319,6 +398,12 @@ async fn run_bloom_rewrite(
         ndv: Some(256),
     }];
     let config_hash = compute_bloom_filter_hash(&configs);
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.set_bloom_filter_columns(table, configs.clone())
+            .expect("configure the desired bloom index before queuing its job");
+        cat.save().expect("save bloom configuration");
+    }
 
     let mut indexer = BackgroundIndexer::new(Arc::clone(catalog), data_dir.to_path_buf())
         .with_object_store_config(Some(Arc::clone(config)));
@@ -467,9 +552,9 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
     )
     .await;
 
-    let key = config.segment_key("profiles", &segment_id);
+    let initial_location = catalog_parquet_location(&catalog, "profiles", &segment_id);
 
-    // ── Step 2: REAL compaction shrinks the object in place (size_bytes tracks it). ──
+    // Real compaction publishes a smaller immutable object with truthful size.
     backdate_segment(&catalog, "profiles", &segment_id);
     invalidate_rows(&bitmaps, "profiles", &segment_id, INVALID);
     {
@@ -481,23 +566,67 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
         .await;
     }
 
-    // ── Step 3: REAL bloom rewrite re-uploads a different-sized object to the SAME
-    //    key, updating only the bloom hash — leaving size_bytes stale. ──
+    let compacted_location = catalog_parquet_location(&catalog, "profiles", &segment_id);
+    assert_ne!(compacted_location, initial_location);
+    let compacted_key = object_storage::key_from_s3_url(&compacted_location, &config.bucket)
+        .expect("compacted native key");
     let size_before_bloom = catalog_size_bytes(&catalog, "profiles", &segment_id).expect("size");
-    run_bloom_rewrite(&catalog, &data_dir, &config, "profiles", &segment_id).await;
+    assert_eq!(head_size(&store, compacted_key).await, size_before_bloom);
 
-    // The drift is now genuine and came entirely from real in-tree paths.
-    let object_size = head_size(&store, &key).await;
+    // Healthy native bloom publication changes identity and records real size.
+    run_bloom_rewrite(&catalog, &data_dir, &config, "profiles", &segment_id).await;
+    let native_location = catalog_parquet_location(&catalog, "profiles", &segment_id);
+    assert_ne!(native_location, compacted_location);
+    let key = object_storage::key_from_s3_url(&native_location, &config.bucket)
+        .expect("published native key");
     let catalog_size = catalog_size_bytes(&catalog, "profiles", &segment_id).expect("size");
-    assert_eq!(
+    assert_eq!(head_size(&store, key).await, catalog_size);
+    assert_ne!(
         catalog_size, size_before_bloom,
-        "the bloom rewrite must NOT have updated size_bytes (that is the bug source)"
+        "real bloom data changes the object's size"
     );
+    assert_eq!(
+        head_size(&store, compacted_key).await,
+        size_before_bloom,
+        "native publication must retain the immutable predecessor"
+    );
+
+    // Model a legacy backend metadata update BEFORE any reader is admitted.
+    // No modern managed policy, content hash, or frozen view is bypassed.
+    assert!(
+        catalog
+            .read()
+            .expect("catalog")
+            .get_table("profiles")
+            .expect("table")
+            .reader_policy()
+            .is_none()
+    );
+    let catalog_path = data_dir.join("catalog.json");
+    let persisted_catalog = std::fs::read(&catalog_path).expect("persisted native catalog");
+    let before = store
+        .get(&ObjPath::from(key))
+        .await
+        .expect("native object")
+        .bytes()
+        .await
+        .expect("native bytes");
+    let rewritten = grow_legacy_footer(&before);
+    object_storage::put_object_bytes(&config, key, rewritten)
+        .await
+        .expect("legacy backend publishes a valid metadata-only rewrite");
+    let object_size = head_size(&store, key).await;
     assert_ne!(
         catalog_size, object_size,
-        "the bloom rewrite must have changed the actual object size, drifting it from \
-         the stale catalog size_bytes (catalog={catalog_size}, object={object_size}); \
-         without real drift this test would not exercise the bug"
+        "real backend HEAD must witness actual footer growth"
+    );
+    assert_eq!(
+        catalog_size_bytes(&catalog, "profiles", &segment_id),
+        Some(catalog_size)
+    );
+    assert_eq!(
+        std::fs::read(&catalog_path).expect("unchanged catalog"),
+        persisted_catalog
     );
 
     // ── Step 4: simulate a restart — reload the catalog and build a fresh session
@@ -535,10 +664,8 @@ async fn s3_upsert_table_readable_after_compaction_and_bloom_rewrite_drift_post_
 
     // ── Step 5: query through the real S3 segment scan path. `SUM(score)` reads a
     //    Parquet COLUMN, so it forces a cold footer load using the (drifted)
-    //    catalog size_bytes. On `main` this fails with a "load parquet metadata"
-    //    footer error (wrong suffix range against the rewritten object). With the
-    //    fix the read path HEADs the object for its true size and the query
-    //    succeeds, returning the correct live-row sum. ──
+    //    catalog size_bytes. The read path must HEAD the legacy object for its
+    //    true size, returning the correct live-row sum. ──
     let expected = expected_live_score_sum(i64::from(INVALID), TOTAL);
     match scalar_sum(&ctx, "SELECT SUM(score) FROM profiles").await {
         Ok(sum) => assert_eq!(

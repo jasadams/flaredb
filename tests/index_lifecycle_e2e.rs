@@ -139,6 +139,65 @@ async fn drain_indexer(indexer: &mut BackgroundIndexer) {
     }
 }
 
+async fn indexed_population_sum_plan(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+) -> (
+    datafusion::prelude::SessionContext,
+    Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) {
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
+    use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
+    use rust_olap::query_exec::SegmentQueryPlanner;
+    use rust_olap::query_path::{QueryPath, extract_query_path};
+    use rust_olap::schema_provider::OlapSchema;
+    use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+    let inverted = Arc::new(InvertedIndexCache::new(1024 * 1024));
+    let bloom = Arc::new(BloomFilterCache::new(1024 * 1024));
+    let schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted),
+        Arc::clone(&bloom),
+        None,
+        Arc::new(ParquetMetadataCache::new(0)),
+    );
+    let planner = SegmentQueryPlanner::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        Arc::new(StarTreeIndexCache::new(1024 * 1024)),
+        Some(inverted),
+        Some(bloom),
+        None,
+    );
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(Arc::clone(catalog))))
+        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+            extension_planners: vec![Arc::new(planner)],
+        }))
+        .build();
+    let context = SessionContext::new_with_state(state);
+    context
+        .catalog("datafusion")
+        .unwrap()
+        .register_schema("public", Arc::new(schema))
+        .unwrap();
+    let plan = context
+        .sql("SELECT SUM(population) FROM cities")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let path = extract_query_path(&plan);
+    assert_eq!(path.path, QueryPath::SegmentQuery);
+    assert_eq!(path.indexed_segments, 1);
+    assert_eq!(path.scan_segments, 0);
+    (context, plan)
+}
+
 const BATCH_1: &str = "\
 city,country,population
 Tokyo,JP,14000000
@@ -282,6 +341,17 @@ async fn background_indexer_deletes_index_files() {
     // Verify index exists before delete.
     assert!(seg_dir.join(STAR_TREE_INDEX_FILENAME).exists());
 
+    let captured_index =
+        rust_olap::file_lifetime::acquire_local(&seg_dir.join(STAR_TREE_INDEX_FILENAME)).unwrap();
+    let captured_bytes = std::fs::read(captured_index.path().unwrap()).unwrap();
+    let (context, captured_plan) = indexed_population_sum_plan(&catalog, &data_dir).await;
+    // Match the real DROP INDEX command: desired config is cleared before jobs.
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.clear_star_tree_config("cities").unwrap();
+        cat.save().unwrap();
+    }
+
     // Submit a Delete job via the background indexer.
     let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
     indexer.start();
@@ -301,6 +371,24 @@ async fn background_indexer_deletes_index_files() {
         "startree.idx should be deleted after Delete job"
     );
 
+    assert_eq!(
+        std::fs::read(captured_index.path().unwrap()).unwrap(),
+        captured_bytes,
+        "retiring the canonical index must preserve captured hardlink bytes"
+    );
+    let rows = datafusion::physical_plan::collect(captured_plan, context.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        26_000_000
+    );
+
     // Verify catalog metadata is cleared.
     let cat = catalog.read().unwrap();
     let table = cat.get_table("cities").unwrap();
@@ -316,6 +404,70 @@ async fn background_indexer_deletes_index_files() {
     assert!(
         seg.indexed_at.is_none(),
         "indexed_at should be cleared after Delete"
+    );
+}
+
+#[tokio::test]
+async fn stale_delete_after_config_reenabled_preserves_actual_index_use() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let csv_dir = tmp.path().join("csv");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).unwrap()));
+    let csv = write_csv(&csv_dir, "cities.csv", BATCH_1);
+    let segment = load_csv_segment(&catalog, &data_dir, &csv, "cities").await;
+    let config = cities_config();
+    let hash = config.config_hash();
+    let directory = data_dir.join("tables/cities").join(&segment);
+    let size = rust_olap::segment::build_star_tree_for_segment(&directory, &config, None)
+        .await
+        .unwrap();
+    {
+        let mut cat = catalog.write().unwrap();
+        cat.set_star_tree_config("cities", config.clone()).unwrap();
+        cat.update_segment_index("cities", &segment, &hash, size, Utc::now())
+            .unwrap();
+        cat.clear_star_tree_config("cities").unwrap();
+        // A queued delete must not undo a later desired configuration.
+        cat.set_star_tree_config("cities", config).unwrap();
+        cat.save().unwrap();
+    }
+    let original = std::fs::read(directory.join(STAR_TREE_INDEX_FILENAME)).unwrap();
+    let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog), data_dir.clone());
+    indexer.submit(vec![IndexJob {
+        table_name: "cities".to_owned(),
+        segment_id: segment,
+        action: IndexAction::DeleteStarTree,
+    }]);
+    indexer.start();
+    indexer.shutdown().await;
+    assert_eq!(
+        std::fs::read(directory.join(STAR_TREE_INDEX_FILENAME)).unwrap(),
+        original
+    );
+    assert_eq!(
+        catalog
+            .read()
+            .unwrap()
+            .get_table("cities")
+            .unwrap()
+            .segments()[0]
+            .index_config_hash
+            .as_deref(),
+        Some(hash.as_str())
+    );
+    let (context, plan) = indexed_population_sum_plan(&catalog, &data_dir).await;
+    let rows = datafusion::physical_plan::collect(plan, context.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        26_000_000
     );
 }
 
