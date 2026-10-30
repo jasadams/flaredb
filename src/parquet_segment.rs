@@ -37,6 +37,20 @@ type RemoteBloomColumns = Arc<
     >,
 >;
 
+#[derive(Debug, Default)]
+struct RawCountProofs {
+    columns: HashSet<String>,
+    lease: Option<Arc<crate::file_lifetime::FileLease>>,
+}
+
+#[derive(Debug, Default)]
+struct PreparedColumnCounts {
+    star_legacy: Option<HashSet<String>>,
+    star_generation: Option<crate::index_cache::IndexFileGeneration>,
+    raw: RawCountProofs,
+    cube: Option<Arc<crate::cube_index::capabilities::CubeCountSnapshot>>,
+}
+
 // ─── ParquetSegment ─────────────────────────────────────────────────────
 
 /// A queryable segment backed by a Parquet file on disk, with an optional
@@ -74,6 +88,9 @@ pub struct ParquetSegment {
     /// Whether a cube index file exists on disk at construction time.
     /// Cached to avoid a filesystem stat syscall on every query.
     has_cube_index_file: bool,
+    /// Prepared COUNT(column) capabilities, without retaining an index outside its LRU budget.
+    prepared_star_counts: Arc<RwLock<Option<PreparedColumnCounts>>>,
+    cube_count_capabilities: Arc<crate::cube_index::capabilities::CubeCountCapabilities>,
     /// Whether a data.parquet file exists on disk at construction time.
     /// Cached to avoid a filesystem stat syscall on every query.
     has_parquet_file: bool,
@@ -259,6 +276,8 @@ impl ParquetSegment {
             cube_index_config,
             has_star_tree_file,
             has_cube_index_file,
+            prepared_star_counts: Arc::new(RwLock::new(None)),
+            cube_count_capabilities: Arc::default(),
             has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
             index_validity_source: None,
@@ -390,6 +409,8 @@ impl ParquetSegment {
             cube_index_config,
             has_star_tree_file,
             has_cube_index_file,
+            prepared_star_counts: Arc::new(RwLock::new(None)),
+            cube_count_capabilities: Arc::default(),
             has_parquet_file,
             valid_doc_ids,
             index_validity_source: None,
@@ -559,6 +580,189 @@ impl ParquetSegment {
         Ok(Some(bitmap))
     }
 
+    /// Capture proofs from the immutable RAW schema/footer, never aggregate fields.
+    fn capture_raw_count_proofs(&self) -> Result<RawCountProofs> {
+        if matches!(self.local_generation, Some(Err(_))) && self.admission_lease.is_none() {
+            return Ok(RawCountProofs::default());
+        }
+        let lease = if let Some(lease) = &self.admission_lease {
+            Some(Arc::clone(lease))
+        } else if matches!(self.local_generation, Some(Ok(_))) {
+            let path = self
+                .parquet_location
+                .as_ref()
+                .map_or_else(|| self.segment_dir.join("data.parquet"), PathBuf::from);
+            Some(crate::file_lifetime::acquire_local(&path)?)
+        } else {
+            None
+        };
+        let (schema, stats) = if let Some(lease) = &lease {
+            self.validate_file_lease(lease)?;
+            let file =
+                std::fs::File::open(lease.path().context("raw count proof lease path missing")?)?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
+            (
+                Arc::clone(reader.schema()),
+                SegmentIndexes::column_stats_from_metadata(reader.metadata()),
+            )
+        } else {
+            // A snapshot-bound remote raw schema can prove required fields;
+            // only already captured exact footer statistics can strengthen it.
+            (
+                Arc::clone(&self.schema),
+                self.lazy_column_stats.get().cloned().flatten(),
+            )
+        };
+        let columns = schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                !field.is_nullable()
+                    || stats
+                        .as_ref()
+                        .and_then(|stats| stats.get(field.name()))
+                        .is_some_and(|stats| stats.null_count == Some(0))
+            })
+            .map(|field| field.name().clone())
+            .collect();
+        Ok(RawCountProofs { columns, lease })
+    }
+
+    /// Resolve artifact capabilities off async workers before eligibility checks.
+    fn prepare_column_counts(&self, request: &AggregationRequest) -> Result<()> {
+        if !request.has_column_count() {
+            return Ok(());
+        }
+        self.check_lifetime()?;
+        let (index, star_generation) = crate::file_lifetime::with_local_mutation(|| {
+            if !self.has_star_tree_file
+                || !self.index_generation_matches()
+                || self.index_has_invalidated_rows()
+            {
+                return Ok((None, None));
+            }
+            let index = self.indexes.star_tree()?;
+            let generation = index
+                .as_ref()
+                .map(|_| {
+                    crate::index_cache::IndexFileGeneration::read(
+                        &self.segment_dir.join(STAR_TREE_INDEX_FILENAME),
+                    )
+                })
+                .transpose()?;
+            Ok((index, generation))
+        })?;
+        let star_legacy = index
+            .as_ref()
+            .map(|index| index.legacy_count_columns.clone());
+        let cube_covered = self.has_cube_index_file
+            && self
+                .cube_index_config
+                .as_ref()
+                .is_some_and(|config| crate::star_tree::serve::all_aggs_covered(request, config));
+        let cube = if cube_covered {
+            Some(self.cube_count_capabilities.prepare(
+                &self.segment_dir.join(CUBE_INDEX_FILENAME),
+                request,
+                &HashSet::new(),
+            )?)
+        } else {
+            None
+        };
+        let legacy_requested = request.aggregates.iter().any(|aggregate| {
+            aggregate.function == crate::segment_query::AggFunction::Count
+                && star_legacy
+                    .as_ref()
+                    .is_some_and(|legacy| legacy.contains(&aggregate.column))
+        }) || match &cube {
+            Some(cube) => !cube.supports(request, &HashSet::new())?,
+            None => false,
+        };
+        let mut raw = if legacy_requested {
+            self.capture_raw_count_proofs()?
+        } else {
+            RawCountProofs::default()
+        };
+        if !raw.columns.is_empty() {
+            let cube_generation = cube.as_ref().map(|cube| cube.generation().clone());
+            let binding_matches = crate::file_lifetime::with_local_mutation(|| {
+                let raw_matches = raw.lease.as_ref().is_none_or(|lease| {
+                    let path = self
+                        .parquet_location
+                        .as_ref()
+                        .map_or_else(|| self.segment_dir.join("data.parquet"), PathBuf::from);
+                    crate::file_lifetime::local_generation(&path)
+                        .is_ok_and(|generation| lease.generation() == Some(generation.as_str()))
+                });
+                let star_matches = star_generation.as_ref().is_none_or(|expected| {
+                    crate::index_cache::IndexFileGeneration::read(
+                        &self.segment_dir.join(STAR_TREE_INDEX_FILENAME),
+                    )
+                    .is_ok_and(|actual| actual == *expected)
+                });
+                let cube_matches = cube_generation.as_ref().is_none_or(|expected| {
+                    crate::index_cache::IndexFileGeneration::read(
+                        &self.segment_dir.join(CUBE_INDEX_FILENAME),
+                    )
+                    .is_ok_and(|actual| actual == *expected)
+                });
+                Ok(raw_matches && star_matches && cube_matches)
+            })?;
+            if !binding_matches {
+                raw.columns.clear();
+            }
+        }
+        *self
+            .prepared_star_counts
+            .write()
+            .map_err(|error| anyhow::anyhow!("star-tree capability lock poisoned: {error}"))? =
+            Some(PreparedColumnCounts {
+                star_legacy,
+                star_generation,
+                raw,
+                cube,
+            });
+        Ok(())
+    }
+
+    fn prepared_count_proofs(&self) -> HashSet<String> {
+        match self.prepared_star_counts.read() {
+            Ok(prepared) => prepared
+                .as_ref()
+                .map_or_else(HashSet::new, |prepared| prepared.raw.columns.clone()),
+            Err(error) => {
+                tracing::error!("count proof lock poisoned: {error}");
+                HashSet::new()
+            }
+        }
+    }
+
+    async fn prepare_column_counts_async(&self, request: &AggregationRequest) -> Result<()> {
+        if request.has_column_count() {
+            let segment = self.clone();
+            let request = request.clone();
+            tokio::task::spawn_blocking(move || segment.prepare_column_counts(&request)).await??;
+        }
+        Ok(())
+    }
+
+    fn supports_prepared_star_counts(&self, request: &AggregationRequest) -> bool {
+        !request.has_column_count()
+            || self.prepared_star_counts.read().is_ok_and(|prepared| {
+                prepared.as_ref().is_some_and(|prepared| {
+                    prepared.star_legacy.as_ref().is_some_and(|legacy| {
+                        request.aggregates.iter().all(|aggregate| {
+                            aggregate.function != crate::segment_query::AggFunction::Count
+                                || aggregate.column == "*"
+                                || !legacy.contains(&aggregate.column)
+                                || prepared.raw.columns.contains(&aggregate.column)
+                        })
+                    })
+                })
+            })
+    }
+
     fn can_use_cube_index(&self, request: &AggregationRequest) -> bool {
         if self.has_invalidated_rows() {
             return false;
@@ -580,26 +784,32 @@ impl ParquetSegment {
             return false;
         }
 
-        crate::star_tree::serve::all_aggs_covered(request, config)
+        (!request.has_column_count()
+            || self.prepared_star_counts.read().is_ok_and(|prepared| {
+                prepared.as_ref().is_some_and(|prepared| {
+                    prepared.cube.as_ref().is_some_and(|cube| {
+                        matches!(cube.supports(request, &prepared.raw.columns), Ok(true))
+                    })
+                })
+            }))
+            && crate::star_tree::serve::all_aggs_covered(request, config)
             && crate::star_tree::serve::all_group_by_covered(request, config)
             && crate::star_tree::serve::all_predicates_covered(request, config)
     }
 
     fn query_via_cube(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        let config = self
-            .cube_index_config
-            .as_ref()
-            .context("cube index config not set")?;
-
-        let cube_path = self.segment_dir.join(CUBE_INDEX_FILENAME);
-        let (lease, ()) = crate::file_lifetime::acquire_local_snapshot(&cube_path, |_| {
+        let input = self
+            .cube_index_info(request)
+            .context("cube input no longer eligible")?;
+        let (lease, ()) = crate::file_lifetime::acquire_local_snapshot(&input.path, |_| {
             self.validate_index_generation()?;
             Ok(())
         })?;
-        CubeQuerier::query(
+        CubeQuerier::query_with_count_proofs(
             lease.path().context("missing cube lease path")?,
             request,
-            &config.dimensions_split_order,
+            &input.dimensions,
+            &input.count_proofs,
         )
     }
 
@@ -608,25 +818,25 @@ impl ParquetSegment {
         request: &AggregationRequest,
         execution: Option<&crate::query_exec::ScanExecutionContext>,
     ) -> Result<RecordBatch> {
-        let config = self
-            .cube_index_config
-            .as_ref()
-            .context("cube index config not set")?;
+        let input = self
+            .cube_index_info(request)
+            .context("cube input no longer eligible")?;
         let segment = self.clone();
+        let path = input.path.clone();
         let lease = tokio::task::spawn_blocking(move || {
             segment.check_lifetime()?;
-            let path = segment.segment_dir.join(CUBE_INDEX_FILENAME);
             crate::file_lifetime::acquire_local_snapshot(&path, |_| {
                 segment.validate_index_generation()
             })
             .map(|(lease, ())| lease)
         })
         .await??;
-        CubeQuerier::query_async_with_execution(
+        CubeQuerier::query_async_with_count_proofs(
             lease.path().context("missing cube lease path")?,
             request,
-            &config.dimensions_split_order,
+            &input.dimensions,
             execution,
+            &input.count_proofs,
         )
         .await
     }
@@ -680,16 +890,47 @@ impl ParquetSegment {
     /// tracing target. Enable with `RUST_LOG=query_profile=debug`.
     fn query_star_tree(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         let t_load = std::time::Instant::now();
+        let (proofs, expected) = {
+            let prepared = self
+                .prepared_star_counts
+                .read()
+                .map_err(|error| anyhow::anyhow!("count proof lock poisoned: {error}"))?;
+            let selected = prepared.as_ref().map_or_else(
+                || (HashSet::new(), None),
+                |prepared| {
+                    (
+                        prepared.raw.columns.clone(),
+                        prepared.star_generation.clone(),
+                    )
+                },
+            );
+            drop(prepared);
+            selected
+        };
         let index = crate::file_lifetime::with_local_mutation(|| {
             self.validate_index_generation()?;
-            self.get_star_tree_index()
+            let index = self.get_star_tree_index()?;
+            if !proofs.is_empty() {
+                let current = crate::index_cache::IndexFileGeneration::read(
+                    &self.segment_dir.join(STAR_TREE_INDEX_FILENAME),
+                )?;
+                if expected.as_ref() != Some(&current) {
+                    return Err(crate::segment_query::IndexSnapshotUnavailable.into());
+                }
+            }
+            Ok(index)
         })?;
+        if !crate::star_tree::serve::index_supports_request(&index, request, &proofs) {
+            return Err(crate::segment_query::IndexSnapshotUnavailable.into());
+        }
         let load_us = t_load.elapsed().as_micros();
 
         // Delegate to the shared serve path so the owned and foreign-Iceberg
         // segments answer with identical star-tree semantics (DRY).
         let t_query = std::time::Instant::now();
-        let result = crate::star_tree::serve::query_star_tree_index(&index, request);
+        let result = crate::star_tree::serve::query_star_tree_index_with_count_proofs(
+            &index, request, &proofs,
+        );
         tracing::debug!(
             target: "query_profile",
             segment = %self.segment_dir.file_name().unwrap_or_default().to_string_lossy(),
@@ -989,6 +1230,7 @@ impl Segment for ParquetSegment {
         request: &AggregationRequest,
         execution: &crate::query_exec::ScanExecutionContext,
     ) -> Result<RecordBatch> {
+        self.prepare_column_counts_async(request).await?;
         if self.can_use_cube_index(request) && self.star_tree_request(request).is_none() {
             self.query_via_cube_async(request, Some(execution)).await
         } else if self.can_use_index(request) {
@@ -1010,6 +1252,7 @@ impl Segment for ParquetSegment {
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
             self.check_lifetime()?;
+            self.prepare_column_counts(&request)?;
             Ok(self.parquet_path().map(|_| {
                 Arc::new(
                     crate::table_provider::SegmentTable::new(
@@ -1041,6 +1284,10 @@ impl Segment for ParquetSegment {
         result
     }
 
+    fn count_column_proofs(&self, _request: &AggregationRequest) -> HashSet<String> {
+        self.prepared_count_proofs()
+    }
+
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
         self.star_tree_request(request).is_some() || self.can_use_cube_index(request)
     }
@@ -1063,6 +1310,7 @@ impl Segment for ParquetSegment {
     /// concurrently and overlap their S3 read latency. The index branches
     /// (star-tree / cube) are CPU-bound and run inline.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
+        self.prepare_column_counts_async(request).await?;
         if let Some(st_request) = self.star_tree_request(request) {
             let segment = self.clone();
             let request = st_request.into_owned();
@@ -1087,6 +1335,7 @@ impl Segment for ParquetSegment {
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         self.check_lifetime()?;
+        self.prepare_column_counts(request)?;
         let seg_name = self
             .segment_dir
             .file_name()
@@ -1149,13 +1398,37 @@ impl Segment for ParquetSegment {
         if !self.can_use_cube_index(request) {
             return None;
         }
-        let path = self.segment_dir.join(CUBE_INDEX_FILENAME);
         let dimensions = self
             .cube_index_config
             .as_ref()?
             .dimensions_split_order
             .clone();
-        Some(crate::segment_query::CubeIndexInfo { path, dimensions })
+        if !request.has_column_count() {
+            return Some(crate::segment_query::CubeIndexInfo::new(
+                self.segment_dir.join(CUBE_INDEX_FILENAME),
+                dimensions,
+            ));
+        }
+        let prepared = self.prepared_star_counts.read().ok()?;
+        let selected = prepared.as_ref()?;
+        let cube = selected.cube.as_ref()?;
+        if !cube.supports(request, &selected.raw.columns).ok()? {
+            return None;
+        }
+        let lease = cube.lease();
+        let path = lease.path()?.to_path_buf();
+        let mut leases = vec![lease];
+        if let Some(raw_lease) = &selected.raw.lease {
+            leases.push(Arc::clone(raw_lease));
+        }
+        let count_proofs = selected.raw.columns.clone();
+        drop(prepared);
+        Some(crate::segment_query::CubeIndexInfo {
+            path,
+            dimensions,
+            leases,
+            count_proofs,
+        })
     }
 
     fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
@@ -1422,7 +1695,8 @@ impl ParquetSegment {
             return false;
         }
 
-        crate::star_tree::serve::can_serve_star_tree(config, request)
+        self.supports_prepared_star_counts(request)
+            && crate::star_tree::serve::can_serve_star_tree(config, request)
     }
 
     /// The request this segment should serve through the star-tree, if any

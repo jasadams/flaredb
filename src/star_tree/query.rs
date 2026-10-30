@@ -63,12 +63,26 @@ pub struct DimensionExclusionPredicate {
 #[derive(Debug)]
 pub struct StarTreeQuerier<'a> {
     index: &'a StarTreeIndex,
+    count_proofs: Option<&'a HashSet<String>>,
 }
 
 impl<'a> StarTreeQuerier<'a> {
     /// Create a new querier wrapping the given star-tree index.
     pub const fn new(index: &'a StarTreeIndex) -> Self {
-        Self { index }
+        Self {
+            index,
+            count_proofs: None,
+        }
+    }
+
+    pub(crate) const fn with_count_proofs(
+        index: &'a StarTreeIndex,
+        proofs: &'a HashSet<String>,
+    ) -> Self {
+        Self {
+            index,
+            count_proofs: Some(proofs),
+        }
     }
 
     /// Execute a query against the star-tree index.
@@ -106,6 +120,16 @@ impl<'a> StarTreeQuerier<'a> {
         group_by: &[String],
         agg_funcs: &[(String, AggregationFunction)],
     ) -> Result<RecordBatch> {
+        anyhow::ensure!(
+            agg_funcs.iter().all(|(column, function)| {
+                self.index.supports_metric(column, *function)
+                    || (*function == AggregationFunction::Count
+                        && self
+                            .count_proofs
+                            .is_some_and(|proofs| proofs.contains(column)))
+            }),
+            "star-tree artifact has legacy COUNT(column) states; rebuild is required"
+        );
         let t_total = std::time::Instant::now();
         let num_dimensions = self.index.dictionaries.len();
 

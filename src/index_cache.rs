@@ -128,7 +128,7 @@ struct LruEntry<T> {
 /// Identity of the immutable file backing a decoded index. Path reuse after
 /// compaction or index rebuild must not reuse a previous row-position space.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IndexFileGeneration {
+pub(crate) struct IndexFileGeneration {
     size: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -138,7 +138,7 @@ struct IndexFileGeneration {
 }
 
 impl IndexFileGeneration {
-    fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("read immutable index generation: {}", path.display()))?;
         Ok(Self {

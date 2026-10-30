@@ -7,6 +7,9 @@
 //! The harness inspects the physical plan via `extract_query_path()` without
 //! executing the query. This is fast and decoupled from result verification.
 
+#[path = "../src/http_api.rs"]
+mod http_api;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -30,6 +33,10 @@ use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
 struct OptimizationTestHarness {
     ctx: SessionContext,
+    managed: bool,
+    catalog: Arc<RwLock<Catalog>>,
+    mutable_provider:
+        Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
     /// Handle to the registered live mutable segment (when the harness was
     /// built with one), so tests can assert fan-out snapshot cache behavior.
     mutable_segment: Option<Arc<MutableSegment>>,
@@ -43,6 +50,8 @@ struct OptimizationTestHarness {
 impl OptimizationTestHarness {
     fn builder() -> HarnessBuilder {
         HarnessBuilder {
+            managed: false,
+            upsert_mutable: false,
             csv_content: String::new(),
             table_name: "t".to_owned(),
             star_tree_config: None,
@@ -56,6 +65,13 @@ impl OptimizationTestHarness {
     }
 
     async fn query_path(&self, sql: &str) -> QueryPathInfo {
+        if self.managed {
+            let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+                .await
+                .unwrap();
+            let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
+            return extract_query_path(&plan);
+        }
         let df = self
             .ctx
             .sql(sql)
@@ -191,6 +207,14 @@ impl OptimizationTestHarness {
     }
 
     async fn execute_sql(&self, sql: &str) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+        if self.managed {
+            return rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+                .await
+                .unwrap()
+                .collect(sql)
+                .await
+                .unwrap();
+        }
         let df = self
             .ctx
             .sql(sql)
@@ -203,6 +227,8 @@ impl OptimizationTestHarness {
 }
 
 struct HarnessBuilder {
+    managed: bool,
+    upsert_mutable: bool,
     csv_content: String,
     table_name: String,
     star_tree_config: Option<StarTreeConfig>,
@@ -222,6 +248,11 @@ struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
+    fn managed(mut self) -> Self {
+        self.managed = true;
+        self
+    }
+
     fn table(mut self, name: &str, csv: &str) -> Self {
         self.table_name = name.to_owned();
         self.csv_content = csv.to_owned();
@@ -362,7 +393,11 @@ impl HarnessBuilder {
                 drop(cat);
                 schema
             };
-            let segment = Arc::new(MutableSegment::new(Arc::clone(&full_schema), 0, 0));
+            let segment = Arc::new(if self.upsert_mutable {
+                MutableSegment::new_with_upsert(Arc::clone(&full_schema), 0, 0)
+            } else {
+                MutableSegment::new(Arc::clone(&full_schema), 0, 0)
+            });
             if !csv.trim().is_empty() {
                 let batch = batch_from_csv(&full_schema, csv);
                 segment.append(batch, 0).expect("append to mutable segment");
@@ -398,6 +433,7 @@ impl HarnessBuilder {
         // (COUNT(DISTINCT), AVG, SELECT *) also see mutable rows. The
         // SegmentQueryPlanner wiring inside create_session only covers the
         // rewritten SegmentQuery path.
+        let mut mutable_provider = None;
         if let Some(list) = mutable_table_list {
             use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
             use rust_olap::table_provider::SegmentTable;
@@ -421,6 +457,7 @@ impl HarnessBuilder {
             provider
                 .refresh_immutable_from_catalog(&catalog, &self.table_name)
                 .expect("refresh immutable snapshot from catalog");
+            mutable_provider = Some(Arc::clone(&provider));
             ctx.register_table(
                 format!("public.{}", self.table_name),
                 provider as Arc<dyn datafusion::catalog::TableProvider>,
@@ -430,6 +467,9 @@ impl HarnessBuilder {
 
         OptimizationTestHarness {
             ctx,
+            managed: self.managed,
+            catalog,
+            mutable_provider,
             mutable_segment: mutable_segment_handle,
             inverted_cache,
             _tmp: tmp,
@@ -3546,4 +3586,1243 @@ async fn fla106_misaligned_bound_inside_mutable_window_exact() {
     fla106_assert_exact(&h, "event_time > '2026-06-03 22:00:00'", 1, 10_240).await;
     // And at the exact mutable row timestamp, inclusive keeps it.
     fla106_assert_exact(&h, "event_time >= '2026-06-03 22:30:00.500'", 1, 10_240).await;
+}
+
+// FLA-189: these fixtures must enter ManagedQuery's admission schema. Direct
+// SessionContext queries never encounter the mutable-provider optimizer guard.
+const FLA189_SEALED: &str = "event_hour,event_type,duration_ms,session\n2026-10-29 13,click,10,a\n2026-10-29 14,view,20,b\n2026-10-29 15,click,30,a\n";
+const FLA189_SECOND: &str = "event_hour,event_type,duration_ms,session\n2026-10-29 13,view,40,b\n2026-10-29 14,click,50,c\n";
+const FLA189_HOT: &str = "event_hour,event_type,duration_ms,session\n2026-10-29 13,click,60,a\n2026-10-29 14,view,70,d\n";
+
+async fn fla189_harness(hot: &str, managed: bool, partial: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("events", FLA189_SEALED)
+        .extra_segment(FLA189_SECOND)
+        .mutable_segment(hot)
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec!["event_hour".into(), "event_type".into()],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "*".into(),
+                    functions: vec![AggregationFunction::Count],
+                },
+                MetricAggregation {
+                    column: "duration_ms".into(),
+                    functions: vec![
+                        AggregationFunction::Sum,
+                        AggregationFunction::Min,
+                        AggregationFunction::Max,
+                    ],
+                },
+                MetricAggregation {
+                    column: "session".into(),
+                    functions: vec![AggregationFunction::DistinctCountHll],
+                },
+            ],
+            max_leaf_records: 1,
+        });
+    if managed {
+        builder = builder.managed();
+    }
+    if partial {
+        builder = builder.skip_index_on_second_segment();
+    }
+    let harness = builder.build().await;
+    harness
+        .ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    harness
+}
+
+fn fla189_rows(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Vec<Vec<String>> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(move |row| {
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        datafusion::arrow::util::display::array_value_to_string(
+                            column.as_ref(),
+                            row,
+                        )
+                        .unwrap()
+                    })
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_indexed_sealed_and_hot_count_order_limit() {
+    fla189_count_order_limit(FLA189_HOT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_indexed_sealed_and_empty_hot_count_order_limit() {
+    fla189_count_order_limit("").await;
+}
+
+async fn fla189_count_order_limit(hot: &str) {
+    for managed in [false, true] {
+        let h = fla189_harness(hot, managed, false).await;
+        let sql = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
+        let started = std::time::Instant::now();
+        let info = h.query_path(sql).await;
+        let plan_elapsed = started.elapsed();
+        let result = h.execute_sql(sql).await;
+        println!(
+            "FLA189 frozen fixture managed={managed} hot_rows={} plan_us={} total_us={} path={info:?} result={:?}",
+            if hot.is_empty() { 0 } else { 2 },
+            plan_elapsed.as_micros(),
+            started.elapsed().as_micros(),
+            fla189_rows(&result)
+        );
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "managed={managed}, empty_hot={}: {info:?}",
+            hot.is_empty()
+        );
+        assert_eq!(
+            info.indexed_segments, 2,
+            "both sealed files must contribute through their indexes: {info:?}"
+        );
+        let first = if hot.is_empty() { "1" } else { "2" };
+        assert_eq!(
+            fla189_rows(&result),
+            vec![
+                vec!["2026-10-29 13", "click", first],
+                vec!["2026-10-29 13", "view", "1"],
+                vec!["2026-10-29 14", "click", "1"],
+                vec!["2026-10-29 14", "view", first],
+                vec!["2026-10-29 15", "click", "1"],
+            ]
+        );
+        let count = "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'";
+        assert!(h.query_path(count).await.indexed_segments >= 2);
+        assert_eq!(
+            fla90_scalar_i64(&h.execute_sql(count).await),
+            if hot.is_empty() { 5 } else { 7 }
+        );
+        assert_eq!(
+            fla90_scalar_i64(
+                &h.execute_sql("SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-30 00'")
+                    .await
+            ),
+            0
+        );
+        assert_eq!(fla189_rows(&h.execute_sql("SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1").await), vec![vec!["click", "2"]]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_mixed_index_aggregates_and_hll() {
+    let h = fla189_harness(FLA189_HOT, true, true).await;
+    let sql = "SELECT SUM(duration_ms),MIN(duration_ms),MAX(duration_ms),COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'";
+    h.assert_partial_index(sql).await;
+    assert_eq!(
+        fla189_rows(&h.execute_sql(sql).await),
+        vec![vec!["280", "10", "70", "7"]]
+    );
+    let hll = "SELECT DISTINCTCOUNTHLL(session) FROM events WHERE event_hour >= '2026-10-29 13'";
+    h.assert_partial_index(hll).await;
+    assert_eq!(
+        fla90_scalar_i64(&h.execute_sql(hll).await),
+        4,
+        "overlapping session a/b across sealed and hot must merge sketches, never sum estimates"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_snapshot_aliases_append_and_expiry() {
+    use rust_olap::managed_query::ManagedQuery;
+    let h = fla189_harness(FLA189_HOT, true, false).await;
+    let query = ManagedQuery::begin(&h.ctx, None).await.unwrap();
+    let sql = "SELECT event_type,COUNT(*) FROM events GROUP BY event_type ORDER BY event_type";
+    // Binding a table captures the selected view before any later append.
+    let df = query.sql(sql).await.unwrap();
+    let segment = h.mutable_segment.as_ref().unwrap();
+    let appended = batch_from_csv(
+        &segment.snapshot().unwrap()[0].schema(),
+        "event_hour,event_type,duration_ms,session\n2026-10-29 13,click,999,new\n",
+    );
+    segment.append(appended, 1).unwrap();
+    let plan = query.plan(df).await.unwrap();
+    assert_eq!(extract_query_path(&plan).indexed_segments, 2);
+    let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        fla189_rows(&batches),
+        vec![vec!["click", "4"], vec!["view", "3"]]
+    );
+    let aliases = "SELECT (SELECT COUNT(*) FROM events a WHERE a.event_hour >= '2026-10-29 13') AS a,(SELECT COUNT(*) FROM events b WHERE b.event_hour >= '2026-10-29 13') AS b";
+    assert_eq!(
+        fla189_rows(&query.collect(aliases).await.unwrap()),
+        vec![vec!["7", "7"]]
+    );
+    assert_eq!(
+        fla90_scalar_i64(&h.execute_sql("SELECT COUNT(*) FROM events").await),
+        8
+    );
+    query.lifetime.cancel();
+    fla189_assert_lifetime_error(
+        query.collect(sql).await.unwrap_err(),
+        rust_olap::read_lifetime::ReadLifetimeError::Cancelled,
+    );
+    let expired = ManagedQuery::begin(&h.ctx, Some(std::time::Duration::from_secs(1)))
+        .await
+        .unwrap();
+    let df = expired.sql(sql).await.unwrap();
+    let plan = df.create_physical_plan().await.unwrap();
+    assert_eq!(extract_query_path(&plan).indexed_segments, 2);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    fla189_assert_lifetime_error(
+        datafusion::physical_plan::collect(Arc::clone(&plan), h.ctx.task_ctx())
+            .await
+            .unwrap_err()
+            .into(),
+        rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded,
+    );
+    fla189_assert_lifetime_error(
+        datafusion::physical_plan::collect(plan, expired.ctx.task_ctx())
+            .await
+            .unwrap_err()
+            .into(),
+        rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_http_managed_streaming_uses_sealed_indexes() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    for hot in ["", FLA189_HOT] {
+        let h = fla189_harness(hot, true, false).await;
+        let state = http_api::AppState {
+            ctx: h.ctx.clone(),
+            catalog: Arc::clone(&h.catalog),
+            start_time: std::time::Instant::now(),
+            ingestion_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            task_health: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            recovery: rust_olap::health::new_recovery_registry(),
+            query_timeout: std::time::Duration::from_secs(30),
+            metrics_handle: None,
+        };
+        let sql = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
+        let response = http_api::create_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/query/sql")
+                    .header("content-type", "application/json")
+                    .header("X-Include-Stats", "true")
+                    .body(Body::from(serde_json::json!({"sql": sql}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            response["query_stats"]["segments_indexed"], 2,
+            "HTTP must report actual sealed index contribution: {response}"
+        );
+        let first = if hot.is_empty() { 1 } else { 2 };
+        assert_eq!(
+            response["result_table"]["rows"],
+            serde_json::json!([
+                ["2026-10-29 13", "click", first],
+                ["2026-10-29 13", "view", 1],
+                ["2026-10-29 14", "click", 1],
+                ["2026-10-29 14", "view", first],
+                ["2026-10-29 15", "click", 1]
+            ])
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
+    let h = fla189_harness(FLA189_HOT, true, false).await;
+    let query = rust_olap::managed_query::ManagedQuery::begin(&h.ctx, None)
+        .await
+        .unwrap();
+    let sql = "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY event_type ORDER BY event_type";
+    let df = query.sql(sql).await.unwrap();
+    let source = h.mutable_segment.as_ref().unwrap();
+    let provider = h.mutable_provider.as_ref().unwrap();
+    let (captured, offset) = source.freeze_capture().unwrap();
+    let schema = captured.to_vec()[0].schema();
+    let config = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .star_tree_config()
+        .cloned();
+    let metadata = rust_olap::ingestion::flush::flush_batches(
+        captured.to_vec(),
+        "events",
+        &h._tmp.path().join("data"),
+        schema,
+        config.as_ref(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        offset,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let _publication = provider.publication_fence().lock().unwrap();
+        provider.stage_flush_unfenced(source, &metadata.id).unwrap();
+        let mut catalog = h.catalog.write().unwrap();
+        catalog.add_segment("events", metadata).unwrap();
+        catalog.save().unwrap();
+    }
+    provider
+        .finish_flush(&h.catalog, "events", source, || Ok(()))
+        .unwrap();
+    assert_eq!(source.num_rows(), 0);
+    let plan = query.plan(df).await.unwrap();
+    assert_eq!(
+        extract_query_path(&plan).indexed_segments,
+        2,
+        "old admission retains original sealed membership"
+    );
+    let result = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        fla189_rows(&result),
+        vec![vec!["click", "4"], vec!["view", "3"]]
+    );
+    let new_info = h.query_path(sql).await;
+    assert_eq!(
+        new_info.indexed_segments, 3,
+        "fresh admission includes newly sealed index"
+    );
+    assert_eq!(
+        fla189_rows(&h.execute_sql(sql).await),
+        vec![vec!["click", "4"], vec!["view", "3"]],
+        "publication must transfer hot ownership exactly once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_nullable_count_and_mutable_invalidation() {
+    let mut builder = OptimizationTestHarness::builder()
+        .managed()
+        .table("t", "country,device,browser,page_url,duration_ms\nUS,mobile,Chrome,/a,10\nUS,mobile,Chrome,/b,\n")
+        .star_tree_config(clickstream_star_tree_config())
+        .mutable_segment("country,device,browser,page_url,duration_ms\nUS,mobile,Chrome,/a,20\nUS,mobile,Chrome,/b,\n");
+    builder.upsert_mutable = true;
+    let h = builder.build().await;
+    let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
+    let raw = h.execute_sql("SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE page_url IN ('/a','/b')").await;
+    println!(
+        "FLA189 nullable raw={:?} hot_nulls={:?}",
+        fla189_rows(&raw),
+        h.mutable_segment
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .iter()
+            .map(|b| b.column(4).null_count())
+            .collect::<Vec<_>>()
+    );
+    let direct = h.ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    println!("FLA189 nullable direct_index={:?}", fla189_rows(&direct));
+    assert_eq!(fla189_rows(&raw), vec![vec!["2", "4", "30"]]);
+    let query = rust_olap::managed_query::ManagedQuery::begin(&h.ctx, None)
+        .await
+        .unwrap();
+    let df = query.sql(sql).await.unwrap();
+    h.mutable_segment
+        .as_ref()
+        .unwrap()
+        .invalidate_row(0)
+        .unwrap();
+    let plan = query.plan(df).await.unwrap();
+    assert_eq!(extract_query_path(&plan).indexed_segments, 1);
+    let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        fla189_rows(&batches),
+        vec![vec!["2", "4", "30"]],
+        "admitted validity must survive later invalidation and COUNT(column) must exclude NULL"
+    );
+    let info = h.query_path(sql).await;
+    assert_eq!(
+        info.indexed_segments, 1,
+        "unmodified sealed index remains eligible"
+    );
+    assert_eq!(
+        fla189_rows(&h.execute_sql(sql).await),
+        vec![vec!["1", "3", "10"]],
+        "fresh admission must exclude invalidated hot row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
+    let h = fla189_harness(FLA189_HOT, true, false).await;
+    let query = rust_olap::managed_query::ManagedQuery::begin(&h.ctx, None)
+        .await
+        .unwrap();
+    let sql = "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'";
+    let df = query.sql(sql).await.unwrap();
+    let id = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("events")
+        .unwrap()
+        .segments()[0]
+        .id
+        .clone();
+    let path = h
+        ._tmp
+        .path()
+        .join("data/tables/events")
+        .join(id)
+        .join("valid_docs.bitmap");
+    let bitmap = roaring::RoaringBitmap::from_iter([0, 1]);
+    bitmap
+        .serialize_into(std::fs::File::create(path).unwrap())
+        .unwrap();
+    let plan = query.plan(df).await.unwrap();
+    assert_eq!(
+        extract_query_path(&plan).indexed_segments,
+        2,
+        "all-valid admission retains both indexes despite a later bitmap"
+    );
+    let result = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        fla90_scalar_i64(&result),
+        7,
+        "physical planning must not recapture later disk validity"
+    );
+    let fresh = h.query_path(sql).await;
+    assert_eq!(
+        fresh.indexed_segments, 1,
+        "fresh admission must not index invalidated sealed rows"
+    );
+    assert_eq!(fla90_scalar_i64(&h.execute_sql(sql).await), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_managed_derived_hour_index_and_hot_full_schema() {
+    let h = OptimizationTestHarness::builder()
+        .managed()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .mutable_segment(FLA93_MUTABLE_ROWS)
+        .build()
+        .await;
+    let sql = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-06-10 07' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
+    let info = h.query_path(sql).await;
+    assert_eq!(info.path, QueryPath::SegmentQuery);
+    assert_eq!(info.indexed_segments, 1);
+    assert_eq!(
+        fla189_rows(&h.execute_sql(sql).await),
+        vec![
+            vec!["2026-06-10 07", "click", "2"],
+            vec!["2026-06-10 07", "view", "1"],
+            vec!["2026-06-10 08", "view", "1"],
+            vec!["2026-06-10 09", "click", "1"],
+            vec!["2026-06-10 09", "view", "1"],
+        ]
+    );
+    let count = "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-06-10 07'";
+    assert_eq!(h.query_path(count).await.indexed_segments, 1);
+    assert_eq!(fla90_scalar_i64(&h.execute_sql(count).await), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla189_direct_extension_plan_keeps_original_admitted_deadline() {
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+    let h = fla189_harness(FLA189_HOT, true, false).await;
+    let query = rust_olap::managed_query::ManagedQuery::begin(
+        &h.ctx,
+        Some(std::time::Duration::from_secs(1)),
+    )
+    .await
+    .unwrap();
+    let planner =
+        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SegmentQueryPlanner::new(
+            Arc::clone(&h.catalog),
+            h._tmp.path().join("data"),
+            Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+                64 * 1024 * 1024,
+            )),
+            None,
+            None,
+            None,
+        ))]);
+    let state = query.ctx.state();
+    let mut plans = Vec::new();
+    for sql in [
+        "SELECT COUNT(*) FROM events",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14'",
+    ] {
+        let logical = query.sql(sql).await.unwrap().into_optimized_plan().unwrap();
+        let plan = planner
+            .create_physical_plan(&logical, &state)
+            .await
+            .unwrap();
+        assert!(matches!(
+            extract_query_path(&plan).path,
+            QueryPath::SegmentQuery | QueryPath::MetadataOnly
+        ));
+        plans.push(plan);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    for plan in plans {
+        fla189_assert_lifetime_error(
+            datafusion::physical_plan::collect(plan, h.ctx.task_ctx())
+                .await
+                .unwrap_err()
+                .into(),
+            rust_olap::read_lifetime::ReadLifetimeError::DeadlineExceeded,
+        );
+    }
+}
+
+fn fla189_assert_lifetime_error(
+    error: anyhow::Error,
+    expected: rust_olap::read_lifetime::ReadLifetimeError,
+) {
+    assert!(
+        error.chain().any(|cause| cause
+            .downcast_ref::<rust_olap::read_lifetime::ReadLifetimeError>()
+            == Some(&expected)),
+        "expected typed {expected:?}, got: {error:#}"
+    );
+}
+
+const FLA191_SEALED: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,,a\n";
+const FLA191_HOT: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,20,a\nUS,mobile,Chrome,/b,,b\n";
+
+fn fla191_config() -> StarTreeConfig {
+    let mut config = clickstream_star_tree_config();
+    config.metric_aggregations.push(MetricAggregation {
+        column: "session".to_owned(),
+        functions: vec![AggregationFunction::DistinctCountHll],
+    });
+    config
+}
+
+fn fla191_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fla191")
+        .join(name)
+}
+
+fn fla191_raw_batch() -> datafusion::arrow::record_batch::RecordBatch {
+    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(fla191_fixture("raw.parquet")).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+}
+
+fn fla191_star_count(
+    index: &rust_olap::star_tree::builder::StarTreeIndex,
+    column: &str,
+) -> anyhow::Result<datafusion::arrow::record_batch::RecordBatch> {
+    rust_olap::star_tree::query::StarTreeQuerier::new(index).query(
+        &[],
+        &[],
+        &[],
+        &[],
+        &[(column.to_owned(), AggregationFunction::Count)],
+    )
+}
+
+fn fla191_request(column: &str) -> rust_olap::segment_query::AggregationRequest {
+    rust_olap::segment_query::AggregationRequest {
+        group_by: vec![],
+        aggregates: vec![rust_olap::segment_query::AggregateExpr {
+            column: column.to_owned(),
+            function: rust_olap::segment_query::AggFunction::Count,
+        }],
+        predicates: vec![],
+        range_predicates: vec![],
+        exclusion_predicates: vec![],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed() {
+    for managed in [false, true] {
+        let mut builder = OptimizationTestHarness::builder()
+            .table("t", FLA191_SEALED)
+            .star_tree_config(fla191_config())
+            .mutable_segment(FLA191_HOT);
+        if managed {
+            builder = builder.managed();
+        }
+        let h = builder.build().await;
+        let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+            .id
+            .clone();
+        let path = h
+            ._tmp
+            .path()
+            .join("data/tables/t")
+            .join(id)
+            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+        std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+        let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
+        h.assert_scan_fallback(sql).await;
+        assert_eq!(
+            fla189_rows(&h.execute_sql(sql).await),
+            vec![vec!["2", "4", "30"]]
+        );
+        let unaffected = "SELECT COUNT(*),SUM(duration_ms),DISTINCTCOUNTHLL(session) FROM t WHERE country = 'US'";
+        h.ctx
+            .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        h.assert_partial_index(unaffected).await;
+        assert_eq!(
+            fla189_rows(&h.execute_sql(unaffected).await),
+            vec![vec!["4", "30", "2"]],
+            "legacy COUNT(*)/SUM/HLL remain accelerated and hot HLL merges"
+        );
+    }
+}
+
+#[test]
+fn fla191_legacy_round_trip_never_certifies_and_atomic_cache_replacement_reloads() {
+    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("star_tree.idx");
+    std::fs::copy(fla191_fixture("legacy-star-tree.idx"), &path).unwrap();
+    let cache = rust_olap::index_cache::StarTreeIndexCache::new(1024 * 1024);
+    let legacy = cache.get_or_load(&path).unwrap();
+    assert!(
+        fla191_star_count(&legacy, "duration_ms").is_err(),
+        "genuine old artifact contains wrong COUNT(column), must reject direct service"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[fla191_star_count(&legacy, "*").unwrap()]),
+        2
+    );
+    let rewritten = root.path().join("legacy-rewritten.idx");
+    legacy.write_to(&rewritten).unwrap();
+    let reread = StarTreeIndex::read_from(&rewritten).unwrap();
+    assert!(
+        fla191_star_count(&reread, "duration_ms").is_err(),
+        "read-write cannot certify precomputed wrong states"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[fla191_star_count(&reread, "*").unwrap()]),
+        2
+    );
+    let corrected = StarTreeBuilder::build(&[fla191_raw_batch()], &fla191_config()).unwrap();
+    let replacement = root.path().join("replacement.idx");
+    corrected.write_to(&replacement).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::File::open(&replacement)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let current = cache.get_or_load(&path).unwrap();
+    assert!(
+        !Arc::ptr_eq(&legacy, &current),
+        "same path and mtime replacement must refresh cached capability and states"
+    );
+    assert_eq!(cache.miss_count(), 2);
+    assert_eq!(
+        fla90_scalar_i64(&[fla191_star_count(&current, "duration_ms").unwrap()]),
+        1
+    );
+    assert!(
+        fla191_star_count(&legacy, "duration_ms").is_err(),
+        "old lazy Arc cannot acquire the replacement's certification"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[fla191_star_count(&legacy, "*").unwrap()]),
+        2
+    );
+}
+
+#[test]
+fn fla191_foreign_iceberg_segment_respects_artifact_count_capability() {
+    use rust_olap::iceberg_startree::segment::IcebergStarTreeSegment;
+    use rust_olap::segment_query::Segment;
+    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+    let legacy = IcebergStarTreeSegment::new(
+        Arc::from("lake.bench.events"),
+        rust_olap::index_catalog::SnapshotId(17),
+        Arc::new(StarTreeIndex::read_from(&fla191_fixture("legacy-star-tree.idx")).unwrap()),
+        fla191_config(),
+    );
+    assert!(
+        !legacy.can_use_index(&fla191_request("duration_ms")),
+        "foreign admission cannot trust legacy COUNT(column)"
+    );
+    assert!(legacy.query(&fla191_request("duration_ms")).is_err());
+    assert!(legacy.can_use_index(&fla191_request("*")));
+    assert_eq!(
+        fla90_scalar_i64(&[legacy.query(&fla191_request("*")).unwrap()]),
+        2
+    );
+    let corrected = IcebergStarTreeSegment::new(
+        Arc::from("lake.bench.events"),
+        rust_olap::index_catalog::SnapshotId(17),
+        Arc::new(StarTreeBuilder::build(&[fla191_raw_batch()], &fla191_config()).unwrap()),
+        fla191_config(),
+    );
+    assert!(corrected.can_use_index(&fla191_request("duration_ms")));
+    assert_eq!(
+        fla90_scalar_i64(&[corrected.query(&fla191_request("duration_ms")).unwrap()]),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_cube_genuine_legacy_rejects_count_and_native_scan_is_exact() {
+    use rust_olap::segment_query::Segment;
+    let request = fla191_request("duration_ms");
+    let config = fla191_config();
+    assert!(
+        rust_olap::cube_index::CubeQuerier::query(
+            &fla191_fixture("legacy-cube.parquet"),
+            &request,
+            &config.dimensions_split_order
+        )
+        .is_err(),
+        "direct cube reader must reject legacy count states"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
+            &fla191_fixture("legacy-cube.parquet"),
+            &fla191_request("*"),
+            &config.dimensions_split_order
+        )
+        .unwrap()]),
+        2
+    );
+    let root = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fla191_fixture("raw.parquet"),
+        root.path().join("data.parquet"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fla191_fixture("legacy-cube.parquet"),
+        root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+    )
+    .unwrap();
+    let segment = Arc::new(
+        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
+            root.path().to_owned(),
+            fla191_raw_batch().schema(),
+            None,
+            Some(config.clone()),
+            None,
+            2,
+        ),
+    );
+    assert!(
+        !segment.can_use_index(&request),
+        "unprepared capability cannot claim cube acceleration"
+    );
+    Arc::clone(&segment)
+        .prepare_scan_provider(&request)
+        .await
+        .unwrap();
+    assert!(
+        !segment.can_use_index(&request),
+        "genuine legacy cube count must take common raw reader"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
+        1
+    );
+    let cube =
+        rust_olap::cube_index::CubeIndexBuilder::build(&[fla191_raw_batch()], &config).unwrap();
+    let replacement = root.path().join("replacement.parquet");
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&replacement).unwrap(),
+        cube.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&cube).unwrap();
+    writer.close().unwrap();
+    std::fs::rename(
+        replacement,
+        root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+    )
+    .unwrap();
+    let corrected = Arc::new(
+        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
+            root.path().to_owned(),
+            fla191_raw_batch().schema(),
+            None,
+            Some(config),
+            None,
+            2,
+        ),
+    );
+    Arc::clone(&corrected)
+        .prepare_scan_provider(&request)
+        .await
+        .unwrap();
+    assert!(
+        corrected.can_use_index(&request),
+        "rebuilt cube count must actually accelerate"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[corrected.query_async(&request).await.unwrap()]),
+        1
+    );
+    assert!(
+        !segment.can_use_index(&request),
+        "old segment's exact cube generation must retain legacy capability"
+    );
+}
+
+#[test]
+fn fla191_count_column_hash_change_does_not_invalidate_unaffected_configs() {
+    let mut config = fla191_config();
+    assert_ne!(
+        config.config_hash(),
+        "8bfd74eccf648eb0ab9f547db40bf6bd3b766f71752da6560bb86c73864dbcce",
+        "COUNT(column) semantics change should schedule a rebuild of this old config"
+    );
+    for metric in &mut config.metric_aggregations {
+        if metric.column != "*" {
+            metric
+                .functions
+                .retain(|function| *function != AggregationFunction::Count);
+        }
+    }
+    assert_eq!(
+        config.config_hash(),
+        "de8a0803fe811be2c91d79dd2e907ef7a02ed5738a8d64f34d0c89d9edc94161",
+        "COUNT(*)/SUM/HLL-only config hashes must remain byte-for-byte compatible"
+    );
+}
+
+fn fla191_write_cube(path: &Path, batch: &datafusion::arrow::record_batch::RecordBatch) {
+    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+    let source = fla191_raw_batch();
+    let mut columns = source.columns().to_vec();
+    columns[4] = Arc::new(Int64Array::from(vec![None::<i64>, None]));
+    columns[5] = Arc::new(StringArray::from(vec![Some("a"), None]));
+    let all_null =
+        datafusion::arrow::record_batch::RecordBatch::try_new(source.schema(), columns).unwrap();
+    let mut config = fla191_config();
+    config
+        .metric_aggregations
+        .last_mut()
+        .unwrap()
+        .functions
+        .push(AggregationFunction::Count);
+    let index = StarTreeBuilder::build(&[all_null.clone()], &config).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("corrected.idx");
+    index.write_to(&path).unwrap();
+    let restored = StarTreeIndex::read_from(&path).unwrap();
+    for (column, expected) in [("duration_ms", 0), ("session", 1), ("*", 2)] {
+        assert_eq!(
+            fla90_scalar_i64(&[fla191_star_count(&restored, column).unwrap()]),
+            expected,
+            "persisted corrected COUNT({column}) must ignore NULL for numeric and string inputs"
+        );
+    }
+    let cube = rust_olap::cube_index::CubeIndexBuilder::build(&[all_null], &config).unwrap();
+    let path = root.path().join("corrected.parquet");
+    fla191_write_cube(&path, &cube);
+    for (column, expected) in [("duration_ms", 0), ("session", 1), ("*", 2)] {
+        assert_eq!(
+            fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
+                &path,
+                &fla191_request(column),
+                &config.dimensions_split_order
+            )
+            .unwrap()]),
+            expected
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_cube_malformed_count_marker_fails_closed_before_raw_or_union() {
+    use rust_olap::segment_query::Segment;
+    let config = fla191_config();
+    let cube =
+        rust_olap::cube_index::CubeIndexBuilder::build(&[fla191_raw_batch()], &config).unwrap();
+    let mut fields = cube.schema().fields().to_vec();
+    let column = cube.schema().index_of("duration_ms_COUNT").unwrap();
+    assert_eq!(
+        fields[column]
+            .metadata()
+            .get("flaredb.count_column_semantics")
+            .map(String::as_str),
+        Some("non_null_v1")
+    );
+    let mut metadata = fields[column].metadata().clone();
+    metadata.insert(
+        "flaredb.count_column_semantics".to_owned(),
+        "future_unknown_semantics".to_owned(),
+    );
+    fields[column] = Arc::new(fields[column].as_ref().clone().with_metadata(metadata));
+    let malformed = datafusion::arrow::record_batch::RecordBatch::try_new(
+        Arc::new(datafusion::arrow::datatypes::Schema::new(fields)),
+        cube.columns().to_vec(),
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME);
+    fla191_write_cube(&path, &malformed);
+    assert!(
+        rust_olap::cube_index::CubeQuerier::query(
+            &path,
+            &fla191_request("duration_ms"),
+            &config.dimensions_split_order
+        )
+        .is_err(),
+        "unknown marker must be rejected using original field schema"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
+            &path,
+            &fla191_request("*"),
+            &config.dimensions_split_order
+        )
+        .unwrap()]),
+        2,
+        "unrequested COUNT(column) marker must not invalidate COUNT(*)"
+    );
+    std::fs::copy(
+        fla191_fixture("raw-nonnull-nullable-schema.parquet"),
+        root.path().join("data.parquet"),
+    )
+    .unwrap();
+    let segment = Arc::new(
+        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
+            root.path().to_owned(),
+            fla191_raw_batch().schema(),
+            None,
+            Some(config),
+            None,
+            2,
+        ),
+    );
+    assert!(
+        segment
+            .prepare_scan_provider(&fla191_request("duration_ms"))
+            .await
+            .is_err(),
+        "unknown marker must fail even when this raw generation proves every value nonnull"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_managed_cube_min_diagnostic_uses_raw_path() {
+    let h = OptimizationTestHarness::builder()
+        .managed()
+        .table("t", FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .mutable_segment("")
+        .build()
+        .await;
+    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    let directory = h._tmp.path().join("data/tables/t").join(id);
+    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
+        .unwrap();
+    std::fs::copy(
+        fla191_fixture("legacy-cube.parquet"),
+        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+    )
+    .unwrap();
+    let sql = "SELECT MIN(duration_ms) FROM t WHERE country = 'US'";
+    let path = h.query_path(sql).await;
+    assert_eq!(path.path, QueryPath::SegmentQuery);
+    assert_eq!(
+        path.indexed_segments, 0,
+        "managed native planner does not select cube indexes"
+    );
+    let managed = fla90_scalar_i64(&h.execute_sql(sql).await);
+    assert_eq!(managed, 10, "managed fallback MIN must ignore NULL");
+    let mut min = fla191_request("duration_ms");
+    min.aggregates[0].function = rust_olap::segment_query::AggFunction::Min;
+    let direct = fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
+        &fla191_fixture("legacy-cube.parquet"),
+        &min,
+        &fla191_config().dimensions_split_order,
+    )
+    .unwrap()]);
+    println!(
+        "FLA192 bounded MIN diagnostic raw_oracle=10 managed={managed} direct_legacy_cube={direct} managed_path={path:?}; cube NULL MIN tracked separately, COUNT marker certifies no MIN semantics"
+    );
+}
+
+fn fla191_read_raw(name: &str) -> datafusion::arrow::record_batch::RecordBatch {
+    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(fla191_fixture(name)).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
+    use rust_olap::segment_query::Segment;
+    use rust_olap::star_tree::builder::StarTreeIndex;
+    for cube in [false, true] {
+        for (raw_file, legacy_file, expected_index, expected_count) in [
+            (
+                "raw-nonnull-required-schema.parquet",
+                "legacy-nonnull",
+                true,
+                2,
+            ),
+            (
+                "raw-nonnull-nullable-schema.parquet",
+                "legacy-nonnull",
+                true,
+                2,
+            ),
+            (
+                "raw-nonnull-unknown-statistics.parquet",
+                "legacy-nonnull",
+                false,
+                2,
+            ),
+            ("raw.parquet", "legacy", false, 1),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
+            let filename = if cube {
+                rust_olap::cube_index::CUBE_INDEX_FILENAME
+            } else {
+                rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME
+            };
+            let legacy = format!(
+                "{legacy_file}-{}",
+                if cube {
+                    "cube.parquet"
+                } else {
+                    "star-tree.idx"
+                }
+            );
+            std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
+            let config = fla191_config();
+            let segment = Arc::new(
+                rust_olap::parquet_segment::ParquetSegment::with_cube_config(
+                    root.path().to_owned(),
+                    fla191_read_raw(raw_file).schema(),
+                    (!cube).then(|| config.clone()),
+                    cube.then_some(config),
+                    None,
+                    2,
+                ),
+            );
+            let request = fla191_request("duration_ms");
+            assert!(
+                !segment.can_use_index(&request),
+                "capability check must be conservative and perform no lazy IO before prepare"
+            );
+            Arc::clone(&segment)
+                .prepare_scan_provider(&request)
+                .await
+                .unwrap();
+            assert_eq!(
+                segment.can_use_index(&request),
+                expected_index,
+                "cube={cube}, raw={raw_file}: schema-required or exact zero metadata permits this file only; unknown/positive must scan"
+            );
+            assert_eq!(
+                fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
+                expected_count
+            );
+            if !cube && expected_index {
+                let index = StarTreeIndex::read_from(&root.path().join(filename)).unwrap();
+                assert!(
+                    fla191_star_count(&index, "duration_ms").is_err(),
+                    "source proof must not mutate a legacy artifact's persistent certification"
+                );
+                let rewritten = root.path().join("rewritten.idx");
+                index.write_to(&rewritten).unwrap();
+                assert!(
+                    fla191_star_count(
+                        &StarTreeIndex::read_from(&rewritten).unwrap(),
+                        "duration_ms"
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_mixed_legacy_files_do_not_share_nonnull_proof() {
+    for managed in [false, true] {
+        let mut builder = OptimizationTestHarness::builder()
+            .table("t", "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n")
+            .extra_segment(FLA191_SEALED).star_tree_config(fla191_config());
+        if managed {
+            builder = builder.managed();
+        }
+        let h = builder.build().await;
+        let ids: Vec<_> = h
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .unwrap()
+            .segments()
+            .iter()
+            .map(|segment| segment.id.clone())
+            .collect();
+        for (id, fixture) in ids
+            .iter()
+            .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
+        {
+            std::fs::copy(
+                fla191_fixture(fixture),
+                h._tmp
+                    .path()
+                    .join("data/tables/t")
+                    .join(id)
+                    .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            )
+            .unwrap();
+        }
+        let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
+        let path = h.query_path(sql).await;
+        assert_eq!(path.path, QueryPath::SegmentQuery);
+        assert_eq!(
+            (path.indexed_segments, path.scan_segments),
+            (1, 1),
+            "one proven nonnull file cannot bless its nullable sibling: {path:?}"
+        );
+        assert_eq!(
+            fla189_rows(&h.execute_sql(sql).await),
+            vec![vec!["3", "4", "40"]]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fla191_selected_cube_input_owns_generation_across_cache_refresh() {
+    use rust_olap::segment_query::Segment;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME);
+    let config = fla191_config();
+    let cube =
+        rust_olap::cube_index::CubeIndexBuilder::build(&[fla191_raw_batch()], &config).unwrap();
+    fla191_write_cube(&path, &cube);
+    std::fs::copy(
+        fla191_fixture("raw.parquet"),
+        root.path().join("data.parquet"),
+    )
+    .unwrap();
+    let segment = Arc::new(
+        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
+            root.path().to_owned(),
+            fla191_raw_batch().schema(),
+            None,
+            Some(config.clone()),
+            None,
+            2,
+        ),
+    );
+    let request = fla191_request("duration_ms");
+    Arc::clone(&segment)
+        .prepare_scan_provider(&request)
+        .await
+        .unwrap();
+    let old = segment.cube_index_info(&request).unwrap();
+    assert!(
+        !old.leases.is_empty(),
+        "selected immutable cube must own its lifetime, not borrow cache ownership"
+    );
+    let replacement = root.path().join("replacement.parquet");
+    let cube = rust_olap::cube_index::CubeIndexBuilder::build(
+        &[fla191_read_raw("raw-nonnull-nullable-schema.parquet")],
+        &config,
+    )
+    .unwrap();
+    fla191_write_cube(&replacement, &cube);
+    std::fs::rename(replacement, &path).unwrap();
+    Arc::clone(&segment)
+        .prepare_scan_provider(&request)
+        .await
+        .unwrap();
+    let current = segment.cube_index_info(&request).unwrap();
+    assert_ne!(
+        old.path, current.path,
+        "each selected input must name its exact leased generation"
+    );
+    assert_eq!(
+        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
+            &current.path,
+            &request,
+            &current.dimensions
+        )
+        .unwrap()]),
+        2
+    );
+    drop(current);
+    drop(segment);
+    assert_eq!(
+        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
+            &old.path,
+            &request,
+            &old.dimensions
+        )
+        .unwrap()]),
+        1,
+        "cache refresh and segment drop must not retire another plan's old selected cube lease"
+    );
 }

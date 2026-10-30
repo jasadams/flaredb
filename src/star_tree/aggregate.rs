@@ -129,12 +129,13 @@ impl MetricAccumulator {
         }
     }
 
-    /// Feed a single row value into the accumulator. For `COUNT`, the
-    /// `source_array` and `row_idx` are unused — we just count rows.
+    /// Count all rows for COUNT(*), and only valid source values for COUNT(column).
     fn accumulate(&mut self, source_array: Option<&dyn Array>, row_idx: usize) -> Result<()> {
         match self {
             Self::Count { value } => {
-                *value += 1;
+                if source_array.is_none_or(|array| array.is_valid(row_idx)) {
+                    *value += 1;
+                }
             }
             Self::Hll { sketch } => {
                 let arr = source_array.expect("HLL metric must have a source array");

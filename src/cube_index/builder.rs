@@ -125,11 +125,14 @@ fn build_output_schema(dimensions: &[String], metrics: &[ResolvedMetric]) -> Sch
         fields.push(Field::new(dim, DataType::Utf8, true));
     }
     for metric in metrics {
-        fields.push(Field::new(
-            &metric.output_name,
-            metric.output_type.clone(),
-            true,
-        ));
+        let field = Field::new(&metric.output_name, metric.output_type.clone(), true);
+        fields.push(
+            if metric.function == AggregationFunction::Count && metric.source_col_idx.is_some() {
+                super::capabilities::certify_count_field(field)
+            } else {
+                field
+            },
+        );
     }
     Arc::new(Schema::new(fields))
 }
@@ -215,8 +218,13 @@ fn aggregate_group(
 
     for metric in metrics {
         let value = match metric.function {
-            #[allow(clippy::cast_possible_wrap)]
-            AggregationFunction::Count => MetricValue::Int64(rows.len() as i64),
+            AggregationFunction::Count => {
+                let count = metric.source_col_idx.map_or(rows.len(), |index| {
+                    let column = batch.column(index);
+                    rows.iter().filter(|&&row| column.is_valid(row)).count()
+                });
+                MetricValue::Int64(i64::try_from(count)?)
+            }
             AggregationFunction::Sum => {
                 let col_idx = metric
                     .source_col_idx

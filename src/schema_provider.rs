@@ -75,6 +75,11 @@ pub struct NativeAdmittedTable {
     pub provider: Arc<dyn TableProvider>,
     pub segment_cache: Arc<RwLock<HashMap<String, Arc<ParquetSegment>>>>,
     pub has_mutable_override: bool,
+    /// Same immutable Arrow capture used by the admitted raw provider.
+    pub(crate) hot_batches: Option<(
+        datafusion::arrow::datatypes::SchemaRef,
+        Arc<Vec<datafusion::arrow::record_batch::RecordBatch>>,
+    )>,
     pub owned_table: Option<Arc<iceberg::table::Table>>,
     pub local_leases: HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
 }
@@ -89,7 +94,6 @@ impl fmt::Debug for NativeAdmittedTable {
 #[derive(Debug)]
 pub(crate) struct BoundNativeProvider {
     pub(crate) metadata: crate::catalog::TableMetadata,
-    pub(crate) has_mutable_override: bool,
     inner: Arc<dyn TableProvider>,
     lifetime: Arc<crate::read_lifetime::ReadLifetime>,
 }
@@ -100,10 +104,9 @@ impl BoundNativeProvider {
         metadata: crate::catalog::TableMetadata,
     ) -> Arc<dyn TableProvider> {
         Arc::new(Self {
+            metadata,
             inner,
             lifetime,
-            metadata,
-            has_mutable_override: false,
         })
     }
 }
@@ -529,6 +532,10 @@ impl OlapSchema {
                 .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>()
                 .is_some()
         });
+        let admitted_hot_batches = override_provider
+            .as_ref()
+            .filter(|_| has_mutable_override)
+            .map(|provider| (provider.schema(), Arc::new(hot_batches.clone())));
         let provider = if let Some(provider) = override_provider {
             if let Some(mutable) = provider
                 .downcast_ref::<crate::ingestion::mutable_table_provider::MutableTableProvider>(
@@ -549,12 +556,12 @@ impl OlapSchema {
         };
         let provider = Arc::new(BoundNativeProvider {
             metadata: table.clone(),
-            has_mutable_override,
             inner: provider,
             lifetime: Arc::clone(lifetime),
         });
         lifetime.check()?;
         Ok(NativeAdmittedTable {
+            hot_batches: admitted_hot_batches,
             owned_table: None,
             catalog: snapshot,
             bitmaps,

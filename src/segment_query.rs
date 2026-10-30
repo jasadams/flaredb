@@ -179,6 +179,14 @@ pub struct AggregationRequest {
     pub exclusion_predicates: Vec<ExclusionPredicate>,
 }
 
+impl AggregationRequest {
+    pub(crate) fn has_column_count(&self) -> bool {
+        self.aggregates
+            .iter()
+            .any(|aggregate| aggregate.function == AggFunction::Count && aggregate.column != "*")
+    }
+}
+
 // ─── Metadata-only detection ────────────────────────────────────────────
 
 /// Detect an unfiltered, ungrouped `COUNT(*)` request.
@@ -260,6 +268,15 @@ pub trait Segment: Send + Sync {
         execution: crate::query_exec::ScanExecutionContext,
     ) -> Result<RecordBatch> {
         self.query_async_with_execution(&request, &execution).await
+    }
+
+    /// Exact, snapshot-bound raw-data proof that requested columns contain no NULLs.
+    /// This is transient query evidence and must never certify persisted index bytes.
+    fn count_column_proofs(
+        &self,
+        _request: &AggregationRequest,
+    ) -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
     }
 
     /// Whether this segment can fully answer the request from its index.
@@ -353,6 +370,23 @@ pub trait Segment: Send + Sync {
 pub struct CubeIndexInfo {
     pub path: std::path::PathBuf,
     pub dimensions: Vec<String>,
+    /// Owners of the selected cube and any raw-data proof generation.
+    pub leases: Vec<Arc<crate::file_lifetime::FileLease>>,
+    /// Transient exact raw-data evidence, never persisted capability metadata.
+    pub count_proofs: std::collections::HashSet<String>,
+}
+
+impl CubeIndexInfo {
+    /// Construct an unleased custom-provider input without certifying legacy states.
+    #[must_use]
+    pub fn new(path: std::path::PathBuf, dimensions: Vec<String>) -> Self {
+        Self {
+            path,
+            dimensions,
+            leases: Vec::new(),
+            count_proofs: std::collections::HashSet::new(),
+        }
+    }
 }
 
 // ─── Shared helpers ─────────────────────────────────────────────────────

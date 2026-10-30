@@ -865,9 +865,6 @@ impl StarTreeOptimizer {
             && let Some(bound) =
                 provider.downcast_ref::<crate::schema_provider::BoundNativeProvider>()
         {
-            if bound.has_mutable_override {
-                return Ok(ConfigLookup::None);
-            }
             let table = &bound.metadata;
             return Ok(table.star_tree_config.as_ref().map_or_else(
                 || ConfigLookup::NonStarTree {

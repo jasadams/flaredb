@@ -48,6 +48,19 @@ pub fn all_aggs_covered(request: &AggregationRequest, config: &StarTreeConfig) -
     })
 }
 
+/// Artifact capability is independent of config coverage and rebuild scheduling.
+pub(crate) fn index_supports_request(
+    index: &StarTreeIndex,
+    request: &AggregationRequest,
+    proofs: &HashSet<String>,
+) -> bool {
+    request.aggregates.iter().all(|aggregate| {
+        index.supports_metric(&aggregate.column, aggregate.function.into())
+            || (aggregate.function == crate::segment_query::AggFunction::Count
+                && proofs.contains(&aggregate.column))
+    })
+}
+
 /// Whether every GROUP BY column in `request` is a star-tree dimension.
 #[must_use]
 pub fn all_group_by_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
@@ -130,7 +143,15 @@ pub fn query_star_tree_index(
     index: &StarTreeIndex,
     request: &AggregationRequest,
 ) -> Result<RecordBatch> {
-    let querier = StarTreeQuerier::new(index);
+    query_star_tree_index_with_count_proofs(index, request, &HashSet::new())
+}
+
+pub(crate) fn query_star_tree_index_with_count_proofs(
+    index: &StarTreeIndex,
+    request: &AggregationRequest,
+    proofs: &HashSet<String>,
+) -> Result<RecordBatch> {
+    let querier = StarTreeQuerier::with_count_proofs(index, proofs);
 
     let predicates: Vec<DimensionPredicate> = request
         .predicates

@@ -18,16 +18,18 @@
 //! to the resolved snapshot, and [`Segment::can_use_index`] re-confirms
 //! serviceability per request.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::TableProvider as _;
 
 use crate::index_catalog::SnapshotId;
 use crate::segment_query::{AggregationRequest, Segment};
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::StarTreeConfig;
-use crate::star_tree::serve::{can_serve_star_tree, query_star_tree_index};
+use crate::star_tree::serve::can_serve_star_tree;
 
 /// An index-only segment serving a foreign Iceberg snapshot's aggregations from
 /// a resident star-tree.
@@ -94,18 +96,42 @@ impl Segment for IcebergStarTreeSegment {
             .as_ref()
             .map(|provider| Arc::clone(provider) as Arc<dyn datafusion::catalog::TableProvider>))
     }
+    fn count_column_proofs(&self, request: &AggregationRequest) -> HashSet<String> {
+        let Some(fallback) = &self.fallback else {
+            return HashSet::new();
+        };
+        let schema = fallback.schema();
+        request
+            .aggregates
+            .iter()
+            .filter(|aggregate| {
+                aggregate.function == crate::segment_query::AggFunction::Count
+                    && aggregate.column != "*"
+                    && schema
+                        .field_with_name(&aggregate.column)
+                        .is_ok_and(|field| !field.is_nullable())
+            })
+            .map(|aggregate| aggregate.column.clone())
+            .collect()
+    }
+
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
         // Append-only Iceberg snapshot: no validity bitmap, no vacuous-range
         // elision needed (the optimizer already classified range predicates).
         // Re-confirm serviceability against the config via the shared gate.
         can_serve_star_tree(&self.config, request)
+            && crate::star_tree::serve::index_supports_request(
+                &self.star_tree,
+                request,
+                &self.count_column_proofs(request),
+            )
     }
 
     fn query(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         if let Some(token) = &self.lifetime {
             token.check()?;
         }
-        if !can_serve_star_tree(&self.config, request) {
+        if !self.can_use_index(request) {
             // The optimizer marked this servable but the request doesn't match
             // the config — fail loudly rather than scan (we have no Parquet
             // fallback, and a silent empty result would be wrong).
@@ -116,7 +142,12 @@ impl Segment for IcebergStarTreeSegment {
                 self.snapshot.0,
             ));
         }
-        let result = query_star_tree_index(&self.star_tree, request).with_context(|| {
+        let result = crate::star_tree::serve::query_star_tree_index_with_count_proofs(
+            &self.star_tree,
+            request,
+            &self.count_column_proofs(request),
+        )
+        .with_context(|| {
             format!(
                 "iceberg star-tree query failed for '{}' (snapshot {})",
                 self.table, self.snapshot.0
