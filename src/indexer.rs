@@ -20,7 +20,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 // ---------------------------------------------------------------------------
 
 /// A single index build/rebuild/delete job for the background indexer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IndexJob {
     pub table_name: String,
     pub segment_id: String,
@@ -31,7 +31,7 @@ pub struct IndexJob {
 ///
 /// Each variant carries the data needed to execute that specific action,
 /// keeping the `IndexJob` struct clean and avoiding optional fields.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum IndexAction {
     /// Build or rebuild a star-tree index.
     StarTree {
@@ -80,6 +80,8 @@ pub struct IndexerStatus {
 #[derive(Debug)]
 pub struct BackgroundIndexer {
     catalog: Arc<RwLock<Catalog>>,
+    provider_registry: Option<crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+    deferred_deletes: crate::compaction::DeferredDeleteQueue,
     data_dir: PathBuf,
     pending: Arc<Mutex<VecDeque<IndexJob>>>,
     shutdown: Arc<AtomicBool>,
@@ -94,12 +96,24 @@ pub struct BackgroundIndexer {
 }
 
 impl BackgroundIndexer {
+    /// Refresh active table providers under their existing publication fence.
+    #[must_use]
+    pub fn with_provider_registry(
+        mut self,
+        registry: crate::ingestion::mutable_table_provider::TableProviderRegistry,
+    ) -> Self {
+        self.provider_registry = Some(registry);
+        self
+    }
+
     /// Create a new `BackgroundIndexer` that is not yet running.
     ///
     /// Call [`start`] to spawn the background processing loop.
     pub fn new(catalog: Arc<RwLock<Catalog>>, data_dir: PathBuf) -> Self {
         Self {
             catalog,
+            provider_registry: None,
+            deferred_deletes: Arc::new(Mutex::new(Vec::new())),
             data_dir,
             pending: Arc::new(Mutex::new(VecDeque::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -159,9 +173,39 @@ impl BackgroundIndexer {
         let shutdown = Arc::clone(&self.shutdown);
         let completed = Arc::clone(&self.completed);
         let object_store_config = self.object_store_config.clone();
+        let deferred_deletes = Arc::clone(&self.deferred_deletes);
+        let provider_registry = self.provider_registry.clone();
 
         let handle = tokio::spawn(async move {
+            let cleanup_directory = data_dir.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                cleanup_interrupted_index_builds(&cleanup_directory)
+            })
+            .await;
+            if !matches!(cleanup, Ok(Ok(()))) {
+                tracing::error!("could not clean interrupted index builds: {cleanup:?}");
+            }
+            let mut next_retirement = std::time::Instant::now();
             loop {
+                if std::time::Instant::now() >= next_retirement {
+                    let drain_queue = Arc::clone(&deferred_deletes);
+                    let drain_config = object_store_config.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        crate::compaction::drain_deferred_deletes(
+                            &drain_queue,
+                            drain_config.as_deref(),
+                            Utc::now(),
+                            None,
+                            crate::compaction::RetirementMode::Unmanaged,
+                        );
+                    })
+                    .await
+                    {
+                        tracing::error!("index retirement drain panicked: {error}");
+                    }
+                    next_retirement =
+                        std::time::Instant::now() + std::time::Duration::from_secs(60);
+                }
                 // Try to pop the next job.
                 let job = {
                     let mut queue = pending.lock().expect("indexer pending queue lock poisoned");
@@ -178,7 +222,15 @@ impl BackgroundIndexer {
                     continue;
                 };
 
-                process_job(&catalog, &data_dir, object_store_config.as_deref(), &job).await;
+                process_job(
+                    &catalog,
+                    &data_dir,
+                    object_store_config.as_deref(),
+                    &job,
+                    &deferred_deletes,
+                    provider_registry.as_ref(),
+                )
+                .await;
                 completed.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -274,332 +326,777 @@ impl BackgroundIndexer {
 ///
 /// Index builds are best-effort: a failure for one segment should not prevent
 /// other segments from being indexed. Errors are logged to stderr.
-async fn process_job(
-    catalog: &Arc<RwLock<Catalog>>,
-    data_dir: &Path,
-    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-    job: &IndexJob,
-) {
-    let segment_dir = data_dir
-        .join("tables")
-        .join(&job.table_name)
-        .join(&job.segment_id);
+/// A build pins exactly one immutable data generation until attachment finishes.
+struct IndexSource {
+    table: crate::catalog::TableMetadata,
+    segment: crate::catalog::SegmentMetadata,
+    lease: Arc<crate::file_lifetime::FileLease>,
+}
 
-    // DeleteStarTree only touches a local index file — no segment data needed.
-    if matches!(job.action, IndexAction::DeleteStarTree) {
-        if let Err(e) = process_delete_star_tree(catalog, &segment_dir, job).await {
-            eprintln!(
-                "Error: failed to delete star-tree index for segment '{}' in table '{}': {e:#}",
-                job.segment_id, job.table_name,
-            );
-        }
-        return;
+impl IndexSource {
+    fn capture(
+        catalog: &RwLock<Catalog>,
+        directory: &Path,
+        job: &IndexJob,
+        remote_authority: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let cat = catalog
+            .read()
+            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+        let table = cat
+            .get_table(&job.table_name)
+            .context("index table missing")?
+            .clone();
+        let segment = table
+            .segments()
+            .iter()
+            .find(|segment| segment.id == job.segment_id)
+            .context("index segment missing")?
+            .clone();
+        let lease = if let Some(path) = segment.local_parquet_path(directory) {
+            crate::file_lifetime::acquire_local(&path)?
+        } else {
+            let location = segment
+                .parquet_location
+                .as_deref()
+                .context("remote identity missing")?;
+            let authority =
+                remote_authority.context("remote index job requires storage authority")?;
+            crate::file_lifetime::acquire_remote(&crate::file_lifetime::scoped_remote_key(
+                authority, location,
+            ))?
+        };
+        drop(cat);
+        Ok(Self {
+            table,
+            segment,
+            lease,
+        })
     }
 
-    // Every other action needs the segment's record batches. Read them into
-    // memory: streamed from object storage for S3-backed segments (no local
-    // copy — compute/storage separation), or read from the local file
-    // otherwise. Without this an S3 segment's index build fails with "No such
-    // file" → no indexes → analytics full-scans (FLA-108 bug #2).
-    let (batches, parquet_location) = match load_segment_batches(
-        catalog,
-        object_store_config,
-        &job.table_name,
-        &job.segment_id,
-        &segment_dir,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!(
-                "Error: failed to read segment '{}' in table '{}' for indexing: {e:#}",
-                job.segment_id, job.table_name,
-            );
-            return;
+    fn matches(
+        &self,
+        table: &crate::catalog::TableMetadata,
+        directory: &Path,
+        job: &IndexJob,
+    ) -> anyhow::Result<bool> {
+        if table.table_uuid() != self.table.table_uuid()
+            || table.reader_policy() != self.table.reader_policy()
+            || table.transform_configs() != self.table.transform_configs()
+            || table.sorted_column() != self.table.sorted_column()
+            || table.no_dictionary_columns() != self.table.no_dictionary_columns()
+            || !action_matches(table, &job.action)
+        {
+            return Ok(false);
         }
-    };
-
-    if batches.is_empty() {
-        return;
+        let Some(segment) = table
+            .segments()
+            .iter()
+            .find(|segment| segment.id == job.segment_id)
+        else {
+            return Ok(false);
+        };
+        if segment.parquet_location != self.segment.parquet_location {
+            return Ok(false);
+        }
+        if let Some(path) = segment.local_parquet_path(directory) {
+            return Ok(
+                Some(crate::file_lifetime::local_generation(&path)?.as_str())
+                    == self.lease.generation(),
+            );
+        }
+        Ok(true)
     }
+}
 
-    // S3 target (URL + store config) for actions that write back to object
-    // storage — only the bloom rewrite, which produces a new Parquet.
-    let s3 = parquet_location.as_deref().zip(object_store_config);
-
-    let result = match &job.action {
+fn action_matches(table: &crate::catalog::TableMetadata, action: &IndexAction) -> bool {
+    match action {
         IndexAction::StarTree {
             config,
             config_hash,
-        } => process_star_tree(catalog, &segment_dir, job, batches, config, config_hash).await,
-        IndexAction::DeleteStarTree => unreachable!("handled above"),
+        } => table.star_tree_config() == Some(config) && config.config_hash() == *config_hash,
+        IndexAction::DeleteStarTree => table.star_tree_config().is_none(),
         IndexAction::InvertedIndex {
             columns,
             config_hash,
         } => {
-            process_inverted_index(catalog, &segment_dir, job, batches, columns, config_hash).await
+            table.inverted_index_columns() == Some(columns.as_slice())
+                && crate::catalog::compute_inverted_index_hash(columns) == *config_hash
+        }
+        IndexAction::RangeIndex {
+            columns,
+            config_hash,
+        } => {
+            table.range_index_columns() == Some(columns.as_slice())
+                && crate::catalog::compute_range_index_hash(columns) == *config_hash
         }
         IndexAction::BloomFilter {
             configs,
             config_hash,
         } => {
-            process_bloom_filter(
-                catalog,
-                &segment_dir,
-                job,
-                batches,
-                configs,
-                config_hash,
-                s3,
-            )
-            .await
+            table.bloom_filter_columns() == Some(configs.as_slice())
+                && crate::catalog::compute_bloom_filter_hash(configs) == *config_hash
         }
-        IndexAction::RangeIndex {
-            columns,
-            config_hash,
-        } => process_range_index(catalog, &segment_dir, job, batches, columns, config_hash).await,
-    };
+    }
+}
 
-    if let Err(e) = result {
-        eprintln!(
-            "Error: index job ({:?}) failed for segment '{}' in table '{}': {e:#}",
-            job.action, job.segment_id, job.table_name,
+fn cleanup_interrupted_index_builds(data_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(data_dir.join(".index-builds")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Temporary build files are never visible to readers or compaction.
+struct IndexStaging(PathBuf);
+
+impl Drop for IndexStaging {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("index staging cleanup failed: {error}");
+        }
+    }
+}
+
+async fn process_job(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    job: &IndexJob,
+    deferred_deletes: &crate::compaction::DeferredDeleteQueue,
+    provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+) {
+    if let Err(error) = run_index_job(
+        catalog,
+        data_dir,
+        object_store_config,
+        job,
+        deferred_deletes,
+        provider_registry,
+    )
+    .await
+    {
+        tracing::error!(
+            table = job.table_name,
+            segment = job.segment_id,
+            "index job failed: {error:#}"
         );
     }
 }
 
-/// Read a segment's record batches into memory for indexing.
-///
-/// For S3-backed segments (catalog `parquet_location` is set) the Parquet is
-/// streamed from object storage via ranged reads — nothing is written to local
-/// disk (compute/storage separation: raw data stays in S3). Local segments are
-/// read from `segment_dir/data.parquet`. Returns the schema, batches, and the
-/// `parquet_location` (`Some` for S3 — the bloom rewrite re-uploads to it).
-async fn load_segment_batches(
+async fn run_index_job(
     catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
     object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-    table_name: &str,
-    segment_id: &str,
-    segment_dir: &Path,
-) -> anyhow::Result<(
-    Vec<datafusion::arrow::record_batch::RecordBatch>,
-    Option<String>,
-)> {
-    let parquet_location: Option<String> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(table_name)
-            .and_then(|t| t.segments().iter().find(|s| s.id == segment_id))
-            .and_then(|s| s.parquet_location.clone())
-    };
-    // Declared schema (ms precision) for the µs→ms cast of an S3 read below.
-    let declared_schema: Option<datafusion::arrow::datatypes::SchemaRef> = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(table_name).map(|t| t.schema().clone())
-    };
-
-    if let Some(ref url) = parquet_location {
-        let config = object_store_config.with_context(|| {
-            format!(
-                "segment '{segment_id}' in table '{table_name}' is stored in S3 ({url}) but the \
-                 indexer has no object storage config — restart with --s3-endpoint and --s3-bucket"
-            )
-        })?;
-        let (_, batches) = crate::object_storage::read_record_batches(config, url, None)
-            .await
-            .with_context(|| {
-                format!("failed to stream S3 Parquet for segment '{segment_id}' to build index")
-            })?;
-        // An owned M3 segment's parquet_location is the Iceberg copy (timestamps
-        // stored as µs); cast back to the table's declared precision (ms) so a
-        // rebuilt index over a ms timestamp column matches query predicates.
-        // No-op for non-timestamp columns and for M2 copies already written in ms.
-        let batches = match declared_schema {
-            Some(schema) => batches
-                .iter()
-                .map(|b| crate::iceberg_schema::cast_batch_to_schema(b, &schema))
-                .collect::<anyhow::Result<Vec<_>>>()
-                .with_context(|| {
-                    format!("cast rebuilt-index batches to declared schema for '{segment_id}'")
-                })?,
-            None => batches,
-        };
-        Ok((batches, parquet_location))
-    } else {
-        let (_, batches) = read_segment_batches_with_schema(segment_dir)?;
-        Ok((batches, None))
-    }
-}
-
-/// Build or rebuild a star-tree index from a segment's in-memory batches.
-async fn process_star_tree(
-    catalog: &Arc<RwLock<Catalog>>,
-    segment_dir: &Path,
     job: &IndexJob,
-    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
-    config: &StarTreeConfig,
-    config_hash: &str,
+    deferred_deletes: &crate::compaction::DeferredDeleteQueue,
+    provider_registry: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
 ) -> anyhow::Result<()> {
-    // Read transform configs from the catalog so that derived columns are
-    // available as star-tree dimensions even when the Parquet was written
-    // before transforms were configured.
-    let transforms = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        cat.get_table(&job.table_name)
-            .and_then(|t| t.transform_configs().map(<[_]>::to_vec))
-    };
-
-    // CPU-heavy build off the async runtime.
-    let seg_dir = segment_dir.to_path_buf();
-    let config = config.clone();
-    let index_size = tokio::task::spawn_blocking(move || {
-        crate::segment::build_star_tree_from_batches(
-            &seg_dir,
-            batches,
-            &config,
-            transforms.as_deref(),
+    if matches!(job.action, IndexAction::DeleteStarTree) {
+        let catalog = Arc::clone(catalog);
+        let job = job.clone();
+        let providers = provider_registry.cloned();
+        return tokio::task::spawn_blocking(move || {
+            clear_deleted_star_tree(&catalog, &job, providers.as_ref())
+        })
+        .await
+        .context("index removal panicked")?;
+    }
+    let directory = data_dir
+        .join("tables")
+        .join(&job.table_name)
+        .join(&job.segment_id);
+    // The blocking task owns all publication guards; none cross an await.
+    let capture_catalog = Arc::clone(catalog);
+    let capture_directory = directory.clone();
+    let capture_job = job.clone();
+    let authority = object_store_config
+        .map(crate::file_lifetime::remote_store_config_authority)
+        .transpose()?;
+    let source = tokio::task::spawn_blocking(move || {
+        IndexSource::capture(
+            &capture_catalog,
+            &capture_directory,
+            &capture_job,
+            authority.as_deref(),
         )
     })
     .await
-    .context("star-tree build task panicked")?
-    .with_context(|| format!("star-tree build failed for segment '{}'", job.segment_id))?;
-
-    // Update the catalog with the new index metadata.
-    let now = Utc::now();
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.update_segment_index(
-            &job.table_name,
-            &job.segment_id,
-            config_hash,
-            index_size,
-            now,
-        )
-        .with_context(|| format!("failed to update catalog for segment '{}'", job.segment_id))?;
-
-        cat.save()
-            .context("failed to save catalog after index build")?;
+    .context("index source capture panicked")??;
+    if !action_matches(&source.table, &job.action) {
+        return Ok(());
     }
-
-    println!(
-        "Built star-tree index for segment '{}' in table '{}' ({index_size} bytes)",
-        job.segment_id, job.table_name,
+    validate_bloom_storage(&source, &directory, job, object_store_config)?;
+    let staging = IndexStaging(
+        data_dir
+            .join(".index-builds")
+            .join(uuid::Uuid::new_v4().to_string()),
     );
-
-    Ok(())
-}
-
-/// Delete a star-tree index file and clear the catalog metadata.
-async fn process_delete_star_tree(
-    catalog: &Arc<RwLock<Catalog>>,
-    segment_dir: &Path,
-    job: &IndexJob,
-) -> anyhow::Result<()> {
-    let idx_path = segment_dir.join(STAR_TREE_INDEX_FILENAME);
-
-    let managed = {
-        let catalog = catalog
-            .read()
-            .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
-        catalog
-            .get_table(&job.table_name)
-            .context("index table missing")?
-            .reader_policy()
-            .is_some()
-    };
-    if !managed && idx_path.exists() {
-        tokio::fs::remove_file(&idx_path).await.with_context(|| {
-            format!(
-                "failed to remove star-tree index file: {}",
-                idx_path.display()
-            )
-        })?;
-    }
-
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.clear_segment_index(&job.table_name, &job.segment_id)
-            .with_context(|| {
-                format!(
-                    "failed to clear catalog index metadata for segment '{}'",
-                    job.segment_id
-                )
-            })?;
-
-        cat.save()
-            .context("failed to save catalog after index delete")?;
-    }
-
-    println!(
-        "Deleted star-tree index for segment '{}' in table '{}'",
-        job.segment_id, job.table_name,
-    );
-
-    Ok(())
-}
-
-/// Build or rebuild an inverted index for a segment.
-///
-/// Reads the segment's `data.parquet` into `RecordBatch`es, builds the
-/// inverted index for the specified columns, and writes `inverted.idx`
-/// atomically (write to `.tmp`, fsync, rename).
-async fn process_inverted_index(
-    catalog: &Arc<RwLock<Catalog>>,
-    segment_dir: &Path,
-    job: &IndexJob,
-    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
-    columns: &[String],
-    config_hash: &str,
-) -> anyhow::Result<()> {
-    // CPU-heavy work: build and write the inverted index.
-    let seg_dir = segment_dir.to_path_buf();
-    let cols = columns.to_vec();
-    tokio::task::spawn_blocking(move || inverted_index::build_and_write(&seg_dir, &batches, &cols))
+    tokio::fs::create_dir_all(&staging.0)
         .await
-        .context("inverted index build task panicked")?
-        .with_context(|| {
-            format!(
-                "inverted index build failed for segment '{}'",
-                job.segment_id
-            )
-        })?;
-
-    // Update the catalog with the new inverted index hash.
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.update_segment_inverted_index(&job.table_name, &job.segment_id, config_hash)
-            .with_context(|| {
-                format!(
-                    "failed to update catalog inverted index for segment '{}'",
-                    job.segment_id
+        .context("create index staging")?;
+    let batches = load_index_source_batches(&source, object_store_config, &job.action).await?;
+    let build_job = job.clone();
+    let build_table = source.table.clone();
+    let build_lease = Arc::clone(&source.lease);
+    let (staging, index_size) = tokio::task::spawn_blocking(move || {
+        // A cancelled waiter cannot remove files while this worker builds them.
+        let _source_lease = build_lease;
+        let size = build_staged_index(&staging.0, &build_job.action, &build_table, batches)?;
+        Ok::<_, anyhow::Error>((staging, size))
+    })
+    .await
+    .context("index build panicked")??;
+    let remote =
+        if matches!(job.action, IndexAction::BloomFilter { .. }) && source.lease.path().is_none() {
+            Some(
+                prepare_remote_bloom(
+                    data_dir,
+                    object_store_config.context("remote bloom config missing")?,
+                    &source,
+                    &staging.0,
+                    job,
+                    deferred_deletes,
                 )
-            })?;
-
-        cat.save()
-            .context("failed to save catalog after inverted index build")?;
+                .await?,
+            )
+        } else {
+            None
+        };
+    let attach_catalog = Arc::clone(catalog);
+    let attach_job = job.clone();
+    let attach_directory = directory.clone();
+    let providers = provider_registry.cloned();
+    let attached = tokio::task::spawn_blocking(move || {
+        // Cancellation of the async waiter must not remove rollback files
+        // while the publication worker is still using them.
+        let staging_owner = staging;
+        attach_staged_index(
+            &attach_catalog,
+            &attach_directory,
+            &staging_owner.0,
+            &attach_job,
+            &source,
+            IndexAttachOptions {
+                index_size,
+                remote: remote.as_ref(),
+                provider_registry: providers.as_ref(),
+            },
+        )
+    })
+    .await
+    .context("index attachment panicked")??;
+    if !attached {
+        tracing::info!(
+            table = job.table_name,
+            segment = job.segment_id,
+            "discarded stale index build; current generation is unchanged"
+        );
     }
-
-    println!(
-        "Built inverted index for segment '{}' in table '{}' (columns: {columns:?})",
-        job.segment_id, job.table_name,
-    );
-
     Ok(())
+}
+
+/// This maintenance path publishes native catalog pointers, not Iceberg commits.
+/// Factory round-tripping enforces the supported native layout; it does not
+/// claim universal ownership of arbitrary objects in the configured bucket.
+fn validate_bloom_storage(
+    source: &IndexSource,
+    directory: &Path,
+    job: &IndexJob,
+    storage: Option<&crate::object_storage::ObjectStorageConfig>,
+) -> anyhow::Result<()> {
+    if !matches!(job.action, IndexAction::BloomFilter { .. }) {
+        return Ok(());
+    }
+    if let Some(path) = source.segment.local_parquet_path(directory) {
+        anyhow::ensure!(
+            path == directory.join("data.parquet"),
+            "bloom rewrite requires canonical native segment storage; external local Parquet maintenance is unsupported"
+        );
+        return Ok(());
+    }
+    let config = storage.context("remote bloom requires native object storage config")?;
+    let location = source
+        .segment
+        .parquet_location
+        .as_deref()
+        .context("remote bloom identity missing")?;
+    let key = crate::object_storage::key_from_s3_url(location, &config.bucket)
+        .context("remote bloom source does not match the configured native bucket")?;
+    let unversioned = config.segment_key(&job.table_name, &job.segment_id);
+    let versioned = key
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_prefix("data-"))
+        .and_then(|name| name.strip_suffix(".parquet"))
+        .filter(|version| !version.is_empty())
+        .is_some_and(|version| {
+            key == config.segment_key_versioned(&job.table_name, &job.segment_id, version)
+        });
+    anyhow::ensure!(
+        key == unversioned || versioned,
+        "bloom rewrite requires the canonical native segment layout; Iceberg or external Parquet maintenance requires its owning catalog commit (FLA-150)"
+    );
+    Ok(())
+}
+
+fn clear_deleted_star_tree(
+    catalog: &Arc<RwLock<Catalog>>,
+    job: &IndexJob,
+    providers: Option<&crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+) -> anyhow::Result<()> {
+    let provider = providers.and_then(|registry| {
+        crate::ingestion::mutable_table_provider::get_table_provider(registry, &job.table_name)
+    });
+    let _fence = provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
+        })
+        .transpose()?;
+    let mut cat = catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+    cat.ensure_publication_ready()?;
+    let table = cat
+        .get_table(&job.table_name)
+        .context("index table missing")?;
+    if !action_matches(table, &job.action) {
+        return Ok(());
+    }
+    let original = table
+        .segments()
+        .iter()
+        .find(|segment| segment.id == job.segment_id)
+        .context("index segment missing")?
+        .clone();
+    cat.clear_segment_index(&job.table_name, &job.segment_id)?;
+    if let Err(error) = cat.save() {
+        if !error.is::<crate::catalog::CatalogPublicationUncertain>() {
+            cat.remove_segment(&job.table_name, &job.segment_id)?;
+            cat.add_segment(&job.table_name, original)?;
+        }
+        return Err(error);
+    }
+    drop(cat);
+    if let Some(provider) = provider.as_ref() {
+        provider.refresh_immutable_from_catalog_unfenced(catalog, &job.table_name)?;
+    }
+    // The single obsolete artifact remains bounded and supports captured readers.
+    // Compaction or segment retirement removes it with its owning generation.
+    Ok(())
+}
+
+async fn load_index_source_batches(
+    source: &IndexSource,
+    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
+    action: &IndexAction,
+) -> anyhow::Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+    if matches!(action, IndexAction::DeleteStarTree) {
+        Ok(Vec::new())
+    } else if source.lease.path().is_some() {
+        let lease = Arc::clone(&source.lease);
+        Ok(tokio::task::spawn_blocking(move || {
+            read_segment_batches_from_path(
+                lease
+                    .path()
+                    .context("local index source lease missing path")?,
+            )
+            .map(|(_, batches)| batches)
+        })
+        .await
+        .context("index data read panicked")??)
+    } else {
+        let config =
+            object_store_config.context("remote index job requires object storage config")?;
+        let location = source
+            .segment
+            .parquet_location
+            .as_deref()
+            .context("remote identity missing")?;
+        let (_, batches) =
+            crate::object_storage::read_record_batches(config, location, None).await?;
+        batches
+            .iter()
+            .map(|batch| crate::iceberg_schema::cast_batch_to_schema(batch, source.table.schema()))
+            .collect::<anyhow::Result<Vec<_>>>()
+    }
+}
+
+fn build_staged_index(
+    directory: &Path,
+    action: &IndexAction,
+    table: &crate::catalog::TableMetadata,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+) -> anyhow::Result<Option<u64>> {
+    match action {
+        IndexAction::StarTree { config, .. } => crate::segment::build_star_tree_from_batches(
+            directory,
+            batches,
+            config,
+            table.transform_configs(),
+        )
+        .map(Some),
+        IndexAction::InvertedIndex { columns, .. } => {
+            let schema = batches
+                .first()
+                .context("inverted source has no batches")?
+                .schema();
+            for column in columns {
+                schema
+                    .index_of(column)
+                    .with_context(|| format!("inverted column {column} absent from source"))?;
+            }
+            inverted_index::build_and_write(directory, &batches, columns)?;
+            Ok(None)
+        }
+        IndexAction::RangeIndex { columns, .. } => {
+            crate::ingestion::flush::build_range_indexes_from_batches(
+                &batches, directory, columns,
+            )?;
+            Ok(None)
+        }
+        IndexAction::BloomFilter { configs, .. } => {
+            let schema = batches
+                .first()
+                .context("bloom source has no batches")?
+                .schema();
+            let bytes = build_bloom_parquet_bytes(
+                &schema,
+                &batches,
+                configs,
+                table.sorted_column(),
+                table.no_dictionary_columns(),
+            )?;
+            write_local_parquet_atomic(directory, &bytes)?;
+            crate::compaction::validate_compacted_bloom(directory, Some(configs))?;
+            Ok(None)
+        }
+        IndexAction::DeleteStarTree => Ok(None),
+    }
+}
+
+struct RemoteBloom {
+    location: String,
+    // An in-progress upload cannot be collected as an unreferenced root.
+    _lease: Arc<crate::file_lifetime::FileLease>,
+    retirement: Option<(
+        crate::compaction::DeferredDeleteQueue,
+        Mutex<Option<String>>,
+    )>,
+}
+
+impl Drop for RemoteBloom {
+    fn drop(&mut self) {
+        if let Some((queue, retired)) = &self.retirement {
+            match retired.lock() {
+                Ok(retired) => crate::compaction::enqueue_deferred_delete(
+                    queue,
+                    retired.as_deref(),
+                    crate::compaction::ORPHAN_DIR_MIN_AGE,
+                ),
+                Err(error) => tracing::error!("index retirement decision poisoned: {error}"),
+            }
+        }
+    }
+}
+
+async fn prepare_remote_bloom(
+    data_dir: &Path,
+    config: &crate::object_storage::ObjectStorageConfig,
+    source: &IndexSource,
+    staging: &Path,
+    job: &IndexJob,
+    deferred_deletes: &crate::compaction::DeferredDeleteQueue,
+) -> anyhow::Result<RemoteBloom> {
+    let version = uuid::Uuid::new_v4().simple().to_string();
+    let location = config.segment_url_versioned(&job.table_name, &job.segment_id, &version);
+    let key = config.segment_key_versioned(&job.table_name, &job.segment_id, &version);
+    let bytes = tokio::fs::read(staging.join("data.parquet")).await?;
+    let authority = crate::file_lifetime::remote_store_config_authority(config)?;
+    let table = source.table.clone();
+    let root_directory = data_dir.to_owned();
+    let upload_location = location.clone();
+    let retained_bytes = u64::try_from(bytes.len())?;
+    let deferred_deletes = Arc::clone(deferred_deletes);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let lease = crate::file_lifetime::acquire_remote(
+            &crate::file_lifetime::scoped_remote_key(&authority, &upload_location),
+        )?;
+        crate::compaction::journal_remote_object(
+            &root_directory,
+            &table,
+            &upload_location,
+            retained_bytes,
+        )?;
+        Ok::<_, anyhow::Error>(RemoteBloom {
+            retirement: table
+                .reader_policy()
+                .is_none()
+                .then(|| (deferred_deletes, Mutex::new(Some(upload_location.clone())))),
+            location: upload_location,
+            _lease: lease,
+        })
+    })
+    .await
+    .context("remote bloom preparation panicked")??;
+    crate::object_storage::put_object_bytes(config, &key, bytes).await?;
+    Ok(prepared)
+}
+
+fn staged_filenames(action: &IndexAction, remote: bool) -> Vec<String> {
+    match action {
+        IndexAction::StarTree { .. } => vec![STAR_TREE_INDEX_FILENAME.to_owned()],
+        IndexAction::InvertedIndex { .. } => {
+            vec![inverted_index::INVERTED_INDEX_FILENAME.to_owned()]
+        }
+        IndexAction::RangeIndex { columns, .. } => columns
+            .iter()
+            .map(|column| format!("range_{column}.idx"))
+            .collect(),
+        IndexAction::BloomFilter { .. } if !remote => vec!["data.parquet".to_owned()],
+        IndexAction::BloomFilter { .. } | IndexAction::DeleteStarTree => Vec::new(),
+    }
+}
+
+fn update_index_metadata(
+    segment: &mut crate::catalog::SegmentMetadata,
+    action: &IndexAction,
+    index_size: Option<u64>,
+    remote: Option<&RemoteBloom>,
+) {
+    match action {
+        IndexAction::StarTree { config_hash, .. } => {
+            segment.index_config_hash = Some(config_hash.clone());
+            segment.index_size_bytes = index_size;
+            segment.indexed_at = Some(Utc::now());
+        }
+        IndexAction::DeleteStarTree => {
+            segment.index_config_hash = None;
+            segment.index_size_bytes = None;
+            segment.indexed_at = None;
+        }
+        IndexAction::InvertedIndex { config_hash, .. } => {
+            segment.inverted_index_hash = Some(config_hash.clone());
+        }
+        IndexAction::RangeIndex { config_hash, .. } => {
+            segment.range_index_hash = Some(config_hash.clone());
+        }
+        IndexAction::BloomFilter { config_hash, .. } => {
+            segment.bloom_filter_hash = Some(config_hash.clone());
+            if let Some(remote) = remote {
+                segment.parquet_location = Some(remote.location.clone());
+            }
+        }
+    }
+}
+
+fn restore_index_files(
+    directory: &Path,
+    staging: &Path,
+    promoted: &[String],
+) -> anyhow::Result<()> {
+    for filename in promoted.iter().rev() {
+        let backup = staging.join(format!("{filename}.previous"));
+        if backup.exists() {
+            // Restore atomically: interruption must never remove live raw data.
+            std::fs::rename(backup, directory.join(filename))?;
+        } else {
+            std::fs::remove_file(directory.join(filename))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! { static INDEX_PUBLICATION_CRASH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+fn index_publication_checkpoint(stage: u8) {
+    INDEX_PUBLICATION_CRASH.with(|point| {
+        assert_ne!(
+            point.get(),
+            stage,
+            "simulated process interruption at index publication stage {stage}"
+        );
+    });
+}
+
+fn promote_index_files(
+    directory: &Path,
+    staging: &Path,
+    filenames: &[String],
+) -> anyhow::Result<Vec<String>> {
+    // Validate the whole set before touching any live artifact.
+    for filename in filenames {
+        anyhow::ensure!(
+            staging.join(filename).is_file(),
+            "missing staged index artifact {filename}"
+        );
+    }
+    let mut promoted = Vec::new();
+    for filename in filenames {
+        let live = directory.join(filename);
+        let backup = staging.join(format!("{filename}.previous"));
+        if live.exists()
+            && let Err(error) = std::fs::hard_link(&live, &backup)
+        {
+            restore_index_files(directory, staging, &promoted)?;
+            return Err(error).context("back up previous index artifact");
+        }
+        #[cfg(test)]
+        index_publication_checkpoint(1);
+        if let Err(error) = std::fs::rename(staging.join(filename), &live) {
+            if backup.exists() {
+                std::fs::rename(&backup, &live)?;
+            }
+            restore_index_files(directory, staging, &promoted)?;
+            return Err(error).context("publish staged index artifact");
+        }
+        #[cfg(test)]
+        index_publication_checkpoint(2);
+        promoted.push(filename.clone());
+    }
+    if !promoted.is_empty()
+        && let Err(error) =
+            std::fs::File::open(directory).and_then(|directory| directory.sync_all())
+    {
+        restore_index_files(directory, staging, &promoted)?;
+        return Err(error).context("sync published index artifacts before catalog commit");
+    }
+    Ok(promoted)
+}
+
+fn journal_index_predecessor(
+    directory: &Path,
+    table: &crate::catalog::TableMetadata,
+    original: &crate::catalog::SegmentMetadata,
+    remote: Option<&RemoteBloom>,
+) -> anyhow::Result<()> {
+    if let Some(remote) = remote {
+        let data_dir = directory
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .context("index data directory missing")?;
+        let predecessor = original
+            .parquet_location
+            .as_deref()
+            .context("remote predecessor missing")?;
+        crate::compaction::journal_remote_object(
+            data_dir,
+            table,
+            predecessor,
+            original.size_bytes,
+        )?;
+        anyhow::ensure!(
+            remote.location != predecessor,
+            "bloom rewrite must have a new object identity"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct IndexAttachOptions<'a> {
+    index_size: Option<u64>,
+    remote: Option<&'a RemoteBloom>,
+    provider_registry: Option<&'a crate::ingestion::mutable_table_provider::TableProviderRegistry>,
+}
+
+fn attach_staged_index(
+    catalog: &Arc<RwLock<Catalog>>,
+    directory: &Path,
+    staging: &Path,
+    job: &IndexJob,
+    source: &IndexSource,
+    options: IndexAttachOptions<'_>,
+) -> anyhow::Result<bool> {
+    let IndexAttachOptions {
+        index_size,
+        remote,
+        provider_registry,
+    } = options;
+    let provider = provider_registry.and_then(|registry| {
+        crate::ingestion::mutable_table_provider::get_table_provider(registry, &job.table_name)
+    });
+    let _publication = provider
+        .as_ref()
+        .map(|provider| {
+            provider
+                .publication_fence()
+                .lock()
+                .map_err(|error| anyhow::anyhow!("publication fence poisoned: {error}"))
+        })
+        .transpose()?;
+    let mut cat = catalog
+        .write()
+        .map_err(|error| anyhow::anyhow!("catalog poisoned: {error}"))?;
+    cat.ensure_publication_ready()?;
+    let Some(table) = cat.get_table(&job.table_name).cloned() else {
+        return Ok(false);
+    };
+    if !source.matches(&table, directory, job)? {
+        return Ok(false);
+    }
+    let original = table
+        .segments()
+        .iter()
+        .find(|segment| segment.id == job.segment_id)
+        .context("index segment disappeared")?
+        .clone();
+    journal_index_predecessor(directory, &table, &original, remote)?;
+    // Catalog-first storage-barrier order matches compaction and reader capture.
+    let attached = crate::file_lifetime::with_local_mutation(|| {
+        if !source.matches(&table, directory, job)? {
+            return Ok(false);
+        }
+        let mut updated = original.clone();
+        update_index_metadata(&mut updated, &job.action, index_size, remote);
+        let filenames = staged_filenames(&job.action, remote.is_some());
+        if matches!(job.action, IndexAction::BloomFilter { .. }) {
+            updated.size_bytes = std::fs::metadata(staging.join("data.parquet"))?.len();
+        }
+        let promoted = promote_index_files(directory, staging, &filenames)?;
+        let publication = (|| {
+            cat.remove_segment(&job.table_name, &job.segment_id)?;
+            cat.add_segment(&job.table_name, updated)?;
+            cat.save()
+        })();
+        if let Err(error) = publication {
+            if error.is::<crate::catalog::CatalogPublicationUncertain>() {
+                if let Some((_, retirement)) = remote.and_then(|remote| remote.retirement.as_ref())
+                {
+                    *retirement.lock().map_err(|error| {
+                        anyhow::anyhow!("retirement decision poisoned: {error}")
+                    })? = None;
+                }
+            } else {
+                cat.remove_segment(&job.table_name, &job.segment_id)?;
+                cat.add_segment(&job.table_name, original)?;
+                restore_index_files(directory, staging, &promoted)?;
+            }
+            return Err(error).context("publish index metadata");
+        }
+        if let Some((_, retirement)) = remote.and_then(|remote| remote.retirement.as_ref()) {
+            *retirement
+                .lock()
+                .map_err(|error| anyhow::anyhow!("retirement decision poisoned: {error}"))? =
+                original.parquet_location;
+        }
+        Ok(true)
+    })?;
+    drop(cat);
+    if attached && let Some(provider) = provider.as_ref() {
+        provider.refresh_immutable_from_catalog_unfenced(catalog, &job.table_name)?;
+    }
+    Ok(attached)
 }
 
 /// Serialize record batches to a Parquet byte buffer with the given bloom
@@ -661,158 +1158,17 @@ fn write_local_parquet_atomic(segment_dir: &Path, bytes: &[u8]) -> anyhow::Resul
     })
 }
 
-/// Rewrite a segment's Parquet with bloom filter properties.
-///
-/// The Parquet is rebuilt in memory once, then for S3-backed segments
-/// (`s3 = Some`) PUT back to the same object-storage key (no local file is
-/// written), or for local segments written into the segment dir via an atomic
-/// rename.
-async fn process_bloom_filter(
-    catalog: &Arc<RwLock<Catalog>>,
-    segment_dir: &Path,
-    job: &IndexJob,
-    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
-    configs: &[BloomFilterColumnConfig],
-    config_hash: &str,
-    s3: Option<(&str, &crate::object_storage::ObjectStorageConfig)>,
-) -> anyhow::Result<()> {
-    // Read the sorted column and no-dictionary column configs from the catalog
-    // so we can preserve encoding metadata when rewriting the Parquet file.
-    let (sorted_column, no_dictionary_columns) = {
-        let cat = catalog
-            .read()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-        let table = cat.get_table(&job.table_name);
-        let sc = table.and_then(|t| t.sorted_column().map(String::from));
-        let ndc = table.and_then(|t| t.no_dictionary_columns().map(<[_]>::to_vec));
-        drop(cat);
-        (sc, ndc)
-    };
-
-    let schema = batches[0].schema();
-    let configs_owned = configs.to_vec();
-    let bytes = tokio::task::spawn_blocking(move || {
-        build_bloom_parquet_bytes(
-            &schema,
-            &batches,
-            &configs_owned,
-            sorted_column.as_deref(),
-            no_dictionary_columns.as_deref(),
-        )
-    })
-    .await
-    .context("bloom filter rebuild task panicked")?
-    .with_context(|| {
-        format!(
-            "bloom filter rebuild failed for segment '{}'",
-            job.segment_id
-        )
-    })?;
-
-    if let Some((url, config)) = s3 {
-        // S3-backed: PUT the rewritten Parquet to the same key. Object storage
-        // stays authoritative and no local file is written.
-        let key = crate::object_storage::key_from_s3_url(url, &config.bucket)
-            .with_context(|| format!("malformed S3 parquet_location URL: {url}"))?;
-        crate::object_storage::put_object_bytes(config, key, bytes)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to upload bloom-rewritten segment '{}' to S3",
-                    job.segment_id
-                )
-            })?;
-    } else {
-        write_local_parquet_atomic(segment_dir, &bytes)?;
-    }
-
-    // Update the catalog with the new bloom filter hash.
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.update_segment_bloom_filter(&job.table_name, &job.segment_id, config_hash)
-            .with_context(|| {
-                format!(
-                    "failed to update catalog bloom filter for segment '{}'",
-                    job.segment_id
-                )
-            })?;
-
-        cat.save()
-            .context("failed to save catalog after bloom filter rebuild")?;
-    }
-
-    println!(
-        "Rebuilt Parquet with bloom filters for segment '{}' in table '{}'",
-        job.segment_id, job.table_name,
-    );
-
-    Ok(())
-}
-
-/// Build or rebuild a range index for a segment.
-///
-/// Reads the segment's `data.parquet` into `RecordBatch`es, builds a
-/// `RangeBitmap` for each specified column, and writes
-/// `range_{column}.idx` atomically (write to `.tmp`, fsync, rename).
-async fn process_range_index(
-    catalog: &Arc<RwLock<Catalog>>,
-    segment_dir: &Path,
-    job: &IndexJob,
-    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
-    columns: &[String],
-    config_hash: &str,
-) -> anyhow::Result<()> {
-    let cols = columns.to_vec();
-    let seg_dir = segment_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::ingestion::flush::build_range_indexes_from_batches(&batches, &seg_dir, &cols)
-    })
-    .await
-    .context("range index build task panicked")?
-    .with_context(|| format!("range index build failed for segment '{}'", job.segment_id))?;
-
-    // Update the catalog with the new range index hash.
-    {
-        let mut cat = catalog
-            .write()
-            .map_err(|e| anyhow::anyhow!("catalog lock poisoned: {e}"))?;
-
-        cat.update_segment_range_index(&job.table_name, &job.segment_id, config_hash)
-            .with_context(|| {
-                format!(
-                    "failed to update catalog range index for segment '{}'",
-                    job.segment_id
-                )
-            })?;
-
-        cat.save()
-            .context("failed to save catalog after range index build")?;
-    }
-
-    println!(
-        "Built range index for segment '{}' in table '{}' (columns: {columns:?})",
-        job.segment_id, job.table_name,
-    );
-
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Read all record batches and the schema from a segment's `data.parquet`.
-fn read_segment_batches_with_schema(
-    segment_dir: &Path,
+fn read_segment_batches_from_path(
+    parquet_path: &Path,
 ) -> anyhow::Result<(
     datafusion::arrow::datatypes::SchemaRef,
     Vec<datafusion::arrow::record_batch::RecordBatch>,
 )> {
-    let parquet_path = segment_dir.join("data.parquet");
-    let file = std::fs::File::open(&parquet_path)
+    let file = std::fs::File::open(parquet_path)
         .with_context(|| format!("failed to open Parquet file: {}", parquet_path.display()))?;
 
     let reader_builder = ParquetRecordBatchReaderBuilder::try_new(file).with_context(|| {
@@ -1229,6 +1585,11 @@ mod tests {
         // Submit an inverted index build job.
         let columns = vec!["city".to_owned(), "country".to_owned()];
         let config_hash = crate::catalog::compute_inverted_index_hash(&columns);
+        catalog_arc
+            .write()
+            .expect("catalog")
+            .set_inverted_index_columns("cities", columns.clone())
+            .expect("configure inverted");
 
         let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
         indexer.submit(vec![IndexJob {
@@ -1349,6 +1710,11 @@ mod tests {
             ndv: None,
         }];
         let config_hash = crate::catalog::compute_bloom_filter_hash(&configs);
+        catalog_arc
+            .write()
+            .expect("catalog")
+            .set_bloom_filter_columns("cities", configs.clone())
+            .expect("configure bloom");
 
         let mut indexer = BackgroundIndexer::new(Arc::clone(&catalog_arc), data_dir.to_path_buf());
         indexer.submit(vec![IndexJob {
@@ -1534,5 +1900,577 @@ mod tests {
         }];
         let hash4 = crate::catalog::compute_bloom_filter_hash(&different);
         assert_ne!(hash1, hash4, "different fpp should produce different hash");
+    }
+    fn staged_inverted_fixture() -> (tempfile::TempDir, Arc<RwLock<Catalog>>, PathBuf, IndexJob) {
+        let temp = tempfile::TempDir::new().expect("temporary directory");
+        let directory = temp.path().join("tables/cities/seg1");
+        write_test_parquet_with_strings(&directory.join("data.parquet"));
+        let (schema, _) = read_segment_batches_from_path(&directory.join("data.parquet"))
+            .expect("fixture schema");
+        let mut catalog = Catalog::load(temp.path()).expect("catalog");
+        catalog.create_table("cities", schema).expect("table");
+        let columns = vec!["city".to_owned(), "country".to_owned()];
+        catalog
+            .set_inverted_index_columns("cities", columns.clone())
+            .expect("configure inverted");
+        catalog
+            .add_segment(
+                "cities",
+                crate::catalog::SegmentMetadata {
+                    id: "seg1".to_owned(),
+                    row_count: 3,
+                    size_bytes: 5000,
+                    created_at: Utc::now(),
+                    index_config_hash: None,
+                    index_size_bytes: None,
+                    indexed_at: None,
+                    invalid_row_count: None,
+                    inverted_index_hash: None,
+                    bloom_filter_hash: None,
+                    range_index_hash: None,
+                    parquet_location: None,
+                },
+            )
+            .expect("segment");
+        catalog.save().expect("save");
+        let config_hash = crate::catalog::compute_inverted_index_hash(&columns);
+        let job = test_job(
+            "cities",
+            "seg1",
+            IndexAction::InvertedIndex {
+                columns,
+                config_hash,
+            },
+        );
+        (temp, Arc::new(RwLock::new(catalog)), directory, job)
+    }
+
+    fn stage_inverted_fixture(
+        directory: &Path,
+        source: &IndexSource,
+        job: &IndexJob,
+    ) -> tempfile::TempDir {
+        let staging = tempfile::TempDir::new_in(directory.parent().expect("table directory"))
+            .expect("staging");
+        let (_, batches) =
+            read_segment_batches_from_path(source.lease.path().expect("local source"))
+                .expect("source rows");
+        build_staged_index(staging.path(), &job.action, &source.table, batches)
+            .expect("build staged index");
+        staging
+    }
+
+    #[test]
+    fn stale_index_job_cannot_attach_after_data_generation_replacement() {
+        let (_temp, catalog, directory, job) = staged_inverted_fixture();
+        let source = IndexSource::capture(&catalog, &directory, &job, None).expect("pin source");
+        let staging = stage_inverted_fixture(&directory, &source, &job);
+        let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
+        std::fs::write(&live_index, b"new generation index").expect("current artifact");
+        let replacement = directory.join("replacement.parquet");
+        write_test_parquet_with_strings(&replacement);
+        crate::file_lifetime::with_local_mutation(|| {
+            std::fs::rename(replacement, directory.join("data.parquet"))?;
+            Ok(())
+        })
+        .expect("replace generation");
+        assert!(
+            !attach_staged_index(
+                &catalog,
+                &directory,
+                staging.path(),
+                &job,
+                &source,
+                IndexAttachOptions::default()
+            )
+            .expect("reject stale build")
+        );
+        assert_eq!(
+            std::fs::read(live_index).expect("live artifact"),
+            b"new generation index"
+        );
+        assert!(
+            catalog
+                .read()
+                .expect("catalog")
+                .get_table("cities")
+                .expect("table")
+                .segments()[0]
+                .inverted_index_hash
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn changed_config_rejects_staged_index_without_stamping_hash() {
+        let (_temp, catalog, directory, job) = staged_inverted_fixture();
+        let source = IndexSource::capture(&catalog, &directory, &job, None).expect("pin source");
+        let staging = stage_inverted_fixture(&directory, &source, &job);
+        catalog
+            .write()
+            .expect("catalog")
+            .set_inverted_index_columns("cities", vec!["country".to_owned()])
+            .expect("change config");
+        assert!(
+            !attach_staged_index(
+                &catalog,
+                &directory,
+                staging.path(),
+                &job,
+                &source,
+                IndexAttachOptions::default()
+            )
+            .expect("reject changed config")
+        );
+        assert!(
+            !directory
+                .join(inverted_index::INVERTED_INDEX_FILENAME)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn failed_catalog_save_restores_previous_index_and_metadata() {
+        let (temp, catalog, directory, job) = staged_inverted_fixture();
+        let source = IndexSource::capture(&catalog, &directory, &job, None).expect("pin source");
+        let staging = stage_inverted_fixture(&directory, &source, &job);
+        let live_index = directory.join(inverted_index::INVERTED_INDEX_FILENAME);
+        std::fs::write(&live_index, b"previous index").expect("previous artifact");
+        std::fs::create_dir(temp.path().join("catalog.json.tmp"))
+            .expect("force prepublication save failure");
+        assert!(
+            attach_staged_index(
+                &catalog,
+                &directory,
+                staging.path(),
+                &job,
+                &source,
+                IndexAttachOptions::default()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(live_index).expect("restored artifact"),
+            b"previous index"
+        );
+        assert!(
+            catalog
+                .read()
+                .expect("catalog")
+                .get_table("cities")
+                .expect("table")
+                .segments()[0]
+                .inverted_index_hash
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_physical_column_cannot_publish_inverted_hash() {
+        let (_temp, _catalog, directory, job) = staged_inverted_fixture();
+        let (_, batches) =
+            read_segment_batches_from_path(&directory.join("data.parquet")).expect("source");
+        let staging = tempfile::TempDir::new().expect("staging");
+        let action = IndexAction::InvertedIndex {
+            columns: vec!["missing".to_owned()],
+            config_hash: "unused".to_owned(),
+        };
+        // The configured runtime schema can legitimately be newer than physical data.
+        let (_, actual_catalog, _, _) = staged_inverted_fixture();
+        let table = actual_catalog
+            .read()
+            .expect("catalog")
+            .get_table(&job.table_name)
+            .expect("table")
+            .clone();
+        assert!(build_staged_index(staging.path(), &action, &table, batches).is_err());
+        assert!(
+            !staging
+                .path()
+                .join(inverted_index::INVERTED_INDEX_FILENAME)
+                .exists()
+        );
+    }
+    #[test]
+    fn partial_artifact_promotion_restores_every_previous_file() {
+        let live = tempfile::TempDir::new().expect("live directory");
+        let staging = tempfile::TempDir::new().expect("staging directory");
+        for filename in ["one.idx", "two.idx"] {
+            std::fs::write(live.path().join(filename), b"old artifact").expect("old artifact");
+            std::fs::write(staging.path().join(filename), b"new artifact").expect("new artifact");
+        }
+        std::fs::create_dir(staging.path().join("two.idx.previous")).expect("block second backup");
+        assert!(
+            promote_index_files(
+                live.path(),
+                staging.path(),
+                &["one.idx".to_owned(), "two.idx".to_owned()]
+            )
+            .is_err()
+        );
+        for filename in ["one.idx", "two.idx"] {
+            assert_eq!(
+                std::fs::read(live.path().join(filename)).expect("restored live artifact"),
+                b"old artifact"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_bloom_rewrite_preserves_captured_generation_and_truthful_metadata() {
+        let (temp, catalog, directory, _) = staged_inverted_fixture();
+        let configs = vec![BloomFilterColumnConfig {
+            column: "city".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        catalog
+            .write()
+            .expect("catalog")
+            .set_bloom_filter_columns("cities", configs.clone())
+            .expect("bloom config");
+        let config_hash = crate::catalog::compute_bloom_filter_hash(&configs);
+        let job = test_job(
+            "cities",
+            "seg1",
+            IndexAction::BloomFilter {
+                configs: configs.clone(),
+                config_hash: config_hash.clone(),
+            },
+        );
+        let captured = crate::file_lifetime::acquire_local(&directory.join("data.parquet"))
+            .expect("captured generation");
+        let captured_path = captured.path().expect("captured local path");
+        let original_bytes = std::fs::read(captured_path).expect("captured bytes");
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        run_index_job(&catalog, temp.path(), None, &job, &queue, None)
+            .await
+            .expect("bloom rewrite");
+        assert_eq!(
+            std::fs::read(captured_path).expect("old reader bytes"),
+            original_bytes
+        );
+        assert_ne!(
+            captured.generation(),
+            Some(
+                crate::file_lifetime::local_generation(&directory.join("data.parquet"))
+                    .expect("new generation")
+                    .as_str()
+            )
+        );
+        crate::compaction::validate_compacted_bloom(&directory, Some(&configs))
+            .expect("physical bloom coverage");
+        let (_, rows) =
+            read_segment_batches_from_path(&directory.join("data.parquet")).expect("new rows");
+        assert_eq!(
+            rows.iter()
+                .map(datafusion::arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            3
+        );
+        assert_eq!(
+            catalog
+                .read()
+                .expect("catalog")
+                .get_table("cities")
+                .expect("table")
+                .segments()[0]
+                .bloom_filter_hash
+                .as_deref(),
+            Some(config_hash.as_str())
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bloom_restart_keeps_raw_data_at_both_atomic_publication_boundaries() {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+
+        for crash_stage in [1, 2] {
+            let (temp, catalog, directory, _) = staged_inverted_fixture();
+            let configs = vec![BloomFilterColumnConfig {
+                column: "city".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            }];
+            {
+                let mut cat = catalog.write().expect("catalog");
+                cat.set_bloom_filter_columns("cities", configs.clone())
+                    .expect("bloom config");
+                cat.save().expect("persist prepublication catalog");
+            }
+            let job = test_job(
+                "cities",
+                "seg1",
+                IndexAction::BloomFilter {
+                    config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
+                    configs: configs.clone(),
+                },
+            );
+            let source = IndexSource::capture(&catalog, &directory, &job, None).expect("source");
+            let (_, batches) =
+                read_segment_batches_from_path(source.lease.path().expect("local source"))
+                    .expect("rows");
+            let staging = temp.path().join(".index-builds/interrupted");
+            std::fs::create_dir_all(&staging).expect("staging");
+            build_staged_index(&staging, &job.action, &source.table, batches)
+                .expect("real staged bloom");
+            INDEX_PUBLICATION_CRASH.with(|point| point.set(crash_stage));
+            let interrupted = std::panic::catch_unwind(|| {
+                promote_index_files(&directory, &staging, &["data.parquet".to_owned()])
+            });
+            INDEX_PUBLICATION_CRASH.with(|point| point.set(0));
+            assert!(
+                interrupted.is_err(),
+                "crash checkpoint must interrupt actual promotion"
+            );
+            drop(source);
+            drop(catalog);
+            // Reproduce startup cleanup without running any rollback path.
+            cleanup_interrupted_index_builds(temp.path()).expect("startup cleanup");
+            let reopened = Arc::new(RwLock::new(
+                Catalog::load(temp.path()).expect("restart catalog"),
+            ));
+            assert!(
+                reopened
+                    .read()
+                    .expect("catalog")
+                    .get_table("cities")
+                    .expect("table")
+                    .segments()[0]
+                    .bloom_filter_hash
+                    .is_none(),
+                "an interrupted build must not falsely stamp completion"
+            );
+            let actual_bloom =
+                crate::compaction::validate_compacted_bloom(&directory, Some(&configs));
+            assert_eq!(actual_bloom.is_ok(), crash_stage == 2);
+            let schema = crate::schema_provider::OlapSchema::new(
+                reopened,
+                Arc::new(crate::index_cache::InvertedIndexCache::new(1024 * 1024)),
+                Arc::new(crate::index_cache::BloomFilterCache::new(1024 * 1024)),
+                None,
+                Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(0)),
+            );
+            let context = SessionContext::new();
+            context
+                .catalog("datafusion")
+                .expect("default catalog")
+                .register_schema("public", Arc::new(schema))
+                .expect("register restarted schema");
+            let batches = context
+                .sql("SELECT city, population FROM cities ORDER BY city")
+                .await
+                .expect("restart query")
+                .collect()
+                .await
+                .expect("restart rows");
+            let mut actual = Vec::new();
+            for batch in batches {
+                let cities = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("typed city");
+                let populations = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("typed population");
+                for row in 0..batch.num_rows() {
+                    actual.push((cities.value(row).to_owned(), populations.value(row)));
+                }
+            }
+            assert_eq!(
+                actual,
+                vec![
+                    ("Berlin".to_owned(), 3_700_000),
+                    ("LA".to_owned(), 4_000_000),
+                    ("NYC".to_owned(), 8_000_000)
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bloom_job_rejects_external_local_pointer_without_stamping_coverage() {
+        let (temp, catalog, directory, _) = staged_inverted_fixture();
+        let external = temp.path().join("external.parquet");
+        let native = directory.join("data.parquet");
+        std::fs::rename(&native, &external).expect("external data placement");
+        let original = std::fs::read(&external).expect("external bytes");
+        let configs = vec![BloomFilterColumnConfig {
+            column: "city".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        {
+            let mut cat = catalog.write().expect("catalog");
+            cat.set_bloom_filter_columns("cities", configs.clone())
+                .expect("bloom config");
+            let mut segment = cat.get_table("cities").expect("table").segments()[0].clone();
+            segment.parquet_location = Some(external.to_string_lossy().into_owned());
+            cat.remove_segment("cities", "seg1")
+                .expect("remove old pointer");
+            cat.add_segment("cities", segment)
+                .expect("external pointer");
+            cat.save().expect("save external pointer");
+        }
+        let job = test_job(
+            "cities",
+            "seg1",
+            IndexAction::BloomFilter {
+                config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
+                configs,
+            },
+        );
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        assert!(
+            run_index_job(&catalog, temp.path(), None, &job, &queue, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            !native.exists(),
+            "unsupported external rewrite cannot create a misleading native copy"
+        );
+        assert_eq!(
+            std::fs::read(external).expect("external data preserved"),
+            original
+        );
+        assert!(
+            catalog
+                .read()
+                .expect("catalog")
+                .get_table("cities")
+                .expect("table")
+                .segments()[0]
+                .bloom_filter_hash
+                .is_none()
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bloom_rejects_iceberg_and_noncanonical_remote_layouts_without_mutation() {
+        use futures::TryStreamExt as _;
+        use object_store::ObjectStoreExt as _;
+        for object_key in [
+            "warehouse/iceberg/data/file.parquet",
+            "tables/other/seg1/data.parquet",
+            "tables/cities/other/data-version.parquet",
+        ] {
+            let (temp, catalog, directory, _) = staged_inverted_fixture();
+            let config = crate::object_storage::ObjectStorageConfig {
+                endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+                bucket: format!("indexer-boundary-{}", uuid::Uuid::new_v4()),
+                access_key_id: String::new(),
+                secret_access_key: String::new(),
+                region: "test".to_owned(),
+                allow_http: true,
+            };
+            let location = format!("s3://{}/{object_key}", config.bucket);
+            let original = std::fs::read(directory.join("data.parquet")).unwrap();
+            crate::object_storage::put_object_bytes(&config, object_key, original.clone())
+                .await
+                .unwrap();
+            let configs = vec![BloomFilterColumnConfig {
+                column: "city".to_owned(),
+                fpp: 0.01,
+                ndv: None,
+            }];
+            {
+                let mut cat = catalog.write().unwrap();
+                cat.set_bloom_filter_columns("cities", configs.clone())
+                    .unwrap();
+                let mut segment = cat.get_table("cities").unwrap().segments()[0].clone();
+                segment.parquet_location = Some(location.clone());
+                cat.remove_segment("cities", "seg1").unwrap();
+                cat.add_segment("cities", segment).unwrap();
+                cat.save().unwrap();
+            }
+            let persisted = std::fs::read(temp.path().join("catalog.json")).unwrap();
+            let job = test_job(
+                "cities",
+                "seg1",
+                IndexAction::BloomFilter {
+                    config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
+                    configs,
+                },
+            );
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            assert!(
+                run_index_job(&catalog, temp.path(), Some(&config), &job, &queue, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(temp.path().join("catalog.json")).unwrap(),
+                persisted
+            );
+            assert!(!temp.path().join(".index-builds").exists());
+            assert!(queue.lock().unwrap().is_empty());
+            let store = crate::object_storage::build_object_store(&config).unwrap();
+            let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
+            assert_eq!(
+                objects.len(),
+                1,
+                "refusal must never upload a native replacement"
+            );
+            assert_eq!(
+                store
+                    .get(&object_store::path::Path::from(object_key))
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                original.as_slice()
+            );
+            let cat = catalog.read().unwrap();
+            let segment = &cat.get_table("cities").unwrap().segments()[0];
+            assert_eq!(segment.parquet_location.as_deref(), Some(location.as_str()));
+            assert!(segment.bloom_filter_hash.is_none());
+        }
+    }
+
+    #[test]
+    fn bloom_storage_guard_accepts_both_native_key_factories() {
+        let (temp, catalog, directory, _) = staged_inverted_fixture();
+        let config = crate::object_storage::ObjectStorageConfig {
+            endpoint: crate::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+            bucket: format!("indexer-layout-{}", uuid::Uuid::new_v4()),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            region: "test".to_owned(),
+            allow_http: true,
+        };
+        let configs = vec![BloomFilterColumnConfig {
+            column: "city".to_owned(),
+            fpp: 0.01,
+            ndv: None,
+        }];
+        let job = test_job(
+            "cities",
+            "seg1",
+            IndexAction::BloomFilter {
+                config_hash: crate::catalog::compute_bloom_filter_hash(&configs),
+                configs,
+            },
+        );
+        let authority = crate::file_lifetime::remote_store_config_authority(&config).unwrap();
+        for location in [
+            config.segment_url("cities", "seg1"),
+            config.segment_url_versioned("cities", "seg1", "abc123"),
+        ] {
+            let mut cat = catalog.write().unwrap();
+            let mut segment = cat.get_table("cities").unwrap().segments()[0].clone();
+            segment.parquet_location = Some(location);
+            cat.remove_segment("cities", "seg1").unwrap();
+            cat.add_segment("cities", segment).unwrap();
+            drop(cat);
+            let source =
+                IndexSource::capture(&catalog, &directory, &job, Some(&authority)).unwrap();
+            validate_bloom_storage(&source, &directory, &job, Some(&config)).unwrap();
+        }
+        assert!(!temp.path().join(".index-builds").exists());
     }
 }
