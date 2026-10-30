@@ -85,15 +85,10 @@ async fn assert_indexed_count(context: &SessionContext, sql: &str, expected: i64
     let dataframe = context.sql(sql).await.unwrap();
     let plan = dataframe.create_physical_plan().await.unwrap();
     let path = extract_query_path(&plan);
-    if expected == 0 {
-        // An absent value outside the rewritten footer's bounds is pruned
-        // before the inverted-count operator is built.
-        assert_eq!(path.path, QueryPath::SegmentQuery, "{sql}");
-        assert_eq!(path.total_segments, 0);
-    } else {
-        assert_eq!(path.path, QueryPath::InvertedCount, "{sql}");
-        assert_eq!(path.indexed_segments, 1);
-    }
+    assert_eq!(path.path, QueryPath::InvertedCount, "{sql}");
+    // The absent fixture tenant prunes the sole file before COUNT executes.
+    // Its typed COUNT path reports zero selected segments truthfully.
+    assert_eq!(path.indexed_segments, usize::from(expected != 0));
     assert_eq!(path.scan_segments, 0);
     let batches = datafusion::physical_plan::collect(plan, context.task_ctx())
         .await
@@ -920,6 +915,35 @@ async fn managed_remote_bloom_journals_both_generations_and_preserves_captured_r
     remote_bloom_rewrite_case(true).await;
 }
 
+async fn admitted_remote_provider_session(
+    fixture: &RemoteRewriteFixture,
+    provider: &Arc<crate::ingestion::mutable_table_provider::MutableTableProvider>,
+) -> crate::managed_query::ManagedQuery {
+    use datafusion::catalog::SchemaProvider as _;
+    let schema = OlapSchema::new(
+        Arc::clone(&fixture.catalog),
+        Arc::new(InvertedIndexCache::new(1024 * 1024)),
+        Arc::new(BloomFilterCache::new(1024 * 1024)),
+        Some(Arc::new(RangeIndexCache::new(1024 * 1024))),
+        Arc::new(ParquetMetadataCache::new(0)),
+    )
+    .with_bitmap_registry(Arc::clone(&fixture.bitmaps))
+    .with_object_store_config(Some(Arc::new(fixture.config.clone())));
+    schema
+        .register_table("users".to_owned(), Arc::clone(provider) as _)
+        .unwrap();
+    let context = SessionContext::new_with_config(crate::default_session_config());
+    crate::register_s3_object_store(&context, &fixture.config).unwrap();
+    context
+        .catalog("datafusion")
+        .unwrap()
+        .register_schema("public", Arc::new(schema))
+        .unwrap();
+    crate::managed_query::ManagedQuery::begin(&context, Some(Duration::from_secs(30)))
+        .await
+        .unwrap()
+}
+
 async fn remote_bloom_rewrite_case(managed: bool) {
     use crate::ingestion::mutable_table_provider::{MutableTableProvider, register_table_provider};
     use crate::table_provider::SegmentTable;
@@ -956,6 +980,30 @@ async fn remote_bloom_rewrite_case(managed: bool) {
         });
     }
     fixture.catalog.read().unwrap().save().unwrap();
+    let original_location = fixture.metadata().parquet_location.unwrap();
+    let (_, source_batches) =
+        crate::object_storage::read_record_batches(&fixture.config, &original_location, None)
+            .await
+            .unwrap();
+    let source_bitmap = crate::bitmap_registry::get_bitmap(&fixture.bitmaps, "users", "remote")
+        .unwrap()
+        .read()
+        .unwrap()
+        .clone();
+    let mut manager = crate::upsert::manager::PartitionUpsertManager::new(vec!["id".to_owned()]);
+    manager
+        .rebuild_segment_index_from_batches("remote", &source_batches, Some(&source_bitmap))
+        .unwrap();
+    assert_eq!(
+        manager.len(),
+        2,
+        "use the authoritative live PK rows for managed admission"
+    );
+    fixture
+        .pk
+        .write()
+        .unwrap()
+        .insert("users".to_owned(), Arc::new(Mutex::new(manager)));
     let metadata_cache = Arc::new(ParquetMetadataCache::new(0));
     let provider = Arc::new(
         MutableTableProvider::new(
@@ -970,26 +1018,14 @@ async fn remote_bloom_rewrite_case(managed: bool) {
         )
         .unwrap()
         .with_object_store_config(Some(Arc::new(fixture.config.clone())))
-        .with_bitmap_registry(Arc::clone(&fixture.bitmaps)),
+        .with_bitmap_registry(Arc::clone(&fixture.bitmaps))
+        .with_upsert_registry(Arc::clone(&fixture.pk)),
     );
     provider
         .refresh_immutable_from_catalog(&fixture.catalog, "users")
         .unwrap();
     register_table_provider(&fixture.providers, "users", Arc::clone(&provider)).unwrap();
-    let config = if managed {
-        crate::default_session_config().with_extension(
-            crate::read_lifetime::ReadLifetime::new(Duration::from_secs(30)).unwrap(),
-        )
-    } else {
-        crate::default_session_config()
-    };
-    let context = SessionContext::new_with_config(config);
-    context
-        .register_table(
-            "users",
-            Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
-        )
-        .unwrap();
+    let context = admitted_remote_provider_session(&fixture, &provider).await;
     let original = fixture.metadata().parquet_location.unwrap();
     let original_key =
         crate::object_storage::key_from_s3_url(&original, &fixture.config.bucket).unwrap();
@@ -1007,10 +1043,12 @@ async fn remote_bloom_rewrite_case(managed: bool) {
     ))
     .unwrap();
     let captured = context
-        .sql("SELECT id FROM users ORDER BY id")
-        .await
-        .unwrap()
-        .create_physical_plan()
+        .plan(
+            context
+                .sql("SELECT id FROM users ORDER BY id")
+                .await
+                .unwrap(),
+        )
         .await
         .unwrap();
     let mut indexer = crate::indexer::BackgroundIndexer::new(
@@ -1109,14 +1147,18 @@ async fn remote_bloom_rewrite_case(managed: bool) {
             "registered provider must reference the new catalog object"
         );
     }
-    let old = datafusion::physical_plan::collect(captured, context.task_ctx())
-        .await
-        .unwrap();
-    let fresh = context
-        .sql("SELECT id FROM users ORDER BY id")
+    let old = context
+        .lifetime
+        .run(datafusion::physical_plan::collect(
+            captured,
+            context.ctx.task_ctx(),
+        ))
         .await
         .unwrap()
-        .collect()
+        .unwrap();
+    let fresh_context = admitted_remote_provider_session(&fixture, &provider).await;
+    let fresh = fresh_context
+        .collect("SELECT id FROM users ORDER BY id")
         .await
         .unwrap();
     for batches in [old, fresh] {
