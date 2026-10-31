@@ -501,6 +501,7 @@ async fn health_check(
 
     Ok(Json(HealthResponse {
         version: env!("CARGO_PKG_VERSION"),
+        // Image builds set this at application compile time, after dependency cooking.
         image_tag: option_env!("FLAREDB_IMAGE_TAG").unwrap_or("dev"),
         status,
         uptime_seconds: state.start_time.elapsed().as_secs(),
