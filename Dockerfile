@@ -1,16 +1,34 @@
-# Build stage
-FROM docker.io/library/rust:1.98.0-trixie@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959 AS builder
+# Shared build toolchain: keep the planner, dependencies and application identical.
+FROM docker.io/library/rust:1.98.0-trixie@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959 AS chef
 
 WORKDIR /usr/src/flaredb
 
 # Install build dependencies for rdkafka (cmake + libssl)
 RUN apt-get update && apt-get install -y --no-install-recommends cmake libssl-dev pkg-config ca-certificates python3 binutils && rm -rf /var/lib/apt/lists/*
 
-ARG IMAGE_TAG=unknown
-ENV FLAREDB_IMAGE_TAG=${IMAGE_TAG}
+RUN cargo install cargo-chef --version 0.1.73 --locked
+
+FROM chef AS planner
+COPY . .
+RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /usr/src/flaredb/recipe.json recipe.json
+# These patched path dependencies are outside the application workspace, so chef
+# does not include their source in its recipe. Compile the real vendor sources;
+# changes to them (or the native-header workaround) must invalidate this layer.
+COPY vendor/ vendor/
+COPY .cargo/ .cargo/
+RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo chef cook --locked --release --bin rust-olap --recipe-path recipe.json \
+    && cargo clean --release --package rust-olap
 
 COPY . .
-# iceberg-rust is git-pinned (Cargo.toml rev b4c73df); force the git-CLI fetcher
+# Restore exact manifests, lockfile and sources after cooking the dummy package.
+# The application artifacts were removed above, so only real source can ship.
+# Keep image metadata after dependency compilation: changing a tag reuses it.
+ARG IMAGE_TAG=unknown
+ENV FLAREDB_IMAGE_TAG=${IMAGE_TAG}
+# iceberg-rust is git-pinned; force the git-CLI fetcher
 # so the dependency resolves reliably inside the build (matches the host build).
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true FLAREDB_IMAGE_TAG=${IMAGE_TAG} cargo build --locked --release --bin rust-olap
 
