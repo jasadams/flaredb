@@ -159,7 +159,13 @@ async fn fla193_admitted_mixed_child_capabilities_keep_order_and_hot_safe() {
 }
 #[tokio::test]
 async fn fla193_admitted_unfiltered_limit_is_preserved() {
-    let source = cold(vec![TableProviderFilterPushDown::Unsupported], vec![]);
+    let source = Arc::new(RecordingCold {
+        memory: memory(&[0, 7]),
+        capabilities: vec![],
+        accepted: vec![],
+        calls: Mutex::new(vec![]),
+        capability_error: true,
+    });
     admitted(Arc::clone(&source))
         .scan(&context().state(), None, &[], Some(1))
         .await
@@ -263,7 +269,13 @@ async fn fla193_admitted_volatile_is_residual_only_even_direct_scan() {
     let expr = volatile_counter(Arc::clone(&counter))
         .call(vec![col("value")])
         .gt_eq(lit(0_i64));
-    let source = cold(vec![TableProviderFilterPushDown::Exact], vec![]);
+    let source = Arc::new(RecordingCold {
+        memory: memory(&[0, 7]),
+        capabilities: vec![],
+        accepted: vec![],
+        calls: Mutex::new(vec![]),
+        capability_error: true,
+    });
     let provider = admitted(Arc::clone(&source));
     assert_eq!(
         provider.supports_filters_pushdown(&[&expr]).unwrap(),
