@@ -47,6 +47,10 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          # Match warm-rust-dependencies.yml; shared-key replaces the job-id namespace.
+          # Native/path dependency changes must also invalidate fallback restores.
+          shared-key: rust-default-v1-${{ hashFiles('.cargo/**', 'vendor/**', 'scripts/dev-build') }}
 
       - name: Check formatting
         run: cargo fmt --check
