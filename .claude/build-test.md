@@ -77,6 +77,23 @@ does not establish that these ignored cases passed. Honor each test's documented
 prerequisites and blockers when selecting cases for those gates.
 Cargo dependency caching is keyed by the Rust toolchain and dependency/config
 inputs; cache hits never skip validation commands.
+`.github/workflows/warm-rust-dependencies.yml` seeds this cache on trusted `main`
+pushes (or manual dispatch on `main`). It compiles the same default check, clippy,
+and test dependencies, without running tests or providing `Executable validation`.
+Both workflows use an explicit shared cache namespace, because rust-cache otherwise
+includes the job ID. The namespace also hashes `.cargo/**`, `vendor/**`, and
+`scripts/dev-build`, preventing fallback restores across native/config/path dependency
+changes; rust-cache adds the OS/architecture, installed Rust toolchains, compiler
+environment, Cargo manifests/lockfiles, and Cargo configuration to its keys.
+Source-only main pushes can skip cache warming on an exact hit: workspace outputs
+are removed before saving, and every PR still runs every validation gate. Lockfile
+changes can restore compatible dependency artifacts via rust-cache's fallback key;
+Cargo determines what needs rebuilding. Main caches are available to sibling PRs;
+PR merge-ref caches are scoped to their own PR. Keep both cache inputs/toolchain,
+default profiles/features, and warm-up commands aligned when changing validation.
+After merging, verify a cache saved under `refs/heads/main` and a subsequent PR's
+restore key/cache-hit logs, then compare actual validation elapsed times. This
+configuration alone does not establish a measured speedup.
 To address the observed hosted-runner disk exhaustion while linking tests, the
 workflow removes only unused preinstalled Android, .NET, GHCup, and CodeQL SDK
 directories from its disposable GitHub-hosted Ubuntu VM before checkout/build.
