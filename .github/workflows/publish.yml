@@ -57,5 +57,6 @@ jobs:
           build-args: |
             IMAGE_TAG=${{ steps.tag.outputs.value }}
           tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.value }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=flaredb-image
+          # Export intermediate dependency stages, not only the scratch image.
+          cache-to: type=gha,scope=flaredb-image,mode=max
