@@ -718,7 +718,13 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
         candidate_ids(plan.as_ref(), &["tenant_id", "event_id", "event_date"]),
         vec![h.cold[1].id.clone()]
     );
-    assert_eq!(planned_bloom_loads, 2);
+    // Remote Bloom columns are cached in per-segment OnceCells, not the local
+    // Bloom LRU's disk-load counter. Actual remote pruning is proved by the
+    // fixture's Bloom/statistics witnesses, typed candidate, and ranged IO below.
+    assert_eq!(
+        planned_bloom_loads, 0,
+        "remote Bloom pruning must not be mistaken for local-LRU disk loads"
+    );
 
     assert!(!reads.is_empty(), "real object-store reader must run");
     assert!(
