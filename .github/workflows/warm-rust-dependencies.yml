@@ -1,0 +1,78 @@
+name: Warm Rust dependencies
+
+# Only trusted main can seed the cache inherited by sibling PRs.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-rust-dependencies-main
+  cancel-in-progress: false
+
+jobs:
+  warm-dependencies:
+    name: Warm dependency cache (not validation)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make room for Rust test executables
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          # Same fixed allowlist as PR validation, on a disposable hosted VM.
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Check out exact trusted revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_HEAD: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git log -1 --format='%H %s'
+
+      - name: Install supported Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Keep identical to PR validation, including native/config invalidation.
+          shared-key: rust-default-v1-${{ hashFiles('.cargo/**', 'vendor/**', 'scripts/dev-build') }}
+
+      # This job only seeds dependency artifacts; it never supplies PR validation.
+      # rust-cache drops workspace outputs before saving, so source-only pushes
+      # may reuse an exact dependency cache without rerunning these warm-up steps.
+      - name: Warm default-profile check dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: scripts/dev-build cargo check --locked --tests
+
+      - name: Warm default-profile clippy dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
+
+      - name: Warm default-profile test dependencies without running tests
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: scripts/dev-build cargo test --locked --no-run
+
+      - name: Report disk usage after failure
+        if: failure()
+        run: |
+          df -h
+          for path in target "$HOME/.cargo" "$RUNNER_TEMP"; do
+            if [ -d "$path" ]; then
+              du -sh -- "$path"
+            fi
+          done

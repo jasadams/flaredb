@@ -541,7 +541,19 @@ mod lifetime_drop_tests {
             None,
             Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
         );
-        let token = rust_olap::read_lifetime::ReadLifetime::new(std::time::Duration::from_secs(1))?;
+        #[derive(Debug)]
+        struct FixedReaderClock;
+        impl rust_olap::read_lifetime::ReaderClock for FixedReaderClock {
+            fn now_ns(
+                &self,
+            ) -> std::result::Result<u64, rust_olap::read_lifetime::ReadLifetimeError> {
+                Ok(1)
+            }
+        }
+        let token = rust_olap::read_lifetime::ReadLifetime::with_clock(
+            std::time::Duration::from_secs(1),
+            Arc::new(FixedReaderClock),
+        )?;
         let admitted = schema
             .admit_native_with_owned(
                 "hot",
