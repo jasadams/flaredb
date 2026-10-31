@@ -51,6 +51,7 @@ jobs:
           # Match warm-rust-dependencies.yml; shared-key replaces the job-id namespace.
           # Native/path dependency changes must also invalidate fallback restores.
           shared-key: rust-default-v1-${{ hashFiles('.cargo/**', 'vendor/**', 'scripts/dev-build') }}
+          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt --check
@@ -63,7 +64,7 @@ jobs:
         run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
 
       - name: Run default-profile tests
-        run: scripts/dev-build cargo test --locked
+        run: scripts/dev-build cargo test --locked --no-fail-fast
 
       - name: Check finite ingestion benchmark supervisor
         run: python3 -m unittest discover -s scripts/tests -p test_benchmark_native_polling.py -v
