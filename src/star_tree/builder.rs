@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -647,6 +647,9 @@ pub struct StarTreeIndex {
     /// in the order they appear after the dimension columns.
     pub metric_specs: Vec<(String, AggregationFunction)>,
 
+    /// Legacy COUNT(column) states counted NULLs. Preserved across read/write.
+    pub(crate) legacy_count_columns: HashSet<String>,
+
     /// Bit-packed dimension data, always resident in memory.
     pub dim_columns: Vec<BitPackedColumn>,
 
@@ -663,6 +666,7 @@ impl std::fmt::Debug for StarTreeIndex {
             .field("nodes", &self.nodes.len())
             .field("dictionaries", &self.dictionaries.len())
             .field("metric_specs", &self.metric_specs)
+            .field("legacy_count_columns", &self.legacy_count_columns)
             .field("dim_columns", &self.dim_columns.len())
             .field("num_docs", &self.num_docs)
             .field("metric_store", &self.metric_store)
@@ -671,6 +675,13 @@ impl std::fmt::Debug for StarTreeIndex {
 }
 
 impl StarTreeIndex {
+    /// Whether this artifact certifies SQL semantics for the requested metric.
+    pub(crate) fn supports_metric(&self, column: &str, function: AggregationFunction) -> bool {
+        function != AggregationFunction::Count
+            || column == "*"
+            || !self.legacy_count_columns.contains(column)
+    }
+
     /// Estimate the in-memory byte size of this index.
     ///
     /// Used by the [`crate::index_cache::StarTreeIndexCache`] to track its
@@ -701,7 +712,12 @@ impl StarTreeIndex {
             })
             .sum();
 
-        nodes_bytes + dim_bytes + metric_store_bytes + dict_bytes
+        let capability_bytes: usize = self
+            .legacy_count_columns
+            .iter()
+            .map(|column| column.len() + std::mem::size_of::<String>())
+            .sum();
+        nodes_bytes + dim_bytes + metric_store_bytes + dict_bytes + capability_bytes
     }
 }
 
@@ -860,6 +876,7 @@ impl StarTreeBuilder {
             nodes: builder.nodes,
             dictionaries: builder.dictionaries,
             metric_specs: builder.metric_specs,
+            legacy_count_columns: HashSet::new(),
             dim_columns,
             num_docs,
             metric_store,

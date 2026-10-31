@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -28,6 +29,10 @@ pub const VERSION: u32 = 5;
 /// Header: 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8 = 44 bytes.
 const HEADER_SIZE: u64 = 44;
 
+/// A v5 metric-spec extension certifying that COUNT(column) excludes NULLs.
+/// Tag 1 remains unchanged for COUNT(*) and legacy column-count states.
+const NON_NULL_COUNT_TAG: u8 = 5;
+
 // ─── AggregationFunction ↔ u8 ──────────────────────────────────────────
 
 const fn aggregation_function_to_u8(func: AggregationFunction) -> u8 {
@@ -43,7 +48,7 @@ const fn aggregation_function_to_u8(func: AggregationFunction) -> u8 {
 fn aggregation_function_from_u8(byte: u8) -> Result<AggregationFunction> {
     match byte {
         0 => Ok(AggregationFunction::Sum),
-        1 => Ok(AggregationFunction::Count),
+        1 | NON_NULL_COUNT_TAG => Ok(AggregationFunction::Count),
         2 => Ok(AggregationFunction::Min),
         3 => Ok(AggregationFunction::Max),
         4 => Ok(AggregationFunction::DistinctCountHll),
@@ -277,7 +282,15 @@ impl StarTreeIndex {
 
         for (column_name, func) in &self.metric_specs {
             write_string(&mut w, column_name)?;
-            write_u8(&mut w, aggregation_function_to_u8(*func))?;
+            let tag = if *func == AggregationFunction::Count
+                && column_name != "*"
+                && self.supports_metric(column_name, *func)
+            {
+                NON_NULL_COUNT_TAG
+            } else {
+                aggregation_function_to_u8(*func)
+            };
+            write_u8(&mut w, tag)?;
         }
 
         // ── Tree nodes (structure only) ─────────────────────────────
@@ -437,10 +450,17 @@ impl StarTreeIndex {
             );
         }
         let mut metric_specs = Vec::with_capacity(num_metrics);
+        let mut legacy_count_columns = HashSet::new();
         for _ in 0..num_metrics {
             let column_name = read_string(&mut r)?;
             let func_byte = read_u8(&mut r)?;
             let func = aggregation_function_from_u8(func_byte)?;
+            if func_byte == NON_NULL_COUNT_TAG && column_name == "*" {
+                bail!("non-null column-count tag is invalid for COUNT(*)");
+            }
+            if func == AggregationFunction::Count && column_name != "*" && func_byte == 1 {
+                legacy_count_columns.insert(column_name.clone());
+            }
             metric_specs.push((column_name, func));
         }
 
@@ -535,6 +555,7 @@ impl StarTreeIndex {
             nodes,
             dictionaries,
             metric_specs,
+            legacy_count_columns,
             dim_columns,
             num_docs,
             metric_store,

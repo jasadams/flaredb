@@ -1067,6 +1067,23 @@ impl TableProvider for AdmittedMutableProvider {
     fn table_type(&self) -> TableType {
         TableType::Base
     }
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if filter.is_volatile() {
+                    TableProviderFilterPushDown::Unsupported
+                } else {
+                    // Children provide pruning hints; the union always retains
+                    // an exact residual above both frozen inputs.
+                    TableProviderFilterPushDown::Inexact
+                }
+            })
+            .collect())
+    }
     async fn scan(
         &self,
         state: &dyn Session,
@@ -1083,15 +1100,56 @@ impl TableProvider for AdmittedMutableProvider {
                 ))
             })?;
         lifetime.check()?;
+        let cold_filters = admitted_child_filters(self.immutable.as_ref(), filters)?;
+        let hot_filters = admitted_child_filters(&self.hot, filters)?;
+        // Limits apply after the upper residual, including when a child accepts
+        // no hints. Limiting unfiltered candidates could discard the first match.
+        let child_limit = if filters.is_empty() { limit } else { None };
         let cold = lifetime
-            .run(self.immutable.scan(state, projection, filters, limit))
+            .run(
+                self.immutable
+                    .scan(state, projection, &cold_filters, child_limit),
+            )
             .await??;
         let hot = lifetime
-            .run(self.hot.scan(state, projection, filters, limit))
+            .run(self.hot.scan(state, projection, &hot_filters, child_limit))
             .await??;
         lifetime.check()?;
         UnionExec::try_new(vec![cold, hot])
     }
+}
+
+/// Respect each frozen child's filter contract without duplicating volatile
+/// evaluation. An unsupported hint remains exclusively in the upper residual.
+fn admitted_child_filters(
+    child: &dyn TableProvider,
+    filters: &[Expr],
+) -> datafusion::common::Result<Vec<Expr>> {
+    let candidates: Vec<_> = filters
+        .iter()
+        .filter(|filter| !filter.is_volatile())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let capabilities = child.supports_filters_pushdown(&candidates)?;
+    if capabilities.len() != candidates.len() {
+        return Err(datafusion::common::DataFusionError::Internal(format!(
+            "admitted child returned {} filter capabilities for {} expressions",
+            capabilities.len(),
+            candidates.len(),
+        )));
+    }
+    Ok(candidates
+        .into_iter()
+        .zip(capabilities)
+        .filter_map(|(filter, capability)| match capability {
+            TableProviderFilterPushDown::Exact | TableProviderFilterPushDown::Inexact => {
+                Some(filter.clone())
+            }
+            TableProviderFilterPushDown::Unsupported => None,
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -2141,3 +2199,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "admitted_filter_pushdown_tests.rs"]
+mod admitted_filter_pushdown_tests;

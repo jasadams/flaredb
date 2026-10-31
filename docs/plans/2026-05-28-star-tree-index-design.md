@@ -299,3 +299,67 @@ SELECT country, SUM(revenue) FROM orders GROUP BY country
 - **AVG derivation**: Recognize `AVG(x)` as `SUM(x)/COUNT(x)` and rewrite at the optimizer level when both SUM and COUNT are in the config.
 - **Partial star-tree match**: Use star-tree for the indexed dimensions and raw scan for the remaining predicates, merging results.
 - **Incremental rebuild**: When compacting segments, merge star-trees instead of rebuilding from scratch.
+
+## COUNT(column) artifact compatibility (FLA-191)
+
+Column counts exclude NULL; `COUNT(*)` includes every row. Older star-tree and
+cube builders counted every row for both forms. Config coverage alone therefore
+cannot certify an existing column-count state.
+
+The v5 star-tree metric-spec encoding reserves function tag `5` for corrected
+`COUNT(column)` states. Tag `1` retains its historical meaning: `COUNT(*)`, or an
+uncertified legacy column count. The reader retains that distinction even though
+both tags expose the same logical Count function. Rewriting a loaded artifact
+preserves its legacy tags; serialization never certifies unreconstructed values.
+Legacy column-count requests use the shared raw provider unless the storage
+snapshot proves the original raw column is nonnullable or every raw row group
+reports an exact total null count of zero. This transient evidence is bound to
+the selected raw and index generations; it never changes the artifact's legacy
+state or its serialized tag. Missing, estimated, or positive null counts cannot
+establish the proof. Unrelated `COUNT(*)`, SUM, and HLL states remain eligible.
+Newly built column-count states use the index. Direct index queries without a
+storage proof reject uncertified column-count states.
+
+This is a forward extension of the v5 metric tag space. Older binaries reject a
+file containing tag `5`, including queries for another metric in that file.
+Rollback requires retaining compatible old artifacts or rebuilding/removing the
+affected derived artifacts for the older binary; there is no transparent downgrade.
+The raw data format and format version are unchanged. Config hashes add a semantic
+salt only when a non-wildcard Count metric is configured, allowing the existing
+indexer to schedule affected rebuilds. The hash is not a query-time capability.
+
+Corrected cubes certify each column-count field with Arrow field metadata
+`flaredb.count_column_semantics=non_null_v1`, retained in the Parquet Arrow schema.
+Missing metadata identifies a legacy field; an unknown value is an error. Cube
+registration explicitly retains Arrow schema metadata instead of DataFusion's
+metadata-stripping raw-Parquet default. Every original registered cube schema is
+checked before projection or union. This marker
+certifies Count only, and makes no claim about legacy NULL behavior of other cube
+metrics. Older readers can consume corrected cube numeric states while ignoring
+this metadata.
+
+Storage preparation captures capabilities off async workers. To avoid relying on
+constructor statistics that may belong to a replaced file, proving a legacy
+column count can deliberately read the immutable raw lease's Arrow schema and
+Parquet footer. This adds blocking-worker metadata I/O for the legacy column-count
+case, but reads no raw rows; it is a refinement of the initial resident-proof
+plan. Other aggregate shapes do not incur this proof read. Native eligibility
+checks themselves consume resident capabilities without filesystem reads; a
+column count is conservatively unindexed until preparation. Async and synchronous
+query entry points perform the corresponding preparation.
+
+Cube schema caching uses actual file generation, including inode identity, rather
+than its parent directory. Each selected immutable cube snapshot owns its schema,
+generation, and file lease. Its path, leases, and transient raw proof travel
+together through `CubeIndexInfo`, direct execution, and the batched scan context;
+replacing a mutable cache entry cannot retire an already selected input. Each
+registered cube table keeps its own proof before union, so one file cannot certify
+another file's legacy state. Unknown marker values remain errors even when a raw
+nonnull proof is available. Execution validates the artifact it actually reads.
+These checks preserve the existing admitted raw provider, validity, resource
+admission, and read lifetime.
+
+`CubeIndexInfo` now includes selected lease owners and transient count proofs.
+Rust callers constructing this 0.1 API with struct literals must migrate to
+`CubeIndexInfo::new(path, dimensions)` or initialize the new fields explicitly.
+The constructor supplies no owners or proof and does not certify legacy states.

@@ -435,7 +435,7 @@ impl SegmentQueryExec {
         // Collect cube index paths from segments that have cube indexes
         // covering this query (but NOT star-tree — star-tree is faster
         // and handled via rayon).
-        let mut cube_paths: Vec<String> = Vec::new();
+        let mut cube_paths: Vec<crate::segment_query::CubeIndexInfo> = Vec::new();
         let mut cube_segments = Vec::new();
         let mut cube_dimensions: Option<Vec<String>> = None;
         // Collect scan paths from segments that need full parquet scanning.
@@ -448,13 +448,13 @@ impl SegmentQueryExec {
                 // is true due to cube, and we can get cube_index_info,
                 // batch it. Otherwise it's star-tree → rayon.
                 if let Some(info) = seg.cube_index_info(&request)
-                    && let Some(s) = info.path.to_str()
+                    && info.path.to_str().is_some()
                 {
-                    cube_paths.push(s.to_owned());
-                    cube_segments.push(Arc::clone(seg));
                     if cube_dimensions.is_none() {
-                        cube_dimensions = Some(info.dimensions);
+                        cube_dimensions = Some(info.dimensions.clone());
                     }
+                    cube_paths.push(info);
+                    cube_segments.push(Arc::clone(seg));
                 }
                 // Star-tree indexed — handled via rayon in execute(), no setup needed.
             } else if let Some((_, provider)) = admitted_scans
@@ -892,14 +892,14 @@ impl SegmentQueryExec {
         // columns in the same order but with different field names
         // (e.g. "revenue_SUM" vs "sum(revenue)") and sometimes different
         // string types (Utf8 vs Utf8View). Align all batches to the first
-        // non-empty schema so concat_batches in reaggregate succeeds.
+        // non-empty names/types, merging original field nullability, so
+        // concat_batches in reaggregate succeeds without rejecting NULL partials.
         let batch_count = per_segment_batches.len();
         let cpu_request = self.request.clone();
         let (final_batch, normalize_us, reagg_us, hll_us) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let t_normalize = std::time::Instant::now();
-                if let Some(canonical) = per_segment_batches.iter().find(|b| b.num_rows() > 0) {
-                    let canonical_schema = canonical.schema();
+                if let Some(canonical_schema) = Self::partial_state_schema(&per_segment_batches) {
                     for batch in &mut per_segment_batches {
                         if batch.schema() != canonical_schema
                             && batch.num_columns() == canonical_schema.fields().len()
@@ -1139,23 +1139,53 @@ impl SegmentQueryExec {
         })
     }
 
+    /// Indexed states can be nonnullable while another worker's legal SUM,
+    /// MIN or MAX partial is NULL. Preserve that original input nullability.
+    fn partial_state_schema(batches: &[RecordBatch]) -> Option<SchemaRef> {
+        let first = batches.iter().find(|batch| batch.num_rows() > 0)?.schema();
+        let fields: Vec<_> = first
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let nullable = batches.iter().any(|batch| {
+                    batch.num_columns() == first.fields().len()
+                        && batch.schema().field(index).is_nullable()
+                });
+                Arc::new(field.as_ref().clone().with_nullable(nullable))
+            })
+            .collect();
+        Some(Arc::new(
+            datafusion::arrow::datatypes::Schema::new_with_metadata(
+                fields,
+                first.metadata().clone(),
+            ),
+        ))
+    }
+
     async fn build_cube_context(
-        cube_paths: &[String],
+        cube_paths: &[crate::segment_query::CubeIndexInfo],
         request: &AggregationRequest,
         dimensions: &[String],
         object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
         execution: Option<&ScanExecutionContext>,
     ) -> anyhow::Result<ScanContext> {
-        let owned_paths = cube_paths.to_vec();
-        let leases = tokio::task::spawn_blocking(move || {
+        let owned_paths: Vec<_> = cube_paths.iter().map(|input| input.path.clone()).collect();
+        let mut leases = tokio::task::spawn_blocking(move || {
             owned_paths
                 .iter()
                 .map(|path| crate::file_lifetime::acquire_local(std::path::Path::new(path)))
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .await??;
+        leases.extend(
+            cube_paths
+                .iter()
+                .flat_map(|input| input.leases.iter().cloned()),
+        );
         let paths: Vec<_> = leases
             .iter()
+            .take(cube_paths.len())
             .map(|lease| {
                 lease
                     .path()
@@ -1172,7 +1202,7 @@ impl SegmentQueryExec {
             ctx.register_parquet(
                 &format!("_cube{i}"),
                 path,
-                datafusion::prelude::ParquetReadOptions::default(),
+                crate::cube_index::query::cube_read_options(),
             )
             .await
             .map_err(|e| anyhow::anyhow!("register cube parquet {path}: {e}"))?;
@@ -1181,8 +1211,15 @@ impl SegmentQueryExec {
         let tables = (0..paths.len())
             .map(|index| format!("_cube{index}"))
             .collect::<Vec<_>>();
-        let df =
-            crate::cube_index::query::scan_cube_states(&ctx, &tables, request, dimensions).await?;
+        let proofs = tables
+            .iter()
+            .cloned()
+            .zip(cube_paths.iter().map(|input| input.count_proofs.clone()))
+            .collect();
+        let df = crate::cube_index::query::scan_cube_states_with_count_proofs(
+            &ctx, &tables, request, dimensions, &proofs,
+        )
+        .await?;
         ctx.register_table("_batched_cube", df.into_view())?;
 
         Ok(ScanContext {
@@ -1669,6 +1706,7 @@ pub struct SegmentQueryPlanner {
     catalog: Arc<RwLock<Catalog>>,
     data_dir: PathBuf,
     mutable_segments: Option<MutableSegmentsRegistry>,
+    admitted_hot_batches: Option<(SchemaRef, Arc<Vec<RecordBatch>>)>,
     read_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     admission_leases:
         std::collections::HashMap<std::path::PathBuf, Arc<crate::file_lifetime::FileLease>>,
@@ -1676,6 +1714,7 @@ pub struct SegmentQueryPlanner {
     /// In-memory bitmap registry for upsert invalidation bitmaps.
     /// When present, bitmap lookups avoid disk I/O entirely.
     bitmap_registry: Option<crate::bitmap_registry::BitmapRegistry>,
+    frozen_validity: bool,
     /// Cache of `ParquetSegment` instances keyed by `"table_name/segment_id"`.
     /// Avoids re-reading star-tree indexes and validity bitmaps from disk on
     /// every query. Entries are evicted when a segment disappears from the
@@ -1757,10 +1796,12 @@ impl SegmentQueryPlanner {
             catalog,
             data_dir,
             mutable_segments: None,
+            admitted_hot_batches: None,
             read_lifetime: None,
             admission_leases: std::collections::HashMap::new(),
             table_providers: None,
             bitmap_registry: None,
+            frozen_validity: false,
             segment_cache: Arc::new(RwLock::new(HashMap::new())),
             index_cache,
             inverted_cache,
@@ -2341,6 +2382,12 @@ impl SegmentQueryPlanner {
             return Some(lock);
         }
 
+        // Absence in an admitted registry means all rows were valid at capture.
+        // A later disk bitmap belongs to another publication.
+        if self.frozen_validity {
+            return None;
+        }
+
         // No registry or bitmap not registered — load from disk.
         // This path is used by tests and during startup before registration.
         match ParquetSegment::load_bitmap(segment_dir) {
@@ -2355,6 +2402,32 @@ impl SegmentQueryPlanner {
                 None
             }
         }
+    }
+
+    /// Bind direct extension-planner callers to the original admission token too.
+    fn bind_execution_lifetime(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        if let Some(lifetime) = &self.read_lifetime {
+            Arc::new(crate::read_lifetime::LifetimeExec::new(
+                plan,
+                Arc::clone(lifetime),
+            ))
+        } else {
+            plan
+        }
+    }
+
+    fn append_admitted_hot(
+        &self,
+        segments: &mut Vec<Arc<dyn Segment>>,
+        request: &AggregationRequest,
+    ) -> Result<()> {
+        if let Some((schema, batches)) = &self.admitted_hot_batches {
+            segments.push(
+                MutableSegment::admitted_snapshot(Arc::clone(schema), batches, request)
+                    .map_err(|error| DataFusionError::External(error.into()))?,
+            );
+        }
+        Ok(())
     }
 
     /// Bind planner inputs to the original admitted table view and lifetime.
@@ -2389,14 +2462,15 @@ impl SegmentQueryPlanner {
         } else {
             None
         };
-        if self
-            .catalog
-            .read()
-            .map_err(|error| DataFusionError::Internal(format!("catalog poisoned: {error}")))?
-            .get_table(query_node.table_name())
-            .is_some_and(|table| table.reader_policy().is_some())
+        if native_view.is_none()
+            && self
+                .catalog
+                .read()
+                .map_err(|error| DataFusionError::Internal(format!("catalog poisoned: {error}")))?
+                .get_table(query_node.table_name())
+                .is_some_and(|table| table.reader_policy().is_some())
         {
-            if native_view.is_none() && admitted_view.is_none() {
+            if admitted_view.is_none() {
                 return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
             }
             let token = session
@@ -2404,15 +2478,6 @@ impl SegmentQueryPlanner {
                 .get_extension::<crate::read_lifetime::ReadLifetime>()
                 .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
             token.check()?;
-            if let Some(view) = &native_view {
-                let bound = view
-                    .provider
-                    .downcast_ref::<crate::schema_provider::BoundNativeProvider>()
-                    .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
-                if !Arc::ptr_eq(&token, bound.original_lifetime()) {
-                    return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
-                }
-            }
             if let Some(views) = session
                 .config()
                 .get_extension::<crate::read_replica::AdmittedViews>()
@@ -2421,17 +2486,37 @@ impl SegmentQueryPlanner {
                 return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
             }
         }
+        if let Some(view) = &native_view {
+            let token = session
+                .config()
+                .get_extension::<crate::read_lifetime::ReadLifetime>()
+                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
+            let bound = view
+                .provider
+                .downcast_ref::<crate::schema_provider::BoundNativeProvider>()
+                .ok_or(crate::read_lifetime::ReadLifetimeError::MissingLifetime)?;
+            if !Arc::ptr_eq(&token, bound.original_lifetime()) {
+                return Err(crate::read_lifetime::ReadLifetimeError::MissingLifetime.into());
+            }
+            token.check()?;
+        }
         let mut admitted_planner = self.clone();
         if let Some(view) = &admitted_view {
             admitted_planner.catalog = Arc::clone(&view.catalog);
             admitted_planner.bitmap_registry = Some(view.bitmaps.clone());
+            admitted_planner.frozen_validity = true;
             admitted_planner.segment_cache = Arc::clone(&view.segment_cache);
         }
         if let Some(view) = &native_view {
             admitted_planner.catalog = Arc::clone(&view.catalog);
             admitted_planner.bitmap_registry = Some(view.bitmaps.clone());
+            admitted_planner.frozen_validity = true;
             admitted_planner.segment_cache = Arc::clone(&view.segment_cache);
             admitted_planner.mutable_segments = None;
+            admitted_planner.table_providers = None;
+            admitted_planner
+                .admitted_hot_batches
+                .clone_from(&view.hot_batches);
         }
         admitted_planner.read_lifetime = session
             .config()
@@ -2933,11 +3018,12 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             let planner = this.clone();
             let table_name = query_node.table_name().to_owned();
             let token = this.read_lifetime.clone();
+            let request = query_node.request().clone();
             let building = tokio::task::spawn_blocking(move || {
                 if let Some(token) = &planner.read_lifetime {
                     token.check()?;
                 }
-                let segments = planner.build_cached_segments(
+                let mut segments = planner.build_cached_segments(
                     &table_name,
                     &local_metas,
                     &table_schema,
@@ -2948,6 +3034,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
                         index_catalog: &index_catalog,
                     },
                 )?;
+                planner.append_admitted_hot(&mut segments, &request)?;
                 if let Some(token) = &planner.read_lifetime {
                     token.check()?;
                 }
@@ -2990,7 +3077,7 @@ impl datafusion::physical_planner::ExtensionPlanner for SegmentQueryPlanner {
             },
         )
         .await?;
-        Ok(Some(Arc::new(exec)))
+        Ok(Some(this.bind_execution_lifetime(Arc::new(exec))))
     }
 }
 
@@ -4635,19 +4722,12 @@ mod tests {
         first: &crate::parquet_segment::ParquetSegment,
         second: &crate::parquet_segment::ParquetSegment,
     ) {
-        let paths = [first, second]
+        let inputs = [first, second]
             .into_iter()
-            .map(|segment| {
-                segment
-                    .cube_index_info(&test_request())
-                    .unwrap()
-                    .path
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            .map(|segment| segment.cube_index_info(&test_request()).unwrap())
             .collect::<Vec<_>>();
         let context = SegmentQueryExec::build_cube_context(
-            &paths,
+            &inputs,
             &test_request(),
             &["country".to_owned()],
             None,

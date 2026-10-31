@@ -1,0 +1,3 @@
+country,device,browser,page_url,duration_ms,session
+US,mobile,Chrome,/a,10,a
+US,mobile,Chrome,/b,,a

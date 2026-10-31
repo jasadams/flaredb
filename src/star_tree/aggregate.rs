@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -5,6 +6,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::{
     SortColumn, SortOptions, concat_batches, lexsort_to_indices, take,
 };
@@ -65,6 +67,9 @@ struct ResolvedMetric {
     /// Index of the source column in the concatenated batch (only meaningful
     /// for non-wildcard metrics; unused for `COUNT(*)`).
     source_col_idx: Option<usize>,
+
+    /// Logical validity includes NULL dictionary values and the Null array type.
+    count_nulls: Option<NullBuffer>,
 
     /// The aggregation function to apply.
     function: AggregationFunction,
@@ -129,12 +134,18 @@ impl MetricAccumulator {
         }
     }
 
-    /// Feed a single row value into the accumulator. For `COUNT`, the
-    /// `source_array` and `row_idx` are unused — we just count rows.
-    fn accumulate(&mut self, source_array: Option<&dyn Array>, row_idx: usize) -> Result<()> {
+    /// Count all rows for COUNT(*), and only valid source values for COUNT(column).
+    fn accumulate(
+        &mut self,
+        source_array: Option<&dyn Array>,
+        row_idx: usize,
+        count_nulls: Option<&NullBuffer>,
+    ) -> Result<()> {
         match self {
             Self::Count { value } => {
-                *value += 1;
+                if count_nulls.is_none_or(|nulls| nulls.is_valid(row_idx)) {
+                    *value += 1;
+                }
             }
             Self::Hll { sketch } => {
                 let arr = source_array.expect("HLL metric must have a source array");
@@ -337,11 +348,8 @@ pub fn sort_and_aggregate(
     let sorted = sort_by_dimensions(&concatenated, &config.dimensions_split_order)?;
 
     // Step 4: Resolve metric columns against the sorted batch schema.
-    let resolved_metrics = resolve_metrics(
-        &sorted.schema(),
-        &batches[0].schema(),
-        &config.metric_aggregations,
-    )?;
+    let resolved_metrics =
+        resolve_metrics(&sorted, &batches[0].schema(), &config.metric_aggregations)?;
 
     // Step 5: Aggregate consecutive rows with identical dimension values.
     let output = aggregate_sorted_rows(&sorted, &config.dimensions_split_order, &resolved_metrics)?;
@@ -388,11 +396,13 @@ fn sort_by_dimensions(batch: &RecordBatch, dimensions: &[String]) -> Result<Reco
 /// Resolve metric aggregations against the batch schemas, producing
 /// `ResolvedMetric` entries with pre-computed column indices and types.
 fn resolve_metrics(
-    encoded_schema: &SchemaRef,
+    encoded: &RecordBatch,
     original_schema: &SchemaRef,
     metric_aggregations: &[MetricAggregation],
 ) -> Result<Vec<ResolvedMetric>> {
     let mut resolved = Vec::new();
+    let encoded_schema = encoded.schema();
+    let mut count_nulls = HashMap::new();
 
     for metric in metric_aggregations {
         for &func in &metric.functions {
@@ -400,6 +410,7 @@ fn resolve_metrics(
                 // COUNT(*): no source column needed.
                 resolved.push(ResolvedMetric {
                     source_col_idx: None,
+                    count_nulls: None,
                     function: func,
                     output_type: DataType::Int64,
                     output_name: metric_column_name(&metric.column, func),
@@ -428,6 +439,14 @@ fn resolve_metrics(
 
                 resolved.push(ResolvedMetric {
                     source_col_idx: Some(col_idx),
+                    count_nulls: if func == AggregationFunction::Count {
+                        count_nulls
+                            .entry(col_idx)
+                            .or_insert_with(|| encoded.column(col_idx).logical_nulls())
+                            .clone()
+                    } else {
+                        None
+                    },
                     function: func,
                     output_type,
                     output_name: metric_column_name(&metric.column, func),
@@ -521,7 +540,7 @@ fn aggregate_sorted_rows(
         for (m_idx, rm) in resolved_metrics.iter().enumerate() {
             let mut acc = MetricAccumulator::new(rm.function, &rm.output_type);
             for row in group_start..group_end {
-                acc.accumulate(metric_source_arrays[m_idx], row)?;
+                acc.accumulate(metric_source_arrays[m_idx], row, rm.count_nulls.as_ref())?;
             }
             metric_builders[m_idx].push(match acc {
                 MetricAccumulator::Int64 { value, .. } | MetricAccumulator::Count { value } => {

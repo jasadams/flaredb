@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,37 +28,56 @@ impl CubeQuerier {
         request: &AggregationRequest,
         dimensions: &[String],
     ) -> Result<RecordBatch> {
-        let handle = tokio::runtime::Handle::try_current()
-            .context("CubeQuerier::query requires an active tokio runtime")?;
-        tokio::task::block_in_place(|| {
-            handle.block_on(Self::query_async(cube_path, request, dimensions))
-        })
+        Self::query_with_count_proofs(cube_path, request, dimensions, &HashSet::new())
     }
 
-    pub(crate) async fn query_async(
+    pub(crate) fn query_with_count_proofs(
         cube_path: &Path,
         request: &AggregationRequest,
         dimensions: &[String],
+        proofs: &HashSet<String>,
     ) -> Result<RecordBatch> {
-        Self::query_async_with_execution(cube_path, request, dimensions, None).await
+        let handle = tokio::runtime::Handle::try_current()
+            .context("CubeQuerier::query requires an active tokio runtime")?;
+        tokio::task::block_in_place(|| {
+            handle.block_on(Self::query_async_with_count_proofs(
+                cube_path, request, dimensions, None, proofs,
+            ))
+        })
     }
 
-    pub(crate) async fn query_async_with_execution(
+    pub(crate) async fn query_async_with_count_proofs(
         cube_path: &Path,
         request: &AggregationRequest,
         dimensions: &[String],
         execution: Option<&crate::query_exec::ScanExecutionContext>,
+        proofs: &HashSet<String>,
     ) -> Result<RecordBatch> {
+        let count_lease = acquire_count_lease(cube_path, request).await?;
+        let cube_path = match &count_lease {
+            Some(lease) => lease
+                .path()
+                .context("cube count lease missing immutable path")?,
+            None => cube_path,
+        };
         let cube_str = cube_path
             .to_str()
             .context("cube parquet path is not valid UTF-8")?;
 
         let ctx = cube_scan_context(execution)?;
-        ctx.register_parquet("cube", cube_str, ParquetReadOptions::default())
+        ctx.register_parquet("cube", cube_str, cube_read_options())
             .await
             .with_context(|| format!("failed to register cube parquet: {cube_str}"))?;
 
-        let dataframe = scan_cube_states(&ctx, &["cube".to_owned()], request, dimensions).await?;
+        let proof_map = HashMap::from([("cube".to_owned(), proofs.clone())]);
+        let dataframe = scan_cube_states_with_count_proofs(
+            &ctx,
+            &["cube".to_owned()],
+            request,
+            dimensions,
+            &proof_map,
+        )
+        .await?;
         let state_schema = Arc::new(dataframe.schema().as_arrow().clone());
         let batches = dataframe
             .collect()
@@ -75,6 +95,25 @@ impl CubeQuerier {
         })
         .await?
     }
+}
+
+async fn acquire_count_lease(
+    path: &Path,
+    request: &AggregationRequest,
+) -> Result<Option<Arc<crate::file_lifetime::FileLease>>> {
+    if !request.has_column_count() {
+        return Ok(None);
+    }
+    let path = path.to_path_buf();
+    Ok(Some(
+        tokio::task::spawn_blocking(move || crate::file_lifetime::acquire_local(&path)).await??,
+    ))
+}
+
+/// Cube capability metadata is part of the stored aggregate-state contract.
+/// `DataFusion`'s raw-Parquet default strips it during schema inference.
+pub(crate) fn cube_read_options() -> ParquetReadOptions<'static> {
+    ParquetReadOptions::default().skip_metadata(false)
 }
 
 pub(crate) fn cube_scan_context(
@@ -125,19 +164,37 @@ fn cube_metric_name(column: &str, function: AggFunction) -> String {
 
 /// Project immutable cube states with shared mask/predicate semantics. Numeric
 /// states and Binary HLL sketches are merged by the existing final aggregator.
+#[cfg(test)]
 pub(crate) async fn scan_cube_states(
     ctx: &SessionContext,
     tables: &[String],
     request: &AggregationRequest,
     dimensions: &[String],
 ) -> Result<datafusion::dataframe::DataFrame> {
+    scan_cube_states_with_count_proofs(ctx, tables, request, dimensions, &HashMap::new()).await
+}
+
+pub(crate) async fn scan_cube_states_with_count_proofs(
+    ctx: &SessionContext,
+    tables: &[String],
+    request: &AggregationRequest,
+    dimensions: &[String],
+    proofs: &HashMap<String, HashSet<String>>,
+) -> Result<datafusion::dataframe::DataFrame> {
     let mask = compute_agg_mask(request, dimensions);
     let mut union: Option<datafusion::dataframe::DataFrame> = None;
+    let no_proofs = HashSet::new();
     for table in tables {
-        let df = ctx
-            .table(table)
-            .await?
-            .filter(col(AGG_MASK_COLUMN).eq(lit(mask)))?;
+        let source = ctx.table(table).await?;
+        anyhow::ensure!(
+            super::capabilities::supports_count_columns_with_proofs(
+                source.schema().as_arrow(),
+                request,
+                proofs.get(table).unwrap_or(&no_proofs),
+            )?,
+            "cube artifact has legacy COUNT(column) states; rebuild is required"
+        );
+        let df = source.filter(col(AGG_MASK_COLUMN).eq(lit(mask)))?;
         let mut projection: Vec<Expr> = request
             .group_by
             .iter()
