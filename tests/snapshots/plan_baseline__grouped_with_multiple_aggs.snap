@@ -1,0 +1,7 @@
+---
+source: tests/plan_baseline.rs
+expression: normalize(&text)
+---
+ProjectionExec: expr=[country@0 as country, sum(t.duration_ms)@1 as sum(t.duration_ms), count(Int64(1))@2 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[country], aggregates=2

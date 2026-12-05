@@ -1,0 +1,6 @@
+---
+source: tests/plan_baseline.rs
+expression: normalize(&text)
+---
+CooperativeExec
+  SegmentQueryExec: segments=1, group_by=[event_hour], aggregates=1

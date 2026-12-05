@@ -78,6 +78,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 crc32fast = "1"
 tower = { version = "0.5", features = ["util"] }
 testcontainers = "0.25"
+insta = "1.49.0"
 
 [lints.rust]
 unsafe_code = "forbid"
