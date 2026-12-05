@@ -157,11 +157,16 @@ with the full suite passing and the index-path assertions intact.
 
 ### Phase 0: Freeze and baseline
 
-- Fast-forward local `main`; stop scheduled agent loops; list the 46 extra worktrees and
-  remove those with no unmerged work (ask before removing any that have some).
-- Record a release-mode benchmark baseline with the existing `query-benchmark` procedure
-  on a frozen dataset, and the plan shapes for the benchmark queries.
-- Run the checks in "To verify" and record the answers in this document.
+Trakkt project "FlareDB Back to Basics".
+
+- Housekeeping (Jason, not ticketed): fast-forward local `main`; stop scheduled agent
+  loops; list the 46 extra worktrees and remove those with no unmerged work.
+- FLA-194: committed physical-plan snapshots for the query-path corpus, so Phase 1 PRs
+  prove "no plan changed" in `cargo test`.
+- FLA-200: release-mode benchmark and `EXPLAIN` baseline on the frozen local dataset, in
+  the storage mode production runs (blocked on open decision 0).
+- FLA-195 to 199: one ticket per "To verify" question below, each recording its answer in
+  this document.
 
 Done when: one checkout, one baseline, and every open question below has an answer.
 
@@ -236,44 +241,57 @@ ingest holds a bounded number of data files.
 | Does `TopKPushdown` change any plan today? | Decides whether it is deleted in Phase 1 or 4 | DataFusion 55's Parquet source applies TopK dynamic filters at file-open time. |
 | Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | Patch adds reader hooks for footer and decoded-column caches plus `expire_snapshots`. |
 | Is native Parquet bloom-on-read acceptable on S3 once footers are cached? | Decides whether custom plan-time bloom pruning stays | FLA-132 turned it off because it was uncached. Assume custom pruning stays. |
-| Is `cube_index` enabled by any deployed configuration? | Safe to delete in Phase 1 | No production code path passes a cube config. |
+| Is `cube_index` enabled by any deployed configuration? | Safe to delete in Phase 1 | **Answered 2026-12-05: no.** No production code path passes a cube config, and the table configuration format has no cube field, so no deployment can enable it. |
 | Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | Not checked. SUM, COUNT, MIN, MAX are direct; AVG and HLL need their state layouts matched. |
 
 ## Open decisions
 
 These are flagged, not resolved here.
 
+0. **Which storage mode production runs.** Found during the backlog review. The current
+   `arcstream-cloud` FlareDB update procedure describes a native single-writer deployment
+   with a local state volume, and October fixes (FLA-184, FLA-190) targeted native tables;
+   `k8s/13-flaredb.yaml` still names the June Iceberg image. If production is native,
+   "Iceberg is the only sealed-storage path" strands its data unless Phase 2 includes a
+   migration or production stays on a pinned image. This decides Phase 2's shape and
+   FLA-200's benchmark mode.
 1. **Local-mode catalog.** The pinned `iceberg-rust` has a memory catalog and a REST
    catalog, and nothing durable that runs in-process. A single binary on a laptop needs
    one. Options: a small file-backed catalog of our own (one metadata pointer per table),
    or an upstream SQL catalog if it is pure Rust at a compatible revision.
 2. **Compaction mechanism.** The pinned revision has `fast_append` and (in our patch)
    `expire_snapshots`, and no rewrite or overwrite action. Phase 5 needs either an
-   upstream release that has one or a narrow addition to the fork.
+   upstream release that has one or a narrow addition to the fork. The unmerged branch
+   `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite action worth
+   reviewing as input.
 3. **Read replica.** Built, and proven only by container tests that do not run by
    default. Keep it through the reset, or remove it and restore it on the new snapshot
    model.
 4. **Production continuity.** Whether the arcstream dashboard must keep running on each
    phase's output, or may stay on a pinned image until Phase 4 lands.
+5. **Upsert primary-key and validity memory.** Phase 3 bounds ingestion buffers, but the
+   upsert PK index and validity bitmaps still grow with history (the requirement behind
+   cancelled FLA-170). In scope for the reset or not.
+6. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
+   puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
 
 ## Backlog disposition
 
-Proposed from ticket titles and a sample read in full. Each ticket is read before it is
-changed, and nothing is changed without Jason's go-ahead.
+Applied 2026-12-05 after reading all 37 open tickets in full. Each changed ticket carries
+a comment with its reason.
 
-| Group | Tickets | Action |
+| Group | Tickets | Action taken |
 |---|---|---|
-| Merged but still open | FLA-184, 189, 190, 191, 193 | Mark done |
-| Memory-budget family | FLA-169 to 174, 182 | Cancel; replaced by Phase 3 memory work |
-| Snapshot and reader lifetime | FLA-183, 185, 186 | Cancel; replaced by `TableSnapshot` |
-| Moot after deletions | FLA-192, 130, 145, 142, 151, 140, 144, 155 | Cancel |
-| Compaction and retention | FLA-114, 150 | Replace with one Phase 5 ticket |
-| Real and small | FLA-176, 181, 188, 116 | Keep; rewrite with a short why |
-| Architecture | FLA-153, 154, 67 | Keep; 153 and 154 fold into the crate split |
-| Packaging | FLA-135, 137, 138, 139 | Park |
+| Merged but still open | FLA-183, 184, 189, 190, 191, 193 | Done |
+| Memory-budget family | FLA-169 to 174, 182 | Cancelled; Phase 3 replaces them (FLA-170's requirement is open decision 5) |
+| Moot under the reset | FLA-67, 115, 140, 142, 144, 145, 151, 155, 192 | Cancelled |
+| Packaging | FLA-135, 137, 138, 139 | Parked: `deferred`, `agent-ready` removed |
+| Depends on open decision 0 | FLA-114, 116, 130, 150 | Unchanged until production's storage mode is confirmed |
+| Live problems replaced by Phase 3 | FLA-185, 186 | Open until Phase 3 lands; its done test covers upsert and multi-source tables |
+| Still valid | FLA-176, 181, 188 | Unchanged; FLA-188 is a production incident and comes first |
+| Crate split | FLA-153, 154 | Unchanged; fold into Phase 5 |
 
-New tickets: one per phase deliverable, each opening with its why and carrying index-path
-assertions where it touches planning or index construction.
+PR jasadams/flaredb#117 (memory-limits design) was closed as superseded.
 
 ## Not in scope
 
