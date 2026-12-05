@@ -9,13 +9,14 @@
 //! The module exposes a fixture superset; individual crates use only what
 //! they need (hence `allow(dead_code)`).
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test crate uses a subset of the shared fixtures")]
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
@@ -63,24 +64,37 @@ impl OptimizationTestHarness {
         }
     }
 
-    pub async fn query_path(&self, sql: &str) -> QueryPathInfo {
+    /// The physical plan the session produces for `sql`: through
+    /// `ManagedQuery` admission when the harness was built managed (the path
+    /// production's HTTP, Flight SQL, and REPL entry points plan through —
+    /// `src/query_exec.rs` takes a different planning branch there: admitted
+    /// catalog/bitmaps/segment cache, and native views clear
+    /// `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
+    /// and through the plain `SessionContext` otherwise. The single planning
+    /// entry point shared by [`Self::query_path`] and the FLA-194 plan
+    /// baseline snapshots, so both always observe the same plan object.
+    pub async fn physical_plan(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
         if self.managed {
             let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
                 .await
                 .unwrap();
-            let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
-            return extract_query_path(&plan);
+            return query
+                .plan(query.sql(sql).await.unwrap())
+                .await
+                .unwrap();
         }
         let df = self
             .ctx
             .sql(sql)
             .await
             .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
-        let plan = df
-            .create_physical_plan()
+        df.create_physical_plan()
             .await
-            .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"));
-        extract_query_path(&plan)
+            .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"))
+    }
+
+    pub async fn query_path(&self, sql: &str) -> QueryPathInfo {
+        extract_query_path(&self.physical_plan(sql).await)
     }
 
     pub async fn assert_uses_index(&self, sql: &str) {
@@ -423,7 +437,7 @@ impl HarnessBuilder {
             ))
         });
 
-        let (ctx, inverted_cache) =
+        let (ctx, inverted_cache, table_providers) =
             create_test_session(&catalog, &data_dir, range_cache, mutable_registry, None);
 
         // Mirror production (recovery.rs): register a MutableTableProvider
@@ -458,9 +472,19 @@ impl HarnessBuilder {
             mutable_provider = Some(Arc::clone(&provider));
             ctx.register_table(
                 format!("public.{}", self.table_name),
-                provider as Arc<dyn datafusion::catalog::TableProvider>,
+                Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
             )
             .expect("register mutable table provider override");
+            // Mirror recovery.rs: register the live provider in the
+            // planner's table-provider registry too, so `select_hybrid_input`
+            // takes its provider branch in tests exactly like production
+            // (FLA-194 finding 5).
+            rust_olap::ingestion::mutable_table_provider::register_table_provider(
+                &table_providers,
+                &self.table_name,
+                Arc::clone(&provider),
+            )
+            .expect("register mutable table provider in planner registry");
         }
 
         OptimizationTestHarness {
@@ -566,6 +590,11 @@ pub fn batch_from_csv(
         .expect("build mutable segment batch")
 }
 
+/// Fixed `target_partitions` for every test session (FLA-194 finding 1):
+/// plans embed the partition count, and the machine's core count is not a
+/// stable input. 4 matches the ubuntu-latest CI runner's vCPU count.
+pub const TEST_TARGET_PARTITIONS: usize = 4;
+
 /// The single test session builder — mirrors the inline builder in
 /// `src/main.rs` (~lines 336-422) for the parts that shape plans:
 ///
@@ -589,6 +618,13 @@ pub fn batch_from_csv(
 ///   [`in_memory_s3_config`] to mirror an S3-configured run over the
 ///   in-memory store `tests/s3_inmemory_e2e.rs` uses.
 ///
+/// One deliberate deviation: `target_partitions` is pinned to
+/// [`TEST_TARGET_PARTITIONS`] instead of the machine's core count. The plan
+/// text embeds the partition count (`RepartitionExec`/`RoundRobinBatch`), so
+/// an unpinned session renders different plans on a 10-core dev Mac and a
+/// 4-vCPU CI runner with no plan change; pinning keeps the FLA-194 baseline
+/// snapshots identical everywhere.
+///
 /// Deliberately omitted because they carry no plan-shape influence or need
 /// production infrastructure the test harness does not have: the Iceberg
 /// registry/source/sink wiring (FLA-200 scope), the shared memory pool /
@@ -596,9 +632,13 @@ pub fn batch_from_csv(
 /// falls back to the same 30s/no-GC defaults `main.rs`'s CLI defaults
 /// produce), and the Iceberg read hooks extension.
 ///
-/// Returns the session plus the shared inverted-index cache, so tests can
-/// assert how many inverted-index loads (misses) a query triggers on the
-/// `SegmentQuery` path (FLA-119).
+/// Returns the session, the shared inverted-index cache (so tests can assert
+/// how many inverted-index loads a query triggers on the `SegmentQuery`
+/// path, FLA-119), and the mutable-table-provider registry the planner holds
+/// — `main.rs` passes the populated `repl_state.table_provider_registry`
+/// there, so harnesses that register a `MutableTableProvider` (mirroring
+/// recovery) must register it here too or `select_hybrid_input` never takes
+/// its provider branch in tests.
 pub fn create_test_session(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
@@ -608,6 +648,7 @@ pub fn create_test_session(
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
 ) {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
@@ -656,7 +697,7 @@ pub fn create_test_session(
     )
     .with_column_cache(Arc::clone(&column_cache))
     .with_metadata_cache(Arc::clone(&metadata_cache))
-    .with_table_providers(table_providers)
+    .with_table_providers(Arc::clone(&table_providers))
     .with_bitmap_registry(bitmap_registry);
     if let Some(registry) = mutable_registry {
         segment_query_planner = segment_query_planner.with_mutable_segments(registry);
@@ -670,7 +711,11 @@ pub fn create_test_session(
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
 
-    let config = rust_olap::default_session_config().with_information_schema(true);
+    let config = rust_olap::default_session_config()
+        .with_information_schema(true)
+        // Pinned for cross-machine plan determinism (FLA-194 finding 1);
+        // `main.rs` leaves the machine default.
+        .with_target_partitions(TEST_TARGET_PARTITIONS);
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
@@ -690,7 +735,7 @@ pub fn create_test_session(
     if let Some(s3) = s3_config {
         rust_olap::register_s3_object_store(&ctx, &s3).expect("register S3 object store");
     }
-    (ctx, inverted_cache)
+    (ctx, inverted_cache, table_providers)
 }
 
 /// In-memory S3 store configuration shared with `tests/s3_inmemory_e2e.rs`
@@ -706,6 +751,84 @@ pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::Objec
         region: "us-east-1".to_owned(),
         allow_http: true,
     })
+}
+
+// ---------------------------------------------------------------------------
+// S3 events fixture — single source shared by `tests/s3_inmemory_e2e.rs` and
+// `tests/plan_baseline.rs` (FLA-194 finding 8: the copies had drifted).
+// ---------------------------------------------------------------------------
+
+pub const S3_COUNTRY_CYCLE: [&str; 4] = ["US", "DE", "JP", "BR"];
+
+pub const fn s3_country_for(id: i64) -> &'static str {
+    S3_COUNTRY_CYCLE[(id as usize) % S3_COUNTRY_CYCLE.len()]
+}
+
+pub fn s3_events_schema() -> datafusion::arrow::datatypes::SchemaRef {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+    ]))
+}
+
+/// One S3 events batch with `rows` rows: `event_id` in `[base, base + rows)`,
+/// country cycling the four values by id, `amount = id % 50`.
+pub fn s3_events_batch(base: i64, rows: i64) -> datafusion::arrow::record_batch::RecordBatch {
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let ids: Vec<i64> = (base..base + rows).collect();
+    let countries: Vec<&str> = ids.iter().map(|id| s3_country_for(*id)).collect();
+    let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
+    RecordBatch::try_new(
+        s3_events_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(countries)),
+            Arc::new(Int64Array::from(amounts)),
+        ],
+    )
+    .expect("build S3 events batch")
+}
+
+// ---------------------------------------------------------------------------
+// Upsert table fixture (the reset design's "an upsert table") — shared by
+// `tests/query_path_e2e.rs` (fla189_managed_nullable_count_and_mutable_invalidation)
+// and `tests/plan_baseline.rs` (FLA-194 finding 3: the fixture lived only in
+// the e2e test, so the baseline had no upsert-table case).
+// ---------------------------------------------------------------------------
+
+/// Sealed segment CSV: clickstream schema with a nullable `duration_ms` (the
+/// second row's duration is NULL).
+pub const UPSERT_NULLABLE_TABLE_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/a,10
+US,mobile,Chrome,/b,
+";
+
+/// Mutable-segment CSV in upsert mode: `/a` re-upserted with duration 20,
+/// `/b` again with a NULL duration.
+pub const UPSERT_NULLABLE_MUTABLE_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/a,20
+US,mobile,Chrome,/b,
+";
+
+/// Build the upsert-nullable harness exactly like the e2e fixture: clickstream
+/// schema, star-tree config, upsert-mode mutable segment. `managed` selects
+/// the production admission path (Linux-only `BoottimeClock`).
+pub async fn build_upsert_nullable_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", UPSERT_NULLABLE_TABLE_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .mutable_segment(UPSERT_NULLABLE_MUTABLE_CSV);
+    if managed {
+        builder = builder.managed();
+    }
+    builder.upsert_mutable = true;
+    builder.build().await
 }
 
 /// Build an S3-backed plan harness (FLA-194): one table whose single sealed
@@ -764,7 +887,7 @@ pub async fn build_s3_plan_harness(
         cat.save().expect("save catalog");
     }
 
-    let (ctx, inverted_cache) =
+    let (ctx, inverted_cache, _table_providers) =
         create_test_session(&catalog, &data_dir, None, None, Some(Arc::clone(&config)));
 
     OptimizationTestHarness {

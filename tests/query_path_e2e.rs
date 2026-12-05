@@ -2708,13 +2708,9 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla189_managed_nullable_count_and_mutable_invalidation() {
-    let mut builder = OptimizationTestHarness::builder()
-        .managed()
-        .table("t", "country,device,browser,page_url,duration_ms\nUS,mobile,Chrome,/a,10\nUS,mobile,Chrome,/b,\n")
-        .star_tree_config(clickstream_star_tree_config())
-        .mutable_segment("country,device,browser,page_url,duration_ms\nUS,mobile,Chrome,/a,20\nUS,mobile,Chrome,/b,\n");
-    builder.upsert_mutable = true;
-    let h = builder.build().await;
+    // The upsert-table fixture lives in `tests/common` (shared with the
+    // FLA-194 plan baseline — FLA-194 finding 3).
+    let h = build_upsert_nullable_harness(true).await;
     let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
     let raw = h.execute_sql("SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE page_url IN ('/a','/b')").await;
     println!(

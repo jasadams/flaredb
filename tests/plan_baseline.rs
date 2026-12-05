@@ -11,38 +11,45 @@
 //! `StarTreeQueryPlanner`, `OlapSchema`, and the `DISTINCTCOUNTHLL` udaf)
 //! and rendered with `displayable(plan).indent(true)`.
 //!
-//! Run-specific text (temp-dir paths, scan-lease `pid_uuid` namespaces,
-//! content-hash file names, ULIDs/UUIDs, byte counts) is normalised away so
-//! snapshots are stable across machines, runs, and CI. Phase 1 deletion PRs
-//! of the reset must keep these snapshots green: a changed plan fails
-//! `cargo test` with a diff naming the affected case.
+//! Run-specific text is normalised with insta's own snapshot filters: the
+//! local scan-lease path of a Parquet file
+//! (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`)
+//! becomes `<SCAN_FILE>`, because its `generation` basename is a hash over
+//! source path + length + mtime + inode (`generation_identity` in
+//! `src/file_lifetime.rs`) and changes on every run and machine. Stable text
+//! stays visible: the S3-backed segment path
+//! (`tables/{table}/{segment_id}/data.parquet`) is deterministic and
+//! snapshots verbatim, so a pruning change that scans the wrong segment
+//! shows up in the diff. Everything else in a plan — operator names,
+//! ordering, partition counts, fetch/segment/aggregate values — is
+//! snapshotted verbatim. Phase 1 deletion PRs of the reset must keep these
+//! snapshots green: a changed plan fails `cargo test` with a diff naming the
+//! affected case.
 //!
 //! # Scope
 //!
-//! Cases are planned through the **unmanaged** path. `ManagedQuery::begin`
-//! requires the Linux-only `BoottimeClock` (`src/read_lifetime.rs`), so
-//! managed admission cannot run on macOS dev machines at all — the same
-//! pre-existing platform constraint behind the FLA-189 managed test
-//! failures on macOS. The managed path plans the same `DataFrame` plan and
-//! only wraps it in the `LifetimeExec` admission token; Phase 1 deletion
-//! PRs target query planning (optimizer rules, planners, pushdowns), which
-//! the unmanaged snapshots cover.
+//! Unmanaged cases plan through the plain `SessionContext`. Production's
+//! HTTP, Flight SQL, and REPL entry points plan through `ManagedQuery::begin`
+//! instead, and `src/query_exec.rs` takes a different planning branch there
+//! (admitted catalog/bitmaps/segment cache; native views clear
+//! `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
+//! so the managed path needs its own cases. `ManagedQuery::begin` requires
+//! the Linux-only `BoottimeClock` (`src/read_lifetime.rs`) — the same
+//! pre-existing platform constraint behind the FLA-189 managed test failures
+//! on macOS — so the managed cases are gated `#[cfg(target_os = "linux")]`
+//! and their snapshots are generated and verified in the Linux CI container.
 //!
-//! Statements `query_path_e2e.rs` executes only to check *result values*
-//! (no path/plan assertion) are out of scope: they do not constrain the
-//! plan shape. Result-only ground-truth queries (`COUNT(DISTINCT)`
-//! comparisons, FLA-93/FLA-106 exact-value checks) are excluded for the
-//! same reason.
+//! Every SQL statement `query_path_e2e.rs` asserts on is a named case here,
+//! including the statements it executes only to check *result values*: a
+//! result-only statement still constrains the plan that produces it, and a
+//! Phase 1 deletion that changed that plan must fail this suite.
 
 mod common;
 
 use common::*;
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 
-use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::displayable;
 use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -51,264 +58,69 @@ use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarT
 // Plan rendering + normalisation
 // ---------------------------------------------------------------------------
 
-/// Render the physical plan for `sql` on the harness session.
+/// Render the physical plan for `sql` on the harness session (through
+/// `ManagedQuery` admission when the harness is managed — see
+/// [`OptimizationTestHarness::physical_plan`]).
 async fn plan_text(h: &OptimizationTestHarness, sql: &str) -> String {
-    let df = h
-        .ctx
-        .sql(sql)
-        .await
-        .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
-    let plan = df
-        .create_physical_plan()
-        .await
-        .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"));
+    let plan = h.physical_plan(sql).await;
     displayable(plan.as_ref()).indent(true).to_string()
 }
 
-/// Plan + normalise + snapshot one corpus case under `name`.
+/// The only run-specific text a rendered plan can contain: the local
+/// scan-lease path of a Parquet file
+/// (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`).
+/// The `{generation}` basename is a hash over source path + length + mtime +
+/// inode (`generation_identity` in `src/file_lifetime.rs`), so it changes on
+/// every run and machine — the whole lease path token becomes a placeholder.
+/// Stable basenames stay visible; the S3-backed segment path
+/// (`tables/{table}/{segment_id}/data.parquet`) is deterministic and passes
+/// through untouched, so a pruning change that scans the wrong segment shows
+/// up in the diff.
+const SCAN_LEASE_PATH_FILTER: &str = r"[^\s\[\],]*\.flaredb-scan-leases/[^\s\[\],]*\.parquet";
+const SCAN_LEASE_PLACEHOLDER: &str = "<SCAN_FILE>";
+
+/// Plan + filter + snapshot one corpus case under `name`.
 async fn snap(h: &OptimizationTestHarness, name: &str, sql: &str) {
     let text = plan_text(h, sql).await;
-    insta::assert_snapshot!(name, normalize(&text));
+    snap_text(name, &text);
 }
 
-/// Characters that may appear inside a filesystem path token.
-fn is_path_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '~')
+/// Filter + snapshot raw plan text under `name` with the same filters `snap`
+/// installs. Shared with the EXPLAIN-output case, which snapshots executed
+/// plan text instead of a `create_physical_plan` result.
+fn snap_text(name: &str, text: &str) {
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
+    settings.bind(|| insta::assert_snapshot!(name, text));
 }
 
-/// Strip run-specific text so snapshots are stable across machines and runs:
-///
-/// 1. `*.parquet` path tokens inside `file_groups` (temp dir + scan-lease
-///    `pid_uuid` dir + content-hash file name are all per-run) →
-///    `<SCAN_FILE#n>` (numbered in order of appearance so group structure
-///    and per-group file counts stay visible in diffs);
-/// 2. scan-lease namespaces `<pid>_<uuid>` → `<LEASE_NS>`;
-/// 3. bare UUIDs → `<UUID>`; ULIDs → `<ULID>`;
-/// 4. any remaining token carrying a temp-dir marker → `<TMP_PATH>`;
-/// 5. `bytes=<n>` / `size=<n>` magnitudes → `bytes=<N>` / `size=<N>`
-///    (structural counts like `files=2` are plan semantics and stay).
-fn normalize(text: &str) -> String {
-    let s = replace_parquet_paths(text);
-    let s = replace_identifiers(&s);
-    let s = replace_temp_paths(&s);
-    replace_byte_counts(&s)
+/// Apply the snapshot filters outside insta — shared with the guard test so
+/// the contract is verified against the exact regex `snap` installs.
+fn apply_snapshot_filters(text: &str) -> String {
+    regex::Regex::new(SCAN_LEASE_PATH_FILTER)
+        .expect("scan-lease filter regex is valid")
+        .replace_all(text, SCAN_LEASE_PLACEHOLDER)
+        .into_owned()
 }
 
-fn replace_parquet_paths(s: &str) -> String {
-    const SUFFIX: &str = ".parquet";
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    let mut idx = 0usize;
-    loop {
-        let Some(pos) = rest.find(SUFFIX) else {
-            out.push_str(rest);
-            break;
-        };
-        // Walk back over path characters to the token start.
-        let prefix = &rest[..pos];
-        let token_start = prefix
-            .char_indices()
-            .rev()
-            .find(|(_, c)| !is_path_char(*c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let token_end = pos + SUFFIX.len();
-        out.push_str(&rest[..token_start]);
-        write!(out, "<SCAN_FILE#{idx}>").expect("writing to a String cannot fail");
-        idx += 1;
-        rest = &rest[token_end..];
-    }
-    out
-}
-
-fn is_hex(c: char) -> bool {
-    c.is_ascii_hexdigit()
-}
-
-/// `<pid>_<uuid>` lease namespace, a bare UUID, or a ULID at `i`.
-/// Returns the end offset (exclusive) of the match.
-fn match_identifier(s: &str, i: usize) -> Option<(&'static str, usize)> {
-    let chars: Vec<char> = s[i..].chars().take(56).collect();
-
-    // Lease namespace: digits (1-7) + '_' + uuid.
-    let mut j = 0;
-    while j < chars.len() && chars[j].is_ascii_digit() && j < 7 {
-        j += 1;
-    }
-    if (1..=7).contains(&j)
-        && chars.get(j) == Some(&'_')
-        && let Some(uuid_end) = match_uuid(&chars, j + 1)
-    {
-        return Some(("<LEASE_NS>", i + uuid_end));
-    }
-
-    if let Some(end) = match_uuid(&chars, 0) {
-        return Some(("<UUID>", i + end));
-    }
-    if let Some(end) = match_ulid(&chars, 0) {
-        return Some(("<ULID>", i + end));
-    }
-    None
-}
-
-/// UUID `8-4-4-4-12` hex at offset `off`; returns the end offset or None.
-fn match_uuid(chars: &[char], off: usize) -> Option<usize> {
-    let end = off + 36;
-    if chars.len() < end {
-        return None;
-    }
-    let groups = [(8, 0usize), (4, 9), (4, 14), (4, 19), (12, 24)];
-    for (len, start) in groups {
-        for &c in &chars[start..start + len] {
-            if !is_hex(c) {
-                return None;
-            }
-        }
-    }
-    for (idx, expected) in [(8, b'-'), (13, b'-'), (18, b'-'), (23, b'-')] {
-        if chars[idx] != char::from(expected) {
-            return None;
-        }
-    }
-    // Boundary after: not alphanumeric.
-    match chars.get(end) {
-        Some(c) if c.is_alphanumeric() => None,
-        _ => Some(end),
-    }
-}
-
-/// Crockford base32 ULID (26 chars, timestamp-leading char `0`-`7`).
-fn match_ulid(chars: &[char], off: usize) -> Option<usize> {
-    const CROCKFORD: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let end = off + 26;
-    if chars.len() < end {
-        return None;
-    }
-    if !CROCKFORD.contains(chars[off]) || chars[off] > '7' {
-        return None;
-    }
-    for &c in &chars[off + 1..end] {
-        if !CROCKFORD.contains(c) {
-            return None;
-        }
-    }
-    match chars.get(end) {
-        Some(c) if c.is_alphanumeric() => None,
-        _ => Some(end),
-    }
-}
-
-fn replace_identifiers(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    let mut offset = 0usize;
-    loop {
-        // Only identifiers can start at a non-alphanumeric/underscore
-        // boundary; scan forward for candidate start positions.
-        let Some(found) = find_identifier(rest, offset) else {
-            out.push_str(rest);
-            break;
-        };
-        let (start, end, placeholder) = found;
-        out.push_str(&rest[..start]);
-        out.push_str(placeholder);
-        rest = &rest[end..];
-        offset = 0;
-    }
-    out
-}
-
-fn find_identifier(s: &str, from: usize) -> Option<(usize, usize, &'static str)> {
-    let bytes = s.as_bytes();
-    let mut i = from;
-    while i < bytes.len() {
-        let boundary_before =
-            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if boundary_before && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-            let candidate = &s[i..];
-            if let Some((placeholder, end)) = match_identifier(candidate, 0) {
-                return Some((i, i + end, placeholder));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Remaining tokens carrying a run-specific temp-dir marker.
-fn replace_temp_paths(s: &str) -> String {
-    const MARKERS: [&str; 3] = [".tmp", "flaredb-scan-leases", "/tmp/"];
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    loop {
-        let Some(marker_pos) = MARKERS.iter().filter_map(|m| rest.find(*m)).min() else {
-            out.push_str(rest);
-            break;
-        };
-        // Expand to the enclosing token (whitespace and bracket delimiters).
-        let pre = &rest[..marker_pos];
-        let token_start = pre
-            .char_indices()
-            .rev()
-            .find(|(_, c)| {
-                c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | '(' | ')' | ',')
-            })
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let post = &rest[marker_pos..];
-        let token_end_rel = post
-            .char_indices()
-            .find(|(_, c)| {
-                c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | '(' | ')' | ',')
-            })
-            .map_or(post.len(), |(i, _)| i);
-        out.push_str(&rest[..token_start]);
-        out.push_str("<TMP_PATH>");
-        rest = &rest[token_start + token_end_rel..];
-    }
-    out
-}
-
-fn replace_byte_counts(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    loop {
-        let found = ["bytes=", "size="]
-            .iter()
-            .filter_map(|k| rest.find(*k).map(|p| (p, k.len())))
-            .min_by_key(|(p, _)| *p);
-        let Some((pos, key_len)) = found else {
-            out.push_str(rest);
-            break;
-        };
-        let digits_start = pos + key_len;
-        let digits: String = rest[digits_start..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        out.push_str(&rest[..digits_start]);
-        if !digits.is_empty() {
-            out.push_str("<N>");
-        }
-        rest = &rest[digits_start + digits.len()..];
-    }
-    out
-}
-
-/// Guard for the baseline's core contract: normalisation must erase ONLY
-/// run-specific text, never an operator name, ordering, or fetch/segment/
-/// aggregate count — a snapshot that lost one of those could not prove a
-/// plan change (FLA-194 done-when: "the snapshots must include the
-/// star-tree / `SegmentQuery` / `TopK` operators by name").
+/// Guard for the baseline's core contract: the snapshot filters must erase
+/// ONLY the run-specific lease path, never an operator name, ordering, or
+/// fetch/segment/aggregate count — a snapshot that lost one of those could
+/// not prove a plan change (FLA-194 done-when: "the snapshots must include
+/// the star-tree / `SegmentQuery` / `TopK` operators by name"). Stable paths
+/// and magnitudes (`bytes=`) stay visible, so a wrong-segment scan or a
+/// hidden `batch_size=-1` cannot slip through.
 #[test]
-fn normalise_preserves_operators_and_fetch_values() {
+fn snapshot_filters_preserve_operators_and_fetch_values() {
     let plan = "CooperativeExec\n\
   SegmentQueryExec: segments=2, group_by=[country], aggregates=1\n\
     SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3\n\
       LeaseExec: files=2\n\
         SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]\n\
-          DataSourceExec: file_groups={2 groups: [[/tmp/x/97468_5dbf094e-7f0f-4168-8b06-7300f22b6691/8048da2928066647bfc3848617cee5074208ae8afcd0ae66eb4c14798805128d.parquet]]}, \
+          DataSourceExec: file_groups={2 groups: [[/tmp/x/data/.flaredb-scan-leases/97468_5dbf094e-7f0f-4168-8b06-7300f22b6691/8048da2928066647bfc3848617cee5074208ae8afcd0ae66eb4c14798805128d.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
 projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], \
 sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096";
-    let normalised = normalize(plan);
+    let filtered = apply_snapshot_filters(plan);
 
     // Operators by name, ordering, and every fetch/segment/aggregate count.
     for kept in [
@@ -322,29 +134,33 @@ sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, by
         "predicate=DynamicFilter [ empty ]",
         "sort_order_for_reorder=[value@1 ASC NULLS LAST]",
         "dynamic_rg_pruning=eligible",
+        "bytes=4096",
+        // The stable S3-backed path keeps its segment identity.
+        "tables/s3_events/s3_events__p0__o0/data.parquet",
     ] {
         assert!(
-            normalised.contains(kept),
-            "normalisation must keep {kept:?}, got:\n{normalised}"
+            filtered.contains(kept),
+            "filtering must keep {kept:?}, got:\n{filtered}"
         );
     }
 
-    // Run-specific text is gone.
+    // The run-specific lease path is gone.
     for gone in [
-        ".parquet",
         "8048da2928066647bfc3848617cee5074208ae8afcd0ae66eb4c14798805128d",
         "5dbf094e-7f0f-4168-8b06-7300f22b6691",
         "/tmp/x",
-        "bytes=4096",
     ] {
         assert!(
-            !normalised.contains(gone),
-            "normalisation must erase {gone:?}, got:\n{normalised}"
+            !filtered.contains(gone),
+            "filtering must erase {gone:?}, got:\n{filtered}"
         );
     }
     // The file-group structure stays visible.
-    assert!(normalised.contains("<SCAN_FILE#0>"), "got:\n{normalised}");
-    assert!(normalised.contains("bytes=<N>"), "got:\n{normalised}");
+    assert!(
+        filtered
+            .contains("file_groups={2 groups: [[<SCAN_FILE>], [tables/s3_events/s3_events__p0__o0/data.parquet]]}"),
+        "got:\n{filtered}"
+    );
 }
 // ---------------------------------------------------------------------------
 // Corpus: indexed clickstream (query_path_e2e contract fixture)
@@ -531,14 +347,7 @@ async fn clickstream_indexed_plans() {
     .await;
 }
 
-/// Production-session variant of [`build_indexed_harness`].
-async fn build_indexed_harness() -> OptimizationTestHarness {
-    OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await
-}
+
 
 #[tokio::test]
 async fn clickstream_partial_index_plans() {
@@ -991,7 +800,7 @@ async fn topk_pushdown_plans() {
 /// The EXPLAIN case: `query_path_e2e` asserts on the EXPLAIN *output text*
 /// (`SortPreservingMergeExec` present, `CoalescePartitionsExec` absent). The
 /// physical plan of the EXPLAIN statement itself is just `ExplainExec`, so
-/// snapshot the executed output text instead — normalised the same way.
+/// snapshot the executed output text instead — filtered the same way.
 #[tokio::test]
 async fn topk_explain_output_plans() {
     let h = OptimizationTestHarness::builder()
@@ -1015,7 +824,7 @@ async fn topk_explain_output_plans() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    insta::assert_snapshot!("topk_explain_order_by_asc_limit", normalize(&explain_text));
+    snap_text("topk_explain_order_by_asc_limit", &explain_text);
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,38 +1182,6 @@ async fn fla191_genuine_legacy_native_count_scans_plans() {
 // S3-backed segments (in-memory object store — FLA-194 design line)
 // ---------------------------------------------------------------------------
 
-/// Schema of the S3 fixture table: same shape as the events corpus (a
-/// dimension column plus a metric column).
-fn s3_events_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("event_id", DataType::Int64, false),
-        Field::new("country", DataType::Utf8, false),
-        Field::new("amount", DataType::Int64, false),
-    ]))
-}
-
-/// One deterministic batch — the same generator as `tests/s3_inmemory_e2e.rs`
-/// (`event_id` in `[0, rows)`, country cycling four values, `amount = id %
-/// 50`), so the S3 plans run over data with known selectivity.
-fn s3_events_batch(rows: i64) -> RecordBatch {
-    let ids: Vec<i64> = (0..rows).collect();
-    let countries: Vec<&str> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, _)| ["US", "DE", "JP", "BR"][i % 4])
-        .collect();
-    let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
-    RecordBatch::try_new(
-        s3_events_schema(),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(countries)),
-            Arc::new(Int64Array::from(amounts)),
-        ],
-    )
-    .expect("build S3 events batch")
-}
-
 fn s3_events_star_tree_config() -> StarTreeConfig {
     StarTreeConfig {
         dimensions_split_order: vec!["country".into()],
@@ -1426,12 +1203,16 @@ fn s3_events_star_tree_config() -> StarTreeConfig {
 /// Parquet straight to the in-memory object store (no local `data.parquet`),
 /// star-tree index built locally — served through a session with the S3 store
 /// registered (`main.rs` wiring when S3 is configured).
-async fn s3_harness() -> OptimizationTestHarness {
+///
+/// Each test passes its OWN bucket: the in-memory object store is
+/// process-wide, so two harnesses sharing a bucket would PUT the same object
+/// key in parallel (FLA-194 finding 6).
+async fn s3_harness(bucket: &str) -> OptimizationTestHarness {
     build_s3_plan_harness(
-        "fla194-plan-baseline",
+        bucket,
         "s3_events",
         s3_events_schema(),
-        vec![s3_events_batch(2_000)],
+        vec![s3_events_batch(0, 2_000)],
         Some(s3_events_star_tree_config()),
     )
     .await
@@ -1442,7 +1223,7 @@ async fn s3_harness() -> OptimizationTestHarness {
 /// from the in-memory S3 store.
 #[tokio::test]
 async fn s3_star_tree_aggregates_use_index() {
-    let h = s3_harness().await;
+    let h = s3_harness("fla194-plan-baseline-aggregates").await;
     snap(
         &h,
         "s3_star_tree_count_group_by_country",
@@ -1461,7 +1242,7 @@ async fn s3_star_tree_aggregates_use_index() {
 /// column and an equality predicate on the dimension.
 #[tokio::test]
 async fn s3_filtered_scans() {
-    let h = s3_harness().await;
+    let h = s3_harness("fla194-plan-baseline-filtered-scans").await;
     snap(
         &h,
         "s3_filtered_scan_range_on_metric",

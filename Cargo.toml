@@ -78,7 +78,12 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 crc32fast = "1"
 tower = { version = "0.5", features = ["util"] }
 testcontainers = "0.25"
-insta = "1.49.0"
+# `filters` lets the plan baseline normalize run-specific text with insta's
+# own regex filters instead of a hand-rolled scanner (FLA-194 finding 4).
+insta = { version = "1.49.0", features = ["filters"] }
+# Used by the plan baseline's filter guard test; already in Cargo.lock via
+# insta's filters feature and DataFusion.
+regex = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

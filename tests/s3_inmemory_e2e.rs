@@ -47,16 +47,14 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 
 mod common;
-use common::in_memory_s3_config;
+use common::{in_memory_s3_config, s3_country_for, s3_events_batch, s3_events_schema};
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
+//
+// The S3 events schema/batch live in `tests/common` (shared with
+// `tests/plan_baseline.rs`, FLA-194 finding 8).
 
 const ROWS_PER_SEGMENT: i64 = 2_000;
-const COUNTRIES: [&str; 4] = ["US", "DE", "JP", "BR"];
-
-const fn country_for(id: i64) -> &'static str {
-    COUNTRIES[(id as usize) % COUNTRIES.len()]
-}
 
 fn profiles_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -66,18 +64,10 @@ fn profiles_schema() -> SchemaRef {
     ]))
 }
 
-fn events_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("event_id", DataType::Int64, false),
-        Field::new("country", DataType::Utf8, false),
-        Field::new("amount", DataType::Int64, false),
-    ]))
-}
-
 /// Build one profiles segment batch with `rows` rows: `user_id` in `[base, base+rows)`.
 fn profiles_batch(base: i64, rows: i64) -> RecordBatch {
     let ids: Vec<i64> = (base..base + rows).collect();
-    let countries: Vec<&str> = ids.iter().map(|id| country_for(*id)).collect();
+    let countries: Vec<&str> = ids.iter().map(|id| s3_country_for(*id)).collect();
     let scores: Vec<i64> = ids.iter().map(|id| id % 100).collect();
     RecordBatch::try_new(
         profiles_schema(),
@@ -88,21 +78,6 @@ fn profiles_batch(base: i64, rows: i64) -> RecordBatch {
         ],
     )
     .expect("build profiles batch")
-}
-
-fn events_batch(base: i64, rows: i64) -> RecordBatch {
-    let ids: Vec<i64> = (base..base + rows).collect();
-    let countries: Vec<&str> = ids.iter().map(|id| country_for(*id)).collect();
-    let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
-    RecordBatch::try_new(
-        events_schema(),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(countries)),
-            Arc::new(Int64Array::from(amounts)),
-        ],
-    )
-    .expect("build events batch")
 }
 
 // ─── Ingestion helper (mirrors the production flush → post-flush sequence) ────
@@ -844,7 +819,7 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
     {
         let mut cat = catalog1.write().expect("catalog write");
         // Append table (no upsert) — the simplest remote-segment read path.
-        cat.create_table("events", events_schema())
+        cat.create_table("events", s3_events_schema())
             .expect("create events");
         // One upsert table too, to cover the bitmap-carrying reload path.
         cat.create_table_with_config("profiles", profiles_schema(), None, Some(upsert_config()))
@@ -861,10 +836,10 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
         let base = s * ROWS_PER_SEGMENT;
         event_segment_ids.push(
             flush_segment_to_s3(
-                events_batch(base, ROWS_PER_SEGMENT),
+                s3_events_batch(base, ROWS_PER_SEGMENT),
                 "events",
                 &data_dir,
-                &events_schema(),
+                &s3_events_schema(),
                 &catalog1,
                 &bitmaps1,
                 None,
@@ -1012,7 +987,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
     let tmp = TempDir::new().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
-    let schema = events_schema();
+    let schema = s3_events_schema();
     let config = in_memory_s3_config("fla189-managed-indexed-hot");
     let index = StarTreeConfig {
         dimensions_split_order: vec!["country".into()],
@@ -1028,7 +1003,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         cat.set_star_tree_config("events", index.clone()).unwrap();
     }
     let metadata = flush_batches(
-        vec![events_batch(0, 8)],
+        vec![s3_events_batch(0, 8)],
         "events",
         tmp.path(),
         Arc::clone(&schema),
@@ -1062,7 +1037,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     let bitmaps = bitmap_registry::new_bitmap_registry();
     let ctx = build_session(&catalog, tmp.path(), &bitmaps, &config);
     let source = Arc::new(MutableSegment::new(Arc::clone(&schema), 0, 8));
-    source.append(events_batch(8, 4), 11).unwrap();
+    source.append(s3_events_batch(8, 4), 11).unwrap();
     let cache = Arc::new(ParquetMetadataCache::new(0));
     let empty = Arc::new(rust_olap::table_provider::SegmentTable::new(
         Arc::clone(&schema),
@@ -1088,7 +1063,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         .unwrap();
     let sql = "SELECT country,COUNT(*) FROM events GROUP BY country ORDER BY country";
     let df = query.sql(sql).await.unwrap();
-    source.append(events_batch(12, 4), 15).unwrap();
+    source.append(s3_events_batch(12, 4), 15).unwrap();
     let plan = query.plan(df).await.unwrap();
     let path = extract_query_path(&plan);
     assert_eq!(path.path, QueryPath::SegmentQuery);
