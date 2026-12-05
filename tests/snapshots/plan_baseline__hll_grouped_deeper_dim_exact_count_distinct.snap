@@ -1,0 +1,14 @@
+---
+source: tests/plan_baseline.rs
+expression: text
+---
+ProjectionExec: expr=[event_hour@0 as event_hour, count(alias1)@1 as d]
+  AggregateExec: mode=FinalPartitioned, gby=[event_hour@0 as event_hour], aggr=[count(alias1)]
+    RepartitionExec: partitioning=Hash([event_hour@0], 4), input_partitions=4
+      AggregateExec: mode=Partial, gby=[event_hour@0 as event_hour], aggr=[count(alias1)]
+        AggregateExec: mode=FinalPartitioned, gby=[event_hour@0 as event_hour, alias1@1 as alias1], aggr=[]
+          RepartitionExec: partitioning=Hash([event_hour@0, alias1@1], 4), input_partitions=4
+            AggregateExec: mode=Partial, gby=[event_hour@1 as event_hour, session_id@0 as alias1], aggr=[]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                LeaseExec: files=1
+                  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[session_id, event_hour], file_type=parquet, predicate=tenant@0 = A AND country@2 = US AND tenant@0 = A AND country@2 = US, pruning_predicate=tenant_null_count@2 != row_count@3 AND tenant_min@0 <= A AND A <= tenant_max@1 AND country_null_count@6 != row_count@3 AND country_min@4 <= US AND US <= country_max@5 AND tenant_null_count@2 != row_count@3 AND tenant_min@0 <= A AND A <= tenant_max@1 AND country_null_count@6 != row_count@3 AND country_min@4 <= US AND US <= country_max@5, required_guarantees=[country in (US), tenant in (A)]

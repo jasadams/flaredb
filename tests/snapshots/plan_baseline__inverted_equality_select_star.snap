@@ -1,6 +1,6 @@
 ---
 source: tests/plan_baseline.rs
-expression: normalize(&text)
+expression: text
 ---
 LeaseExec: files=1
-  DataSourceExec: file_groups={1 group: [[<SCAN_FILE#0>]]}, projection=[tenant_id, event_type, value], file_type=parquet, predicate=tenant_id@0 = acme AND tenant_id@0 = acme, pruning_predicate=tenant_id_null_count@2 != row_count@3 AND tenant_id_min@0 <= acme AND acme <= tenant_id_max@1 AND tenant_id_null_count@2 != row_count@3 AND tenant_id_min@0 <= acme AND acme <= tenant_id_max@1, required_guarantees=[tenant_id in (acme)]
+  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[tenant_id, event_type, value], file_type=parquet, predicate=tenant_id@0 = acme AND tenant_id@0 = acme, pruning_predicate=tenant_id_null_count@2 != row_count@3 AND tenant_id_min@0 <= acme AND acme <= tenant_id_max@1 AND tenant_id_null_count@2 != row_count@3 AND tenant_id_min@0 <= acme AND acme <= tenant_id_max@1, required_guarantees=[tenant_id in (acme)]

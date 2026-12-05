@@ -345,9 +345,23 @@ async fn clickstream_indexed_plans() {
         "SELECT SUM(duration_ms) FROM t WHERE country >= 'DE' AND device != 'tablet'",
     )
     .await;
+    // qpe: metadata_count_star_with_group_by_is_not_metadata — a grouped
+    // COUNT(*) is NOT the metadata-only path.
+    snap(
+        &h,
+        "metadata_count_star_with_group_by_is_not_metadata",
+        "SELECT COUNT(*) FROM t GROUP BY country",
+    )
+    .await;
+    // qpe: metadata_count_star_result_matches_star_tree_path — the grouped
+    // count whose per-group sums are compared against the metadata count.
+    snap(
+        &h,
+        "metadata_count_star_result_matches_star_tree_path",
+        "SELECT country, COUNT(*) FROM t GROUP BY country",
+    )
+    .await;
 }
-
-
 
 #[tokio::test]
 async fn clickstream_partial_index_plans() {
@@ -647,6 +661,52 @@ async fn hll_grouped_deeper_dim_plans() {
         "SELECT event_hour, DISTINCTCOUNTHLL(session_id) AS d FROM events WHERE tenant = 'A' AND country = 'US' GROUP BY event_hour",
     )
     .await;
+    // qpe: the COUNT(DISTINCT) ground truth run over the same fixture — the
+    // plan that produces the exact values the HLL estimate is compared to.
+    snap(
+        &h,
+        "hll_grouped_deeper_dim_exact_count_distinct",
+        "SELECT event_hour, COUNT(DISTINCT session_id) AS d FROM events WHERE tenant = 'A' AND country = 'US' GROUP BY event_hour",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hll_multi_segment_distinct_plans() {
+    // Mirrors hll_multi_segment_distinct_not_rowcount: two segments, tenant=A,
+    // high-cardinality `bucket`, repeated `session` — the plan that must
+    // merge per-segment sketches instead of summing row counts.
+    let mut csv1 = String::from("tenant,bucket,session\n");
+    for i in 0..100 {
+        writeln!(csv1, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
+    }
+    let mut csv2 = String::from("tenant,bucket,session\n");
+    for i in 100..200 {
+        writeln!(csv2, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
+    }
+
+    let h = OptimizationTestHarness::builder()
+        .table("t", &csv1)
+        .extra_segment(&csv2)
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+            metric_aggregations: vec![MetricAggregation {
+                column: "session".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            }],
+            max_leaf_records: 10,
+        })
+        .build()
+        .await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    snap(
+        &h,
+        "hll_multi_segment_distinct_not_rowcount",
+        "SELECT DISTINCTCOUNTHLL(session) AS d FROM t WHERE tenant = 'A'",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +732,13 @@ async fn inverted_count_star_plans() {
         &h,
         "inverted_count_star_uncovered_column_not_inverted_path",
         "SELECT COUNT(*) FROM inv WHERE event_type = 'click'",
+    )
+    .await;
+    // qpe: inverted_count_star_absent_value_returns_zero.
+    snap(
+        &h,
+        "inverted_count_star_absent_value_returns_zero",
+        "SELECT COUNT(*) FROM inv WHERE tenant_id = 'beta'",
     )
     .await;
 }
@@ -873,6 +940,20 @@ async fn fla90_scan_fallback_plans() {
         "SELECT event_type, DISTINCTCOUNTHLL(session_id) AS d, COUNT(*) AS c FROM events WHERE event_time >= '2026-05-27 00:00:00' GROUP BY event_type",
     )
     .await;
+    // qpe: fla90_assert_hll_matches_exact runs the COUNT(DISTINCT) ground
+    // truth over the same harness — snapshot both plans.
+    snap(
+        &h,
+        "fla90_exact_count_distinct_range_predicate",
+        "SELECT COUNT(DISTINCT session_id) AS d FROM events WHERE event_time >= '2026-05-27 00:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla90_exact_count_distinct_equality_predicate",
+        "SELECT COUNT(DISTINCT session_id) AS d FROM events WHERE tenant = 'acme'",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +1057,158 @@ async fn fla93_plans() {
     .await;
 }
 
+#[tokio::test]
+async fn fla93_count_sum_matrix_plans() {
+    // qpe: fla93_assert_exact runs COUNT(*) and SUM(duration_ms) over each
+    // misaligned/aligned bound. The SUM plans for three bounds are
+    // snapshotted in fla93_plans; the remaining five SUMs and all eight
+    // COUNTs live here so every ground-truth statement has a plan baseline.
+    let h = build_fla93_hour_harness().await;
+    snap(
+        &h,
+        "fla93_count_exclusive_lower_bound_mid_granule",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-06-10 07:10:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_sum_inclusive_lower_bound_mid_granule",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-10 07:10:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_inclusive_lower_bound_mid_granule",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-10 07:10:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_sum_inclusive_upper_bound_mid_granule",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time <= '2026-06-10 07:30:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_inclusive_upper_bound_mid_granule",
+        "SELECT COUNT(*) FROM events WHERE event_time <= '2026-06-10 07:30:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_sum_exclusive_upper_bound_mid_granule",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time < '2026-06-10 07:30:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_exclusive_upper_bound_mid_granule",
+        "SELECT COUNT(*) FROM events WHERE event_time < '2026-06-10 07:30:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_sum_exclusive_lower_bound_at_granule_start",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-10 07:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_exclusive_lower_bound_at_granule_start",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-06-10 07:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_sum_inclusive_upper_bound_at_granule_start",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time <= '2026-06-10 08:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_inclusive_upper_bound_at_granule_start",
+        "SELECT COUNT(*) FROM events WHERE event_time <= '2026-06-10 08:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_aligned_window_remains_exact_and_uses_index",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-10 07:00:00' AND event_time < '2026-06-10 08:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_count_aligned_inclusive_lower_uses_index",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-10 07:00:00'",
+    )
+    .await;
+}
+
+/// FLA-93 fixture WITH a live mutable segment — the harness of
+/// `fla93_misaligned_bound_filters_mutable_segment_rows_exactly`, FLA-103,
+/// and the FLA-189 derived-hour full-schema test.
+async fn build_fla93_mutable_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .mutable_segment(FLA93_MUTABLE_ROWS)
+        .build()
+        .await
+}
+
+#[tokio::test]
+async fn fla93_mutable_segment_plans() {
+    // qpe: fla93_misaligned_bound_filters_mutable_segment_rows_exactly — a
+    // misaligned bound over immutable + mutable rows: the union plan must
+    // filter the mutable rows exactly.
+    let h = build_fla93_mutable_harness().await;
+    snap(
+        &h,
+        "fla93_misaligned_bound_filters_mutable_segment_rows_exactly_count",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-06-10 09:10:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_misaligned_bound_filters_mutable_segment_rows_exactly_sum",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-10 09:10:00'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla103_fanout_grouped_count_plan() {
+    // qpe: fla103_fanout_agg_snapshot_built_at_most_once_across_repeat_queries
+    // — the grouped COUNT over the mutable-segment fan-out path.
+    let h = build_fla93_mutable_harness().await;
+    snap(
+        &h,
+        "fla103_fanout_agg_grouped_count",
+        "SELECT event_type, COUNT(*) AS c FROM events GROUP BY event_type ORDER BY event_type",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla93_day_granularity_plans() {
+    // qpe: fla93_day_granularity_misaligned_bound_is_exact — the same
+    // misalignment failure mode at day granularity.
+    let h = build_events_harness().await;
+    snap(
+        &h,
+        "fla93_day_granularity_misaligned_bound_is_exact_count",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-05-27 10:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla93_day_granularity_misaligned_bound_is_exact_sum",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-05-27 10:00:00'",
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Corpus: FLA-106 boundary elision (segment min/max stats edges)
 // ---------------------------------------------------------------------------
@@ -1033,6 +1266,178 @@ async fn fla106_plans() {
     .await;
 }
 
+#[tokio::test]
+async fn fla106_count_matrix_plans() {
+    // qpe: fla106_assert_exact runs COUNT(*) and SUM(duration_ms) over every
+    // boundary clause. The SUM plans for eight clauses are snapshotted in
+    // fla106_plans, the remaining four SUMs in
+    // fla106_extra_sum_matrix_plans, and all twelve COUNTs here.
+    let h = build_fla106_harness().await;
+    snap(
+        &h,
+        "fla106_count_misaligned_lower_bound_elides_interior_segments",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-01 09:00:00.500'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_inclusive_lower_at_segment_min_elides",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-02 12:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_exclusive_lower_at_segment_min_does_not_elide_boundary",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-06-02 12:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_exclusive_lower_one_ms_below_segment_min_elides",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-06-02 11:59:59.999'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_inclusive_upper_at_segment_max_elides",
+        "SELECT COUNT(*) FROM events WHERE event_time <= '2026-06-02 11:59:59.999'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_exclusive_upper_at_segment_max_does_not_elide_boundary",
+        "SELECT COUNT(*) FROM events WHERE event_time < '2026-06-02 23:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_inclusive_upper_at_interior_segment_max_elides",
+        "SELECT COUNT(*) FROM events WHERE event_time <= '2026-06-02 23:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_exclusive_upper_at_next_segment_min_elides_earlier_segment",
+        "SELECT COUNT(*) FROM events WHERE event_time < '2026-06-02 12:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_between_both_bounds_misaligned_indexes_interior_segment",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-01 09:00:00.500' AND event_time <= '2026-06-03 08:45:10.122'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_aligned_midnight_bound_still_translates_and_uses_index",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-02 00:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_bound_after_all_maxima_still_pruned",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-04 07:08:09'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_bound_before_all_minima_fully_elides",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-05-31 18:30:00'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla106_extra_sum_matrix_plans() {
+    // The four SUM plans of the same fla106_assert_exact clause set that did
+    // not have a baseline yet.
+    let h = build_fla106_harness().await;
+    snap(
+        &h,
+        "fla106_sum_misaligned_lower_bound_elides_interior_segments",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-01 09:00:00.500'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_sum_exclusive_lower_at_segment_min_does_not_elide_boundary",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-02 12:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_sum_exclusive_upper_at_segment_max_does_not_elide_boundary",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time < '2026-06-02 23:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_sum_between_both_bounds_misaligned_indexes_interior_segment",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-01 09:00:00.500' AND event_time <= '2026-06-03 08:45:10.122'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla106_mixed_paths_plans() {
+    // qpe: fla106_all_aggregates_exact_across_mixed_paths_with_mutable and
+    // fla106_grouped_hll_matches_exact_across_mixed_paths — elided
+    // star-tree segments, boundary scans, and the mutable segment in one
+    // plan; plus the mutable-window bound checks.
+    let h = build_fla106_harness_with_mutable().await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    snap(
+        &h,
+        "fla106_all_aggregates_exact_across_mixed_paths",
+        "SELECT COUNT(*), SUM(duration_ms), MIN(duration_ms), MAX(duration_ms), DISTINCTCOUNTHLL(user_id) FROM events WHERE event_time >= '2026-06-01 09:00:00.500'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_count_distinct_across_mixed_paths",
+        "SELECT COUNT(DISTINCT user_id) FROM events WHERE event_time >= '2026-06-01 09:00:00.500'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_grouped_hll_across_mixed_paths",
+        "SELECT event_date, DISTINCTCOUNTHLL(user_id) AS d FROM events WHERE event_time >= '2026-06-01 09:00:00.500' GROUP BY event_date",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_grouped_count_distinct_across_mixed_paths",
+        "SELECT event_date, COUNT(DISTINCT user_id) AS d FROM events WHERE event_time >= '2026-06-01 09:00:00.500' GROUP BY event_date",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_misaligned_bound_inside_mutable_window_count",
+        "SELECT COUNT(*) FROM events WHERE event_time > '2026-06-03 22:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_misaligned_bound_inside_mutable_window_sum",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time > '2026-06-03 22:00:00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_mutable_window_inclusive_bound_count",
+        "SELECT COUNT(*) FROM events WHERE event_time >= '2026-06-03 22:30:00.500'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla106_mutable_window_inclusive_bound_sum",
+        "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-03 22:30:00.500'",
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Corpus: stats pruning (time-range and string-equality segment pruning)
 // ---------------------------------------------------------------------------
@@ -1050,6 +1455,14 @@ async fn stats_pruning_plans() {
         &h,
         "stats_pruning_no_prune_when_ranges_overlap",
         "SELECT tenant_id, COUNT(*) FROM events WHERE event_time >= '2025-01-01 00:00:00' GROUP BY tenant_id",
+    )
+    .await;
+    // qpe: stats_pruning_results_correct_after_pruning — the COUNT+SUM whose
+    // pruned result values are asserted.
+    snap(
+        &h,
+        "stats_pruning_results_correct_after_pruning",
+        "SELECT COUNT(*), SUM(value) FROM events WHERE event_time >= '2026-05-01 00:00:00'",
     )
     .await;
 
@@ -1105,6 +1518,59 @@ async fn fla189_count_order_limit_plans() {
         FLA189_COUNT_SQL,
     )
     .await;
+    // qpe runs these COUNT variants over the same fixture (count_order_limit,
+    // snapshot_aliases, captured_hot_survives, all_valid_capture, and the
+    // direct-extension planner loop) to check result values; each one also
+    // constrains the plan that produces it.
+    snap(&h, "fla189_count_star_all", "SELECT COUNT(*) FROM events").await;
+    snap(
+        &h,
+        "fla189_count_star_range",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_range_next_hour",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_value_alias",
+        "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_out_of_range",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-30 00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_grouped_top1",
+        "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_grouped_publication",
+        "SELECT event_type,COUNT(*) FROM events GROUP BY event_type ORDER BY event_type",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_subquery_aliases",
+        "SELECT (SELECT COUNT(*) FROM events a WHERE a.event_hour >= '2026-10-29 13') AS a,(SELECT COUNT(*) FROM events b WHERE b.event_hour >= '2026-10-29 13') AS b",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_count_star_grouped_range",
+        "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY event_type ORDER BY event_type",
+    )
+    .await;
 
     let h = fla189_harness("", false, false).await;
     snap(
@@ -1130,6 +1596,41 @@ async fn fla189_mixed_index_aggregates_and_hll_plans() {
         &h,
         "fla189_mixed_hll",
         "SELECT DISTINCTCOUNTHLL(session) FROM events WHERE event_hour >= '2026-10-29 13'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla189_derived_hour_plans() {
+    // qpe: fla189_managed_derived_hour_index_and_hot_full_schema — the
+    // derived `event_hour` dimension over the FLA-93 fixture WITH a mutable
+    // segment (unmanaged variant; the managed case follows under the same
+    // fixture).
+    let h = build_fla93_mutable_harness().await;
+    snap(
+        &h,
+        "fla189_derived_hour_index_and_hot_full_schema",
+        "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-06-10 07' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_derived_hour_count",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-06-10 07'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn upsert_nullable_count_plan() {
+    // qpe: fla189_managed_nullable_count_and_mutable_invalidation — the
+    // upsert table with a NULL-able metric; COUNT(duration_ms) must skip
+    // NULLs through the upsert/mutable union.
+    let h = build_upsert_nullable_harness(false).await;
+    snap(
+        &h,
+        "fla189_nullable_count_and_mutable_invalidation",
+        "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE page_url IN ('/a','/b')",
     )
     .await;
 }
@@ -1176,6 +1677,186 @@ async fn fla191_genuine_legacy_native_count_scans_plans() {
         "SELECT COUNT(*),SUM(duration_ms),DISTINCTCOUNTHLL(session) FROM t WHERE country = 'US'",
     )
     .await;
+}
+
+#[tokio::test]
+async fn fla191_cube_min_diagnostic_plan() {
+    // qpe: fla191_managed_cube_min_diagnostic_uses_raw_path (unmanaged
+    // equivalent) — a legacy cube index cannot certify MIN semantics, so the
+    // native planner must fall back to the raw reader.
+    let h = OptimizationTestHarness::builder()
+        .table("t", FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .mutable_segment("")
+        .build()
+        .await;
+    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
+    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
+        .unwrap();
+    std::fs::copy(
+        fla191_fixture("legacy-cube.parquet"),
+        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+    )
+    .unwrap();
+    snap(
+        &h,
+        "fla191_cube_min_diagnostic_uses_raw_path",
+        "SELECT MIN(duration_ms) FROM t WHERE country = 'US'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla191_mixed_legacy_plans() {
+    // qpe: fla191_mixed_legacy_files_do_not_share_nonnull_proof (unmanaged
+    // variant) — one segment's legacy index proves duration_ms non-NULL and
+    // the other's does not; neither may bless the other, so COUNT(duration_ms)
+    // and the accelerated metrics split across scan/index paths.
+    let h = OptimizationTestHarness::builder()
+        .table(
+            "t",
+            "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n",
+        )
+        .extra_segment(FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .build()
+        .await;
+    let ids: Vec<_> = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("t")
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect();
+    for (id, fixture) in ids
+        .iter()
+        .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
+    {
+        std::fs::copy(
+            fla191_fixture(fixture),
+            h.tmp_dir
+                .path()
+                .join("data/tables/t")
+                .join(id)
+                .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+        )
+        .unwrap();
+    }
+    snap(
+        &h,
+        "fla191_mixed_legacy_files_do_not_share_nonnull_proof",
+        "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla191_in_memory_null_aware_counts_plan() {
+    // qpe: the raw oracle of
+    // fla191_corrected_count_nullable_types_all_null_and_roundtrip — the
+    // same inline nullable batch registered as an in-memory table, so the
+    // plan producing the ground-truth COUNTs is baselined too.
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    let h = build_indexed_harness().await;
+    let source =
+        datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(fla191_fixture("raw.parquet")).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let schema = source.schema();
+    let grouped = datafusion::arrow::record_batch::RecordBatch::try_new(
+        schema,
+        vec![
+            std::sync::Arc::new(StringArray::from(vec!["US", "US", "DE", "DE", "JP"])),
+            std::sync::Arc::new(StringArray::from(vec![
+                "mobile", "mobile", "mobile", "mobile", "desktop",
+            ])),
+            std::sync::Arc::new(StringArray::from(vec!["Chrome"; 5])),
+            std::sync::Arc::new(StringArray::from(vec!["/a", "/b", "/a", "/b", "/excluded"])),
+            std::sync::Arc::new(Int64Array::from(vec![Some(10), None, None, None, Some(99)])),
+            std::sync::Arc::new(StringArray::from(vec![
+                Some("a"),
+                None,
+                Some("b"),
+                None,
+                Some("x"),
+            ])),
+        ],
+    )
+    .unwrap();
+    h.ctx.register_batch("raw", grouped).unwrap();
+    snap(
+        &h,
+        "fla191_in_memory_null_aware_counts",
+        "SELECT country,COUNT(duration_ms),COUNT(session),COUNT(*) FROM raw WHERE device = 'mobile' GROUP BY country ORDER BY country",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fla191_logical_null_count_variants_plans() {
+    // qpe: fla191_logical_null_counts_match_datafusion_in_both_indexes runs
+    // the same COUNT query over three logical-NULL column shapes; each gets
+    // its own session (the "raw" registration is per harness).
+    use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int8Array, NullArray, StringArray};
+    use datafusion::arrow::datatypes::{Field, Int8Type, Schema};
+
+    let dictionary = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![0_i8, 1_i8]),
+        std::sync::Arc::new(StringArray::from(vec![Some("a"), None])),
+    )
+    .unwrap();
+    let null_key_dictionary = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![Some(0_i8), None]),
+        std::sync::Arc::new(StringArray::from(vec!["a", "b"])),
+    )
+    .unwrap();
+
+    let variants: [(&str, ArrayRef); 3] = [
+        ("null_array", std::sync::Arc::new(NullArray::new(2))),
+        ("dictionary_null_value", std::sync::Arc::new(dictionary)),
+        (
+            "dictionary_null_key",
+            std::sync::Arc::new(null_key_dictionary),
+        ),
+    ];
+    for (label, values) in variants {
+        let h = build_indexed_harness().await;
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new(
+                "country",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                false,
+            ),
+            Field::new("value", values.data_type().clone(), true),
+        ]));
+        let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["US", "US"])),
+                values,
+            ],
+        )
+        .unwrap();
+        h.ctx.register_batch("raw", batch).unwrap();
+        snap(
+            &h,
+            &format!("fla191_logical_null_counts_{label}"),
+            "SELECT COUNT(value),COUNT(*) FROM raw",
+        )
+        .await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,4 +1936,218 @@ async fn s3_filtered_scans() {
         "SELECT event_id FROM s3_events WHERE country = 'DE'",
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Managed-path corpus — the plan production's HTTP, Flight SQL, and REPL
+// entry points produce through `ManagedQuery::begin` (FLA-194 finding 2).
+//
+// `ManagedQuery::begin` requires the Linux-only `BoottimeClock`, so these
+// cases are gated `#[cfg(target_os = "linux")]` — the same pre-existing
+// platform constraint behind the FLA-189 managed test failures on macOS.
+// Their snapshots are generated and verified in the Linux CI container.
+//
+// The managed planning branch differs from the unmanaged one (`src/query_exec.rs`
+// takes an admitted-catalog/bitmaps/segment-cache path; native views clear
+// `mutable_segments`/`table_providers` and inject `admitted_hot_batches`), so
+// the unmanaged snapshots above do NOT cover it.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod managed_path_plans {
+    use super::*;
+
+    /// Managed variant of `fla189_mixed_index_aggregates_and_hll_plans`:
+    /// qpe's fla189_managed_mixed_index_aggregates_and_hll statements,
+    /// admitted through `ManagedQuery`.
+    #[tokio::test]
+    async fn managed_mixed_index_aggregates_and_hll_plans() {
+        let h = fla189_harness(FLA189_HOT, true, true).await;
+        snap(
+            &h,
+            "managed_mixed_index_aggregates",
+            "SELECT SUM(duration_ms),MIN(duration_ms),MAX(duration_ms),COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_mixed_hll",
+            "SELECT DISTINCTCOUNTHLL(session) FROM events WHERE event_hour >= '2026-10-29 13'",
+        )
+        .await;
+    }
+
+    /// The admitted plan qpe's fla189_managed_snapshot_aliases_append_and_expiry
+    /// binds before appending (the plan whose view the append must not change).
+    #[tokio::test]
+    async fn managed_snapshot_aliases_grouped_count_plan() {
+        let h = fla189_harness(FLA189_HOT, true, false).await;
+        snap(
+            &h,
+            "managed_snapshot_aliases_grouped_count",
+            "SELECT event_type,COUNT(*) FROM events GROUP BY event_type ORDER BY event_type",
+        )
+        .await;
+    }
+
+    /// The admitted plan qpe's fla189_managed_captured_hot_survives_indexed_flush_publication
+    /// captures before the hot rows are flushed and published (the admission
+    /// whose sealed membership must survive the publication).
+    #[tokio::test]
+    async fn managed_captured_hot_survives_publication_count_plan() {
+        let h = fla189_harness(FLA189_HOT, true, false).await;
+        snap(
+            &h,
+            "managed_captured_hot_survives_publication_count",
+            "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY event_type ORDER BY event_type",
+        )
+        .await;
+    }
+
+    /// Managed variant of `fla189_derived_hour_plans` (qpe:
+    /// fla189_managed_derived_hour_index_and_hot_full_schema).
+    #[tokio::test]
+    async fn managed_derived_hour_full_schema_plans() {
+        let h = OptimizationTestHarness::builder()
+            .managed()
+            .table("events", FLA93_EVENTS_CSV)
+            .transform_configs(fla93_transform_configs())
+            .star_tree_config(fla93_star_tree_config())
+            .mutable_segment(FLA93_MUTABLE_ROWS)
+            .build()
+            .await;
+        snap(
+            &h,
+            "managed_derived_hour_index_and_hot_full_schema",
+            "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-06-10 07' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_derived_hour_count",
+            "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-06-10 07'",
+        )
+        .await;
+    }
+
+    /// Managed variant of `upsert_nullable_count_plan` (qpe:
+    /// fla189_managed_nullable_count_and_mutable_invalidation).
+    #[tokio::test]
+    async fn managed_nullable_count_plan() {
+        let h = build_upsert_nullable_harness(true).await;
+        snap(
+            &h,
+            "managed_nullable_count_and_mutable_invalidation",
+            "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE page_url IN ('/a','/b')",
+        )
+        .await;
+    }
+
+    /// Managed variant of `fla191_genuine_legacy_native_count_scans_plans`
+    /// (qpe runs that test under both modes; the managed admission is the
+    /// one production uses).
+    #[tokio::test]
+    async fn managed_genuine_legacy_native_count_scans_plan() {
+        let h = OptimizationTestHarness::builder()
+            .managed()
+            .table("t", FLA191_SEALED)
+            .star_tree_config(fla191_config())
+            .mutable_segment(FLA191_HOT)
+            .build()
+            .await;
+        let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+            .id
+            .clone();
+        let path = h
+            .tmp_dir
+            .path()
+            .join("data/tables/t")
+            .join(id)
+            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+        std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+        snap(
+            &h,
+            "managed_genuine_legacy_native_count_scans",
+            "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'",
+        )
+        .await;
+    }
+
+    /// Managed variant of `fla191_mixed_legacy_plans` (qpe:
+    /// fla191_mixed_legacy_files_do_not_share_nonnull_proof runs both modes).
+    #[tokio::test]
+    async fn managed_mixed_legacy_plans() {
+        let h = OptimizationTestHarness::builder()
+            .managed()
+            .table(
+                "t",
+                "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n",
+            )
+            .extra_segment(FLA191_SEALED)
+            .star_tree_config(fla191_config())
+            .build()
+            .await;
+        let ids: Vec<_> = h
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("t")
+            .unwrap()
+            .segments()
+            .iter()
+            .map(|segment| segment.id.clone())
+            .collect();
+        for (id, fixture) in ids
+            .iter()
+            .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
+        {
+            std::fs::copy(
+                fla191_fixture(fixture),
+                h.tmp_dir
+                    .path()
+                    .join("data/tables/t")
+                    .join(id)
+                    .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+            )
+            .unwrap();
+        }
+        snap(
+            &h,
+            "managed_mixed_legacy_files_do_not_share_nonnull_proof",
+            "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'",
+        )
+        .await;
+    }
+
+    /// Managed variant of `fla191_cube_min_diagnostic_plan` (qpe:
+    /// fla191_managed_cube_min_diagnostic_uses_raw_path).
+    #[tokio::test]
+    async fn managed_cube_min_diagnostic_plan() {
+        let h = OptimizationTestHarness::builder()
+            .managed()
+            .table("t", FLA191_SEALED)
+            .star_tree_config(fla191_config())
+            .mutable_segment("")
+            .build()
+            .await;
+        let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+            .id
+            .clone();
+        let directory = h.tmp_dir.path().join("data/tables/t").join(id);
+        std::fs::remove_file(
+            directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+        )
+        .unwrap();
+        std::fs::copy(
+            fla191_fixture("legacy-cube.parquet"),
+            directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+        )
+        .unwrap();
+        snap(
+            &h,
+            "managed_cube_min_diagnostic_uses_raw_path",
+            "SELECT MIN(duration_ms) FROM t WHERE country = 'US'",
+        )
+        .await;
+    }
 }

@@ -1,10 +1,10 @@
 ---
 source: tests/plan_baseline.rs
-expression: normalize(&text)
+expression: text
 ---
 AggregateExec: mode=Final, gby=[], aggr=[sum(t.duration_ms)]
   CoalescePartitionsExec
     AggregateExec: mode=Partial, gby=[], aggr=[sum(t.duration_ms)]
-      RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
         LeaseExec: files=1
-          DataSourceExec: file_groups={1 group: [[<SCAN_FILE#0>]]}, projection=[duration_ms], file_type=parquet, predicate=(country@0 = US OR country@0 = DE) AND (country@0 = US OR country@0 = DE), pruning_predicate=(country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1) AND (country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1), required_guarantees=[country in (DE, US)]
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[duration_ms], file_type=parquet, predicate=(country@0 = US OR country@0 = DE) AND (country@0 = US OR country@0 = DE), pruning_predicate=(country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1) AND (country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1), required_guarantees=[country in (DE, US)]

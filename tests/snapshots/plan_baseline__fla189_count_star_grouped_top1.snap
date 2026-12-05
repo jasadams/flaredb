@@ -1,0 +1,8 @@
+---
+source: tests/plan_baseline.rs
+expression: text
+---
+ProjectionExec: expr=[event_type@0 as event_type, count(Int64(1))@1 as count(*)]
+  SortExec: TopK(fetch=1), expr=[count(Int64(1))@1 DESC, event_type@0 ASC NULLS LAST], preserve_partitioning=[false]
+    CooperativeExec
+      SegmentQueryExec: segments=3, group_by=[event_type], aggregates=1

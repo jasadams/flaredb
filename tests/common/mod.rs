@@ -9,7 +9,10 @@
 //! The module exposes a fixture superset; individual crates use only what
 //! they need (hence `allow(dead_code)`).
 
-#![allow(dead_code, reason = "each test crate uses a subset of the shared fixtures")]
+#![allow(
+    dead_code,
+    reason = "each test crate uses a subset of the shared fixtures"
+)]
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -78,10 +81,7 @@ impl OptimizationTestHarness {
             let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
                 .await
                 .unwrap();
-            return query
-                .plan(query.sql(sql).await.unwrap())
-                .await
-                .unwrap();
+            return query.plan(query.sql(sql).await.unwrap()).await.unwrap();
         }
         let df = self
             .ctx
@@ -760,8 +760,18 @@ pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::Objec
 
 pub const S3_COUNTRY_CYCLE: [&str; 4] = ["US", "DE", "JP", "BR"];
 
-pub const fn s3_country_for(id: i64) -> &'static str {
-    S3_COUNTRY_CYCLE[(id as usize) % S3_COUNTRY_CYCLE.len()]
+/// Cycle length used by [`s3_country_for`]; the assertion below keeps it in
+/// sync with [`S3_COUNTRY_CYCLE`].
+const S3_COUNTRY_CYCLE_LEN: i64 = 4;
+const _: () = assert!(S3_COUNTRY_CYCLE.len() == 4);
+
+/// Country for an events-fixture row id: cycles the four values by id.
+/// `rem_euclid` keeps the index in `[0, S3_COUNTRY_CYCLE_LEN)` for any
+/// `i64` (including negatives), matching the original wrapping-cast
+/// behaviour without a lossy `as` cast.
+pub fn s3_country_for(id: i64) -> &'static str {
+    S3_COUNTRY_CYCLE[usize::try_from(id.rem_euclid(S3_COUNTRY_CYCLE_LEN))
+        .expect("remainder is within the cycle length")]
 }
 
 pub fn s3_events_schema() -> datafusion::arrow::datatypes::SchemaRef {

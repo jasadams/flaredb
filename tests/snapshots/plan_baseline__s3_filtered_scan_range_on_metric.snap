@@ -1,6 +1,6 @@
 ---
 source: tests/plan_baseline.rs
-expression: normalize(&text)
+expression: text
 ---
 LeaseExec: files=1
-  DataSourceExec: file_groups={1 group: [[<SCAN_FILE#0>]]}, projection=[event_id, amount], file_type=parquet, predicate=amount@2 > 25 AND amount@2 > 25, pruning_predicate=amount_null_count@1 != row_count@2 AND amount_max@0 > 25 AND amount_null_count@1 != row_count@2 AND amount_max@0 > 25, required_guarantees=[]
+  DataSourceExec: file_groups={1 group: [[tables/s3_events/s3_events__p0__o0/data.parquet]]}, projection=[event_id, amount], file_type=parquet, predicate=amount@2 > 25 AND amount@2 > 25, pruning_predicate=amount_null_count@1 != row_count@2 AND amount_max@0 > 25 AND amount_null_count@1 != row_count@2 AND amount_max@0 > 25, required_guarantees=[]
