@@ -35,7 +35,7 @@ use rust_olap::catalog::Catalog;
 use rust_olap::compaction::{BackgroundCompactionTask, CompactionPolicy};
 use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
-use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+use rust_olap::object_storage::{self, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
@@ -45,6 +45,9 @@ use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry};
 
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+
+mod common;
+use common::in_memory_s3_config;
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -100,17 +103,6 @@ fn events_batch(base: i64, rows: i64) -> RecordBatch {
         ],
     )
     .expect("build events batch")
-}
-
-fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
-    Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: bucket.to_owned(),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    })
 }
 
 // ─── Ingestion helper (mirrors the production flush → post-flush sequence) ────
@@ -450,7 +442,7 @@ async fn compaction_partial_overwrites_s3_object_with_live_rows() {
     let tmp = TempDir::new().expect("temp dir");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("create data dir");
-    let config = s3_config("fla110-compact-partial");
+    let config = in_memory_s3_config("fla110-compact-partial");
     let store = object_storage::build_object_store(&config).expect("build store");
 
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
@@ -665,7 +657,7 @@ async fn compaction_fully_dead_deletes_s3_object() {
     let tmp = TempDir::new().expect("temp dir");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("create data dir");
-    let config = s3_config("fla110-compact-dead");
+    let config = in_memory_s3_config("fla110-compact-dead");
     let store = object_storage::build_object_store(&config).expect("build store");
 
     let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
@@ -844,7 +836,7 @@ async fn restart_reloads_remote_segments_and_queries_correctly() {
     let tmp = TempDir::new().expect("temp dir");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("create data dir");
-    let config = s3_config("fla110-restart");
+    let config = in_memory_s3_config("fla110-restart");
 
     // ── Pre-restart process state ──
     let catalog1 = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
@@ -1021,7 +1013,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
     let tmp = TempDir::new().unwrap();
     let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
     let schema = events_schema();
-    let config = s3_config("fla189-managed-indexed-hot");
+    let config = in_memory_s3_config("fla189-managed-indexed-hot");
     let index = StarTreeConfig {
         dimensions_split_order: vec!["country".into()],
         metric_aggregations: vec![MetricAggregation {
@@ -1174,7 +1166,7 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
         let tmp = TempDir::new().unwrap();
         let catalog = Arc::new(RwLock::new(Catalog::load(tmp.path()).unwrap()));
         let schema = batch.schema();
-        let config = s3_config(if legacy {
+        let config = in_memory_s3_config(if legacy {
             "fla191-legacy-nullable-count"
         } else {
             "fla191-rebuilt-nullable-count"

@@ -19,6 +19,7 @@ use datafusion::prelude::*;
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
+use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
 use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
 use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
@@ -418,7 +419,7 @@ impl HarnessBuilder {
         });
 
         let (ctx, inverted_cache) =
-            create_test_session(&catalog, &data_dir, range_cache, mutable_registry);
+            create_test_session(&catalog, &data_dir, range_cache, mutable_registry, None);
 
         // Mirror production (recovery.rs): register a MutableTableProvider
         // override for the table so optimizer-BYPASSED queries
@@ -574,14 +575,21 @@ pub fn batch_from_csv(
 /// - the `DISTINCTCOUNTHLL` udaf registered on the context,
 /// - `OlapSchema` (with the bitmap registry, as `main.rs` does) on `public`.
 ///
+/// - the S3 object-store wiring `main.rs` installs when `--s3-endpoint`/
+///   `--s3-bucket` are set (the `s3_config` parameter plays the role of
+///   `build_object_store_config(&cli)?`): `OlapSchema::
+///   with_object_store_config`, `SegmentQueryPlanner::
+///   with_object_store_config`, and `register_s3_object_store` on the
+///   context. `None` mirrors a default local-only run; pass
+///   [`in_memory_s3_config`] to mirror an S3-configured run over the
+///   in-memory store `tests/s3_inmemory_e2e.rs` uses.
+///
 /// Deliberately omitted because they carry no plan-shape influence or need
 /// production infrastructure the test harness does not have: the Iceberg
-/// registry/source/sink wiring (FLA-200 scope), the S3 object store
-/// (`main.rs` registers it only with `--s3-endpoint`/`--s3-bucket`; the test
-/// corpus is local-only), the shared memory pool / `RuntimeEnv` sizing, the
-/// `QuerySettings` extension (the managed path falls back to the same 30s/
-/// no-GC defaults `main.rs`'s CLI defaults produce), and the Iceberg read
-/// hooks extension.
+/// registry/source/sink wiring (FLA-200 scope), the shared memory pool /
+/// `RuntimeEnv` sizing, the `QuerySettings` extension (the managed path
+/// falls back to the same 30s/no-GC defaults `main.rs`'s CLI defaults
+/// produce), and the Iceberg read hooks extension.
 ///
 /// Returns the session plus the shared inverted-index cache, so tests can
 /// assert how many inverted-index loads (misses) a query triggers on the
@@ -591,6 +599,7 @@ pub fn create_test_session(
     data_dir: &Path,
     range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
     mutable_registry: Option<MutableSegmentsRegistry>,
+    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
@@ -623,7 +632,10 @@ pub fn create_test_session(
         Some(Arc::clone(&range_cache)),
         Arc::clone(&metadata_cache),
     )
-    .with_bitmap_registry(Arc::clone(&bitmap_registry));
+    .with_bitmap_registry(Arc::clone(&bitmap_registry))
+    // main.rs applies this unconditionally with the Option from
+    // `build_object_store_config(&cli)?`.
+    .with_object_store_config(s3_config.clone());
 
     let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
     let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
@@ -644,6 +656,11 @@ pub fn create_test_session(
     if let Some(registry) = mutable_registry {
         segment_query_planner = segment_query_planner.with_mutable_segments(registry);
     }
+    // main.rs wires the planner's object-store config only when S3 is
+    // configured.
+    if let Some(ref s3) = s3_config {
+        segment_query_planner = segment_query_planner.with_object_store_config(Arc::clone(s3));
+    }
     let query_planner = StarTreeQueryPlanner {
         extension_planners: vec![Arc::new(segment_query_planner)],
     };
@@ -662,7 +679,98 @@ pub fn create_test_session(
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
         .expect("register schema");
+    // main.rs registers the S3 store on the context only when S3 is
+    // configured; all Parquet reads for S3-backed segments then resolve
+    // through it.
+    if let Some(ref s3) = s3_config {
+        rust_olap::register_s3_object_store(&ctx, s3).expect("register S3 object store");
+    }
     (ctx, inverted_cache)
+}
+
+/// In-memory S3 store configuration shared with `tests/s3_inmemory_e2e.rs`
+/// (the same `IN_MEMORY_ENDPOINT` + fixed test credentials that suite uses).
+/// Registering the resulting config on a session mirrors `main.rs` with
+/// `--s3-endpoint`/`--s3-bucket` pointed at the in-memory store.
+pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::ObjectStorageConfig> {
+    Arc::new(rust_olap::object_storage::ObjectStorageConfig {
+        endpoint: rust_olap::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: bucket.to_owned(),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    })
+}
+
+/// Build an S3-backed plan harness (FLA-194): one table whose single sealed
+/// segment goes through the production M2 flush path — Parquet written
+/// straight to the in-memory object store (no local `data.parquet`),
+/// star-tree index built locally from the in-memory batch — and served
+/// through [`create_test_session`] with the S3 store registered, mirroring
+/// `main.rs` when S3 is configured. The returned harness plans queries
+/// exactly like the CSV-backed harnesses.
+pub async fn build_s3_plan_harness(
+    bucket: &str,
+    table: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    star_tree_config: Option<StarTreeConfig>,
+) -> OptimizationTestHarness {
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table(table, Arc::clone(&schema))
+            .expect("create table");
+        if let Some(star_tree) = star_tree_config.as_ref() {
+            cat.set_star_tree_config(table, star_tree.clone())
+                .expect("set star tree config");
+        }
+    }
+
+    let config = in_memory_s3_config(bucket);
+    let meta = flush_batches(
+        batches,
+        table,
+        &data_dir,
+        schema,
+        star_tree_config.as_ref(),
+        // inverted index / bloom filters / range index / sorted column /
+        // no-dictionary columns
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        Some(&config),
+    )
+    .await
+    .expect("flush_batches should succeed")
+    .expect("non-empty batch yields a segment");
+
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.add_segment(table, meta).expect("add segment");
+        cat.save().expect("save catalog");
+    }
+
+    let (ctx, inverted_cache) =
+        create_test_session(&catalog, &data_dir, None, None, Some(Arc::clone(&config)));
+
+    OptimizationTestHarness {
+        ctx,
+        managed: false,
+        catalog,
+        mutable_provider: None,
+        mutable_segment: None,
+        inverted_cache,
+        _tmp: tmp,
+    }
 }
 
 pub const CLICKSTREAM_CSV: &str = "\

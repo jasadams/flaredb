@@ -2,8 +2,9 @@
 //!
 //! Snapshots the physical plans for the query-path corpus — every SQL
 //! statement `query_path_e2e.rs` asserts on, plus the ORDER BY … LIMIT,
-//! inverted-index equality, and range-index cases the back-to-basics reset
-//! design calls out — planned through the shared test session builder
+//! inverted-index equality, range-index, and S3-backed-segment cases the
+//! back-to-basics reset design calls out — planned through the shared test
+//! session builder
 //! ([`common::create_test_session`], mirroring `src/main.rs`'s inline
 //! builder: `default_session_config` + `information_schema`,
 //! `StarTreeOptimizer`, `TopKPushdown`, `SegmentQueryPlanner`,
@@ -37,6 +38,10 @@ mod common;
 
 use common::*;
 
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::displayable;
 use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -1314,6 +1319,112 @@ async fn fla191_genuine_legacy_native_count_scans_plans() {
         &h,
         "fla191_other_metrics_stay_indexed",
         "SELECT COUNT(*),SUM(duration_ms),DISTINCTCOUNTHLL(session) FROM t WHERE country = 'US'",
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// S3-backed segments (in-memory object store — FLA-194 design line)
+// ---------------------------------------------------------------------------
+
+/// Schema of the S3 fixture table: same shape as the events corpus (a
+/// dimension column plus a metric column).
+fn s3_events_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+    ]))
+}
+
+/// One deterministic batch — the same generator as `tests/s3_inmemory_e2e.rs`
+/// (`event_id` in `[0, rows)`, country cycling four values, `amount = id %
+/// 50`), so the S3 plans run over data with known selectivity.
+fn s3_events_batch(rows: i64) -> RecordBatch {
+    let ids: Vec<i64> = (0..rows).collect();
+    let countries: Vec<&str> = ids
+        .iter()
+        .map(|id| ["US", "DE", "JP", "BR"][(*id as usize) % 4])
+        .collect();
+    let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
+    RecordBatch::try_new(
+        s3_events_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(countries)),
+            Arc::new(Int64Array::from(amounts)),
+        ],
+    )
+    .expect("build S3 events batch")
+}
+
+fn s3_events_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["country".into()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".into(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "amount".into(),
+                functions: vec![AggregationFunction::Sum],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+/// S3-backed harness: one segment flushed through the production M2 path —
+/// Parquet straight to the in-memory object store (no local `data.parquet`),
+/// star-tree index built locally — served through a session with the S3 store
+/// registered (`main.rs` wiring when S3 is configured).
+async fn s3_harness() -> OptimizationTestHarness {
+    build_s3_plan_harness(
+        "fla194-plan-baseline",
+        "s3_events",
+        s3_events_schema(),
+        vec![s3_events_batch(2_000)],
+        Some(s3_events_star_tree_config()),
+    )
+    .await
+}
+
+/// Star-tree aggregates over S3-backed segments: COUNT(*) and SUM must both
+/// plan through the star-tree index (SegmentQuery path) with their data read
+/// from the in-memory S3 store.
+#[tokio::test]
+async fn s3_star_tree_aggregates_use_index() {
+    let h = s3_harness().await;
+    snap(
+        &h,
+        "s3_star_tree_count_group_by_country",
+        "SELECT country, COUNT(*) AS cnt FROM s3_events GROUP BY country",
+    )
+    .await;
+    snap(
+        &h,
+        "s3_star_tree_sum_group_by_country",
+        "SELECT country, SUM(amount) AS total FROM s3_events GROUP BY country",
+    )
+    .await;
+}
+
+/// Filtered scans over S3-backed segments: a range predicate on the metric
+/// column and an equality predicate on the dimension.
+#[tokio::test]
+async fn s3_filtered_scans() {
+    let h = s3_harness().await;
+    snap(
+        &h,
+        "s3_filtered_scan_range_on_metric",
+        "SELECT event_id, amount FROM s3_events WHERE amount > 25",
+    )
+    .await;
+    snap(
+        &h,
+        "s3_filtered_scan_equality_on_dimension",
+        "SELECT event_id FROM s3_events WHERE country = 'DE'",
     )
     .await;
 }

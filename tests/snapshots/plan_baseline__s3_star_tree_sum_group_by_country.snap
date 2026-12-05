@@ -1,0 +1,7 @@
+---
+source: tests/plan_baseline.rs
+expression: normalize(&text)
+---
+ProjectionExec: expr=[country@0 as country, sum(s3_events.amount)@1 as total]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[country], aggregates=1
