@@ -54,6 +54,11 @@ Measured at `b64066f`. Line splits between production and inline tests are appro
 6. **The index must be used.** `tests/query_path_e2e.rs` stays the contract; a change that
    keeps results correct but drops an index path has failed.
 7. **Storage, local execution and coordination stay separate** (`AGENTS.md`).
+8. **No backward compatibility.** Nothing runs in production (confirmed by Jason
+   2026-12-05). On-disk formats, `catalog.json`, table configuration and CLI flags change
+   freely; no migration code, legacy readers or compatibility switches. Existing legacy
+   handling (for example the old transform enum format and legacy star-tree artifact
+   semantics) is deleted, not preserved.
 
 ## Target architecture
 
@@ -163,8 +168,8 @@ Trakkt project "FlareDB Back to Basics".
   loops; list the 46 extra worktrees and remove those with no unmerged work.
 - FLA-194: committed physical-plan snapshots for the query-path corpus, so Phase 1 PRs
   prove "no plan changed" in `cargo test`.
-- FLA-200: release-mode benchmark and `EXPLAIN` baseline on the frozen local dataset, in
-  the storage mode production runs (blocked on open decision 0).
+- FLA-200: release-mode benchmark and `EXPLAIN` baseline on the frozen local dataset,
+  with the Iceberg sink enabled.
 - FLA-195 to 199: one ticket per "To verify" question below, each recording its answer in
   this document.
 
@@ -248,13 +253,6 @@ ingest holds a bounded number of data files.
 
 These are flagged, not resolved here.
 
-0. **Which storage mode production runs.** Found during the backlog review. The current
-   `arcstream-cloud` FlareDB update procedure describes a native single-writer deployment
-   with a local state volume, and October fixes (FLA-184, FLA-190) targeted native tables;
-   `k8s/13-flaredb.yaml` still names the June Iceberg image. If production is native,
-   "Iceberg is the only sealed-storage path" strands its data unless Phase 2 includes a
-   migration or production stays on a pinned image. This decides Phase 2's shape and
-   FLA-200's benchmark mode.
 1. **Local-mode catalog.** The pinned `iceberg-rust` has a memory catalog and a REST
    catalog, and nothing durable that runs in-process. A single binary on a laptop needs
    one. Options: a small file-backed catalog of our own (one metadata pointer per table),
@@ -267,12 +265,10 @@ These are flagged, not resolved here.
 3. **Read replica.** Built, and proven only by container tests that do not run by
    default. Keep it through the reset, or remove it and restore it on the new snapshot
    model.
-4. **Production continuity.** Whether the arcstream dashboard must keep running on each
-   phase's output, or may stay on a pinned image until Phase 4 lands.
-5. **Upsert primary-key and validity memory.** Phase 3 bounds ingestion buffers, but the
+4. **Upsert primary-key and validity memory.** Phase 3 bounds ingestion buffers, but the
    upsert PK index and validity bitmaps still grow with history (the requirement behind
    cancelled FLA-170). In scope for the reset or not.
-6. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
+5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
    puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
 
 ## Backlog disposition
@@ -283,15 +279,17 @@ a comment with its reason.
 | Group | Tickets | Action taken |
 |---|---|---|
 | Merged but still open | FLA-183, 184, 189, 190, 191, 193 | Done |
-| Memory-budget family | FLA-169 to 174, 182 | Cancelled; Phase 3 replaces them (FLA-170's requirement is open decision 5) |
-| Moot under the reset | FLA-67, 115, 140, 142, 144, 145, 151, 155, 192 | Cancelled |
+| Memory-budget family | FLA-169 to 174, 182 | Cancelled; Phase 3 replaces them (FLA-170's requirement is open decision 4) |
+| Moot under the reset | FLA-67, 114, 115, 116, 130, 140, 142, 144, 145, 150, 151, 155, 185, 192 | Cancelled |
 | Packaging | FLA-135, 137, 138, 139 | Parked: `deferred`, `agent-ready` removed |
-| Depends on open decision 0 | FLA-114, 116, 130, 150 | Unchanged until production's storage mode is confirmed |
-| Live problems replaced by Phase 3 | FLA-185, 186 | Open until Phase 3 lands; its done test covers upsert and multi-source tables |
-| Still valid | FLA-176, 181, 188 | Unchanged; FLA-188 is a production incident and comes first |
+| CI flake in code Phase 3 deletes | FLA-186 | Open until Phase 3 lands |
+| Still valid | FLA-176, 181, 188 | Unchanged |
 | Crate split | FLA-153, 154 | Unchanged; fold into Phase 5 |
 
-PR jasadams/flaredb#117 (memory-limits design) was closed as superseded.
+PRs jasadams/flaredb#117 (memory-limits design) and #90 (FLA-114 draft) were closed as
+superseded. FLA-130's requirement (declared ordering matches the data files, including
+NULLS FIRST/LAST) carries into Phase 4. FLA-185's requirement (upsert and multi-source
+tables under concurrent ingestion) is part of Phase 3's done test.
 
 ## Not in scope
 
