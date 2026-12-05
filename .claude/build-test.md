@@ -1,21 +1,26 @@
-# FlareDB (rust-olap) Build & Test Procedures
+# FlareDB Build & Test Procedures
 
 ## Worktree Setup
-- Create a git worktree for each ticket to isolate sub-agent work from the main repo
-- Base directory: `/home/jason/repos/rust-olap-worktrees`
-- Setup:
+- Create a git worktree for each ticket to isolate sub-agent work from the main checkout
+- The checkout's directory name and location differ between machines (for example
+  `rust-olap` on one, `flaredb` on another). Worktrees go in a sibling directory named
+  after the main checkout with `-worktrees` appended. Derive both from git rather than
+  hard-coding them; this works from the main checkout or from any of its worktrees:
   ```bash
-  mkdir -p /home/jason/repos/rust-olap-worktrees
+  MAIN=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+  WT_BASE="$(dirname "$MAIN")/$(basename "$MAIN")-worktrees"
   BRANCH="feature/fla-NN-short-name"
-  git -C /home/jason/repos/rust-olap fetch origin main
-  git -C /home/jason/repos/rust-olap worktree add -b "$BRANCH" "/home/jason/repos/rust-olap-worktrees/$BRANCH" origin/main
+  mkdir -p "$WT_BASE"
+  git -C "$MAIN" fetch origin main
+  git -C "$MAIN" worktree add -b "$BRANCH" "$WT_BASE/$BRANCH" origin/main
   ```
-- All sub-agent work runs in the worktree directory, NOT the main repo
-- Pass the worktree path to every sub-agent prompt
+- All sub-agent work runs in the worktree directory, NOT the main checkout
+- Pass the worktree's absolute path to every sub-agent prompt
 
 ## Worktree Cleanup
-- After merge: `git -C /home/jason/repos/rust-olap worktree remove "/home/jason/repos/rust-olap-worktrees/$BRANCH"`
-- Then: `git -C /home/jason/repos/rust-olap branch -d "$BRANCH"`
+- After merge, with `MAIN` and `WT_BASE` set as above:
+  `git -C "$MAIN" worktree remove "$WT_BASE/$BRANCH"`
+- Then: `git -C "$MAIN" branch -d "$BRANCH"`
 
 ## Local build queue
 
