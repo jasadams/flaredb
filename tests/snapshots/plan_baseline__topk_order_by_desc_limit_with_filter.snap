@@ -1,0 +1,9 @@
+---
+source: tests/plan_baseline.rs
+expression: normalize(&text)
+---
+SortPreservingMergeExec: [value@1 DESC], fetch=3
+  LeaseExec: files=2
+    SortPreservingMergeExec: [value@1 DESC], fetch=3
+      SortExec: TopK(fetch=3), expr=[value@1 DESC], preserve_partitioning=[true]
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE#0>], [<SCAN_FILE#1>]]}, projection=[name, value], file_type=parquet, predicate=value@1 > 50 AND value@1 > 50 AND DynamicFilter [ empty ], sort_order_for_reorder=[value@1 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=value_null_count@1 != row_count@2 AND value_max@0 > 50 AND value_null_count@1 != row_count@2 AND value_max@0 > 50, required_guarantees=[]

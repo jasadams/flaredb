@@ -883,6 +883,19 @@ async fn inverted_count_star_multi_segment_plans() {
     .await;
 }
 
+/// Design line: "SELECT * with an equality filter on an inverted-indexed
+/// column" — the non-aggregate counterpart to the COUNT(*) cases above.
+#[tokio::test]
+async fn inverted_equality_select_star_plan() {
+    let h = build_inverted_index_harness().await;
+    snap(
+        &h,
+        "inverted_equality_select_star",
+        "SELECT * FROM inv WHERE tenant_id = 'acme'",
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Corpus: range-index COUNT(*) path
 // ---------------------------------------------------------------------------
@@ -921,6 +934,19 @@ async fn range_index_with_equality_filter_composes_both_indexes_plan() {
     .await;
 }
 
+/// Design line: "a range filter on a range-indexed column" — the
+/// non-aggregate counterpart to the COUNT(*) cases above.
+#[tokio::test]
+async fn range_index_filtered_select_star_plan() {
+    let h = build_range_index_harness().await;
+    snap(
+        &h,
+        "range_index_filtered_select_star",
+        "SELECT * FROM ri WHERE value >= 300",
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // Corpus: TopK pushdown (ORDER BY ... LIMIT) — the rule whose removal must
 // fail the baseline with a readable diff.
@@ -944,6 +970,20 @@ async fn topk_pushdown_plans() {
         &h,
         "topk_order_by_desc_limit",
         "SELECT name, value FROM topk ORDER BY value DESC LIMIT 3",
+    )
+    .await;
+    // Design line: ORDER BY ... LIMIT "with and without a filter" — the
+    // filtered variants keep the same TopK shape plus a scan predicate.
+    snap(
+        &h,
+        "topk_order_by_asc_limit_with_filter",
+        "SELECT name, value FROM topk WHERE value > 50 ORDER BY value ASC LIMIT 3",
+    )
+    .await;
+    snap(
+        &h,
+        "topk_order_by_desc_limit_with_filter",
+        "SELECT name, value FROM topk WHERE value > 50 ORDER BY value DESC LIMIT 3",
     )
     .await;
 }
