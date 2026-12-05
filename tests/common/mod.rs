@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -38,11 +39,11 @@ pub struct OptimizationTestHarness {
     /// Handle to the registered live mutable segment (when the harness was
     /// built with one), so tests can assert fan-out snapshot cache behavior.
     pub mutable_segment: Option<Arc<MutableSegment>>,
-    /// Shared inverted-index LRU cache wired into the SegmentQuery path, so
+    /// Shared inverted-index LRU cache wired into the `SegmentQuery` path, so
     /// tests can assert how many inverted-index loads a query triggers
     /// (FLA-119: a non-inverted predicate column must trigger zero loads).
     pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
-    pub _tmp: TempDir,
+    pub tmp_dir: TempDir,
 }
 
 impl OptimizationTestHarness {
@@ -255,8 +256,8 @@ impl HarnessBuilder {
     }
 
     pub fn table(mut self, name: &str, csv: &str) -> Self {
-        self.table_name = name.to_owned();
-        self.csv_content = csv.to_owned();
+        name.clone_into(&mut self.table_name);
+        csv.clone_into(&mut self.csv_content);
         self
     }
 
@@ -295,6 +296,10 @@ impl HarnessBuilder {
         self
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the builder wires the full production-mirroring session in one place; splitting would scatter the cache/registry wiring across functions"
+    )]
     pub async fn build(self) -> OptimizationTestHarness {
         let tmp = TempDir::new().expect("create temp dir");
         let data_dir = tmp.path().join("data");
@@ -465,7 +470,7 @@ impl HarnessBuilder {
             mutable_provider,
             mutable_segment: mutable_segment_handle,
             inverted_cache,
-            _tmp: tmp,
+            tmp_dir: tmp,
         }
     }
 }
@@ -681,9 +686,9 @@ pub fn create_test_session(
         .expect("register schema");
     // main.rs registers the S3 store on the context only when S3 is
     // configured; all Parquet reads for S3-backed segments then resolve
-    // through it.
-    if let Some(ref s3) = s3_config {
-        rust_olap::register_s3_object_store(&ctx, s3).expect("register S3 object store");
+    // through it. (Consumes `s3_config` — the last use.)
+    if let Some(s3) = s3_config {
+        rust_olap::register_s3_object_store(&ctx, &s3).expect("register S3 object store");
     }
     (ctx, inverted_cache)
 }
@@ -769,7 +774,7 @@ pub async fn build_s3_plan_harness(
         mutable_provider: None,
         mutable_segment: None,
         inverted_cache,
-        _tmp: tmp,
+        tmp_dir: tmp,
     }
 }
 
@@ -949,8 +954,8 @@ pub fn pruning_transform_configs() -> Vec<TransformConfig> {
 
 /// Build a two-segment harness for timestamp pruning tests.
 ///
-/// Segment 1: old data (2026-01-01) → event_date = "2026-01-01"
-/// Segment 2: recent data (2026-06-01) → event_date = "2026-06-01"
+/// Segment 1: old data (2026-01-01) → `event_date` = "2026-01-01"
+/// Segment 2: recent data (2026-06-01) → `event_date` = "2026-06-01"
 ///
 /// The optimizer translates `event_time >= '2026-05-01 00:00:00'` to
 /// `event_date >= '2026-05-01'`, and `stats_prune()` checks `event_date`
@@ -1085,9 +1090,11 @@ pub fn fla90_events_csv() -> String {
             let etype = if i % 2 == 0 { "click" } else { "view" };
             let tenant = if i % 4 < 2 { "acme" } else { "beta" };
             for minute in [10, 40] {
-                csv.push_str(&format!(
-                    "{date} 11:{minute}:00,{etype},{tenant},{prefix}_{i},100\n"
-                ));
+                writeln!(
+                    csv,
+                    "{date} 11:{minute}:00,{etype},{tenant},{prefix}_{i},100"
+                )
+                .expect("writing to a String cannot fail");
             }
         }
     }
@@ -1136,7 +1143,7 @@ pub async fn build_fla90_scan_harness() -> OptimizationTestHarness {
     h.ctx
         .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
 
-    let data_dir = h._tmp.path().join("data");
+    let data_dir = h.tmp_dir.path().join("data");
     for entry in std::fs::read_dir(data_dir.join("tables").join("events")).unwrap() {
         let idx_path = entry.unwrap().path().join(STAR_TREE_INDEX_FILENAME);
         if idx_path.exists() {

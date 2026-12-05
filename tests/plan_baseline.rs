@@ -23,7 +23,7 @@
 //! requires the Linux-only `BoottimeClock` (`src/read_lifetime.rs`), so
 //! managed admission cannot run on macOS dev machines at all — the same
 //! pre-existing platform constraint behind the FLA-189 managed test
-//! failures on macOS. The managed path plans the same DataFrame plan and
+//! failures on macOS. The managed path plans the same `DataFrame` plan and
 //! only wraps it in the `LifetimeExec` admission token; Phase 1 deletion
 //! PRs target query planning (optimizer rules, planners, pushdowns), which
 //! the unmanaged snapshots cover.
@@ -38,6 +38,7 @@ mod common;
 
 use common::*;
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -112,7 +113,7 @@ fn replace_parquet_paths(s: &str) -> String {
             .map_or(0, |(i, c)| i + c.len_utf8());
         let token_end = pos + SUFFIX.len();
         out.push_str(&rest[..token_start]);
-        out.push_str(&format!("<SCAN_FILE#{idx}>"));
+        write!(out, "<SCAN_FILE#{idx}>").expect("writing to a String cannot fail");
         idx += 1;
         rest = &rest[token_end..];
     }
@@ -157,8 +158,8 @@ fn match_uuid(chars: &[char], off: usize) -> Option<usize> {
     }
     let groups = [(8, 0usize), (4, 9), (4, 14), (4, 19), (12, 24)];
     for (len, start) in groups {
-        for k in start..start + len {
-            if !is_hex(chars[k]) {
+        for &c in &chars[start..start + len] {
+            if !is_hex(c) {
                 return None;
             }
         }
@@ -185,8 +186,8 @@ fn match_ulid(chars: &[char], off: usize) -> Option<usize> {
     if !CROCKFORD.contains(chars[off]) || chars[off] > '7' {
         return None;
     }
-    for k in off + 1..end {
-        if !CROCKFORD.contains(chars[k]) {
+    for &c in &chars[off + 1..end] {
+        if !CROCKFORD.contains(c) {
             return None;
         }
     }
@@ -296,7 +297,7 @@ fn replace_byte_counts(s: &str) -> String {
 /// run-specific text, never an operator name, ordering, or fetch/segment/
 /// aggregate count — a snapshot that lost one of those could not prove a
 /// plan change (FLA-194 done-when: "the snapshots must include the
-/// star-tree / SegmentQuery / TopK operators by name").
+/// star-tree / `SegmentQuery` / `TopK` operators by name").
 #[test]
 fn normalise_preserves_operators_and_fetch_values() {
     let plan = "CooperativeExec\n\
@@ -350,6 +351,10 @@ sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, by
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the clickstream corpus is one coherent case group; splitting would scatter 33 named snapshots across functions"
+)]
 async fn clickstream_indexed_plans() {
     let h = build_indexed_harness().await;
     snap(
@@ -634,7 +639,7 @@ async fn fla119_can_prune_non_inverted_plans() {
 
 /// Delete the star-tree index files for `table` so every segment scans.
 fn delete_star_tree_indexes(h: &OptimizationTestHarness, table: &str) {
-    for entry in std::fs::read_dir(h._tmp.path().join("data").join("tables").join(table))
+    for entry in std::fs::read_dir(h.tmp_dir.path().join("data").join("tables").join(table))
         .expect("read segment dirs")
     {
         let idx = entry
@@ -782,7 +787,8 @@ async fn hll_grouped_deeper_dim_plans() {
         for (hour, country, sessions) in buckets {
             for _ in 0..5 {
                 for s in sessions {
-                    csv.push_str(&format!("A,{date} {hour}:30:00,{country},{s},100\n"));
+                    writeln!(csv, "A,{date} {hour}:30:00,{country},{s},100")
+                        .expect("writing to a String cannot fail");
                 }
             }
         }
@@ -942,8 +948,8 @@ async fn topk_pushdown_plans() {
     .await;
 }
 
-/// The EXPLAIN case: query_path_e2e asserts on the EXPLAIN *output text*
-/// (SortPreservingMergeExec present, CoalescePartitionsExec absent). The
+/// The EXPLAIN case: `query_path_e2e` asserts on the EXPLAIN *output text*
+/// (`SortPreservingMergeExec` present, `CoalescePartitionsExec` absent). The
 /// physical plan of the EXPLAIN statement itself is just `ExplainExec`, so
 /// snapshot the executed output text instead — normalised the same way.
 #[tokio::test]
@@ -1299,7 +1305,7 @@ async fn fla191_genuine_legacy_native_count_scans_plans() {
         .id
         .clone();
     let path = h
-        ._tmp
+        .tmp_dir
         .path()
         .join("data/tables/t")
         .join(id)
@@ -1344,7 +1350,8 @@ fn s3_events_batch(rows: i64) -> RecordBatch {
     let ids: Vec<i64> = (0..rows).collect();
     let countries: Vec<&str> = ids
         .iter()
-        .map(|id| ["US", "DE", "JP", "BR"][(*id as usize) % 4])
+        .enumerate()
+        .map(|(i, _)| ["US", "DE", "JP", "BR"][i % 4])
         .collect();
     let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
     RecordBatch::try_new(
@@ -1391,7 +1398,7 @@ async fn s3_harness() -> OptimizationTestHarness {
 }
 
 /// Star-tree aggregates over S3-backed segments: COUNT(*) and SUM must both
-/// plan through the star-tree index (SegmentQuery path) with their data read
+/// plan through the star-tree index (`SegmentQuery` path) with their data read
 /// from the in-memory S3 store.
 #[tokio::test]
 async fn s3_star_tree_aggregates_use_index() {

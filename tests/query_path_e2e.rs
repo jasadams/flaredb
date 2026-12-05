@@ -286,7 +286,7 @@ async fn config_without_index_file_optimizer_matches_segments_scan() {
         .await;
 
     // The harness built the index — delete it to simulate a missing file.
-    let data_dir = h._tmp.path().join("data");
+    let data_dir = h.tmp_dir.path().join("data");
     for entry in std::fs::read_dir(data_dir.join("tables").join("t")).unwrap() {
         let seg_dir = entry.unwrap().path();
         let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
@@ -2655,7 +2655,7 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
     let metadata = rust_olap::ingestion::flush::flush_batches(
         captured.to_vec(),
         "events",
-        &h._tmp.path().join("data"),
+        &h.tmp_dir.path().join("data"),
         schema,
         config.as_ref(),
         None,
@@ -2781,7 +2781,7 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
         .id
         .clone();
     let path = h
-        ._tmp
+        .tmp_dir
         .path()
         .join("data/tables/events")
         .join(id)
@@ -2854,7 +2854,7 @@ async fn fla189_direct_extension_plan_keeps_original_admitted_deadline() {
     let planner =
         DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SegmentQueryPlanner::new(
             Arc::clone(&h.catalog),
-            h._tmp.path().join("data"),
+            h.tmp_dir.path().join("data"),
             Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
                 64 * 1024 * 1024,
             )),
@@ -2957,7 +2957,7 @@ async fn fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed
             .id
             .clone();
         let path = h
-            ._tmp
+            .tmp_dir
             .path()
             .join("data/tables/t")
             .join(id)
@@ -3456,7 +3456,7 @@ async fn fla191_managed_cube_min_diagnostic_uses_raw_path() {
     let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
         .id
         .clone();
-    let directory = h._tmp.path().join("data/tables/t").join(id);
+    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
     std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
         .unwrap();
     std::fs::copy(
@@ -3617,7 +3617,7 @@ async fn fla191_mixed_legacy_files_do_not_share_nonnull_proof() {
         {
             std::fs::copy(
                 fla191_fixture(fixture),
-                h._tmp
+                h.tmp_dir
                     .path()
                     .join("data/tables/t")
                     .join(id)
@@ -3851,7 +3851,7 @@ fn fla189_fixture_file_hashes(h: &OptimizationTestHarness) -> Vec<(String, Optio
             "metadata.json",
         ] {
             let path = h
-                ._tmp
+                .tmp_dir
                 .path()
                 .join("data/tables/events")
                 .join(&id)
