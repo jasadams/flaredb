@@ -32,6 +32,8 @@ use rust_olap::parquet_segment::ParquetSegment;
 use rust_olap::segment::write_segment;
 use rust_olap::table_provider::SegmentTable;
 
+mod common;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -655,7 +657,7 @@ async fn inverted_index_row_group_pruning_s3() {
     use rust_olap::index_cache::{
         BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
     };
-    use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+    use rust_olap::object_storage;
 
     let tmp = TempDir::new().expect("create temp dir");
     let seg_dir = tmp.path().join("segment");
@@ -676,14 +678,7 @@ async fn inverted_index_row_group_pruning_s3() {
     // we upload to here is the SAME instance register_s3_object_store wires onto
     // the SessionContext below.
     let bucket = format!("fla123-{}", std::process::id());
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: bucket.clone(),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&bucket);
     let store = object_storage::build_object_store(&config).expect("build in-memory store");
 
     // Upload the Parquet to object storage; the segment's parquet_location is
@@ -986,7 +981,6 @@ fn collect_column_as_strings(
 #[tokio::test]
 async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
     use rust_olap::index_cache::InvertedIndexCache;
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
 
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
@@ -1000,14 +994,7 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
     // One in-memory object store shared by every segment (split-storage mode).
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla124-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla124-{}", std::process::id()));
 
     // One shared inverted-index cache: miss_count() counts how many DISTINCT
     // segments had their inverted index deserialized from disk. usize::MAX
@@ -1124,8 +1111,6 @@ async fn point_lookup_does_not_load_all_segment_inverted_indexes_s3() {
 /// `EmptyExec` → the test FAILS. After the fix → ≪ N / `EmptyExec`.
 #[tokio::test]
 async fn remote_bloom_prunes_segments_with_overlapping_stat_ranges() {
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
-
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 200;
     // The looked-up value lives only in segment 5.
@@ -1137,14 +1122,7 @@ async fn remote_bloom_prunes_segments_with_overlapping_stat_ranges() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla128-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla128-{}", std::process::id()));
 
     let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
     let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
@@ -1470,7 +1448,6 @@ async fn build_s3_segment_without_local_parquet(
 #[tokio::test]
 async fn selectivity_gate_skips_inverted_when_bloom_available() {
     use rust_olap::index_cache::InvertedIndexCache;
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
 
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
@@ -1480,14 +1457,7 @@ async fn selectivity_gate_skips_inverted_when_bloom_available() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla129-bloom-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla129-bloom-{}", std::process::id()));
 
     let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
 
@@ -1578,7 +1548,6 @@ async fn selectivity_gate_skips_inverted_when_bloom_available() {
 #[tokio::test]
 async fn inverted_probe_fires_when_bloom_not_available() {
     use rust_olap::index_cache::InvertedIndexCache;
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
 
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
@@ -1588,14 +1557,7 @@ async fn inverted_probe_fires_when_bloom_not_available() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla129-nobloom-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla129-nobloom-{}", std::process::id()));
 
     let shared_inverted = Arc::new(InvertedIndexCache::new(usize::MAX));
 
@@ -2087,8 +2049,6 @@ async fn enabled_bloom_control(
 /// fetches bloom bytes and returns exactly the same payload rows.
 #[tokio::test]
 async fn bloom_on_read_disabled_on_segment_scan() {
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
-
     const NUM_SEGMENTS: usize = 8;
     const ROWS_PER_SEGMENT: usize = 100;
 
@@ -2097,14 +2057,7 @@ async fn bloom_on_read_disabled_on_segment_scan() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla132-mech-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla132-mech-{}", std::process::id()));
 
     let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
     let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
@@ -2241,8 +2194,6 @@ async fn assert_bloom_scan_contract(
 /// plan would scan every segment and this `EmptyExec` assertion would fail.
 #[tokio::test]
 async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
-
     const NUM_SEGMENTS: usize = 6;
     const ROWS_PER_SEGMENT: usize = 150;
 
@@ -2251,14 +2202,7 @@ async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla132-prune-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla132-prune-{}", std::process::id()));
 
     let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
     let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);
@@ -2326,8 +2270,6 @@ async fn bloom_on_read_disabled_preserves_plan_time_pruning() {
 /// full scan would return.
 #[tokio::test]
 async fn bloom_on_read_disabled_results_correct() {
-    use rust_olap::object_storage::{IN_MEMORY_ENDPOINT, ObjectStorageConfig};
-
     const NUM_SEGMENTS: usize = 6;
     const ROWS_PER_SEGMENT: usize = 150;
     const TARGET_SEGMENT: usize = 4;
@@ -2338,14 +2280,7 @@ async fn bloom_on_read_disabled_results_correct() {
     let csv_dir = tmp.path().join("csv");
     std::fs::create_dir_all(&csv_dir).expect("create csv dir");
 
-    let config = Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("fla132-correct-{}", std::process::id()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("fla132-correct-{}", std::process::id()));
 
     let mut schema: Option<datafusion::arrow::datatypes::SchemaRef> = None;
     let mut segments: Vec<Arc<ParquetSegment>> = Vec::with_capacity(NUM_SEGMENTS);

@@ -44,13 +44,15 @@ use rust_olap::catalog::Catalog;
 use rust_olap::compaction::{BackgroundCompactionTask, CompactionPolicy};
 use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_table_provider::new_table_provider_registry;
-use rust_olap::object_storage::{self, IN_MEMORY_ENDPOINT, ObjectStorageConfig};
+use rust_olap::object_storage::{self, ObjectStorageConfig};
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::schema_provider::OlapSchema;
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use rust_olap::upsert::manager::PartitionUpsertManager;
 use rust_olap::upsert::{UpsertConfig, UpsertMode, new_pk_index_registry};
+
+mod common;
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -110,14 +112,7 @@ fn events_batch(base: i64) -> RecordBatch {
 }
 
 fn s3_config(bucket: &str) -> Arc<ObjectStorageConfig> {
-    Arc::new(ObjectStorageConfig {
-        endpoint: IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: bucket.to_owned(),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    })
+    common::in_memory_s3_config(bucket)
 }
 
 // ─── Ingestion helpers (mirror the production flush → post-flush sequence) ────
