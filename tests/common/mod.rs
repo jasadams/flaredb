@@ -1808,8 +1808,9 @@ pub async fn build_inverted_index_multi_segment_harness() -> OptimizationTestHar
         .await
 }
 
-/// Two-segment TopK fixture (`TOPK_CSV_SEG1`/`TOPK_CSV_SEG2`) — the plan
-/// baseline's TopK and EXPLAIN cases and qpe's TopK test share it.
+/// Two-segment `TopK` fixture (`TOPK_CSV_SEG1` / `TOPK_CSV_SEG2`) — the plan
+/// baseline's `TopK` and EXPLAIN-output cases and the query-path suite's
+/// `TopK` test share it.
 pub async fn build_topk_harness() -> OptimizationTestHarness {
     OptimizationTestHarness::builder()
         .table("topk", TOPK_CSV_SEG1)
