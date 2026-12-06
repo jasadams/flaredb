@@ -506,8 +506,13 @@ async fn publish_fixture(
     (files, payloads)
 }
 
-fn probe_bucket() -> String {
-    format!("fla198-bloom-{}", std::process::id())
+/// A bucket name unique to `tag` within this test process.
+///
+/// `object_storage::build_object_store` caches one in-memory store per config
+/// identity, and these tests run in parallel in one process, so each test needs
+/// its own bucket or one test's fixture would be visible to another.
+fn probe_bucket(tag: &str) -> String {
+    format!("fla198-bloom-{}-{tag}", std::process::id())
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +553,7 @@ fn native_predicate(lookup: Lookup) -> Arc<dyn datafusion::physical_expr::Physic
 fn build_native_plan(
     store: Arc<CountingStore>,
     metadata_cache: Arc<FileMetadataCache>,
+    bucket: &str,
     files: &[(String, u64)],
     lookup: Lookup,
     bloom_on_read: bool,
@@ -564,7 +570,7 @@ fn build_native_plan(
         )));
     let source: Arc<dyn FileSource> = Arc::new(source);
 
-    let url = ObjectStoreUrl::parse(format!("s3://{}", probe_bucket())).expect("bucket URL");
+    let url = ObjectStoreUrl::parse(format!("s3://{bucket}")).expect("bucket URL");
     let mut builder = FileScanConfigBuilder::new(url, source);
     for (object, size) in files {
         builder = builder.with_file(PartitionedFile::new(object.clone(), *size));
@@ -574,7 +580,7 @@ fn build_native_plan(
 
 /// A native-arm session: fresh `RuntimeEnv`, `DataFusion`'s metadata cache, the
 /// counting store registered under the probe bucket.
-fn native_session(store: &Arc<CountingStore>) -> SessionContext {
+fn native_session(store: &Arc<CountingStore>, bucket: &str) -> SessionContext {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
     let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime env");
@@ -585,7 +591,7 @@ fn native_session(store: &Arc<CountingStore>) -> SessionContext {
         .build();
     let ctx = SessionContext::new_with_state(state);
     ctx.runtime_env().register_object_store(
-        &url::Url::parse(&format!("s3://{}", probe_bucket())).expect("bucket URL"),
+        &url::Url::parse(&format!("s3://{bucket}")).expect("bucket URL"),
         Arc::clone(store) as Arc<dyn ObjectStore>,
     );
     ctx
@@ -714,7 +720,8 @@ async fn native_bloom_on_read_rereads_bitsets_on_every_warm_query() {
     let Fixture {
         counting, files, ..
     } = fixture().await;
-    let ctx = native_session(&counting);
+    let bucket = probe_bucket("native");
+    let ctx = native_session(&counting, &bucket);
 
     let mut warm = std::collections::HashMap::new();
     for bloom_on_read in [false, true] {
@@ -725,6 +732,7 @@ async fn native_bloom_on_read_rereads_bitsets_on_every_warm_query() {
             let plan = build_native_plan(
                 Arc::clone(&counting),
                 Arc::clone(&metadata_cache),
+                &bucket,
                 &files,
                 Lookup::Present,
                 bloom_on_read,
@@ -918,8 +926,8 @@ async fn measure_todays_arm(
 ///
 /// Every read goes through the session's `RuntimeEnv` store, so the counting
 /// wrapper sees both requests and bytes exactly.
-async fn measure_native_arm(lookup: Lookup, fixture: &Fixture) -> Measurement {
-    let ctx = native_session(&fixture.counting);
+async fn measure_native_arm(lookup: Lookup, fixture: &Fixture, bucket: &str) -> Measurement {
+    let ctx = native_session(&fixture.counting, bucket);
     let metadata_cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
     let mut warm = Measurement::default();
     for phase in ["cold", "warm"] {
@@ -928,6 +936,7 @@ async fn measure_native_arm(lookup: Lookup, fixture: &Fixture) -> Measurement {
         let plan = build_native_plan(
             Arc::clone(&fixture.counting),
             Arc::clone(&metadata_cache),
+            bucket,
             &fixture.files,
             lookup,
             true,
@@ -1004,7 +1013,8 @@ async fn publish_to_plan_time_store(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn todays_plan_time_pruning_versus_native_bloom_on_read() {
     let fixture = fixture().await;
-    let config = common::in_memory_s3_config(&probe_bucket());
+    let bucket = probe_bucket("compare");
+    let config = common::in_memory_s3_config(&bucket);
     publish_to_plan_time_store(&fixture, &config).await;
 
     let sidecar_root = TempDir::new().expect("sidecar dir");
@@ -1016,7 +1026,7 @@ async fn todays_plan_time_pruning_versus_native_bloom_on_read() {
             lookup,
             measure_todays_arm(lookup, &fixture, &config, sidecar_root.path()).await,
         );
-        native.insert(lookup, measure_native_arm(lookup, &fixture).await);
+        native.insert(lookup, measure_native_arm(lookup, &fixture, &bucket).await);
     }
 
     // The honest totals. Today's arm splits its cost across two stores: its
