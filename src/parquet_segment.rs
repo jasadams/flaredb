@@ -1650,7 +1650,7 @@ impl ParquetSegment {
         for (column, cell) in cells {
             cell.get_or_try_init(|| async {
                 let bloom =
-                    crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_with_store(
+                    crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_bounded(
                         self.scan_store.as_ref(),
                         cfg,
                         url,

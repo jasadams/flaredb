@@ -110,41 +110,21 @@ impl BloomFilterSet {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        Self::load_columns_from_object_store(config, url, metadata, &requested).await
+        Self::load_columns_from_object_store_bounded(None, config, url, metadata, &requested, None)
+            .await
     }
 
     /// Load requested physical columns only, retaining conservative row-group
     /// coverage. The caller may request other columns independently later.
-    pub(crate) async fn load_columns_from_object_store(
-        config: &ObjectStorageConfig,
-        url: &str,
-        metadata: Arc<ParquetMetaData>,
-        requested: &[String],
-    ) -> Result<Self> {
-        Self::load_columns_from_object_store_bounded(config, url, metadata, requested, None).await
-    }
-
-    pub(crate) async fn load_columns_from_object_store_bounded(
-        config: &ObjectStorageConfig,
-        url: &str,
-        metadata: Arc<ParquetMetaData>,
-        requested: &[String],
-        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
-    ) -> Result<Self> {
-        Self::load_columns_from_object_store_with_store(
-            None, config, url, metadata, requested, lifetime,
-        )
-        .await
-    }
-
-    /// As [`Self::load_columns_from_object_store_bounded`], but reads through
-    /// `store` when the caller already resolved the session's store (FLA-198).
     ///
-    /// Storage access keeps owning the reads; this only selects the handle, so a
-    /// single accounting wrapper can see plan-time bloom loads as well as
-    /// execution ones. Deadline wrapping is applied here in both cases, so the
-    /// deadline semantics do not depend on which store was supplied.
-    pub(crate) async fn load_columns_from_object_store_with_store(
+    /// `store` selects the handle the reads travel. `None` resolves one from
+    /// `config` through the process-global store cache, which suits a caller with
+    /// no session store to hand. `Some(store)` reuses the handle the caller
+    /// already resolved, so plan-time bloom loads and the execution scan share one
+    /// store — and therefore one accounting wrapper (FLA-198). Storage access owns
+    /// every read either way, and the deadline wrapping below is identical in both
+    /// cases, so deadline semantics never depend on which store was supplied.
+    pub(crate) async fn load_columns_from_object_store_bounded(
         store: Option<&Arc<dyn object_store::ObjectStore>>,
         config: &ObjectStorageConfig,
         url: &str,
