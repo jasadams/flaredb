@@ -280,9 +280,9 @@ source type, through DataFusion's own coercion and `state_fields` (see
 2. A metric whose DataFusion state type differs from `Int64`/`Float64` cannot be
    supplied as stored. That covers **`SUM` on `UInt8`/`UInt16`/`UInt32`** (state
    `UInt64`, star-tree `Int64`), `SUM` on `UInt64`, and `MIN`/`MAX` on
-   `Int8`/`Int16`/`Int32`/`UInt32`/`UInt64`/`Float32`. The node records the
-   source type (or stores the value in it), or Phase 4 restricts eligibility as
-   below.
+   `Int8`/`Int16`/`Int32`/`UInt8`/`UInt16`/`UInt32`/`UInt64`/`Float32`. The node
+   records the source type (or stores the value in it), or Phase 4 restricts
+   eligibility as below.
 
 `COUNT` and HLL need neither change: `COUNT` is already non-nullable and matches,
 and HLL already stores exactly the accumulator's state bytes. A practical Phase 4
@@ -290,12 +290,15 @@ option is to require `Int64`/`Float64` metric columns for index eligibility and
 reject narrower or unsigned ones when they are `MIN`/`MAX`/`SUM`, which keeps the
 storage change to item 1 only; either choice is recorded as open decision 6.
 
-One further difference the spike records rather than fixes: `StarTreeQuerier` emits
-every metric field as non-nullable (`src/star_tree/query.rs`), while `SUM`/`MIN`/`MAX`
-state is nullable and `COUNT` state is not. The star-tree source has to state the
-schema it emits explicitly; getting that wrong fails `AggregateExec(Final)` schema
-validation rather than producing a wrong number, so it is a small wiring item, not a
-storage one.
+One further difference the spike records rather than fixes: `StarTreeQuerier` declares
+every metric field non-nullable (`src/star_tree/query.rs`), while `SUM`, `MIN`, `MAX`
+and HLL state is nullable and only `COUNT` state is not. Measured, the consequence is
+milder than it looks: `AggregateExec(Final)` accepts a non-nullable input declaration
+and takes its output nullability from `state_fields`, and `UnionExec` accepts it too.
+What is rejected — by `RecordBatch` construction — is a real NULL under a non-nullable
+declaration. So the mismatch stays latent while the star-tree never emits NULL, and
+becomes a hard error exactly when the all-NULL fix above starts emitting one; that fix
+must therefore also make the field nullable.
 
 `AVG` is not a gap in this mapping, because it is not star-tree-expressible as one
 metric at all: DataFusion's `avg` state is two fields (`UInt64` count and `Float64`
@@ -337,15 +340,15 @@ These are flagged, not resolved here.
    puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
 6. **Partial state when DataFusion's state type is narrower or unsigned.** FLA-199
    found that `MIN`/`MAX` keep the source type in DataFusion's state (`Int8`/`Int16`/
-   `Int32`/`UInt32`/`UInt64`/`Float32`), while the star-tree widens every integer to
-   `Int64` and every float to `Float64`; and that `SUM` over `UInt8`/`UInt16`/`UInt32`
-   is coerced to `UInt64`, which the star-tree's `Int64` also cannot supply. Phase 4
-   either records the source type per metric (or stores the value in it), which costs
-   one small field in the index format, or restricts index eligibility to
-   `Int64`/`Float64` metric columns, which costs coverage on narrower and unsigned
-   columns but keeps the format unchanged. The second storage gap FLA-199 found —
-   `SUM`/`MIN`/`MAX` nodes that saw only NULLs — is not a choice: it needs a
-   per-metric "saw a non-NULL value" bit either way.
+   `Int32`/`UInt8`/`UInt16`/`UInt32`/`UInt64`/`Float32`), while the star-tree widens
+   every integer to `Int64` and every float to `Float64`; and that `SUM` over
+   `UInt8`/`UInt16`/`UInt32` is coerced to `UInt64`, which the star-tree's `Int64`
+   also cannot supply. Phase 4 either records the source type per metric (or stores
+   the value in it), which costs one small field in the index format, or restricts
+   index eligibility to `Int64`/`Float64` metric columns, which costs coverage on
+   narrower and unsigned columns but keeps the format unchanged. The second storage
+   gap FLA-199 found — `SUM`/`MIN`/`MAX` nodes that saw only NULLs — is not a choice:
+   it needs a per-metric "saw a non-NULL value" bit either way.
 
 ## Backlog disposition
 
