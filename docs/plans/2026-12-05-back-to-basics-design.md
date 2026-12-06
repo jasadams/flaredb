@@ -244,7 +244,7 @@ ingest holds a bounded number of data files.
 |---|---|---|
 | Does DataFusion's `FileMetadataCache` key correctly for versioned S3 objects and files whose footer size changes? | Decides whether `parquet_metadata_cache.rs` (2.6k lines) can go | Not checked. FLA-120 was a footer-size drift bug. |
 | Does `TopKPushdown` change any plan today? | Decides whether it is deleted in Phase 1 or 4 | DataFusion 55's Parquet source applies TopK dynamic filters at file-open time. |
-| Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | **Answered 2026-12-06: shrunk, not dropped — see [the vendored patch after the reset](#the-vendored-patch-after-the-reset).** Lease admission, prepared admission, the retirement reference constructor, exact-id expiry and a bundled panic fix lose their last caller in Phase 3; the footer and decoded-column cache seams and the upsert row selection stay. The fork itself cannot go while FlareDB is on DataFusion 55: no released `iceberg-rust`/`iceberg-datafusion` accepts it. |
+| Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | **Answered 2026-12-06: shrunk, not dropped — see [the vendored patch after the reset](#the-vendored-patch-after-the-reset).** Lease admission, prepared admission, the retirement reference constructor and exact-id expiry lose their last caller in Phase 3; the footer and decoded-column cache seams, the upsert row selection and a one-line panic fix stay. The fork itself cannot go while FlareDB is on DataFusion 55: no released `iceberg-rust`/`iceberg-datafusion` accepts it. |
 | Is native Parquet bloom-on-read acceptable on S3 once footers are cached? | Decides whether custom plan-time bloom pruning stays | FLA-132 turned it off because it was uncached. Assume custom pruning stays. |
 | Is `cube_index` enabled by any deployed configuration? | Safe to delete in Phase 1 | **Answered 2026-12-05: no.** No production code path passes a cube config, and the table configuration format has no cube field, so no deployment can enable it. |
 | Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | **Answered 2026-12-06: yes for every function, with two small storage changes.** DataFusion 55.1's state layouts match the star-tree's stored types for `COUNT`, HLL and `Int64`/`Float64` metric columns, and a spike (`tests/star_tree_partial_state_spike.rs`) proves it through `StarTreeQuerier`: `AggregateExec(Final)` over the union of star-tree state and `AggregateExec(Partial)` over a raw scan returns the same answer as a plain aggregate, grouped and ungrouped, with NULLs. Two gaps need storage work: `SUM`/`MIN`/`MAX` return their accumulator seed instead of NULL so an all-NULL group diverges, and `SUM` on unsigned / `MIN`/`MAX` on narrower or unsigned or `Float32` columns cannot supply DataFusion's state type as stored. Per-function mapping: [Partial-state mapping](#partial-state-mapping-fla-199). |
@@ -328,8 +328,8 @@ every file in `vendor/iceberg-rust`. The patch adds one new file,
 total. The fork is 296 files and 132,028 Rust lines, so the patch is those 549 lines, not
 the tree.
 
-Another 364 added lines sit inside Iceberg's own `mod tests` blocks, where the patch
-extends upstream tests, so a whole-file diff of the 14 Rust files reports 765 additions.
+Another 391 added lines sit inside Iceberg's own `mod tests` blocks, where the patch
+extends upstream tests, so a whole-file diff of the 14 Rust files reports 792 additions.
 Read 549 as an upper bound on the functional change: some of those 401 lines are rustfmt
 reflow of existing upstream code (`where` clauses and call arguments), which the fork
 introduced across otherwise untouched code.
@@ -378,7 +378,7 @@ Today the patch adds 549 production lines: 401 in the 13 changed files plus the 
 That leaves about **400 production lines, roughly three-quarters of today's patch**.
 Nothing in `pipeline.rs` (99 lines), `reader/mod.rs` (14), `delete_file_loader.rs` (16),
 `caching_delete_file_loader.rs` (12), `file_io.rs` (15) or `object_cache.rs` (1) is
-removed, because each serves a kept capability. The 364 added lines inside Iceberg's own
+removed, because each serves a kept capability. The 391 added lines inside Iceberg's own
 test modules stay where they are, where they exercise both the hook plumbing and the
 upstream reader.
 
@@ -429,9 +429,8 @@ These are flagged, not resolved here.
    (the action is upstream, not part of our patch), and no rewrite or overwrite action.
    Phase 5 needs either an upstream release that has one or a narrow addition to the fork.
    The unmerged branch `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite
-   action worth reviewing as input. Upstream `main` also now has `cow_rewrite` (PR #2752,
-   2026-10-01), which rewrites files but commits nothing; `RewriteFilesAction` is still
-   unmerged (PR #3046, issue #1607).
+   action worth reviewing as input. See the vendored-patch answer above for what upstream
+   has since shipped.
 3. **Read replica.** Built, and proven only by container tests that do not run by
    default. Keep it through the reset, or remove it and restore it on the new snapshot
    model.
