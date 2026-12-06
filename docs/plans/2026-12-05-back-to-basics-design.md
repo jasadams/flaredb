@@ -327,11 +327,13 @@ These are flagged, not resolved here.
    catalog, and nothing durable that runs in-process. A single binary on a laptop needs
    one. Options: a small file-backed catalog of our own (one metadata pointer per table),
    or an upstream SQL catalog if it is pure Rust at a compatible revision.
-2. **Compaction mechanism.** The pinned revision has `fast_append` and (in our patch)
-   `expire_snapshots`, and no rewrite or overwrite action. Phase 5 needs either an
-   upstream release that has one or a narrow addition to the fork. The unmerged branch
-   `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite action worth
-   reviewing as input.
+2. **Compaction mechanism.** The pinned revision has `fast_append` and `expire_snapshots`
+   (the action is upstream, not part of our patch), and no rewrite or overwrite action.
+   Phase 5 needs either an upstream release that has one or a narrow addition to the fork.
+   The unmerged branch `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite
+   action worth reviewing as input. Upstream `main` also now has `cow_rewrite` (PR #2752,
+   2026-10-01), which rewrites files but commits nothing; `RewriteFilesAction` is still
+   unmerged (PR #3046, issue #1607).
 3. **Read replica.** Built, and proven only by container tests that do not run by
    default. Keep it through the reset, or remove it and restore it on the new snapshot
    model.
