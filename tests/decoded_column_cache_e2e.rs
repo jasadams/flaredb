@@ -1,7 +1,9 @@
 //! FLA-18: exercise decoded column caching through real native SQL scans.
+mod common;
+
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -10,13 +12,8 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionContext;
-use futures::stream::BoxStream;
-use object_store::memory::InMemory;
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
 use rust_olap::cache_memory_pool::SharedCacheMemoryPool;
@@ -899,74 +896,6 @@ async fn byte_range_reader_bypasses_complete_column_cache() {
     assert_eq!(cache.stats().entries, 0);
 }
 
-#[derive(Debug, Default)]
-struct CountingStore {
-    inner: InMemory,
-    reads: AtomicUsize,
-    heads: AtomicUsize,
-}
-impl std::fmt::Display for CountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CountingStore")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for CountingStore {
-    async fn put_opts(
-        &self,
-        path: &ObjectPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(path, payload, opts).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        path: &ObjectPath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, opts).await
-    }
-    async fn get_opts(
-        &self,
-        path: &ObjectPath,
-        opts: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if opts.head {
-            self.heads.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-        }
-        self.inner.get_opts(path, opts).await
-    }
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<ObjectPath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(paths)
-    }
-    fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &ObjectPath,
-        to: &ObjectPath,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
-}
-
 #[tokio::test]
 async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() {
     let tmp = tempfile::tempdir().unwrap();
@@ -978,7 +907,7 @@ async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() 
         write_file(&directory, start);
         let bytes = std::fs::read(directory.join("data.parquet")).unwrap();
         let len = bytes.len() as u64;
-        let store = Arc::new(CountingStore::default());
+        let store = Arc::new(common::CountingObjectStore::in_memory());
         store
             .put(&ObjectPath::from("same/data.parquet"), bytes.into())
             .await
@@ -1015,10 +944,7 @@ async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() 
         "bucket-qualified identity"
     );
     assert_eq!(cache.stats().misses, 2);
-    let reads: Vec<_> = stores
-        .iter()
-        .map(|(_, store)| store.reads.load(Ordering::Relaxed))
-        .collect();
+    let reads: Vec<_> = stores.iter().map(|(_, store)| store.reads()).collect();
     assert!(reads.iter().all(|count| *count > 0));
     let misses = cache.stats().misses;
     assert_eq!(rows(&ctx, "SELECT id FROM events").await, cold);
@@ -1026,7 +952,7 @@ async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() 
     assert!(cache.stats().hits >= 2);
     for ((_, store), reads) in stores.iter().zip(reads) {
         assert_eq!(
-            store.reads.load(Ordering::Relaxed),
+            store.reads(),
             reads,
             "warm remote scan may HEAD identity but must read zero Parquet bytes"
         );
@@ -1037,7 +963,7 @@ async fn warm_remote_scan_reads_no_parquet_bytes_and_isolates_bucket_identity() 
 async fn same_remote_key_replacement_refreshes_decoded_data_and_footer_together() {
     let tmp = tempfile::tempdir().unwrap();
     let size = write_file(tmp.path(), 1);
-    let store = Arc::new(CountingStore::default());
+    let store = Arc::new(common::CountingObjectStore::in_memory());
     let key = ObjectPath::from("same/data.parquet");
     store
         .put(
@@ -1091,12 +1017,12 @@ async fn same_remote_key_replacement_refreshes_decoded_data_and_footer_together(
     let expected: Vec<_> = (101..107).map(|id| vec![id.to_string()]).collect();
     assert_eq!(rows(&ctx, "SELECT id FROM events").await, expected);
     assert_eq!(cache.stats().misses, before.misses + 1);
-    let reads = store.reads.load(Ordering::Relaxed);
+    let reads = store.reads();
     let misses = cache.stats().misses;
     assert_eq!(rows(&ctx, "SELECT id FROM events").await, expected);
     assert_eq!(cache.stats().misses, misses);
     assert_eq!(
-        store.reads.load(Ordering::Relaxed),
+        store.reads(),
         reads,
         "replacement is warm after its first new-version read"
     );

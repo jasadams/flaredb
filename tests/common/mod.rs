@@ -2463,3 +2463,243 @@ mod comparison_rendering_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared counting object store (FLA-198)
+// ---------------------------------------------------------------------------
+
+/// An `ObjectStore` wrapper that records what a test's reads actually issue.
+///
+/// Four suites had their own copy of this wrapper (decoded-column cache, managed
+/// point-filter pushdown, native cached lifetime, and the FLA-198 bloom
+/// measurement), each recording a slightly different subset. This one covers all
+/// of them:
+///
+/// - [`Self::reads`] / [`Self::heads`]: monotonic counters, for "this warm query
+///   must read zero Parquet bytes" style assertions.
+/// - [`Self::ranged_reads`]: every non-HEAD read as `(path, had_range)`, for tests
+///   that assert which object a request touched and whether it was ranged.
+/// - [`Self::set_object_layout`] plus [`Self::classified_reads`]: optional
+///   footer/bloom/data classification, for the bloom measurement. Objects with no
+///   recorded layout are simply not classified; the counters above still apply.
+///
+/// It delegates every other method to the wrapped store, so it is a transparent
+/// pass-through for the caller's storage semantics. Reads are counted at the same
+/// `get_opts` choke point `get_range`/`get_ranges` funnel through, so a coalesced
+/// multi-range read counts once, exactly as the store issued it.
+#[derive(Debug)]
+pub struct CountingObjectStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    reads: std::sync::atomic::AtomicUsize,
+    heads: std::sync::atomic::AtomicUsize,
+    ranged_reads: std::sync::Mutex<Vec<(String, bool)>>,
+    layout: std::sync::Mutex<std::collections::HashMap<String, ObjectLayout>>,
+    classified: std::sync::Mutex<Vec<ClassifiedRead>>,
+}
+
+/// Where the interesting bytes are in one object, for read classification.
+#[derive(Debug, Clone)]
+pub struct ObjectLayout {
+    /// Total object size. A read that ends here is a footer load.
+    pub size: u64,
+    /// Byte ranges holding embedded Parquet bloom bitsets.
+    pub bloom: Vec<std::ops::Range<u64>>,
+}
+
+/// What class of bytes one read touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    /// Reaches EOF: a Parquet footer load.
+    Footer,
+    /// Overlaps an embedded bloom bitset.
+    Bloom,
+    /// Anything else: data pages, page indexes, dictionary pages.
+    Data,
+}
+
+/// One classified read.
+#[derive(Debug, Clone)]
+pub struct ClassifiedRead {
+    pub object: String,
+    pub range: std::ops::Range<u64>,
+    pub kind: ReadKind,
+}
+
+impl CountingObjectStore {
+    /// Wrap `inner`, ready to record.
+    pub fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self {
+            inner,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            heads: std::sync::atomic::AtomicUsize::new(0),
+            ranged_reads: std::sync::Mutex::new(Vec::new()),
+            layout: std::sync::Mutex::new(std::collections::HashMap::new()),
+            classified: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wrap a fresh in-memory store.
+    pub fn in_memory() -> Self {
+        Self::new(Arc::new(object_store::memory::InMemory::new()))
+    }
+
+    /// The wrapped store, for tests that need to seed it directly.
+    pub fn inner(&self) -> Arc<dyn object_store::ObjectStore> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Record where an object's footer-EOF and bloom bytes are, enabling
+    /// [`Self::classified_reads`] for that object.
+    pub fn set_object_layout(&self, object: &str, layout: ObjectLayout) {
+        self.layout
+            .lock()
+            .expect("layout lock")
+            .insert(object.to_owned(), layout);
+    }
+
+    /// Non-HEAD reads since construction.
+    pub fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// HEAD reads since construction.
+    pub fn heads(&self) -> usize {
+        self.heads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Every non-HEAD read as `(path, had_a_bounded_range)`.
+    pub fn ranged_reads(&self) -> Vec<(String, bool)> {
+        self.ranged_reads.lock().expect("reads lock").clone()
+    }
+
+    /// Every non-HEAD read with its classification, for objects whose layout was
+    /// recorded. Reads on unrecorded objects are left out.
+    pub fn classified_reads(&self) -> Vec<ClassifiedRead> {
+        self.classified.lock().expect("classified lock").clone()
+    }
+
+    /// Zero the counters and recorded reads, so a test can measure one query.
+    pub fn reset(&self) {
+        self.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.heads.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.ranged_reads.lock().expect("reads lock").clear();
+        self.classified.lock().expect("classified lock").clear();
+    }
+}
+
+impl std::fmt::Display for CountingObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingObjectStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for CountingObjectStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        if opts.head {
+            self.heads.fetch_add(1, AtomicOrdering::SeqCst);
+            return self.inner.get_opts(location, opts).await;
+        }
+        self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+        let bounded = match &opts.range {
+            Some(object_store::GetRange::Bounded(range)) => Some(range.clone()),
+            _ => None,
+        };
+        let object = location.as_ref().to_owned();
+        self.ranged_reads
+            .lock()
+            .expect("reads lock")
+            .push((object.clone(), bounded.is_some()));
+
+        // Classification needs the exact range and a recorded layout. A suffix or
+        // offset-only get is counted above but cannot be classified without
+        // resolving it, so it is skipped here rather than guessed.
+        if let Some(range) = bounded {
+            let layout = self
+                .layout
+                .lock()
+                .expect("layout lock")
+                .get(&object)
+                .cloned();
+            if let Some(layout) = layout {
+                let kind = if range.end == layout.size {
+                    ReadKind::Footer
+                } else if layout
+                    .bloom
+                    .iter()
+                    .any(|bloom| range.start < bloom.end && bloom.start < range.end)
+                {
+                    ReadKind::Bloom
+                } else {
+                    ReadKind::Data
+                };
+                self.classified
+                    .lock()
+                    .expect("classified lock")
+                    .push(ClassifiedRead {
+                        object,
+                        range,
+                        kind,
+                    });
+            }
+        }
+
+        self.inner.get_opts(location, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}

@@ -61,20 +61,16 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::*;
-use futures::stream::BoxStream;
+use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use tempfile::TempDir;
 
+use common::{ClassifiedRead, CountingObjectStore, ObjectLayout, ReadKind};
 use rust_olap::index_cache::BloomFilterCache;
 use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
 use rust_olap::parquet_segment::ParquetSegment;
@@ -167,181 +163,6 @@ fn present_value() -> String {
     format!("event_b{}{:08}", SEGMENTS / 2, 4321)
 }
 
-// ---------------------------------------------------------------------------
-// Counting object store
-// ---------------------------------------------------------------------------
-
-/// Classification of one non-HEAD range read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadKind {
-    /// Reaches EOF: a Parquet footer load.
-    Footer,
-    /// Overlaps an embedded bloom bitset: a bloom-filter fetch.
-    Bloom,
-    /// Anything else: data pages, page indexes, dictionary pages.
-    Data,
-}
-
-/// One recorded non-HEAD read.
-#[derive(Debug, Clone)]
-struct Read {
-    object: String,
-    range: std::ops::Range<u64>,
-    kind: ReadKind,
-}
-
-/// Wraps an object store and records every non-HEAD range read, classifying it
-/// against the fixture's known footer-EOF and bloom byte ranges.
-///
-/// A footer load always ends at EOF (magic + metadata length), which data,
-/// index and bloom reads never do; and bloom bitsets are located from the
-/// footer's `bloom_filter_offset`/`bloom_filter_length`. Classification is
-/// therefore exact for this fixture. An object with no recorded layout is
-/// classified `Data` and tagged, never silently dropped.
-#[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn ObjectStore>,
-    layout: std::sync::Mutex<std::collections::HashMap<String, ObjectLayout>>,
-    reads: std::sync::Mutex<Vec<Read>>,
-    heads: AtomicUsize,
-}
-
-/// Where the interesting bytes are in one object.
-#[derive(Debug, Clone)]
-struct ObjectLayout {
-    size: u64,
-    bloom: Vec<std::ops::Range<u64>>,
-}
-
-impl CountingStore {
-    fn new(inner: Arc<dyn ObjectStore>) -> Self {
-        Self {
-            inner,
-            layout: std::sync::Mutex::new(std::collections::HashMap::new()),
-            reads: std::sync::Mutex::new(Vec::new()),
-            heads: AtomicUsize::new(0),
-        }
-    }
-
-    fn record_layout(&self, object: &str, size: u64, bloom: Vec<std::ops::Range<u64>>) {
-        self.layout
-            .lock()
-            .expect("layout lock")
-            .insert(object.to_owned(), ObjectLayout { size, bloom });
-    }
-
-    fn reset(&self) {
-        self.reads.lock().expect("reads lock").clear();
-        self.heads.store(0, Ordering::SeqCst);
-    }
-
-    fn reads(&self) -> Vec<Read> {
-        self.reads.lock().expect("reads lock").clone()
-    }
-}
-
-impl std::fmt::Display for CountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CountingStore")
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for CountingStore {
-    async fn put_opts(
-        &self,
-        location: &ObjPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjPath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &ObjPath,
-        opts: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if opts.head {
-            self.heads.fetch_add(1, Ordering::SeqCst);
-            return self.inner.get_opts(location, opts).await;
-        }
-        // `get_ranges` fans out to `get_opts` with a bounded range, so this is
-        // the single choke point for every byte read.
-        let Some(object_store::GetRange::Bounded(range)) = &opts.range else {
-            return self.inner.get_opts(location, opts).await;
-        };
-        let object = location.as_ref().to_owned();
-        let layout = self
-            .layout
-            .lock()
-            .expect("layout lock")
-            .get(&object)
-            .cloned();
-        let kind = match layout {
-            Some(layout) => {
-                if range.end == layout.size {
-                    ReadKind::Footer
-                } else if layout
-                    .bloom
-                    .iter()
-                    .any(|b| range.start < b.end && b.start < range.end)
-                {
-                    ReadKind::Bloom
-                } else {
-                    ReadKind::Data
-                }
-            }
-            // Not part of the fixture: count it as data rather than hide it.
-            None => ReadKind::Data,
-        };
-        self.reads.lock().expect("reads lock").push(Read {
-            object,
-            range: range.clone(),
-            kind,
-        });
-        self.inner.get_opts(location, opts).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<ObjPath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjPath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&ObjPath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjPath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &ObjPath,
-        to: &ObjPath,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
-}
-
 /// The object-store cost of one query, as the ticket asks for it.
 #[derive(Debug, Default, Clone)]
 struct Measurement {
@@ -364,7 +185,7 @@ struct Measurement {
 
 impl Measurement {
     fn from_reads(
-        reads: &[Read],
+        reads: &[ClassifiedRead],
         planning: std::time::Duration,
         execution: std::time::Duration,
     ) -> Self {
@@ -656,15 +477,15 @@ async fn measure_provider_arm(
 
     // One instrument for both halves: plan-time resolves its store from this
     // same `RuntimeEnv` entry, so its footer and bloom reads land here too.
-    let execution_counter = Arc::new(CountingStore::new(
+    let execution_counter = Arc::new(CountingObjectStore::new(
         Arc::clone(&fixture.inner) as Arc<dyn ObjectStore>
     ));
-    for (object, size) in &fixture.files {
+    for (object, _) in &fixture.files {
         let layout = fixture
             .layouts
             .get(object)
             .expect("fixture layout for every published object");
-        execution_counter.record_layout(object, *size, layout.bloom.clone());
+        execution_counter.set_object_layout(object, layout.clone());
     }
     ctx.register_object_store(
         &url::Url::parse(&format!("s3://{}", config.bucket)).expect("bucket URL"),
@@ -693,7 +514,8 @@ async fn measure_provider_arm(
         let execution_started = std::time::Instant::now();
         let rows = collect_rows(&ctx, Arc::clone(&plan)).await;
         let execution = execution_started.elapsed();
-        let measurement = Measurement::from_reads(&execution_counter.reads(), planning, execution);
+        let measurement =
+            Measurement::from_reads(&execution_counter.classified_reads(), planning, execution);
 
         println!(
             "  {:<9} {phase:<4} {:<8}: rows={rows} requests={} bytes={} footer={} bloom={} \

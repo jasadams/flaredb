@@ -1,8 +1,10 @@
 //! FLA-193: real managed native point scans retain cold Bloom hints and an
 //! exact upper residual over the same admitted cold/hot snapshot.
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
@@ -15,12 +17,7 @@ use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
 use datafusion::physical_plan::{ExecutionPlan, filter::FilterExec, union::UnionExec};
 use datafusion::prelude::*;
-use futures::stream::BoxStream;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    path::Path as ObjectPath,
-};
+use object_store::{ObjectStoreExt as _, path::Path as ObjectPath};
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::bloom_filter::BloomFilterSet;
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
@@ -148,7 +145,7 @@ struct Fixture {
     provider: Arc<MutableTableProvider>,
     cold: Vec<SegmentMetadata>,
     remote: Option<Arc<ObjectStorageConfig>>,
-    io: Option<Arc<CountingStore>>,
+    io: Option<Arc<common::CountingObjectStore>>,
     tmp: TempDir,
 }
 impl Fixture {
@@ -278,10 +275,9 @@ impl Fixture {
         ctx.register_table("public.events", provider.clone() as Arc<dyn TableProvider>)
             .unwrap();
         let io = config.as_ref().map(|config| {
-            let store = Arc::new(CountingStore {
-                inner: object_storage::build_object_store(config).unwrap(),
-                reads: Mutex::new(Vec::new()),
-            });
+            let store = Arc::new(common::CountingObjectStore::new(
+                object_storage::build_object_store(config).unwrap(),
+            ));
             ctx.register_object_store(
                 &url::Url::parse(&format!("s3://{}", config.bucket)).unwrap(),
                 store.clone(),
@@ -709,7 +705,7 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
     let planned_bloom_loads = h.bloom.miss_count();
     let result = collect(&query, Arc::clone(&plan)).await;
     let actual = rows(&result);
-    let reads = h.io.as_ref().unwrap().reads.lock().unwrap().clone();
+    let reads = h.io.as_ref().unwrap().ranged_reads();
     println!(
         "FLA193 remote exact eleven-field row oracle rows={actual:?} shared_raw_reads={reads:?}"
     );
@@ -735,72 +731,4 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
         reads.iter().all(|(path, _)| !path.contains(&h.cold[0].id)),
         "Bloom-negative candidate must never reach shared raw object IO: {reads:?}"
     );
-}
-
-#[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn ObjectStore>,
-    reads: Mutex<Vec<(String, bool)>>,
-}
-impl std::fmt::Display for CountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FLA193 shared counting object store")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for CountingStore {
-    async fn put_opts(
-        &self,
-        path: &ObjectPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(path, payload, opts).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        path: &ObjectPath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, opts).await
-    }
-    async fn get_opts(
-        &self,
-        path: &ObjectPath,
-        opts: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if !opts.head {
-            self.reads
-                .lock()
-                .unwrap()
-                .push((path.to_string(), opts.range.is_some()));
-        }
-        self.inner.get_opts(path, opts).await
-    }
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<ObjectPath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(paths)
-    }
-    fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &ObjectPath,
-        to: &ObjectPath,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
 }
