@@ -8,16 +8,15 @@
 //!
 //! Phase 4 of the back-to-basics design replaces `reaggregate` with
 //! `AggregateExec(Final)` merging star-tree output with raw-scan output. That
-//! works only if, for every star-tree function, the pre-computed value is
-//! *exactly* the partial state `DataFusion`'s own accumulator produces.
+//! works only if, for every star-tree function, the queried result is *exactly*
+//! the partial state `DataFusion`'s own accumulator produces.
 //!
 //! This test proves that by construction rather than by inspection:
 //!
 //! 1. One in-memory table is split into "covered" rows (built into a real
 //!    star-tree with [`StarTreeBuilder`]) and "raw" rows.
-//! 2. Star-tree partial state is produced by reading each star-tree node's
-//!    pre-aggregated doc through `MetricStore`, mapping each stored metric
-//!    value onto the state field `DataFusion` declares for it.
+//! 2. Star-tree state is produced by the production reader,
+//!    [`StarTreeQuerier`], not by a private walk of the index.
 //! 3. `Partial` state for the raw rows comes from a real
 //!    `AggregateExec(mode=Partial)` over a real in-memory source.
 //! 4. Both state batches are unioned and fed to a real `AggregateExec(Final)`.
@@ -40,6 +39,7 @@ use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::AggregateUDF;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::expressions::{Column, Literal};
@@ -48,8 +48,9 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 
-use rust_olap::star_tree::builder::{StarTreeBuilder, StarTreeIndex};
+use rust_olap::star_tree::builder::StarTreeBuilder;
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::star_tree::query::StarTreeQuerier;
 use rust_olap::udaf::distinctcounthll_udaf;
 
 // ─── Fixture ────────────────────────────────────────────────────────────
@@ -196,6 +197,9 @@ fn rows_to_batch(rows: &[Row]) -> RecordBatch {
 }
 
 /// Star-tree config covering every function under test.
+///
+/// `score` carries both `MIN` and `MAX` so the float seeding is exercised in
+/// both directions, not just `MIN`.
 fn star_tree_config() -> StarTreeConfig {
     StarTreeConfig {
         dimensions_split_order: vec!["region".to_owned()],
@@ -211,7 +215,11 @@ fn star_tree_config() -> StarTreeConfig {
             },
             MetricAggregation {
                 column: "score".to_owned(),
-                functions: vec![AggregationFunction::Sum, AggregationFunction::Min],
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
             },
             MetricAggregation {
                 column: "*".to_owned(),
@@ -238,11 +246,12 @@ enum AggFn {
     MaxAmount,
     SumScore,
     MinScore,
+    MaxScore,
     HllUsers,
 }
 
 impl AggFn {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::SumAmount,
         Self::CountAmount,
         Self::CountStar,
@@ -250,9 +259,11 @@ impl AggFn {
         Self::MaxAmount,
         Self::SumScore,
         Self::MinScore,
+        Self::MaxScore,
         Self::HllUsers,
     ];
 
+    /// The aggregate column alias, which is also the state field's name prefix.
     const fn alias(self) -> &'static str {
         match self {
             Self::SumAmount => "sum_amount",
@@ -262,6 +273,7 @@ impl AggFn {
             Self::MaxAmount => "max_amount",
             Self::SumScore => "sum_score",
             Self::MinScore => "min_score",
+            Self::MaxScore => "max_score",
             Self::HllUsers => "hll_users",
         }
     }
@@ -272,7 +284,7 @@ impl AggFn {
             Self::SumAmount | Self::SumScore => sum_udaf(),
             Self::CountAmount | Self::CountStar => count_udaf(),
             Self::MinAmount | Self::MinScore => min_udaf(),
-            Self::MaxAmount => max_udaf(),
+            Self::MaxAmount | Self::MaxScore => max_udaf(),
             Self::HllUsers => distinctcounthll_udaf(),
         }
     }
@@ -283,80 +295,28 @@ impl AggFn {
             Self::SumAmount | Self::MinAmount | Self::MaxAmount | Self::CountAmount => {
                 Arc::new(Column::new("amount", 1))
             }
-            Self::SumScore | Self::MinScore => Arc::new(Column::new("score", 2)),
+            Self::SumScore | Self::MinScore | Self::MaxScore => Arc::new(Column::new("score", 2)),
             // `COUNT(*)` plans as `count(1)`: a non-null constant per row.
             Self::CountStar => Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
             Self::HllUsers => Arc::new(Column::new("user_id", 3)),
         }
     }
 
-    /// The star-tree metric this function reads.
-    const fn star_metric(self) -> StarMetric {
+    /// The star-tree `(column, function)` pair this function reads.
+    ///
+    /// `COUNT(*)` maps to the config's wildcard column, which is what the
+    /// star-tree stores; the querier resolves it from that same spec.
+    const fn star_spec(self) -> (&'static str, AggregationFunction) {
         match self {
-            Self::SumAmount => StarMetric::AmountSum,
-            Self::CountAmount => StarMetric::AmountCount,
-            Self::CountStar => StarMetric::StarCount,
-            Self::MinAmount => StarMetric::AmountMin,
-            Self::MaxAmount => StarMetric::AmountMax,
-            Self::SumScore => StarMetric::ScoreSum,
-            Self::MinScore => StarMetric::ScoreMin,
-            Self::HllUsers => StarMetric::UserHll,
-        }
-    }
-}
-
-/// A star-tree metric column, addressed by its `(column, function)` spec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StarMetric {
-    AmountSum,
-    AmountCount,
-    AmountMin,
-    AmountMax,
-    ScoreSum,
-    ScoreMin,
-    StarCount,
-    UserHll,
-}
-
-impl StarMetric {
-    /// The aggregated batch column name the star-tree writes for this metric.
-    const fn column_name(self) -> &'static str {
-        match self {
-            Self::AmountSum => "amount_SUM",
-            Self::AmountCount => "amount_COUNT",
-            Self::AmountMin => "amount_MIN",
-            Self::AmountMax => "amount_MAX",
-            Self::ScoreSum => "score_SUM",
-            Self::ScoreMin => "score_MIN",
-            Self::StarCount => "*_COUNT",
-            Self::UserHll => "user_id_DISTINCTCOUNTHLL",
-        }
-    }
-
-    /// The `(column, function)` pair this metric was built from.
-    const fn spec(self) -> (&'static str, AggregationFunction) {
-        match self {
-            Self::AmountSum => ("amount", AggregationFunction::Sum),
-            Self::AmountCount => ("amount", AggregationFunction::Count),
-            Self::AmountMin => ("amount", AggregationFunction::Min),
-            Self::AmountMax => ("amount", AggregationFunction::Max),
-            Self::ScoreSum => ("score", AggregationFunction::Sum),
-            Self::ScoreMin => ("score", AggregationFunction::Min),
-            Self::StarCount => ("*", AggregationFunction::Count),
-            Self::UserHll => ("user_id", AggregationFunction::DistinctCountHll),
-        }
-    }
-
-    /// How the star-tree stores the value in `MetricStore`.
-    const fn stored_type(self) -> DataType {
-        match self {
-            Self::ScoreSum | Self::ScoreMin => DataType::Float64,
-            Self::UserHll => DataType::Binary,
-            Self::AmountSum
-            | Self::AmountCount
-            | Self::AmountMin
-            | Self::AmountMax
-            | Self::StarCount => DataType::Int64,
+            Self::SumAmount => ("amount", AggregationFunction::Sum),
+            Self::CountAmount => ("amount", AggregationFunction::Count),
+            Self::CountStar => ("*", AggregationFunction::Count),
+            Self::MinAmount => ("amount", AggregationFunction::Min),
+            Self::MaxAmount => ("amount", AggregationFunction::Max),
+            Self::SumScore => ("score", AggregationFunction::Sum),
+            Self::MinScore => ("score", AggregationFunction::Min),
+            Self::MaxScore => ("score", AggregationFunction::Max),
+            Self::HllUsers => ("user_id", AggregationFunction::DistinctCountHll),
         }
     }
 }
@@ -402,40 +362,14 @@ fn single_state_field(func: AggFn, schema: &SchemaRef) -> Arc<Field> {
     Arc::clone(&fields[0])
 }
 
-/// The state batch schema for the whole function set, as `DataFusion` names it.
-fn state_schema(schema: &SchemaRef) -> SchemaRef {
-    Arc::new(Schema::new(
-        AggFn::ALL
-            .iter()
-            .map(|func| single_state_field(*func, schema).as_ref().clone())
-            .collect::<Vec<_>>(),
-    ))
+// ─── Star-tree state via the production reader ──────────────────────────
+
+/// A real star-tree built from a row set, plus the querier's state output.
+struct StarTree {
+    index: rust_olap::star_tree::builder::StarTreeIndex,
 }
 
-// ─── Star-tree state extraction ─────────────────────────────────────────
-
-/// Resolves a metric's column index in a built index.
-fn metric_index(index: &StarTreeIndex, metric: StarMetric) -> usize {
-    let expected = metric.spec();
-    index
-        .metric_specs
-        .iter()
-        .position(|(column, func)| column == expected.0 && *func == expected.1)
-        .unwrap_or_else(|| panic!("{metric:?} must exist"))
-}
-
-/// A real star-tree built from the covered rows, plus helpers to read node
-/// aggregates back as `DataFusion` partial state.
-struct StarTreeRoot {
-    index: StarTreeIndex,
-}
-
-impl StarTreeRoot {
-    fn build() -> Self {
-        Self::from_rows(&covered_rows())
-    }
-
-    /// Builds a star-tree over an arbitrary row set with the spike's config.
+impl StarTree {
     fn from_rows(rows: &[Row]) -> Self {
         let batch = rows_to_batch(rows);
         let index = StarTreeBuilder::build(&[batch], &star_tree_config())
@@ -443,171 +377,98 @@ impl StarTreeRoot {
         Self { index }
     }
 
-    /// Read one metric's value from the aggregate row at `doc_id`.
-    fn value(&self, metric: StarMetric, doc_id: usize) -> ScalarValue {
-        let col = metric_index(&self.index, metric);
-        match metric.stored_type() {
-            DataType::Int64 => ScalarValue::Int64(Some(
-                self.index
-                    .metric_store
-                    .read_i64(col, doc_id)
-                    .expect("Int64 metric must read"),
-            )),
-            DataType::Float64 => ScalarValue::Float64(Some(
-                self.index
-                    .metric_store
-                    .read_f64(col, doc_id)
-                    .expect("Float64 metric must read"),
-            )),
-            DataType::Binary => ScalarValue::Binary(Some(
-                self.index
-                    .metric_store
-                    .read_bytes(col, doc_id)
-                    .expect("Binary metric must read"),
-            )),
-            other => panic!("unexpected star-tree metric type {other}"),
-        }
-    }
-
-    /// One state column built directly from the star-tree value.
-    ///
-    /// The stored type must already equal `DataFusion`'s declared state type.
-    /// There is deliberately no cast: a cast here could launder a type
-    /// mismatch into a plausible-looking value, which is exactly the failure
-    /// this spike exists to rule out.
-    fn state_column(&self, func: AggFn, doc_id: usize, schema: &SchemaRef) -> ArrayRef {
-        let field = single_state_field(func, schema);
-        let value = self.value(func.star_metric(), doc_id);
-        assert_eq!(
-            value.data_type(),
-            *field.data_type(),
-            "{}: star-tree value type {:?} must equal DataFusion state type {:?}",
-            func.alias(),
-            value.data_type(),
-            field.data_type()
-        );
-        value
-            .to_array_of_size(1)
-            .unwrap_or_else(|err| panic!("{}: {err}", func.alias()))
-    }
-
-    /// `Partial` state for the whole covered set: one ungrouped row.
-    fn ungrouped_state_batch(&self, schema: &SchemaRef) -> RecordBatch {
-        let root = &self.index.nodes[0];
-        assert!(
-            root.aggregated_doc_id >= 0,
-            "root node must have a pre-aggregated doc"
-        );
-        #[allow(clippy::cast_sign_loss)]
-        let doc_id = root.aggregated_doc_id as usize;
-
-        // Concatenate the per-function single-row columns into one row.
-        let columns: Vec<ArrayRef> = AggFn::ALL
+    /// The querier's `(column, function)` list, in `AggFn::ALL` order.
+    fn star_specs() -> Vec<(String, AggregationFunction)> {
+        AggFn::ALL
             .iter()
-            .map(|func| self.state_column(*func, doc_id, schema))
-            .collect();
-        RecordBatch::try_new(state_schema(schema), columns)
-            .expect("ungrouped star-tree state batch must be valid")
+            .map(|func| {
+                let (column, function) = func.star_spec();
+                (column.to_owned(), function)
+            })
+            .collect()
     }
 
-    /// `Partial` state per group: one row per real dimension value of the root's
-    /// children, preceded by the decoded group column.
+    /// Runs the production reader for the given grouping and returns its
+    /// output as a state batch.
     ///
-    /// This mirrors what a star-tree source would emit for `GROUP BY region`:
-    /// the dimension value plus that node's pre-aggregated state.
-    fn grouped_state_batch(&self, schema: &SchemaRef) -> RecordBatch {
-        let root = &self.index.nodes[0];
-        let first_child =
-            usize::try_from(root.first_child_id).expect("built indexes always have children");
-        #[allow(clippy::cast_sign_loss)]
-        let last_child = root.last_child_id as usize;
+    /// The querier names its metric columns `{column}_{FUNCTION}` and types
+    /// them from the index; the final aggregate wants the accumulator's own
+    /// `state_fields` names and types. Renaming is a pure relabel here — the
+    /// value is never cast — so a type or nullability difference surfaces as a
+    /// finding rather than being silently coerced.
+    fn state_batch(&self, schema: &SchemaRef, group_by: &[&str]) -> RecordBatch {
+        // Every `AggFn` maps to a distinct `(column, function)` spec; the
+        // querier rejects duplicates, so this also proves the mapping is
+        // one-to-one.
+        let agg_funcs = Self::star_specs();
 
-        let dictionary = &self.index.dictionaries[0];
-        let mut regions: Vec<&str> = Vec::new();
-        let mut docs: Vec<usize> = Vec::new();
-        for child in &self.index.nodes[first_child..last_child] {
-            // Skip the STAR sentinel: a star node aggregates all values, so it
-            // must never be emitted as a group.
-            if child.dimension_value < 0 {
-                continue;
-            }
-            #[allow(clippy::cast_sign_loss)]
-            let dict_id = child.dimension_value as usize;
-            regions.push(dictionary.values()[dict_id].as_str());
-            assert!(
-                child.aggregated_doc_id >= 0,
-                "every real child must have a pre-aggregated doc"
+        let group_by: Vec<String> = group_by.iter().map(|d| (*d).to_owned()).collect();
+        let queried = StarTreeQuerier::new(&self.index)
+            .query(&[], &[], &[], &group_by, &agg_funcs)
+            .expect("the querier must serve every configured metric");
+
+        // The querier emits group columns first, then metrics in `agg_funcs`
+        // order — the same order as `AggFn::ALL`.
+        let mut fields: Vec<Field> = group_by
+            .iter()
+            .map(|dim| Field::new(dim, DataType::Utf8, true))
+            .collect();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(queried.num_columns());
+        for (idx, field) in group_by.iter().enumerate() {
+            let queried_field = queried.schema().field(idx).clone();
+            assert_eq!(
+                queried_field.data_type(),
+                &DataType::Utf8,
+                "group column {field} must be Utf8"
             );
-            #[allow(clippy::cast_sign_loss)]
-            docs.push(child.aggregated_doc_id as usize);
+            columns.push(Arc::clone(queried.column(idx)));
         }
-        assert!(!regions.is_empty(), "fixture must yield group rows");
 
-        let mut fields: Vec<Field> = vec![Field::new("region", DataType::Utf8, true)];
-        let mut columns: Vec<ArrayRef> = vec![Arc::new(StringArray::from(regions))];
-        for func in AggFn::ALL {
-            let field = single_state_field(func, schema);
-            fields.push(field.as_ref().clone());
-            let per_group: Vec<ScalarValue> = docs
-                .iter()
-                .map(|&doc_id| {
-                    let value = self.value(func.star_metric(), doc_id);
-                    assert_eq!(
-                        value.data_type(),
-                        *field.data_type(),
-                        "{}: star-tree value type must equal state type",
-                        func.alias()
-                    );
-                    value
-                })
-                .collect();
-            columns.push(
-                ScalarValue::iter_to_array(per_group)
-                    .unwrap_or_else(|err| panic!("{}: {err}", func.alias())),
+        for (offset, func) in AggFn::ALL.iter().enumerate() {
+            let state = single_state_field(*func, schema);
+            let queried_field = queried.schema().field(group_by.len() + offset).clone();
+            assert_eq!(
+                queried_field.data_type(),
+                state.data_type(),
+                "{}: the querier emits {:?} but DataFusion's partial state is {:?}",
+                func.alias(),
+                queried_field.data_type(),
+                state.data_type()
             );
+            fields.push(state.as_ref().clone());
+            columns.push(Arc::clone(queried.column(group_by.len() + offset)));
         }
 
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .expect("grouped star-tree state batch must be valid")
+            .expect("star-tree state batch must be valid")
     }
 }
 
-// ─── Raw-scan partial state ─────────────────────────────────────────────
+// ─── Raw-scan partial state and shared plan helpers ─────────────────────
 
-/// `Partial` state for `rows` from a real `AggregateExec(mode=Partial)`.
-async fn raw_partial_state(
-    rows: &[Row],
-    schema: &SchemaRef,
+/// Builds an `AggregateExec` for one mode over `input`.
+///
+/// One helper so the spike's star-tree input, raw scan input and reference
+/// answer cannot drift apart in group-by or expression wiring.
+fn aggregate(
+    mode: AggregateMode,
     group_by: Option<&str>,
-) -> RecordBatch {
-    let batch = rows_to_batch(rows);
-    let source = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(schema), None)
-        .expect("in-memory source must build");
-
-    let group_by = group_by_by(group_by, schema);
+    input: Arc<dyn ExecutionPlan>,
+) -> AggregateExec {
+    let input_schema = input.schema();
     let aggr_expr = AggFn::ALL
         .iter()
-        .map(|func| aggregate_expr(*func, schema))
+        .map(|func| aggregate_expr(*func, &table_schema()))
         .collect::<Vec<_>>();
-    let aggregate = AggregateExec::try_new(
-        AggregateMode::Partial,
-        group_by,
+    AggregateExec::try_new(
+        mode,
+        group_by_by(group_by, &input_schema),
         aggr_expr,
         vec![None; AggFn::ALL.len()],
-        source,
-        Arc::clone(schema),
+        input,
+        input_schema,
     )
-    .expect("partial aggregate must build");
-
-    let batches = collect(Arc::new(aggregate), Arc::new(TaskContext::default()))
-        .await
-        .expect("partial aggregate must execute");
-    assert_eq!(
-        batches.len(),
-        1,
-        "partial aggregate must emit exactly one batch"
-    );
-    batches.into_iter().next().expect("one batch")
+    .expect("aggregate must build")
 }
 
 /// Builds the `PhysicalGroupBy` for an optional single group column.
@@ -622,12 +483,36 @@ fn group_by_by(column: Option<&str>, schema: &SchemaRef) -> PhysicalGroupBy {
     )])
 }
 
-// ─── Plan construction ──────────────────────────────────────────────────
-
 /// Wraps one state batch as an execution plan input.
 fn state_source(batch: RecordBatch) -> Arc<dyn ExecutionPlan> {
     let schema = batch.schema();
     MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).expect("state source must build")
+}
+
+/// Executes `plan` and returns its single output batch.
+async fn run_one(plan: Arc<dyn ExecutionPlan>) -> RecordBatch {
+    let batches = collect(plan, Arc::new(TaskContext::default()))
+        .await
+        .expect("plan must execute");
+    assert_eq!(batches.len(), 1, "plan must emit exactly one batch");
+    batches.into_iter().next().expect("one batch")
+}
+
+/// Partial state for `rows` from a real `AggregateExec(mode=Partial)`.
+async fn raw_partial_state(
+    rows: &[Row],
+    schema: &SchemaRef,
+    group_by: Option<&str>,
+) -> RecordBatch {
+    let source: Arc<dyn ExecutionPlan> =
+        MemorySourceConfig::try_new_exec(&[vec![rows_to_batch(rows)]], Arc::clone(schema), None)
+            .expect("in-memory source must build");
+    run_one(Arc::new(aggregate(
+        AggregateMode::Partial,
+        group_by,
+        source,
+    )))
+    .await
 }
 
 /// `AggregateExec(Final)` over the union of star-tree and raw partial state.
@@ -639,67 +524,23 @@ fn final_over_union(
     raw_state: RecordBatch,
     group_by: Option<&str>,
 ) -> AggregateExec {
-    let star_plan = state_source(star_batch);
-    let raw_plan = state_source(raw_state);
-    let union =
-        UnionExec::try_new(vec![star_plan, raw_plan]).expect("union of state inputs must build");
+    let union = UnionExec::try_new(vec![state_source(star_batch), state_source(raw_state)])
+        .expect("union of state inputs must build");
     let input: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(union));
-    let input_schema = input.schema();
-
-    let aggr_expr = AggFn::ALL
-        .iter()
-        .map(|func| aggregate_expr(*func, &table_schema()))
-        .collect::<Vec<_>>();
-    AggregateExec::try_new(
-        AggregateMode::Final,
-        group_by_by(group_by, &input_schema),
-        aggr_expr,
-        vec![None; AggFn::ALL.len()],
-        input,
-        input_schema,
-    )
-    .expect("final aggregate must build")
+    aggregate(AggregateMode::Final, group_by, input)
 }
 
 /// `AggregateExec(Final)` over one already-built state batch.
 fn final_over_state(batch: RecordBatch, group_by: Option<&str>) -> AggregateExec {
-    let input = state_source(batch);
-    let input_schema = input.schema();
-    let aggr_expr = AggFn::ALL
-        .iter()
-        .map(|func| aggregate_expr(*func, &table_schema()))
-        .collect::<Vec<_>>();
-    AggregateExec::try_new(
-        AggregateMode::Final,
-        group_by_by(group_by, &input_schema),
-        aggr_expr,
-        vec![None; AggFn::ALL.len()],
-        input,
-        input_schema,
-    )
-    .expect("final aggregate over one state batch must build")
+    aggregate(AggregateMode::Final, group_by, state_source(batch))
 }
 
 /// The reference answer: `AggregateExec(Single)` over every row.
 fn single_aggregate(rows: &[Row], schema: &SchemaRef, group_by: Option<&str>) -> AggregateExec {
-    let batch = rows_to_batch(rows);
     let source: Arc<dyn ExecutionPlan> =
-        MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(schema), None)
+        MemorySourceConfig::try_new_exec(&[vec![rows_to_batch(rows)]], Arc::clone(schema), None)
             .expect("in-memory source must build");
-
-    let aggr_expr = AggFn::ALL
-        .iter()
-        .map(|func| aggregate_expr(*func, schema))
-        .collect::<Vec<_>>();
-    AggregateExec::try_new(
-        AggregateMode::Single,
-        group_by_by(group_by, schema),
-        aggr_expr,
-        vec![None; AggFn::ALL.len()],
-        source,
-        Arc::clone(schema),
-    )
-    .expect("single aggregate must build")
+    aggregate(AggregateMode::Single, group_by, source)
 }
 
 /// Sorts a batch by its leading group column so hash-order output can be
@@ -727,66 +568,61 @@ fn sort_by_first_column(batch: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(batch.schema(), columns).expect("sorted batch must be valid")
 }
 
+/// The state field `DataFusion` declares per source type, after its own
+/// coercion rules, for `func`'s `UDAF` applied to a column of `source_type`.
+///
+/// Uses `DataFusion`'s `fields_with_aggregate_udf` rather than a hand-copied type
+/// table, so the spike tracks the engine rather than a transcription of it.
+fn coerced_state_type(func: AggFn, source_type: &DataType) -> Option<DataType> {
+    let field = Arc::new(Field::new("v", source_type.clone(), true));
+    let udaf = func.udaf();
+    let coerced = fields_with_udf(std::slice::from_ref(&field), udaf.as_ref()).ok()?;
+    let return_field = udaf.return_field(&coerced).ok()?;
+    let state = udaf
+        .state_fields(datafusion::logical_expr::function::StateFieldsArgs {
+            name: "a",
+            input_fields: &coerced,
+            return_field,
+            ordering_fields: &[],
+            is_distinct: false,
+        })
+        .ok()?;
+    Some(state[0].data_type().clone())
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Executes `plan` and concatenates nothing: ungrouped plans emit one batch.
-    async fn run(plan: Arc<dyn ExecutionPlan>) -> RecordBatch {
-        let batches = collect(plan, Arc::new(TaskContext::default()))
-            .await
-            .expect("plan must execute");
-        assert_eq!(batches.len(), 1, "plan must emit exactly one batch");
-        batches.into_iter().next().expect("one batch")
-    }
-
-    /// The type half of the mapping, read from the real index.
+    /// The type half of the mapping, read from a real querier output.
     ///
-    /// This asks the built `MetricStore` for each metric's actual type tag
-    /// rather than trusting the spike's own `stored_type` table, and requires it
-    /// to equal the state type `DataFusion` declares. For the fixture (all
-    /// metrics on `Int64`/`Float64`/binary sources) they must agree; the
-    /// narrower-width mismatches are covered separately in `gaps`.
+    /// The querier's emitted type must equal the state type `DataFusion`
+    /// declares. For the fixture (all metrics on `Int64`/`Float64`/binary
+    /// sources) they agree; the narrower-width mismatches are covered in
+    /// `limits`.
     #[test]
-    fn star_tree_stored_types_match_datafusion_state_types() {
-        use rust_olap::star_tree::builder::{
-            METRIC_TAG_BINARY, METRIC_TAG_FLOAT64, METRIC_TAG_INT64,
-        };
-
+    fn querier_types_match_datafusion_state_types() {
         let schema = table_schema();
-        let root = StarTreeRoot::build();
-        for func in AggFn::ALL {
-            let metric = func.star_metric();
-            let col = metric_index(&root.index, metric);
-            let actual_type = match root.index.metric_store.metric_tag(col).expect("metric tag") {
-                METRIC_TAG_INT64 => DataType::Int64,
-                METRIC_TAG_FLOAT64 => DataType::Float64,
-                METRIC_TAG_BINARY => DataType::Binary,
-                other => panic!("{}: unexpected metric tag {other}", func.alias()),
-            };
-            let state = single_state_field(func, &schema);
-            assert_eq!(
-                actual_type,
-                *state.data_type(),
-                "{}: star-tree stores {actual_type} but DataFusion partial state is {}",
-                func.alias(),
-                state.data_type()
-            );
-        }
+        let tree = StarTree::from_rows(&covered_rows());
+        // Building the batch asserts type equality field by field; it panics
+        // with the offending function if they differ.
+        let state = tree.state_batch(&schema, &[]);
+        assert_eq!(state.num_columns(), AggFn::ALL.len());
     }
 
-    /// The root star-tree aggregate, read back as partial state, must equal the
-    /// partial state `DataFusion` emits for the same covered rows.
+    /// The root star-tree aggregate, queried through the production reader and
+    /// relabelled as partial state, must equal the partial state `DataFusion`
+    /// emits for the same covered rows.
     ///
     /// This is the strongest form of the claim: byte-for-byte state equality,
     /// including the serialized `HLL` sketch.
     #[tokio::test]
-    async fn star_tree_root_state_equals_datafusion_partial_state() {
+    async fn star_tree_state_equals_datafusion_partial_state() {
         let schema = table_schema();
-        let root = StarTreeRoot::build();
-        let star_batch = root.ungrouped_state_batch(&schema);
+        let tree = StarTree::from_rows(&covered_rows());
+        let star_batch = tree.state_batch(&schema, &[]);
         let raw_batch = raw_partial_state(&covered_rows(), &schema, None).await;
 
         assert_eq!(
@@ -794,14 +630,14 @@ mod tests {
             raw_batch.schema(),
             "state schemas differ"
         );
-        assert_eq!(star_batch.num_rows(), 1, "root aggregate is one row");
+        assert_eq!(star_batch.num_rows(), 1, "ungrouped state is one row");
         assert_eq!(raw_batch.num_rows(), 1, "ungrouped partial is one row");
 
         for (idx, func) in AggFn::ALL.iter().enumerate() {
             assert_eq!(
                 star_batch.column(idx),
                 raw_batch.column(idx),
-                "{}: star-tree root state differs from DataFusion partial state",
+                "{}: star-tree state differs from DataFusion partial state",
                 func.alias()
             );
         }
@@ -812,12 +648,12 @@ mod tests {
     #[tokio::test]
     async fn ungrouped_final_over_star_and_raw_matches_plain_aggregate() {
         let schema = table_schema();
-        let root = StarTreeRoot::build();
-        let star_batch = root.ungrouped_state_batch(&schema);
+        let tree = StarTree::from_rows(&covered_rows());
+        let star_batch = tree.state_batch(&schema, &[]);
         let raw_state = raw_partial_state(&raw_rows(), &schema, None).await;
 
-        let actual = run(Arc::new(final_over_union(star_batch, raw_state, None))).await;
-        let expected = run(Arc::new(single_aggregate(&all_rows(), &schema, None))).await;
+        let actual = run_one(Arc::new(final_over_union(star_batch, raw_state, None))).await;
+        let expected = run_one(Arc::new(single_aggregate(&all_rows(), &schema, None))).await;
 
         assert_eq!(
             actual.schema(),
@@ -835,12 +671,12 @@ mod tests {
     #[tokio::test]
     async fn grouped_final_over_star_and_raw_matches_plain_aggregate() {
         let schema = table_schema();
-        let root = StarTreeRoot::build();
-        let star_batch = root.grouped_state_batch(&schema);
+        let tree = StarTree::from_rows(&covered_rows());
+        let star_batch = tree.state_batch(&schema, &["region"]);
         let raw_state = raw_partial_state(&raw_rows(), &schema, Some("region")).await;
 
         let actual = sort_by_first_column(
-            &run(Arc::new(final_over_union(
+            &run_one(Arc::new(final_over_union(
                 star_batch,
                 raw_state,
                 Some("region"),
@@ -848,7 +684,7 @@ mod tests {
             .await,
         );
         let expected = sort_by_first_column(
-            &run(Arc::new(single_aggregate(
+            &run_one(Arc::new(single_aggregate(
                 &all_rows(),
                 &schema,
                 Some("region"),
@@ -870,10 +706,10 @@ mod tests {
     /// Each grouped star-tree row must equal the partial state `DataFusion` emits
     /// for the covered rows of that group.
     #[tokio::test]
-    async fn star_tree_grouped_state_equals_datafusion_partial_state() {
+    async fn grouped_star_tree_state_equals_datafusion_partial_state() {
         let schema = table_schema();
-        let root = StarTreeRoot::build();
-        let star_batch = sort_by_first_column(&root.grouped_state_batch(&schema));
+        let tree = StarTree::from_rows(&covered_rows());
+        let star_batch = sort_by_first_column(&tree.state_batch(&schema, &["region"]));
         let raw_batch = sort_by_first_column(
             &raw_partial_state(&covered_rows(), &schema, Some("region")).await,
         );
@@ -899,11 +735,9 @@ mod tests {
         }
     }
 
-    /// `AVG` is deliberately not a star-tree function, and this pins why it is
-    /// out of scope rather than merely unimplemented: `DataFusion`'s `avg` state
-    /// is two fields (count and sum), so one star-tree metric column cannot
-    /// supply it. Under `Partial`/`Final` it is its own `UDAF`, not rewritten to
-    /// `SUM`/`COUNT` by the planner.
+    /// `AVG` is deliberately not a star-tree function, and this pins why: its
+    /// state is two fields (count and sum), so one star-tree metric column
+    /// cannot supply it.
     #[test]
     fn avg_state_is_two_fields_so_one_metric_cannot_supply_it() {
         use datafusion::functions_aggregate::average::avg_udaf;
@@ -930,222 +764,170 @@ mod tests {
         assert_eq!(*fields[1].data_type(), DataType::Float64, "avg sum state");
     }
 
-    /// Exactly which source types have a state type the star-tree does not
-    /// store today.
+    /// The state type per source width, measured through `DataFusion`'s own
+    /// coercion, against the type the star-tree stores.
     ///
     /// The star-tree widens every integer metric to `Int64` and every float to
-    /// `Float64`. `min`/`max` keep their input type and `sum` keeps `UInt64`,
-    /// so those widths cannot supply `DataFusion`'s state type without either
-    /// storing the source type or casting in the source. This measures the real
-    /// `state_fields` per width instead of assuming it.
+    /// `Float64`. This asserts exactly which source types therefore cannot
+    /// supply their state as stored, and that `Int64`/`Float64` stay exact.
     #[test]
     fn source_type_state_types_vs_star_tree_storage() {
-        use datafusion::logical_expr::function::StateFieldsArgs;
+        // (source type, expected mismatch for SUM, MIN, MAX)
+        // Mismatch means DataFusion's state type differs from the star-tree's
+        // stored Int64/Float64.
+        let cases: &[(DataType, [bool; 3])] = &[
+            // SUM, MIN, MAX
+            (DataType::Int8, [false, true, true]),
+            (DataType::Int16, [false, true, true]),
+            (DataType::Int32, [false, true, true]),
+            (DataType::Int64, [false, false, false]),
+            (DataType::UInt8, [true, true, true]),
+            (DataType::UInt16, [true, true, true]),
+            (DataType::UInt32, [true, true, true]),
+            (DataType::UInt64, [true, true, true]),
+            (DataType::Float32, [false, true, true]),
+            (DataType::Float64, [false, false, false]),
+        ];
 
-        let mut mismatches = Vec::new();
-        for (label, ty) in [
-            ("Int8", DataType::Int8),
-            ("Int32", DataType::Int32),
-            ("Int64", DataType::Int64),
-            ("UInt32", DataType::UInt32),
-            ("UInt64", DataType::UInt64),
-            ("Float32", DataType::Float32),
-            ("Float64", DataType::Float64),
-        ] {
-            for (name, udaf) in [
-                ("sum", sum_udaf()),
-                ("min", min_udaf()),
-                ("max", max_udaf()),
-            ] {
-                let input_field = Arc::new(Field::new("v", ty.clone(), true));
-                let Ok(return_field) = udaf.return_field(std::slice::from_ref(&input_field)) else {
-                    println!("{label:<7} {name:<4} unsupported by the UDAF (SQL widens it)");
-                    continue;
-                };
-                let fields = udaf
-                    .state_fields(StateFieldsArgs {
-                        name: "a",
-                        input_fields: std::slice::from_ref(&input_field),
-                        return_field,
-                        ordering_fields: &[],
-                        is_distinct: false,
-                    })
-                    .expect("state fields");
-                let state_type = fields[0].data_type().clone();
-                // The star-tree's stored type for these functions.
-                let stored = match (&ty, name) {
-                    (DataType::Float32 | DataType::Float64, _) => DataType::Float64,
+        for (source_type, expected) in cases {
+            for (idx, func) in [AggFn::SumAmount, AggFn::MinAmount, AggFn::MaxAmount]
+                .iter()
+                .enumerate()
+            {
+                let stored = match source_type {
+                    DataType::Float32 | DataType::Float64 => DataType::Float64,
                     _ => DataType::Int64,
                 };
-                let exact = state_type == stored;
-                println!(
-                    "{label:<7} {name:<4} state={state_type:<8} stored={stored:<8} exact={exact}"
+                let state = coerced_state_type(*func, source_type).unwrap_or_else(|| {
+                    panic!("{} over {source_type} must have a state", func.alias())
+                });
+                let mismatch = state != stored;
+                assert_eq!(
+                    mismatch,
+                    expected[idx],
+                    "{}: over {source_type} state is {state} and stored is {stored}, \
+                     so mismatch should be {}",
+                    func.alias(),
+                    expected[idx]
                 );
-                if !exact {
-                    mismatches.push(format!(
-                        "{label} {name}: state {state_type} vs stored {stored}"
-                    ));
-                }
             }
         }
-        println!("mismatches: {mismatches:?}");
-        // Int64 and Float64 sources are exact; every narrower, unsigned or
-        // Float32 source is not. These are the exact rows the design table
-        // claims, so a change in either direction fails here.
-        let expected_mismatches = [
-            "Int32 min",
-            "Int32 max",
-            "Int8 min",
-            "Int8 max",
-            "UInt32 min",
-            "UInt32 max",
-            "UInt64 sum",
-            "UInt64 min",
-            "UInt64 max",
-            "Float32 min",
-            "Float32 max",
-        ];
-        for prefix in expected_mismatches {
+    }
+
+    /// The querier's metric fields are non-nullable, while `SUM`/`MIN`/`MAX`
+    /// state is nullable.
+    ///
+    /// `StarTreeQuerier` builds every metric field with `nullable: false`
+    /// (`src/star_tree/query.rs`), but `DataFusion` marks `SUM`/`MIN`/`MAX`
+    /// state nullable because the accumulator may have seen no value. A
+    /// star-tree source has to reconcile that explicitly; it is recorded rather
+    /// than silently fixed here, because the correct nullability depends on the
+    /// NULL-sentinel storage change above.
+    ///
+    /// `COUNT` is non-nullable in both, so only non-`COUNT` metrics differ.
+    #[test]
+    fn querier_metric_nullability_differs_from_sum_min_max_state() {
+        let schema = table_schema();
+        let tree = StarTree::from_rows(&covered_rows());
+        let queried = StarTreeQuerier::new(&tree.index)
+            .query(&[], &[], &[], &[], &StarTree::star_specs())
+            .expect("the querier must serve the fixture");
+
+        for (idx, func) in AggFn::ALL.iter().enumerate() {
             assert!(
-                mismatches.iter().any(|m| m.starts_with(prefix)),
-                "expected a state-type mismatch for `{prefix}`, got {mismatches:?}"
+                !queried.schema().field(idx).is_nullable(),
+                "{}: the querier marks metrics non-nullable",
+                func.alias()
             );
-        }
-        // Int64/Float64 must stay exact, otherwise the spike's own premise is broken.
-        for exact in [
-            "Int64 sum",
-            "Int64 min",
-            "Int64 max",
-            "Float64 sum",
-            "Float64 min",
-            "Float64 max",
-        ] {
-            assert!(
-                !mismatches.iter().any(|m| m.starts_with(exact)),
-                "`{exact}` must be exact, got {mismatches:?}"
+            let is_count = matches!(func, AggFn::CountAmount | AggFn::CountStar);
+            assert_eq!(
+                single_state_field(*func, &schema).is_nullable(),
+                !is_count,
+                "{}: only COUNT state is non-nullable in DataFusion",
+                func.alias()
             );
         }
     }
 
-    /// `SUM`/`MIN`/`MAX` seeds are not "harmless defaults" at the edges: a `NULL`
-    /// in a group with real values is invisible, but an all-`NULL` group leaks the
-    /// seed (asserted in `gaps`). This documents the exact seeds the mapping
-    /// table quotes, so the table cannot drift from the builder.
+    /// The exact seed values the mapping table quotes for an all-`NULL` node.
+    ///
+    /// Read through the querier, so a change in the builder or the reader fails
+    /// here and the table gets revisited.
     #[test]
     fn seed_values_are_the_documented_ones() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("region", DataType::Utf8, true),
-            Field::new("amount", DataType::Int64, true),
-            Field::new("score", DataType::Float64, true),
-            Field::new("user_id", DataType::Utf8, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["only"])),
-                Arc::new(Int64Array::from(vec![None])),
-                Arc::new(Float64Array::from(vec![None])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
-            ],
-        )
-        .expect("fixture must be valid");
-        let index = StarTreeBuilder::build(&[batch], &star_tree_config())
-            .expect("single-row star-tree must build");
-        let root = &index.nodes[0];
-        #[allow(clippy::cast_sign_loss)]
-        let doc = root.aggregated_doc_id as usize;
+        let schema = table_schema();
+        let all_null = vec![Row {
+            region: "only",
+            amount: None,
+            score: None,
+            user_id: None,
+        }];
+        let tree = StarTree::from_rows(&all_null);
+        let state = tree.state_batch(&schema, &[]);
 
-        let sum = metric_index(&index, StarMetric::AmountSum);
-        let min = metric_index(&index, StarMetric::AmountMin);
-        let max = metric_index(&index, StarMetric::AmountMax);
-        let float_sum = metric_index(&index, StarMetric::ScoreSum);
-        let float_min = metric_index(&index, StarMetric::ScoreMin);
+        // Compare bit patterns: these assert the exact stored seed, and float
+        // `==` is the very equality the seeds exploit.
+        let expect = |func: AggFn| -> ScalarValue {
+            let idx = AggFn::ALL
+                .iter()
+                .position(|candidate| *candidate == func)
+                .expect("function must be in AggFn::ALL");
+            ScalarValue::try_from_array(state.column(idx), 0).expect("scalar")
+        };
 
-        assert_eq!(index.metric_store.read_i64(sum, doc).expect("sum"), 0);
+        assert_eq!(expect(AggFn::SumAmount), ScalarValue::Int64(Some(0)));
+        assert_eq!(expect(AggFn::MinAmount), ScalarValue::Int64(Some(i64::MAX)));
+        assert_eq!(expect(AggFn::MaxAmount), ScalarValue::Int64(Some(i64::MIN)));
+        assert_eq!(expect(AggFn::SumScore), ScalarValue::Float64(Some(0.0)));
         assert_eq!(
-            index.metric_store.read_i64(min, doc).expect("min"),
-            i64::MAX
+            expect(AggFn::MinScore),
+            ScalarValue::Float64(Some(f64::INFINITY))
         );
         assert_eq!(
-            index.metric_store.read_i64(max, doc).expect("max"),
-            i64::MIN
+            expect(AggFn::MaxScore),
+            ScalarValue::Float64(Some(f64::NEG_INFINITY))
         );
-        // Compare bit patterns: these assert the exact stored seed, and a
-        // float `==` here would be the very equality the seeds exploit.
-        assert_eq!(
-            index
-                .metric_store
-                .read_f64(float_sum, doc)
-                .expect("sum")
-                .to_bits(),
-            0.0f64.to_bits()
-        );
-        assert_eq!(
-            index
-                .metric_store
-                .read_f64(float_min, doc)
-                .expect("min")
-                .to_bits(),
-            f64::INFINITY.to_bits()
-        );
+        // COUNT and HLL are already the right state: nothing was counted.
+        assert_eq!(expect(AggFn::CountAmount), ScalarValue::Int64(Some(0)));
+        assert_eq!(expect(AggFn::CountStar), ScalarValue::Int64(Some(1)));
     }
 
     /// Prints the concrete state layout per function.
     ///
-    /// This is the machine-checked version of the design document's
-    /// per-function table: type, nullability and the star-tree column that
-    /// supplies the state.
+    /// This is a report, not an assertion: `querier_types_match_datafusion_state_types`
+    /// and `source_type_state_types_vs_star_tree_storage` are what actually
+    /// check the mapping.
     #[test]
     fn state_layout_report() {
         let schema = table_schema();
         println!("DataFusion 55.1 partial state layout:");
         for func in AggFn::ALL {
             let field = single_state_field(func, &schema);
+            let (column, function) = func.star_spec();
             println!(
-                "  {:<12} state={:<8} nullable={:<5} star_tree={}",
+                "  {:<12} state={:<8} nullable={:<5} star_tree={column}_{function:?}",
                 func.alias(),
                 format!("{:?}", field.data_type()),
                 field.is_nullable(),
-                func.star_metric().column_name()
             );
         }
     }
 }
 
-/// Findings that constrain Phase 4: shapes where the star-tree's stored value
+/// Findings that constrain Phase 4: shapes where the star-tree's queried value
 /// is *not* `DataFusion` partial state.
 ///
 /// These are asserted, not just documented, so a future change that fixes the
 /// star-tree builder fails here and the design table gets revisited.
-mod gaps {
+mod limits {
     use super::*;
 
-    /// Fetches the pre-aggregated doc of the child group named `region`.
-    fn group_doc(index: &StarTreeIndex, region: &str) -> usize {
-        let dict_id = index.dictionaries[0]
-            .encode(region)
-            .unwrap_or_else(|| panic!("group {region} must be in the dictionary"));
-        let root = &index.nodes[0];
-        #[allow(clippy::cast_sign_loss)]
-        let first = root.first_child_id as usize;
-        #[allow(clippy::cast_sign_loss)]
-        let last = root.last_child_id as usize;
-        for child in &index.nodes[first..last] {
-            if child.dimension_value == dict_id {
-                assert!(child.aggregated_doc_id >= 0, "group doc must exist");
-                #[allow(clippy::cast_sign_loss)]
-                return child.aggregated_doc_id as usize;
-            }
-        }
-        panic!("group {region} must have a child node");
-    }
-
-    /// GAP 1 — a group whose metric values are all `NULL`.
+    /// A group whose metric values are all `NULL`.
     ///
     /// `DataFusion`'s partial state for `SUM`, `MIN` and `MAX` over an all-`NULL`
     /// group is `SQL` `NULL`: the accumulator has seen no value. The star-tree
-    /// stores its accumulator seed instead, so feeding it to a final aggregate
-    /// produces a value where `SQL` says `NULL`.
+    /// stores and returns its accumulator seed instead, so feeding it to a
+    /// final aggregate produces a value where `SQL` says `NULL`.
     ///
     /// The test drives this through real `AggregateExec(Final)` and
     /// `AggregateExec(Single)` plans, so it is a behaviour claim, not a
@@ -1177,42 +959,19 @@ mod gaps {
             },
         ];
 
-        let root = StarTreeRoot::from_rows(&rows);
-        let star_state = root.grouped_state_batch(&schema);
+        let tree = StarTree::from_rows(&rows);
+        let star_state = tree.state_batch(&schema, &["region"]);
         let actual = sort_by_first_column(
-            &collect(
-                Arc::new(final_over_state(star_state, Some("region"))),
-                Arc::new(TaskContext::default()),
-            )
-            .await
-            .expect("final over star-tree state")
-            .into_iter()
-            .next()
-            .expect("one batch"),
+            &run_one(Arc::new(final_over_state(star_state, Some("region")))).await,
         );
         let expected = sort_by_first_column(
-            &collect(
-                Arc::new(single_aggregate(&rows, &schema, Some("region"))),
-                Arc::new(TaskContext::default()),
-            )
-            .await
-            .expect("plain aggregate")
-            .into_iter()
-            .next()
-            .expect("one batch"),
+            &run_one(Arc::new(single_aggregate(&rows, &schema, Some("region")))).await,
         );
 
         assert_eq!(actual.num_rows(), 2, "two groups expected");
 
-        // Row 0 is `allnull` after sorting by region.
-        for func in AggFn::ALL {
-            let idx = column_index(func) + 1;
-            let got = ScalarValue::try_from_array(actual.column(idx), 0).expect("scalar");
-            let want = ScalarValue::try_from_array(expected.column(idx), 0).expect("scalar");
-            println!("{}: star-tree={got:?} plain={want:?}", func.alias());
-        }
-
         // Exact over an all-NULL group: COUNT(amount)=0, COUNT(*)=2, HLL=0.
+        // Aggregates start after the leading group column.
         for func in [AggFn::CountAmount, AggFn::CountStar, AggFn::HllUsers] {
             let idx = column_index(func) + 1;
             assert_eq!(
@@ -1224,13 +983,16 @@ mod gaps {
         }
 
         // Divergent over an all-NULL group: the stored seed leaks out where the
-        // plain aggregate is NULL.
+        // plain aggregate is NULL. `MIN`/`MAX` on floats are included: the
+        // final aggregate turns the `+inf`/`-inf` seed into a non-NULL
+        // sentinel (`f64::MAX`/`f64::MIN`), not `NULL`.
         for func in [
             AggFn::SumAmount,
             AggFn::MinAmount,
             AggFn::MaxAmount,
             AggFn::SumScore,
             AggFn::MinScore,
+            AggFn::MaxScore,
         ] {
             let idx = column_index(func) + 1;
             let got = ScalarValue::try_from_array(actual.column(idx), 0).expect("scalar");
@@ -1242,7 +1004,7 @@ mod gaps {
             );
             assert!(
                 !got.is_null(),
-                "{}: star-tree state currently returns a non-NULL seed",
+                "{}: star-tree state currently returns a non-NULL sentinel",
                 func.alias()
             );
         }
@@ -1254,72 +1016,5 @@ mod gaps {
             .iter()
             .position(|candidate| *candidate == func)
             .expect("function must be in AggFn::ALL")
-    }
-
-    /// GAP 2 — `MIN`/`MAX` keep the source type, the star-tree widens it.
-    ///
-    /// `DataFusion`'s `MIN(int32)`/`MAX(int32)` state is `Int32` and its
-    /// `MIN(uint64)` state is `UInt64`, but the star-tree stores every integer
-    /// metric as `Int64`. Feeding the widened value to a final aggregate is a
-    /// type mismatch, so a node must carry the source type (or Phase 4 must
-    /// restrict index-eligible metric columns to `Int64`/`Float64`).
-    #[test]
-    fn min_max_state_keeps_source_type_but_star_tree_widens() {
-        let narrow = Arc::new(Schema::new(vec![
-            Field::new("region", DataType::Utf8, true),
-            Field::new("tiny", DataType::Int32, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&narrow),
-            vec![
-                Arc::new(StringArray::from(vec!["a", "b"])),
-                Arc::new(datafusion::arrow::array::Int32Array::from(vec![
-                    Some(1),
-                    Some(2),
-                ])),
-            ],
-        )
-        .expect("narrow fixture must be valid");
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["region".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "tiny".to_owned(),
-                functions: vec![
-                    AggregationFunction::Min,
-                    AggregationFunction::Max,
-                    AggregationFunction::Sum,
-                ],
-            }],
-            max_leaf_records: 10_000,
-        };
-        let index = StarTreeBuilder::build(&[batch], &config).expect("build");
-
-        // DataFusion keeps Int32 for MIN/MAX and widens SUM to Int64.
-        let min_expr = AggregateExprBuilder::new(
-            min_udaf(),
-            vec![Arc::new(Column::new("tiny", 1)) as Arc<dyn PhysicalExpr>],
-        )
-        .alias("min_tiny")
-        .schema(Arc::clone(&narrow))
-        .build()
-        .expect("min expr");
-        let fields = min_expr.state_fields().expect("state fields");
-        assert_eq!(*fields[0].data_type(), DataType::Int32, "MIN(int32) state");
-
-        // The star-tree stores Int64 for it.
-        let doc = group_doc(&index, "a");
-        let col = index
-            .metric_specs
-            .iter()
-            .position(|(column, function)| {
-                column == "tiny" && *function == AggregationFunction::Min
-            })
-            .expect("min metric");
-        assert_eq!(
-            index.metric_store.metric_tag(col).expect("tag"),
-            rust_olap::star_tree::builder::METRIC_TAG_INT64,
-            "star-tree widens MIN(int32) to Int64"
-        );
-        assert_eq!(index.metric_store.read_i64(col, doc).expect("min"), 1);
     }
 }
