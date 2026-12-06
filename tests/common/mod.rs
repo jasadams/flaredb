@@ -760,17 +760,16 @@ pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::Objec
 
 pub const S3_COUNTRY_CYCLE: [&str; 4] = ["US", "DE", "JP", "BR"];
 
-/// Cycle length used by [`s3_country_for`]; the assertion below keeps it in
-/// sync with [`S3_COUNTRY_CYCLE`].
-const S3_COUNTRY_CYCLE_LEN: i64 = 4;
-const _: () = assert!(S3_COUNTRY_CYCLE.len() == 4);
-
-/// Country for an events-fixture row id: cycles the four values by id.
-/// `rem_euclid` keeps the index in `[0, S3_COUNTRY_CYCLE_LEN)` for any
-/// `i64` (including negatives), matching the original wrapping-cast
-/// behaviour without a lossy `as` cast.
+/// Country for an events-fixture row id: cycles the values of
+/// [`S3_COUNTRY_CYCLE`] by id. `rem_euclid` keeps the index in
+/// `[0, S3_COUNTRY_CYCLE.len())` for any `i64` (including negatives),
+/// matching the original wrapping-cast behaviour without a lossy `as`
+/// cast. The cycle length is derived from the array itself — no hand-kept
+/// constant to drift (FLA-194 round-2 finding 6).
 pub fn s3_country_for(id: i64) -> &'static str {
-    S3_COUNTRY_CYCLE[usize::try_from(id.rem_euclid(S3_COUNTRY_CYCLE_LEN))
+    let cycle_len =
+        i64::try_from(S3_COUNTRY_CYCLE.len()).expect("cycle length fits in i64");
+    S3_COUNTRY_CYCLE[usize::try_from(id.rem_euclid(cycle_len))
         .expect("remainder is within the cycle length")]
 }
 
