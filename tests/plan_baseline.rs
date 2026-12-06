@@ -94,15 +94,6 @@ fn snap_text(name: &str, text: &str) {
     settings.bind(|| insta::assert_snapshot!(name, text));
 }
 
-/// Apply the snapshot filters outside insta — shared with the guard test so
-/// the contract is verified against the exact regex `snap` installs.
-fn apply_snapshot_filters(text: &str) -> String {
-    regex::Regex::new(SCAN_LEASE_PATH_FILTER)
-        .expect("scan-lease filter regex is valid")
-        .replace_all(text, SCAN_LEASE_PLACEHOLDER)
-        .into_owned()
-}
-
 /// Guard for the baseline's core contract: the snapshot filters must erase
 /// ONLY the run-specific lease path, never an operator name, ordering, or
 /// fetch/segment/aggregate count — a snapshot that lost one of those could
@@ -110,6 +101,13 @@ fn apply_snapshot_filters(text: &str) -> String {
 /// the star-tree / `SegmentQuery` / `TopK` operators by name"). Stable paths
 /// and magnitudes (`bytes=`) stay visible, so a wrong-segment scan or a
 /// hidden `batch_size=-1` cannot slip through.
+///
+/// The check runs the plan through the exact filters `snap` installs — an
+/// insta `Settings` bound around an inline snapshot (FLA-194 round-2
+/// finding 5: no direct `regex` dev-dependency) — so the inline value IS
+/// the filtered plan: the lease path must be gone, every operator, ordering,
+/// and count must survive verbatim, and the stable S3-backed path must keep
+/// its segment identity.
 #[test]
 fn snapshot_filters_preserve_operators_and_fetch_values() {
     let plan = "CooperativeExec\n\
@@ -120,47 +118,21 @@ fn snapshot_filters_preserve_operators_and_fetch_values() {
           DataSourceExec: file_groups={2 groups: [[/tmp/x/data/.flaredb-scan-leases/97468_5dbf094e-7f0f-4168-8b06-7300f22b6691/8048da2928066647bfc3848617cee5074208ae8afcd0ae66eb4c14798805128d.parquet], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, \
 projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], \
 sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096";
-    let filtered = apply_snapshot_filters(plan);
 
-    // Operators by name, ordering, and every fetch/segment/aggregate count.
-    for kept in [
-        "CooperativeExec",
-        "SegmentQueryExec: segments=2, group_by=[country], aggregates=1",
-        "SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3",
-        "LeaseExec: files=2",
-        "SortExec: TopK(fetch=3)",
-        "preserve_partitioning=[true]",
-        "projection=[name, value]",
-        "predicate=DynamicFilter [ empty ]",
-        "sort_order_for_reorder=[value@1 ASC NULLS LAST]",
-        "dynamic_rg_pruning=eligible",
-        "bytes=4096",
-        // The stable S3-backed path keeps its segment identity.
-        "tables/s3_events/s3_events__p0__o0/data.parquet",
-    ] {
-        assert!(
-            filtered.contains(kept),
-            "filtering must keep {kept:?}, got:\n{filtered}"
-        );
-    }
-
-    // The run-specific lease path is gone.
-    for gone in [
-        "8048da2928066647bfc3848617cee5074208ae8afcd0ae66eb4c14798805128d",
-        "5dbf094e-7f0f-4168-8b06-7300f22b6691",
-        "/tmp/x",
-    ] {
-        assert!(
-            !filtered.contains(gone),
-            "filtering must erase {gone:?}, got:\n{filtered}"
-        );
-    }
-    // The file-group structure stays visible.
-    assert!(
-        filtered
-            .contains("file_groups={2 groups: [[<SCAN_FILE>], [tables/s3_events/s3_events__p0__o0/data.parquet]]}"),
-        "got:\n{filtered}"
-    );
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
+    settings.bind(|| {
+        // The `plan` literal's `\`-continuations leave every operator at
+        // column 0, exactly like the inline value insta dedents here.
+        insta::assert_snapshot!(plan, @r"
+        CooperativeExec
+        SegmentQueryExec: segments=2, group_by=[country], aggregates=1
+        SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3
+        LeaseExec: files=2
+        SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [tables/s3_events/s3_events__p0__o0/data.parquet]]}, projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096
+        ");
+    });
 }
 // ---------------------------------------------------------------------------
 // Corpus: indexed clickstream (query_path_e2e contract fixture)

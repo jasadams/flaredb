@@ -4779,7 +4779,6 @@ dependencies = [
  "rand 0.9.4",
  "rayon",
  "rdkafka",
- "regex",
  "reqwest 0.12.28",
  "roaring",
  "rustix",
