@@ -1,0 +1,11 @@
+---
+source: tests/plan_baseline.rs
+expression: text
+---
+Sort: topk.value ASC NULLS LAST, fetch=3
+  TableScan: topk projection=[name, value]
+SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3
+  LeaseExec: files=2
+    SortPreservingMergeExec: [value@1 ASC NULLS LAST], fetch=3
+      SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST], preserve_partitioning=[true]
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible

@@ -1,0 +1,7 @@
+---
+source: tests/plan_baseline.rs
+expression: normalize(&text)
+---
+ProjectionExec: expr=[event_type@0 as event_type, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[event_type], aggregates=1

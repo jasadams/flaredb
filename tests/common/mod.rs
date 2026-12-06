@@ -1,0 +1,2029 @@
+//! Shared integration-test fixtures (FLA-194).
+//!
+//! Fixture builders, the optimization test harness, and shared CSV/schema
+//! data moved here from `query_path_e2e.rs` so `plan_baseline.rs` can
+//! snapshot physical plans over exactly the fixtures the query-path
+//! contract tests exercise, without copying a second harness. Each test
+//! crate includes this module with `mod common;`.
+//!
+//! The module exposes a fixture superset; individual crates use only what
+//! they need (hence `allow(dead_code)`).
+
+#![allow(
+    dead_code,
+    reason = "each test crate uses a subset of the shared fixtures"
+)]
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::*;
+use tempfile::TempDir;
+
+use rust_olap::catalog::Catalog;
+use rust_olap::ingestion::flush::flush_batches;
+use rust_olap::ingestion::mutable_segment::MutableSegment;
+use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
+use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
+use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
+use rust_olap::schema_provider::OlapSchema;
+use rust_olap::segment::{build_star_tree_for_segment, write_segment};
+use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+
+pub struct OptimizationTestHarness {
+    pub ctx: SessionContext,
+    pub managed: bool,
+    pub catalog: Arc<RwLock<Catalog>>,
+    pub mutable_provider:
+        Option<Arc<rust_olap::ingestion::mutable_table_provider::MutableTableProvider>>,
+    /// Handle to the registered live mutable segment (when the harness was
+    /// built with one), so tests can assert fan-out snapshot cache behavior.
+    pub mutable_segment: Option<Arc<MutableSegment>>,
+    /// Shared inverted-index LRU cache wired into the `SegmentQuery` path, so
+    /// tests can assert how many inverted-index loads a query triggers
+    /// (FLA-119: a non-inverted predicate column must trigger zero loads).
+    pub inverted_cache: Arc<rust_olap::index_cache::InvertedIndexCache>,
+    pub tmp_dir: TempDir,
+}
+
+impl OptimizationTestHarness {
+    pub fn builder() -> HarnessBuilder {
+        HarnessBuilder {
+            managed: false,
+            upsert_mutable: false,
+            csv_content: String::new(),
+            table_name: "t".to_owned(),
+            star_tree_config: None,
+            transform_configs: None,
+            extra_csvs: Vec::new(),
+            index_second_segment: true,
+            inverted_index_columns: None,
+            range_index_columns: None,
+            mutable_segment_csv: None,
+        }
+    }
+
+    /// The physical plan the session produces for `sql`: through
+    /// `ManagedQuery` admission when the harness was built managed (the path
+    /// production's HTTP, Flight SQL, and REPL entry points plan through —
+    /// `src/query_exec.rs` takes a different planning branch there: admitted
+    /// catalog/bitmaps/segment cache, and native views clear
+    /// `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
+    /// and through the plain `SessionContext` otherwise. The single planning
+    /// entry point shared by [`Self::query_path`] and the FLA-194 plan
+    /// baseline snapshots, so both always observe the same plan object.
+    pub async fn physical_plan(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
+        if self.managed {
+            let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+                .await
+                .unwrap();
+            return query.plan(query.sql(sql).await.unwrap()).await.unwrap();
+        }
+        let df = self
+            .ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+        df.create_physical_plan()
+            .await
+            .unwrap_or_else(|e| panic!("physical plan failed for: {sql}\nerror: {e}"))
+    }
+
+    pub async fn query_path(&self, sql: &str) -> QueryPathInfo {
+        extract_query_path(&self.physical_plan(sql).await)
+    }
+
+    pub async fn assert_uses_index(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.scan_segments, 0,
+            "expected all segments indexed for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.indexed_segments > 0,
+            "expected at least one indexed segment for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn assert_bypasses_optimizer(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::DataFusionScan,
+            "expected DataFusionScan (optimizer bypass) for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn assert_partial_index(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.indexed_segments > 0 && info.scan_segments > 0,
+            "expected mixed index/scan for: {sql}\n\
+             indexed={}, scan={}\ngot: {info:?}",
+            info.indexed_segments,
+            info.scan_segments
+        );
+    }
+
+    /// Assert the query is rewritten to `SegmentQuery` but every segment
+    /// falls back to the Parquet scan path (no index used). This proves a
+    /// test exercises `query_via_scan_async`, not the star-tree querier.
+    pub async fn assert_scan_fallback(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.indexed_segments, 0,
+            "expected no indexed segments for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.scan_segments > 0,
+            "expected at least one scan segment for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn assert_inverted_count(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::InvertedCount,
+            "expected InvertedCount path for: {sql}\ngot: {info:?}"
+        );
+        assert!(
+            info.total_segments > 0,
+            "expected at least one segment for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.scan_segments, 0,
+            "expected no scan segments for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn assert_not_inverted_count(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_ne!(
+            info.path,
+            QueryPath::InvertedCount,
+            "expected non-InvertedCount path for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn assert_metadata_only(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::MetadataOnly,
+            "expected MetadataOnly path for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn assert_not_metadata_only(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_ne!(
+            info.path,
+            QueryPath::MetadataOnly,
+            "expected non-MetadataOnly path for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    /// Assert that every segment (immutable AND mutable) is pruned at plan
+    /// time, so the query is answered via the PRUNED/empty fast path with
+    /// zero segments queried.
+    pub async fn assert_pruned(&self, sql: &str) {
+        let info = self.query_path(sql).await;
+        assert_eq!(
+            info.path,
+            QueryPath::SegmentQuery,
+            "expected SegmentQuery path for: {sql}\ngot: {info:?}"
+        );
+        assert_eq!(
+            info.total_segments, 0,
+            "expected ALL segments pruned (PRUNED fast path) for: {sql}\ngot: {info:?}"
+        );
+    }
+
+    pub async fn execute_sql(
+        &self,
+        sql: &str,
+    ) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+        if self.managed {
+            return rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+                .await
+                .unwrap()
+                .collect(sql)
+                .await
+                .unwrap();
+        }
+        let df = self
+            .ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
+        df.collect()
+            .await
+            .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
+    }
+}
+
+pub struct HarnessBuilder {
+    pub managed: bool,
+    pub upsert_mutable: bool,
+    pub csv_content: String,
+    pub table_name: String,
+    pub star_tree_config: Option<StarTreeConfig>,
+    pub transform_configs: Option<Vec<TransformConfig>>,
+    /// Additional segments beyond the first, one per CSV, in order.
+    pub extra_csvs: Vec<String>,
+    pub index_second_segment: bool,
+    pub inverted_index_columns: Option<Vec<String>>,
+    pub range_index_columns: Option<Vec<String>>,
+    /// `Some` registers a live mutable segment for the table (mirrors a
+    /// table with active streaming ingestion). The CSV rows are appended
+    /// to the segment; an empty string registers an empty segment (the
+    /// post-flush state). Columns must match the table's FULL schema
+    /// (base + derived), as the ingestion task applies transforms before
+    /// appending.
+    pub mutable_segment_csv: Option<String>,
+}
+
+impl HarnessBuilder {
+    pub fn managed(mut self) -> Self {
+        self.managed = true;
+        self
+    }
+
+    pub fn table(mut self, name: &str, csv: &str) -> Self {
+        name.clone_into(&mut self.table_name);
+        csv.clone_into(&mut self.csv_content);
+        self
+    }
+
+    pub fn mutable_segment(mut self, csv: &str) -> Self {
+        self.mutable_segment_csv = Some(csv.to_owned());
+        self
+    }
+
+    pub fn star_tree_config(mut self, config: StarTreeConfig) -> Self {
+        self.star_tree_config = Some(config);
+        self
+    }
+
+    pub fn transform_configs(mut self, configs: Vec<TransformConfig>) -> Self {
+        self.transform_configs = Some(configs);
+        self
+    }
+
+    pub fn extra_segment(mut self, csv: &str) -> Self {
+        self.extra_csvs.push(csv.to_owned());
+        self
+    }
+
+    pub fn skip_index_on_second_segment(mut self) -> Self {
+        self.index_second_segment = false;
+        self
+    }
+
+    pub fn inverted_index_columns(mut self, columns: Vec<String>) -> Self {
+        self.inverted_index_columns = Some(columns);
+        self
+    }
+
+    pub fn range_index_columns(mut self, columns: Vec<String>) -> Self {
+        self.range_index_columns = Some(columns);
+        self
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the builder wires the full production-mirroring session in one place; splitting would scatter the cache/registry wiring across functions"
+    )]
+    pub async fn build(self) -> OptimizationTestHarness {
+        let tmp = TempDir::new().expect("create temp dir");
+        let data_dir = tmp.path().join("data");
+        let csv_dir = tmp.path().join("csv");
+        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
+
+        let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+        let transforms_ref = self.transform_configs.as_deref();
+        let inverted_ref = self.inverted_index_columns.as_deref();
+
+        let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
+        let seg1_id = load_csv_segment_with_transforms(
+            &catalog,
+            &data_dir,
+            &csv_path,
+            &self.table_name,
+            transforms_ref,
+            inverted_ref,
+        )
+        .await;
+
+        let mut seg_ids = vec![seg1_id];
+
+        for (i, extra) in self.extra_csvs.iter().enumerate() {
+            let extra_path = write_csv(&csv_dir, &format!("data{}.csv", i + 2), extra);
+            let extra_seg_id = load_csv_segment_with_transforms(
+                &catalog,
+                &data_dir,
+                &extra_path,
+                &self.table_name,
+                transforms_ref,
+                inverted_ref,
+            )
+            .await;
+            seg_ids.push(extra_seg_id);
+        }
+
+        // Configure inverted index columns on the catalog so the optimizer
+        // can detect coverage and route to the INVERTED_COUNT path.
+        if let Some(columns) = &self.inverted_index_columns {
+            let mut cat = catalog.write().unwrap();
+            cat.set_inverted_index_columns(&self.table_name, columns.clone())
+                .expect("set inverted index columns");
+            cat.save().expect("save catalog");
+        }
+
+        // Build range indexes for segments that have range index columns configured.
+        if let Some(ri_cols) = &self.range_index_columns {
+            {
+                let mut cat = catalog.write().unwrap();
+                cat.set_range_index_columns(&self.table_name, ri_cols.clone())
+                    .expect("set range index columns");
+                cat.save().expect("save catalog");
+            }
+            for seg_id in &seg_ids {
+                let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
+                let parquet_path = seg_dir.join("data.parquet");
+                rust_olap::ingestion::flush::build_range_indexes(&parquet_path, &seg_dir, ri_cols)
+                    .expect("build_range_indexes should succeed");
+            }
+        }
+
+        if let Some(config) = &self.star_tree_config {
+            {
+                let mut cat = catalog.write().unwrap();
+                cat.set_star_tree_config(&self.table_name, config.clone())
+                    .unwrap();
+                cat.save().unwrap();
+            }
+
+            for (i, seg_id) in seg_ids.iter().enumerate() {
+                if i > 0 && !self.index_second_segment {
+                    continue;
+                }
+                let seg_dir = data_dir.join("tables").join(&self.table_name).join(seg_id);
+                build_star_tree_for_segment(&seg_dir, config, None)
+                    .await
+                    .expect("star-tree build should succeed");
+            }
+        }
+
+        // Register a live mutable segment when requested, mirroring a table
+        // with active streaming ingestion (the ingestion task registers one
+        // mutable segment per table at startup and it stays registered even
+        // when empty after a flush).
+        let mut mutable_segment_handle: Option<Arc<MutableSegment>> = None;
+        let mut mutable_table_list: Option<Arc<RwLock<Vec<Arc<MutableSegment>>>>> = None;
+        let mutable_registry = self.mutable_segment_csv.as_ref().map(|csv| {
+            let full_schema = {
+                let cat = catalog.read().unwrap();
+                let schema = Arc::clone(
+                    cat.get_table(&self.table_name)
+                        .expect("table must exist in catalog")
+                        .schema(),
+                );
+                drop(cat);
+                schema
+            };
+            let segment = Arc::new(if self.upsert_mutable {
+                MutableSegment::new_with_upsert(Arc::clone(&full_schema), 0, 0)
+            } else {
+                MutableSegment::new(Arc::clone(&full_schema), 0, 0)
+            });
+            if !csv.trim().is_empty() {
+                let batch = batch_from_csv(&full_schema, csv);
+                segment.append(batch, 0).expect("append to mutable segment");
+            }
+            mutable_segment_handle = Some(Arc::clone(&segment));
+            let list = Arc::new(RwLock::new(vec![segment]));
+            mutable_table_list = Some(Arc::clone(&list));
+            let registry: MutableSegmentsRegistry = Arc::new(RwLock::new(
+                std::collections::HashMap::from([(self.table_name.clone(), list)]),
+            ));
+            registry
+        });
+
+        let range_cache = self.range_index_columns.as_ref().map(|_| {
+            Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+                256 * 1024 * 1024,
+            ))
+        });
+
+        let (ctx, inverted_cache, table_providers) =
+            create_test_session(&catalog, &data_dir, range_cache, mutable_registry, None);
+
+        // Mirror production (recovery.rs): register a MutableTableProvider
+        // override for the table so optimizer-BYPASSED queries
+        // (COUNT(DISTINCT), AVG, SELECT *) also see mutable rows. The
+        // SegmentQueryPlanner wiring inside create_test_session only covers
+        // the rewritten SegmentQuery path.
+        let mut mutable_provider = None;
+        if let Some(list) = mutable_table_list {
+            use rust_olap::ingestion::mutable_table_provider::MutableTableProvider;
+            use rust_olap::table_provider::SegmentTable;
+
+            let full_schema = {
+                let cat = catalog.read().unwrap();
+                Arc::clone(
+                    cat.get_table(&self.table_name)
+                        .expect("table must exist in catalog")
+                        .schema(),
+                )
+            };
+            let pq_cache =
+                Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
+            let empty_immutable: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
+                SegmentTable::new(Arc::clone(&full_schema), Vec::new(), Arc::clone(&pq_cache)),
+            );
+            let provider = Arc::new(
+                MutableTableProvider::new(full_schema, empty_immutable, list, pq_cache).unwrap(),
+            );
+            provider
+                .refresh_immutable_from_catalog(&catalog, &self.table_name)
+                .expect("refresh immutable snapshot from catalog");
+            mutable_provider = Some(Arc::clone(&provider));
+            ctx.register_table(
+                format!("public.{}", self.table_name),
+                Arc::clone(&provider) as Arc<dyn datafusion::catalog::TableProvider>,
+            )
+            .expect("register mutable table provider override");
+            // Mirror recovery.rs: register the live provider in the
+            // planner's table-provider registry too, so `select_hybrid_input`
+            // takes its provider branch in tests exactly like production
+            // (FLA-194 finding 5).
+            rust_olap::ingestion::mutable_table_provider::register_table_provider(
+                &table_providers,
+                &self.table_name,
+                Arc::clone(&provider),
+            )
+            .expect("register mutable table provider in planner registry");
+        }
+
+        OptimizationTestHarness {
+            ctx,
+            managed: self.managed,
+            catalog,
+            mutable_provider,
+            mutable_segment: mutable_segment_handle,
+            inverted_cache,
+            tmp_dir: tmp,
+        }
+    }
+}
+
+pub fn write_csv(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, content).expect("write CSV");
+    path
+}
+
+pub async fn load_csv_segment_with_transforms(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    csv_path: &Path,
+    table_name: &str,
+    transforms: Option<&[TransformConfig]>,
+    inverted_index_columns: Option<&[String]>,
+) -> String {
+    let (full_schema, metadata) = write_segment(
+        csv_path,
+        table_name,
+        data_dir,
+        transforms,
+        inverted_index_columns,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("write_segment should succeed");
+    let segment_id = metadata.id.clone();
+    let mut cat = catalog.write().expect("catalog lock");
+    if cat.get_table(table_name).is_none() {
+        if let Some(configs) = transforms.filter(|t| !t.is_empty()) {
+            // write_segment returns the full schema (base + derived columns).
+            // create_table needs the BASE schema; set_transform_configs will
+            // then recompute the full schema from base + transforms.
+            let derived_names: std::collections::HashSet<&str> = configs
+                .iter()
+                .map(|tc| tc.derived_column.as_str())
+                .collect();
+            let base_fields: Vec<std::sync::Arc<datafusion::arrow::datatypes::Field>> = full_schema
+                .fields()
+                .iter()
+                .filter(|f| !derived_names.contains(f.name().as_str()))
+                .map(std::sync::Arc::clone)
+                .collect();
+            let base_schema =
+                std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(base_fields));
+            cat.create_table(table_name, base_schema)
+                .expect("create table");
+            cat.set_transform_configs(table_name, configs.to_vec())
+                .expect("set transforms");
+        } else {
+            cat.create_table(table_name, full_schema)
+                .expect("create table");
+        }
+    }
+    cat.add_segment(table_name, metadata).expect("add segment");
+    cat.save().expect("save catalog");
+    segment_id
+}
+
+/// Build a typed `RecordBatch` from header-prefixed CSV text, casting each
+/// column from Utf8 to the schema's field type (e.g. Utf8 → Timestamp).
+pub fn batch_from_csv(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    csv: &str,
+) -> datafusion::arrow::record_batch::RecordBatch {
+    use datafusion::arrow::array::{ArrayRef, StringArray};
+
+    let mut lines = csv.trim().lines();
+    let header: Vec<&str> = lines.next().expect("csv header").split(',').collect();
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+
+    let columns: Vec<ArrayRef> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let col_idx = header
+                .iter()
+                .position(|h| h == field.name())
+                .unwrap_or_else(|| panic!("csv missing column '{}'", field.name()));
+            let values: Vec<&str> = rows.iter().map(|r| r[col_idx]).collect();
+            let utf8: ArrayRef = Arc::new(StringArray::from(values));
+            datafusion::arrow::compute::cast(&utf8, field.data_type())
+                .unwrap_or_else(|e| panic!("cast column '{}': {e}", field.name()))
+        })
+        .collect();
+
+    datafusion::arrow::record_batch::RecordBatch::try_new(Arc::clone(schema), columns)
+        .expect("build mutable segment batch")
+}
+
+/// Fixed `target_partitions` for every test session (FLA-194 finding 1):
+/// plans embed the partition count, and the machine's core count is not a
+/// stable input. 4 matches the ubuntu-latest CI runner's vCPU count.
+pub const TEST_TARGET_PARTITIONS: usize = 4;
+
+/// The single test session builder — mirrors the inline builder in
+/// `src/main.rs` (~lines 336-422) for the parts that shape plans:
+///
+/// - [`rust_olap::default_session_config`] (the Parquet pushdown/reorder/
+///   page-index settings `main.rs` uses) plus `information_schema`,
+/// - `StarTreeOptimizer` as the optimizer rule,
+/// - `TopKPushdown` as the physical optimizer rule,
+/// - `SegmentQueryPlanner` inside `StarTreeQueryPlanner` with the same caches
+///   `main.rs` wires: star-tree index, inverted, bloom, range, decoded
+///   column, parquet metadata, mutable segments, table providers, and the
+///   bitmap registry,
+/// - the `DISTINCTCOUNTHLL` udaf registered on the context,
+/// - `OlapSchema` (with the bitmap registry, as `main.rs` does) on `public`.
+///
+/// - the S3 object-store wiring `main.rs` installs when `--s3-endpoint`/
+///   `--s3-bucket` are set (the `s3_config` parameter plays the role of
+///   `build_object_store_config(&cli)?`): `OlapSchema::
+///   with_object_store_config`, `SegmentQueryPlanner::
+///   with_object_store_config`, and `register_s3_object_store` on the
+///   context. `None` mirrors a default local-only run; pass
+///   [`in_memory_s3_config`] to mirror an S3-configured run over the
+///   in-memory store `tests/s3_inmemory_e2e.rs` uses.
+///
+/// One deliberate deviation: `target_partitions` is pinned to
+/// [`TEST_TARGET_PARTITIONS`] instead of the machine's core count. The plan
+/// text embeds the partition count (`RepartitionExec`/`RoundRobinBatch`), so
+/// an unpinned session renders different plans on a 10-core dev Mac and a
+/// 4-vCPU CI runner with no plan change; pinning keeps the FLA-194 baseline
+/// snapshots identical everywhere.
+///
+/// Deliberately omitted because they carry no plan-shape influence or need
+/// production infrastructure the test harness does not have: the Iceberg
+/// registry/source/sink wiring (FLA-200 scope), the shared memory pool /
+/// `RuntimeEnv` sizing, the `QuerySettings` extension (the managed path
+/// falls back to the same 30s/no-GC defaults `main.rs`'s CLI defaults
+/// produce), and the Iceberg read hooks extension.
+///
+/// Returns the session, the shared inverted-index cache (so tests can assert
+/// how many inverted-index loads a query triggers on the `SegmentQuery`
+/// path, FLA-119), and the mutable-table-provider registry the planner holds
+/// — `main.rs` passes the populated `repl_state.table_provider_registry`
+/// there, so harnesses that register a `MutableTableProvider` (mirroring
+/// recovery) must register it here too or `select_hybrid_input` never takes
+/// its provider branch in tests.
+pub fn create_test_session(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
+    mutable_registry: Option<MutableSegmentsRegistry>,
+    s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
+) -> (
+    SessionContext,
+    Arc<rust_olap::index_cache::InvertedIndexCache>,
+    rust_olap::ingestion::mutable_table_provider::TableProviderRegistry,
+) {
+    let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let bloom_cache = Arc::new(rust_olap::index_cache::BloomFilterCache::new(
+        64 * 1024 * 1024,
+    ));
+    // `main.rs` always wires a range cache; create one when the caller (the
+    // harness builder) did not supply one.
+    let range_cache = range_cache.unwrap_or_else(|| {
+        Arc::new(rust_olap::index_cache::RangeIndexCache::new(
+            256 * 1024 * 1024,
+        ))
+    });
+    let metadata_cache = Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0));
+    let column_cache = Arc::new(rust_olap::column_cache::DecodedColumnCache::new(
+        256 * 1024 * 1024,
+    ));
+    let bitmap_registry = rust_olap::bitmap_registry::new_bitmap_registry();
+    let table_providers =
+        rust_olap::ingestion::mutable_table_provider::new_table_provider_registry();
+
+    let olap_schema = OlapSchema::new(
+        Arc::clone(catalog),
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
+        Some(Arc::clone(&range_cache)),
+        Arc::clone(&metadata_cache),
+    )
+    .with_bitmap_registry(Arc::clone(&bitmap_registry))
+    // main.rs applies this unconditionally with the Option from
+    // `build_object_store_config(&cli)?`.
+    .with_object_store_config(s3_config.clone());
+
+    let optimizer = StarTreeOptimizer::new(Arc::clone(catalog));
+    let index_cache = Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+        256 * 1024 * 1024,
+    ));
+    let mut segment_query_planner = SegmentQueryPlanner::new(
+        Arc::clone(catalog),
+        data_dir.to_path_buf(),
+        index_cache,
+        Some(Arc::clone(&inverted_cache)),
+        Some(bloom_cache),
+        Some(range_cache),
+    )
+    .with_column_cache(Arc::clone(&column_cache))
+    .with_metadata_cache(Arc::clone(&metadata_cache))
+    .with_table_providers(Arc::clone(&table_providers))
+    .with_bitmap_registry(bitmap_registry);
+    if let Some(registry) = mutable_registry {
+        segment_query_planner = segment_query_planner.with_mutable_segments(registry);
+    }
+    // main.rs wires the planner's object-store config only when S3 is
+    // configured.
+    if let Some(ref s3) = s3_config {
+        segment_query_planner = segment_query_planner.with_object_store_config(Arc::clone(s3));
+    }
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(segment_query_planner)],
+    };
+
+    let config = rust_olap::default_session_config()
+        .with_information_schema(true)
+        // Pinned for cross-machine plan determinism (FLA-194 finding 1);
+        // `main.rs` leaves the machine default.
+        .with_target_partitions(TEST_TARGET_PARTITIONS);
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(optimizer))
+        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
+        .with_query_planner(Arc::new(query_planner))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    ctx.catalog("datafusion")
+        .expect("default catalog")
+        .register_schema("public", Arc::new(olap_schema))
+        .expect("register schema");
+    // main.rs registers the S3 store on the context only when S3 is
+    // configured; all Parquet reads for S3-backed segments then resolve
+    // through it. (Consumes `s3_config` — the last use.)
+    if let Some(s3) = s3_config {
+        rust_olap::register_s3_object_store(&ctx, &s3).expect("register S3 object store");
+    }
+    (ctx, inverted_cache, table_providers)
+}
+
+/// In-memory S3 store configuration shared with `tests/s3_inmemory_e2e.rs`
+/// (the same `IN_MEMORY_ENDPOINT` + fixed test credentials that suite uses).
+/// Registering the resulting config on a session mirrors `main.rs` with
+/// `--s3-endpoint`/`--s3-bucket` pointed at the in-memory store.
+pub fn in_memory_s3_config(bucket: &str) -> Arc<rust_olap::object_storage::ObjectStorageConfig> {
+    Arc::new(rust_olap::object_storage::ObjectStorageConfig {
+        endpoint: rust_olap::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
+        bucket: bucket.to_owned(),
+        access_key_id: "test".to_owned(),
+        secret_access_key: "test".to_owned(),
+        region: "us-east-1".to_owned(),
+        allow_http: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// S3 events fixture — single source shared by `tests/s3_inmemory_e2e.rs` and
+// `tests/plan_baseline.rs` (FLA-194 finding 8: the copies had drifted).
+// ---------------------------------------------------------------------------
+
+pub const S3_COUNTRY_CYCLE: [&str; 4] = ["US", "DE", "JP", "BR"];
+
+/// Country for an events-fixture row id: cycles the values of
+/// [`S3_COUNTRY_CYCLE`] by id. `rem_euclid` keeps the index in
+/// `[0, S3_COUNTRY_CYCLE.len())` for any `i64` (including negatives),
+/// matching the original wrapping-cast behaviour without a lossy `as`
+/// cast. The cycle length is derived from the array itself — no hand-kept
+/// constant to drift (FLA-194 round-2 finding 6).
+pub fn s3_country_for(id: i64) -> &'static str {
+    let cycle_len = i64::try_from(S3_COUNTRY_CYCLE.len()).expect("cycle length fits in i64");
+    S3_COUNTRY_CYCLE
+        [usize::try_from(id.rem_euclid(cycle_len)).expect("remainder is within the cycle length")]
+}
+
+pub fn s3_events_schema() -> datafusion::arrow::datatypes::SchemaRef {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+    ]))
+}
+
+/// One S3 events batch with `rows` rows: `event_id` in `[base, base + rows)`,
+/// country cycling the four values by id, `amount = id % 50`.
+pub fn s3_events_batch(base: i64, rows: i64) -> datafusion::arrow::record_batch::RecordBatch {
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let ids: Vec<i64> = (base..base + rows).collect();
+    let countries: Vec<&str> = ids.iter().map(|id| s3_country_for(*id)).collect();
+    let amounts: Vec<i64> = ids.iter().map(|id| id % 50).collect();
+    RecordBatch::try_new(
+        s3_events_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(countries)),
+            Arc::new(Int64Array::from(amounts)),
+        ],
+    )
+    .expect("build S3 events batch")
+}
+
+// ---------------------------------------------------------------------------
+// Upsert table fixture (the reset design's "an upsert table") — shared by
+// `tests/query_path_e2e.rs` (fla189_managed_nullable_count_and_mutable_invalidation)
+// and `tests/plan_baseline.rs` (FLA-194 finding 3: the fixture lived only in
+// the e2e test, so the baseline had no upsert-table case).
+// ---------------------------------------------------------------------------
+
+/// Sealed segment CSV: clickstream schema with a nullable `duration_ms` (the
+/// second row's duration is NULL).
+pub const UPSERT_NULLABLE_TABLE_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/a,10
+US,mobile,Chrome,/b,
+";
+
+/// Mutable-segment CSV in upsert mode: `/a` re-upserted with duration 20,
+/// `/b` again with a NULL duration.
+pub const UPSERT_NULLABLE_MUTABLE_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/a,20
+US,mobile,Chrome,/b,
+";
+
+/// Build the upsert-nullable harness exactly like the e2e fixture: clickstream
+/// schema, star-tree config, upsert-mode mutable segment. `managed` selects
+/// the production admission path (Linux-only `BoottimeClock`).
+pub async fn build_upsert_nullable_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", UPSERT_NULLABLE_TABLE_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .mutable_segment(UPSERT_NULLABLE_MUTABLE_CSV);
+    if managed {
+        builder = builder.managed();
+    }
+    builder.upsert_mutable = true;
+    builder.build().await
+}
+
+/// Build an S3-backed plan harness (FLA-194): one table whose single sealed
+/// segment goes through the production M2 flush path — Parquet written
+/// straight to the in-memory object store (no local `data.parquet`),
+/// star-tree index built locally from the in-memory batch — and served
+/// through [`create_test_session`] with the S3 store registered, mirroring
+/// `main.rs` when S3 is configured. The returned harness plans queries
+/// exactly like the CSV-backed harnesses.
+pub async fn build_s3_plan_harness(
+    bucket: &str,
+    table: &str,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    batches: Vec<datafusion::arrow::record_batch::RecordBatch>,
+    star_tree_config: Option<StarTreeConfig>,
+) -> OptimizationTestHarness {
+    let tmp = TempDir::new().expect("create temp dir");
+    let data_dir = tmp.path().join("data");
+    let catalog = Arc::new(RwLock::new(Catalog::load(&data_dir).expect("load catalog")));
+
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.create_table(table, Arc::clone(&schema))
+            .expect("create table");
+        if let Some(star_tree) = star_tree_config.as_ref() {
+            cat.set_star_tree_config(table, star_tree.clone())
+                .expect("set star tree config");
+        }
+    }
+
+    let config = in_memory_s3_config(bucket);
+    let meta = flush_batches(
+        batches,
+        table,
+        &data_dir,
+        schema,
+        star_tree_config.as_ref(),
+        // inverted index / bloom filters / range index / sorted column /
+        // no-dictionary columns
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        0,
+        Some(&config),
+    )
+    .await
+    .expect("flush_batches should succeed")
+    .expect("non-empty batch yields a segment");
+
+    {
+        let mut cat = catalog.write().expect("catalog write");
+        cat.add_segment(table, meta).expect("add segment");
+        cat.save().expect("save catalog");
+    }
+
+    let (ctx, inverted_cache, _table_providers) =
+        create_test_session(&catalog, &data_dir, None, None, Some(Arc::clone(&config)));
+
+    OptimizationTestHarness {
+        ctx,
+        managed: false,
+        catalog,
+        mutable_provider: None,
+        mutable_segment: None,
+        inverted_cache,
+        tmp_dir: tmp,
+    }
+}
+
+pub const CLICKSTREAM_CSV: &str = "\
+country,device,browser,page_url,duration_ms
+US,mobile,Chrome,/home,100
+US,desktop,Firefox,/about,200
+US,mobile,Safari,/home,300
+US,tablet,Chrome,/cart,150
+DE,desktop,Chrome,/home,400
+DE,mobile,Firefox,/about,500
+DE,tablet,Safari,/cart,250
+JP,mobile,Chrome,/home,600
+JP,desktop,Edge,/about,700
+BR,mobile,Safari,/cart,800
+";
+
+pub const CLICKSTREAM_BATCH2: &str = "\
+country,device,browser,page_url,duration_ms
+US,desktop,Chrome,/pricing,350
+DE,mobile,Chrome,/docs,450
+JP,tablet,Firefox,/blog,550
+";
+
+pub fn clickstream_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "country".to_owned(),
+            "device".to_owned(),
+            "browser".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Count,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 10,
+    }
+}
+
+pub async fn build_indexed_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await
+}
+
+pub const EVENTS_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-05-25 10:00:00,click,1,100
+2026-05-25 14:30:00,view,2,200
+2026-05-26 09:00:00,click,3,300
+2026-05-26 11:00:00,purchase,1,400
+2026-05-27 08:00:00,view,2,500
+2026-05-27 16:00:00,click,3,600
+2026-05-28 12:00:00,view,1,700
+2026-05-28 20:00:00,purchase,2,800
+";
+
+pub fn events_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_date",
+        TransformFunction::DateFromTimestamp,
+    )]
+}
+
+pub fn events_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+pub async fn build_events_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .build()
+        .await
+}
+
+/// The FLA-91 events fixture with a mutable segment holding `mutable_rows`
+/// (the empty string is the post-flush state). One builder for the whole
+/// pruning corpus — the chain had been copied three times in each test
+/// file (FLA-194 round-3 finding 2).
+pub async fn build_fla91_events_harness(mutable_rows: &str) -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .mutable_segment(mutable_rows)
+        .build()
+        .await
+}
+
+pub const PRUNING_CSV_OLD: &str = "\
+tenant_id,event_type,event_time,country,value
+acme,page_view,2026-01-01 10:00:00,US,100
+acme,click,2026-01-01 11:00:00,US,200
+acme,page_view,2026-01-01 12:00:00,US,300
+acme,click,2026-01-01 13:00:00,US,400
+acme,page_view,2026-01-01 14:00:00,US,500
+";
+
+pub const PRUNING_CSV_RECENT: &str = "\
+tenant_id,event_type,event_time,country,value
+acme,page_view,2026-06-01 10:00:00,DE,600
+acme,click,2026-06-01 11:00:00,DE,700
+acme,page_view,2026-06-01 12:00:00,DE,800
+";
+
+pub fn pruning_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant_id".to_owned(),
+            "event_type".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+/// Star-tree config for timestamp pruning tests.
+///
+/// Uses `event_date` (derived from `event_time` via `DateFromTimestamp`)
+/// as a dimension. The optimizer translates `event_time >= '...'` range
+/// predicates to `event_date >= '...'`, and `stats_prune()` checks the
+/// Parquet column statistics on `event_date`.
+pub fn pruning_star_tree_config_with_time() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant_id".to_owned(),
+            "event_type".to_owned(),
+            "event_date".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "value".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+pub fn pruning_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_date",
+        TransformFunction::DateFromTimestamp,
+    )]
+}
+
+/// Build a two-segment harness for timestamp pruning tests.
+///
+/// Segment 1: old data (2026-01-01) → `event_date` = "2026-01-01"
+/// Segment 2: recent data (2026-06-01) → `event_date` = "2026-06-01"
+///
+/// The optimizer translates `event_time >= '2026-05-01 00:00:00'` to
+/// `event_date >= '2026-05-01'`, and `stats_prune()` checks `event_date`
+/// column statistics to prune segment 1 whose max is "2026-01-01".
+pub async fn build_time_pruning_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", PRUNING_CSV_OLD)
+        .extra_segment(PRUNING_CSV_RECENT)
+        .transform_configs(pruning_transform_configs())
+        .star_tree_config(pruning_star_tree_config_with_time())
+        .build()
+        .await
+}
+
+/// Build a two-segment harness for string equality pruning tests.
+///
+/// Segment 1: all rows have country = 'US'
+/// Segment 2: all rows have country = 'DE'
+pub async fn build_country_pruning_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", PRUNING_CSV_OLD)
+        .extra_segment(PRUNING_CSV_RECENT)
+        .star_tree_config(pruning_star_tree_config())
+        .build()
+        .await
+}
+
+/// CSV test data for inverted index tests. No star-tree config — the inverted
+/// index on `tenant_id` is the only index available.
+pub const INVERTED_CSV: &str = "\
+tenant_id,event_type,value
+acme,click,100
+acme,view,200
+acme,click,300
+globex,view,400
+globex,purchase,500
+initech,click,600
+";
+
+/// Build a harness with inverted index on `tenant_id` but NO star-tree config.
+pub async fn build_inverted_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("inv", INVERTED_CSV)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await
+}
+
+/// CSV data for segment 1: values 10, 30, 50, 70, 90
+pub const TOPK_CSV_SEG1: &str = "\
+name,value
+alice,10
+carol,30
+eve,50
+grace,70
+iris,90
+";
+
+/// CSV data for segment 2: values 20, 40, 60, 80, 100
+pub const TOPK_CSV_SEG2: &str = "\
+name,value
+bob,20
+dave,40
+frank,60
+henry,80
+jack,100
+";
+
+pub const FLA87_CSV: &str = "\
+event_time,event_type,value
+2026-06-01 10:05:00,click,100
+2026-06-01 10:30:00,view,100
+2026-06-01 11:10:00,click,100
+2026-06-01 11:45:00,view,100
+2026-06-01 12:15:00,click,100
+2026-06-01 12:50:00,view,100
+2026-06-01 13:05:00,click,100
+2026-06-01 13:40:00,view,100
+2026-06-01 14:20:00,click,100
+2026-06-01 14:55:00,view,100
+2026-06-01 15:10:00,click,100
+2026-06-01 15:45:00,view,100
+";
+
+pub async fn build_fla87_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA87_CSV)
+        .transform_configs(vec![
+            TransformConfig::legacy(
+                "event_time",
+                "event_date",
+                TransformFunction::DateFromTimestamp,
+            ),
+            TransformConfig::legacy(
+                "event_time",
+                "event_hour",
+                TransformFunction::HourFromTimestamp,
+            ),
+        ])
+        .star_tree_config(StarTreeConfig {
+            dimensions_split_order: vec![
+                "event_date".to_owned(),
+                "event_hour".to_owned(),
+                "event_type".to_owned(),
+            ],
+            metric_aggregations: vec![
+                MetricAggregation {
+                    column: "value".to_owned(),
+                    functions: vec![AggregationFunction::Sum],
+                },
+                MetricAggregation {
+                    column: "*".to_owned(),
+                    functions: vec![AggregationFunction::Count],
+                },
+            ],
+            max_leaf_records: 1,
+        })
+        .build()
+        .await
+}
+
+/// Distinct sessions: 2026-05-25 has 20 (`old_0..old_19`), 2026-05-27 has 8
+/// (`new_0..new_7`); 28 total, NOTHING on 2026-05-26 (a gap inside the
+/// segment's min/max, so a range targeting it survives stats pruning yet
+/// matches zero rows). Each session appears in 2 rows. Even-indexed
+/// sessions are `click`, odd are `view`; `i % 4 < 2` is tenant `acme`
+/// (14 sessions), the rest `beta`.
+pub fn fla90_events_csv() -> String {
+    let mut csv = String::from("event_time,event_type,tenant,session_id,duration_ms\n");
+    for (date, count, prefix) in [("2026-05-25", 20, "old"), ("2026-05-27", 8, "new")] {
+        for i in 0..count {
+            let etype = if i % 2 == 0 { "click" } else { "view" };
+            let tenant = if i % 4 < 2 { "acme" } else { "beta" };
+            for minute in [10, 40] {
+                writeln!(
+                    csv,
+                    "{date} 11:{minute}:00,{etype},{tenant},{prefix}_{i},100"
+                )
+                .expect("writing to a String cannot fail");
+            }
+        }
+    }
+    csv
+}
+
+/// Build the events harness for the FLA-90 tests, then delete the star-tree
+/// index files so every segment takes the scan path while the optimizer
+/// still rewrites the query to `SegmentQuery`.
+/// Star-tree config for the FLA-90 scan-path events fixture.
+pub fn fla90_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "event_date".to_owned(),
+            "tenant".to_owned(),
+            "event_type".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "session_id".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Delete the star-tree index files for `table` so every segment scans.
+/// Shared by `query_path_e2e.rs`, `plan_baseline.rs`, and
+/// [`build_fla90_scan_harness`] (FLA-194 round-2 finding 4: the copies had
+/// drifted into three places).
+pub fn delete_star_tree_indexes(h: &OptimizationTestHarness, table: &str) {
+    for entry in std::fs::read_dir(h.tmp_dir.path().join("data").join("tables").join(table))
+        .expect("read segment dirs")
+    {
+        let idx = entry
+            .expect("dir entry")
+            .path()
+            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+        if idx.exists() {
+            std::fs::remove_file(idx).expect("remove star-tree index");
+        }
+    }
+}
+
+pub async fn build_fla90_scan_harness() -> OptimizationTestHarness {
+    let h = OptimizationTestHarness::builder()
+        .table("events", &fla90_events_csv())
+        .transform_configs(vec![TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        )])
+        .star_tree_config(fla90_star_tree_config())
+        .build()
+        .await;
+
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+
+    delete_star_tree_indexes(&h, "events");
+
+    h
+}
+
+/// Mutable-segment rows in the FULL events schema (base + derived
+/// `event_date`), as the ingestion task appends post-transform batches.
+pub const MUTABLE_ROWS_JUNE: &str = "\
+event_time,event_type,user_id,duration_ms,event_date
+2026-06-15 10:00:00,click,7,900,2026-06-15
+2026-06-15 11:00:00,view,8,950,2026-06-15
+";
+
+/// Five rows across three hours of 2026-06-10. Hand-computed expectations in
+/// the tests reference these rows by their timestamp.
+pub const FLA93_EVENTS_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-10 06:30:00,click,1,10
+2026-06-10 07:05:00,click,2,100
+2026-06-10 07:30:00,view,3,200
+2026-06-10 07:45:00,click,4,400
+2026-06-10 08:15:00,view,5,800
+";
+
+pub fn fla93_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_hour",
+        TransformFunction::HourFromTimestamp,
+    )]
+}
+
+pub fn fla93_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Events harness with an HOUR-granularity transform (`event_time` →
+/// `event_hour`), the granularity where misaligned live-window bounds bite.
+pub async fn build_fla93_hour_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .build()
+        .await
+}
+
+/// Mutable-segment rows in the FULL fla93 events schema (base + derived
+/// `event_hour`), as the ingestion task appends post-transform batches.
+pub const FLA93_MUTABLE_ROWS: &str = "\
+event_time,event_type,user_id,duration_ms,event_hour
+2026-06-10 09:05:00,click,7,32,2026-06-10 09
+2026-06-10 09:40:00,view,8,64,2026-06-10 09
+";
+
+/// FLA-93 fixture WITH a live mutable segment — the harness of
+/// `fla93_misaligned_bound_filters_mutable_segment_rows_exactly`, FLA-103,
+/// the FLA-189 derived-hour full-schema test, and the plan baseline's
+/// mutable-segment cases (FLA-194 round-2 finding 4: the copies lived in
+/// `query_path_e2e.rs` and `plan_baseline.rs`). `managed` selects the
+/// production admission path (Linux-only `BoottimeClock`).
+pub async fn build_fla93_mutable_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .mutable_segment(FLA93_MUTABLE_ROWS);
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+pub const RANGE_INDEX_CSV: &str = "\
+tenant_id,event_type,value
+acme,click,100
+acme,view,200
+acme,click,300
+globex,view,400
+globex,purchase,500
+initech,click,600
+";
+
+/// Build a harness with range index on `value` but NO star-tree config.
+pub async fn build_range_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("ri", RANGE_INDEX_CSV)
+        .range_index_columns(vec!["value".to_owned()])
+        .build()
+        .await
+}
+
+/// Harness with BOTH an inverted index on `tenant_id` AND a range index on
+/// `value`, for the composed-index COUNT(*) case.
+pub async fn build_composite_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("ri", RANGE_INDEX_CSV)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .range_index_columns(vec!["value".to_owned()])
+        .build()
+        .await
+}
+
+/// Segment 1: 2026-06-01 00:10:00.000 → 2026-06-02 11:59:59.999.
+/// durations 10, 20, 40 (sum 70). Users u1, u2, u3.
+pub const FLA106_SEG1_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-01 00:10:00.000,click,u1,10
+2026-06-01 09:00:00.500,view,u2,20
+2026-06-02 11:59:59.999,click,u3,40
+";
+
+/// Segment 2: 2026-06-02 12:00:00.000 → 2026-06-02 23:00:00.000.
+/// durations 80, 160, 320 (sum 560). Users u3, u4, u5 (u3 also in SEG1).
+pub const FLA106_SEG2_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-02 12:00:00.000,view,u3,80
+2026-06-02 15:30:00.250,click,u4,160
+2026-06-02 23:00:00.000,view,u5,320
+";
+
+/// Segment 3: 2026-06-03 01:00:00.000 → 2026-06-03 21:00:00.000.
+/// durations 640, 1280, 2560 (sum 4480). Users u1, u6, u7.
+pub const FLA106_SEG3_CSV: &str = "\
+event_time,event_type,user_id,duration_ms
+2026-06-03 01:00:00.000,click,u1,640
+2026-06-03 08:45:10.123,view,u6,1280
+2026-06-03 21:00:00.000,click,u7,2560
+";
+
+/// Mutable-segment rows (FULL schema: base + derived `event_date`), the
+/// most recent data. durations 5120, 10240. Users u1 (repeat), u8.
+pub const FLA106_MUTABLE_ROWS: &str = "\
+event_time,event_type,user_id,duration_ms,event_date
+2026-06-03 22:00:00.000,click,u1,5120,2026-06-03
+2026-06-03 22:30:00.500,view,u8,10240,2026-06-03
+";
+
+pub fn fla106_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_date",
+        TransformFunction::DateFromTimestamp,
+    )]
+}
+
+pub fn fla106_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Count,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "user_id".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Three immutable segments with disjoint `event_time` ranges, day-granule
+/// transform, star-tree on every segment.
+pub async fn build_fla106_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA106_SEG1_CSV)
+        .extra_segment(FLA106_SEG2_CSV)
+        .extra_segment(FLA106_SEG3_CSV)
+        .transform_configs(fla106_transform_configs())
+        .star_tree_config(fla106_star_tree_config())
+        .build()
+        .await
+}
+
+/// Same harness plus a live mutable segment with in-window rows.
+pub async fn build_fla106_harness_with_mutable() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", FLA106_SEG1_CSV)
+        .extra_segment(FLA106_SEG2_CSV)
+        .extra_segment(FLA106_SEG3_CSV)
+        .transform_configs(fla106_transform_configs())
+        .star_tree_config(fla106_star_tree_config())
+        .mutable_segment(FLA106_MUTABLE_ROWS)
+        .build()
+        .await
+}
+
+pub const FLA189_SEALED: &str = "event_hour,event_type,duration_ms,session\n2026-10-29 13,click,10,a\n2026-10-29 14,view,20,b\n2026-10-29 15,click,30,a\n";
+
+pub const FLA189_SECOND: &str = "event_hour,event_type,duration_ms,session\n2026-10-29 13,view,40,b\n2026-10-29 14,click,50,c\n";
+
+pub const FLA189_HOT: &str = "event_hour,event_type,duration_ms,session\n2026-10-29 13,click,60,a\n2026-10-29 14,view,70,d\n";
+
+/// Star-tree config for the FLA-189 frozen fixture (hour-bucketed events with
+/// a live mutable tail).
+pub fn fla189_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_hour".into(), "event_type".into()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".into(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "duration_ms".into(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "session".into(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        max_leaf_records: 1,
+    }
+}
+
+pub async fn fla189_harness(hot: &str, managed: bool, partial: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("events", FLA189_SEALED)
+        .extra_segment(FLA189_SECOND)
+        .mutable_segment(hot)
+        .star_tree_config(fla189_star_tree_config());
+    if managed {
+        builder = builder.managed();
+    }
+    if partial {
+        builder = builder.skip_index_on_second_segment();
+    }
+    let harness = builder.build().await;
+    harness
+        .ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    harness
+}
+
+// ---------------------------------------------------------------------------
+// Shared test data: FLA-191 clickstream-shaped fixture (legacy cube tests)
+// ---------------------------------------------------------------------------
+
+pub const FLA191_SEALED: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,,a\n";
+pub const FLA191_HOT: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,20,a\nUS,mobile,Chrome,/b,,b\n";
+
+/// Second segment for the multi-segment inverted-index test.
+pub const INVERTED_CSV2: &str = "\
+tenant_id,event_type,value
+acme,purchase,700
+globex,click,800
+";
+
+pub fn fla191_config() -> StarTreeConfig {
+    let mut config = clickstream_star_tree_config();
+    config.metric_aggregations.push(MetricAggregation {
+        column: "session".to_owned(),
+        functions: vec![AggregationFunction::DistinctCountHll],
+    });
+    config
+}
+
+pub fn fla191_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fla191")
+        .join(name)
+}
+
+/// Install the genuine legacy star-tree index (the FLA-191 fixture whose
+/// precomputed COUNT(column) state is wrong) on segment 0 of table `t`,
+/// exactly like
+/// `fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed`:
+/// native COUNT over a legacy index must scan, other metrics stay
+/// accelerated. Shared with the plan baseline (FLA-194 round-2 finding 4).
+pub fn install_legacy_star_tree_index(h: &OptimizationTestHarness) {
+    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    let path = h
+        .tmp_dir
+        .path()
+        .join("data/tables/t")
+        .join(id)
+        .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+    std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+}
+
+/// Replace segment 0's star-tree index with the legacy cube index — the
+/// FLA-191 cube-min diagnostic: a legacy cube index cannot certify MIN
+/// semantics, so the native planner must fall back to the raw reader.
+pub fn install_legacy_cube_index(h: &OptimizationTestHarness) {
+    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
+    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
+        .unwrap();
+    std::fs::copy(
+        fla191_fixture("legacy-cube.parquet"),
+        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+    )
+    .unwrap();
+}
+
+/// Install the mixed legacy pair on table `t`: segment 0's legacy index
+/// proves `duration_ms` non-NULL and segment 1's does not; neither may bless
+/// the other
+/// (`fla191_mixed_legacy_files_do_not_share_nonnull_proof`).
+pub fn install_mixed_legacy_indexes(h: &OptimizationTestHarness) {
+    let ids: Vec<_> = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("t")
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect();
+    for (id, fixture) in ids
+        .iter()
+        .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
+    {
+        std::fs::copy(
+            fla191_fixture(fixture),
+            h.tmp_dir
+                .path()
+                .join("data/tables/t")
+                .join(id)
+                .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+        )
+        .unwrap();
+    }
+}
+
+/// The small two-row segment of the mixed legacy pair: its legacy index
+/// proves `duration_ms` non-NULL while the `FLA191_SEALED` segment's does
+/// not. The literal had been copied into three builder chains (FLA-194
+/// round-3 finding 1).
+pub const FLA191_MIXED_ROWS: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n";
+
+/// FLA-191 legacy fixture: the `FLA191_SEALED` segment plus the
+/// `FLA191_HOT` mutable segment with the FLA-191 star-tree config — the
+/// chain `install_legacy_star_tree_index` installs into. Had been copied
+/// into three builder chains (FLA-194 round-3 finding 1).
+pub async fn build_fla191_legacy_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .mutable_segment(FLA191_HOT);
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+/// FLA-191 cube-min diagnostic fixture: the sealed segment with an empty
+/// mutable segment — the chain `install_legacy_cube_index` installs into.
+pub async fn build_fla191_cube_min_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .mutable_segment("");
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+/// FLA-191 mixed legacy fixture: the two-row `FLA191_MIXED_ROWS` segment
+/// plus `FLA191_SEALED` as its second segment — the chain
+/// `install_mixed_legacy_indexes` installs into.
+pub async fn build_fla191_mixed_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", FLA191_MIXED_ROWS)
+        .extra_segment(FLA191_SEALED)
+        .star_tree_config(fla191_config());
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+/// The first batch of a FLA-191 fixture Parquet file. Shared so
+/// `query_path_e2e` and the plan baseline use one reader (FLA-194
+/// round-3 finding 3).
+pub fn fla191_read_raw(name: &str) -> datafusion::arrow::record_batch::RecordBatch {
+    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(fla191_fixture(name)).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+}
+
+/// The `raw.parquet` fixture batch — the FLA-191 ground truth.
+pub fn fla191_raw_batch() -> datafusion::arrow::record_batch::RecordBatch {
+    fla191_read_raw("raw.parquet")
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders: clickstream variants (FLA-194 final-sweep finding)
+//
+// `plan_baseline.rs` had copied these harness chains from `query_path_e2e.rs`
+// verbatim; both files now build them here.
+// ---------------------------------------------------------------------------
+
+/// Multi-segment clickstream star-tree fixture — the chain
+/// `metadata_count_star_multi_segment_result_correct` and the plan
+/// baseline's metadata case share.
+pub async fn build_clickstream_multi_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await
+}
+
+/// Multi-segment clickstream star-tree fixture with the second segment's
+/// index skipped — the partial-index case (`partial_index_one_of_two_segments`).
+pub async fn build_clickstream_partial_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .star_tree_config(clickstream_star_tree_config())
+        .skip_index_on_second_segment()
+        .build()
+        .await
+}
+
+/// `country` is both a star-tree split dimension and inverted-indexed on the
+/// single clickstream segment — the star-servable filtered-COUNT fixture
+/// (`star_servable_filtered_count_not_inverted_count_path`).
+pub async fn build_clickstream_star_servable_inverted_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .inverted_index_columns(vec!["country".to_owned()])
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await
+}
+
+/// The same fixture plus a second segment — the non-inverted-dimension
+/// pruning case (`device_predicate_non_inverted`).
+pub async fn build_clickstream_star_servable_two_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .inverted_index_columns(vec!["country".to_owned()])
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await
+}
+
+/// Two-segment fixture with only `country` inverted-indexed (no star-tree
+/// config) — the inverted-index pruning case
+/// (`can_prune_still_loads_inverted_for_inverted_dimension`).
+pub async fn build_clickstream_inverted_two_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .inverted_index_columns(vec!["country".to_owned()])
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await
+}
+
+/// Two-segment inverted-index fixture — the multi-segment inverted COUNT(*) plan.
+pub async fn build_inverted_index_multi_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("inv", INVERTED_CSV)
+        .extra_segment(INVERTED_CSV2)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await
+}
+
+/// Two-segment `TopK` fixture (`TOPK_CSV_SEG1` / `TOPK_CSV_SEG2`) — the plan
+/// baseline's `TopK` and EXPLAIN-output cases and the query-path suite's
+/// `TopK` test share it.
+pub async fn build_topk_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("topk", TOPK_CSV_SEG1)
+        .extra_segment(TOPK_CSV_SEG2)
+        .build()
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders: events transform variants (FLA-194 final sweep)
+// ---------------------------------------------------------------------------
+
+/// The clickstream-shaped events table derived by an `HourFromTimestamp`
+/// transform on `event_time`, star-tree keyed on the derived hour.
+pub fn hour_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_hour",
+        TransformFunction::HourFromTimestamp,
+    )]
+}
+
+pub fn hour_transform_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// `EVENTS_CSV` with the derived `event_hour` dimension and its star-tree.
+pub async fn build_hour_transform_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(hour_transform_configs())
+        .star_tree_config(hour_transform_star_tree_config())
+        .build()
+        .await
+}
+
+/// The same table derived by a `DateFormat` transform expression instead.
+pub fn date_format_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig {
+        derived_column: "event_date".to_owned(),
+        expression: TransformExpression::DateFormat {
+            column: "event_time".to_owned(),
+            pattern: "%Y-%m-%d".to_owned(),
+        },
+    }]
+}
+
+pub fn date_format_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// `EVENTS_CSV` with the `DateFormat`-derived `event_date` dimension.
+pub async fn build_date_format_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(date_format_transform_configs())
+        .star_tree_config(date_format_star_tree_config())
+        .build()
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders: HLL fixtures (FLA-194 final sweep)
+// ---------------------------------------------------------------------------
+
+/// The generated tenant/date/hour/country HLL fixture: every
+/// (date, hour, country) bucket's session set repeated five times, so many
+/// rows share few distinct sessions across the starred `event_date` level.
+pub fn hll_grouped_deeper_dim_csv() -> String {
+    let mut csv = String::from("tenant,event_time,country,session_id,duration_ms\n");
+    let dates = ["2026-05-26", "2026-05-27"];
+    // (hour, country) -> its own session set, reused across both dates.
+    let buckets: [(&str, &str, &[&str]); 4] = [
+        ("10", "US", &["s_us_10_a", "s_us_10_b", "s_us_10_c"]),
+        ("11", "US", &["s_us_11_a", "s_us_11_b", "s_us_11_c"]),
+        ("10", "DE", &["s_de_10_a", "s_de_10_b"]),
+        ("11", "DE", &["s_de_11_a", "s_de_11_b"]),
+    ];
+    for date in dates {
+        for (hour, country, sessions) in buckets {
+            // Repeat each bucket's sessions several times: many rows, few
+            // distinct.
+            for _ in 0..5 {
+                for s in sessions {
+                    writeln!(csv, "A,{date} {hour}:30:00,{country},{s},100")
+                        .expect("writing to a String cannot fail");
+                }
+            }
+        }
+    }
+    csv
+}
+
+/// Two transforms (date + hour) over `event_time`, with the split order
+/// `[tenant, event_date, event_hour, country]`: `event_date` is starred while
+/// `event_hour` is grouped and `country` filtered — the deeper-dimension HLL
+/// scoping fixture. `max_leaf_records: 2` forces star nodes at intermediate
+/// dimensions.
+pub fn hll_grouped_deeper_dim_transform_configs() -> Vec<TransformConfig> {
+    vec![
+        TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        ),
+        TransformConfig::legacy(
+            "event_time",
+            "event_hour",
+            TransformFunction::HourFromTimestamp,
+        ),
+    ]
+}
+
+pub fn hll_grouped_deeper_dim_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant".to_owned(),
+            "event_date".to_owned(),
+            "event_hour".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "session_id".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        // Small leaf -> forces star nodes at intermediate dimensions, which
+        // is what triggers the scoping decision under test.
+        max_leaf_records: 2,
+    }
+}
+
+/// The deeper-dimension HLL fixture with its UDAF registered.
+pub async fn build_hll_grouped_deeper_dim_harness() -> OptimizationTestHarness {
+    let h = OptimizationTestHarness::builder()
+        .table("events", &hll_grouped_deeper_dim_csv())
+        .transform_configs(hll_grouped_deeper_dim_transform_configs())
+        .star_tree_config(hll_grouped_deeper_dim_star_tree_config())
+        .build()
+        .await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    h
+}
+
+/// Two generated segments of the same shape: tenant A, 100 distinct
+/// `bucket` values per segment, but only 10 distinct `session` values
+/// overall — so `DISTINCTCOUNTHLL(session)` must merge sketches, not sum
+/// per-segment estimates.
+pub fn hll_multi_segment_csvs() -> (String, String) {
+    let mut csv1 = String::from("tenant,bucket,session\n");
+    for i in 0..100 {
+        writeln!(csv1, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
+    }
+    let mut csv2 = String::from("tenant,bucket,session\n");
+    for i in 100..200 {
+        writeln!(csv2, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
+    }
+    (csv1, csv2)
+}
+
+pub fn hll_multi_segment_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "session".to_owned(),
+            functions: vec![AggregationFunction::DistinctCountHll],
+        }],
+        max_leaf_records: 10,
+    }
+}
+
+/// The multi-segment HLL fixture with its UDAF registered.
+pub async fn build_hll_multi_segment_harness() -> OptimizationTestHarness {
+    let (csv1, csv2) = hll_multi_segment_csvs();
+    let h = OptimizationTestHarness::builder()
+        .table("t", &csv1)
+        .extra_segment(&csv2)
+        .star_tree_config(hll_multi_segment_star_tree_config())
+        .build()
+        .await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    h
+}

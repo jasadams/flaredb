@@ -1,0 +1,6 @@
+---
+source: tests/plan_baseline.rs
+expression: text
+---
+LeaseExec: files=1
+  DataSourceExec: file_groups={1 group: [[tables/s3_events/s3_events__p0__o0/data.parquet]]}, projection=[event_id], file_type=parquet, predicate=country@1 = DE AND country@1 = DE, pruning_predicate=country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1 AND country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1, required_guarantees=[country in (DE)]

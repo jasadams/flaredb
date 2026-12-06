@@ -1,0 +1,18 @@
+---
+source: tests/plan_baseline.rs
+expression: text
+---
+LifetimeExec
+  LifetimeExec
+    ProjectionExec: expr=[count(t.duration_ms)@0 as count(t.duration_ms), count(Int64(1))@1 as count(*), sum(t.duration_ms)@2 as sum(t.duration_ms)]
+      AggregateExec: mode=Final, gby=[], aggr=[count(t.duration_ms), count(Int64(1)), sum(t.duration_ms)]
+        CoalescePartitionsExec
+          AggregateExec: mode=Partial, gby=[], aggr=[count(t.duration_ms), count(Int64(1)), sum(t.duration_ms)]
+            FilterExec: page_url@0 = /a OR page_url@0 = /b, projection=[duration_ms@1]
+              LifetimeExec
+                UnionExec
+                  LifetimeExec
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                      LeaseExec: files=1
+                        DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[page_url, duration_ms], file_type=parquet, predicate=page_url@3 = /a OR page_url@3 = /b, pruning_predicate=page_url_null_count@2 != row_count@3 AND page_url_min@0 <= /a AND /a <= page_url_max@1 OR page_url_null_count@2 != row_count@3 AND page_url_min@0 <= /b AND /b <= page_url_max@1, required_guarantees=[page_url in (/a, /b)]
+                  DataSourceExec: partitions=1, partition_sizes=[1]

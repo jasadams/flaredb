@@ -1,0 +1,6 @@
+---
+source: tests/plan_baseline.rs
+expression: text
+---
+LeaseExec: files=1
+  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, device, browser, page_url, duration_ms], limit=5, file_type=parquet
