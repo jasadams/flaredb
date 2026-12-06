@@ -195,8 +195,6 @@ async fn fla106_count_bound_after_all_maxima_still_pruned_plan() {
 
 #[tokio::test]
 async fn fla189_count_order_limit_plans() {
-    const FLA189_COUNT_SQL: &str = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
-
     let h = fla189_harness(FLA189_HOT, false, false).await;
     // The grouped-publication plan and the subquery-alias plan are admitted
     // by bespoke `query_path_e2e.rs` tests (guarded there under those test
@@ -274,7 +272,7 @@ async fn fla189_derived_hour_plans() {
     .await;
 }
 
-/// The upsert table with a NULL-able metric: COUNT(duration_ms) must skip
+/// The upsert table with a NULL-able metric: `COUNT(duration_ms)` must skip
 /// NULLs through the upsert/mutable union. `query_path_e2e.rs` guards the
 /// managed admission and the pre-invalidation bound plan of its
 /// `country = 'US'` statement; this is the unmanaged plan of the

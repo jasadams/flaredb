@@ -105,14 +105,33 @@ pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
 static PLAN_SNAPSHOT_SEQUENCES: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A recorded plan: the statement and its rendered plan text.
+type RecordedPlanKey = (String, String);
+/// The snapshot name each already-recorded plan was stored under.
+type RecordedPlansByTest = HashMap<String, HashMap<RecordedPlanKey, String>>;
+
 /// Every plan already recorded by the running test, keyed by test name:
-/// `(statement, rendered plan)` → the snapshot name it was recorded under.
+/// statement + rendered plan → the snapshot name it was recorded under.
 /// A test that plans the same statement twice (`query_path` then
 /// `execute_sql`, a retried admission, a repeated loop iteration) records it
 /// once; a repeat whose plan changed still records a new snapshot, so the
 /// guard never loses a distinct plan.
-static RECORDED_PLANS: LazyLock<Mutex<HashMap<String, HashMap<(String, String), String>>>> =
+static RECORDED_PLANS: LazyLock<Mutex<RecordedPlansByTest>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The next plan-snapshot sequence number for `case`, in the running test.
+fn next_sequence(case: &str) -> usize {
+    let mut sequences = PLAN_SNAPSHOT_SEQUENCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let next = {
+        let counter = sequences.entry(case.to_owned()).or_insert(0);
+        *counter += 1;
+        *counter
+    };
+    drop(sequences);
+    next
+}
 
 /// The test currently executing, as libtest's harness names its thread:
 /// the full test path inside the test binary, e.g. `index_total_sum` or
@@ -142,27 +161,20 @@ pub fn record_plan(sql: &str, plan: &dyn ExecutionPlan) {
 /// result). Shares the name, sequence, filters and dedup of every plan
 /// snapshot.
 pub fn record_plan_text(sql: &str, text: &str) {
-    let test = running_test_name();
+    let case = running_test_name();
     let key = (sql.to_owned(), text.to_owned());
 
     let mut recorded = RECORDED_PLANS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let for_test = recorded.entry(test.clone()).or_default();
-    if for_test.contains_key(&key) {
+    let already_recorded = recorded.entry(case.clone()).or_default();
+    if already_recorded.contains_key(&key) {
         // The same statement already rendered this exact plan in this test.
         return;
     }
-    let sequence = {
-        let mut sequences = PLAN_SNAPSHOT_SEQUENCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next = sequences.entry(test.clone()).or_insert(0);
-        *next += 1;
-        *next
-    };
-    let name = format!("{}__{}__{}", env!("CARGO_CRATE_NAME"), test, sequence);
-    for_test.insert(key, name.clone());
+    let sequence = next_sequence(&case);
+    let name = format!("{}__{}__{}", env!("CARGO_CRATE_NAME"), case, sequence);
+    already_recorded.insert(key, name.clone());
     drop(recorded);
 
     let mut settings = plan_snapshot_settings();
@@ -479,7 +491,7 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    pub fn managed(mut self) -> Self {
+    pub const fn managed(mut self) -> Self {
         self.managed = true;
         self
     }
@@ -510,7 +522,7 @@ impl HarnessBuilder {
         self
     }
 
-    pub fn skip_index_on_second_segment(mut self) -> Self {
+    pub const fn skip_index_on_second_segment(mut self) -> Self {
         self.index_second_segment = false;
         self
     }
