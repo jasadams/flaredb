@@ -427,11 +427,12 @@ fn acquire_local_locked(leases: &mut Leases, path: &Path) -> Result<LocalAcquisi
         .context("immutable file has no parent directory")?
         .join(".flaredb-scan-leases");
     std::fs::create_dir_all(&root)?;
-    if leases.roots.insert(root.clone())
-        && let Err(error) = clean_exited_namespaces(&root)
-    {
-        leases.roots.remove(&root);
-        return Err(error);
+    if leases.roots.insert(root.clone()) {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = clean_exited_namespaces(&root) {
+            leases.roots.remove(&root);
+            return Err(error);
+        }
     }
     let namespace = root.join(process_namespace());
     std::fs::create_dir_all(&namespace)?;
@@ -485,8 +486,14 @@ fn process_namespace() -> &'static str {
     NAMESPACE.get_or_init(|| format!("{}_{}", std::process::id(), uuid::Uuid::new_v4()))
 }
 
+/// Reclaim the lease namespaces of processes that have exited.
+///
+/// Linux only: `/proc` is what proves a process is gone. Returns a `Result`
+/// so the Linux caller can fail the acquisition that first saw the shared
+/// lease root, exactly as before; the Linux body is that caller's whole
+/// implementation, so gating the function mirrors the body it wraps.
+#[cfg(target_os = "linux")]
 fn clean_exited_namespaces(root: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -511,8 +518,6 @@ fn clean_exited_namespaces(root: &Path) -> Result<()> {
             )
         })?;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = root;
     Ok(())
 }
 

@@ -177,10 +177,10 @@ impl MemoryPressureMonitor {
 
 /// Read the process RSS from `/proc/self/status` (Linux only).
 ///
-/// Parses the `VmRSS:` line, which reports RSS in kB. Returns `None` on
-/// non-Linux platforms or if the file cannot be read/parsed.
+/// Parses the `VmRSS:` line, which reports RSS in kB. Returns `None` if the
+/// file cannot be read or parsed.
 #[cfg(target_os = "linux")]
-async fn get_process_rss() -> Option<usize> {
+async fn read_process_rss() -> Option<usize> {
     let status = tokio::fs::read_to_string("/proc/self/status").await.ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
@@ -193,9 +193,17 @@ async fn get_process_rss() -> Option<usize> {
     None
 }
 
+/// No RSS source on this platform. `ready` keeps the monitor's single
+/// `.await` call site unchanged; the other platforms read `/proc` with
+/// [`read_process_rss`].
 #[cfg(not(target_os = "linux"))]
-async fn get_process_rss() -> Option<usize> {
-    None
+fn get_process_rss() -> std::future::Ready<Option<usize>> {
+    std::future::ready(None)
+}
+
+#[cfg(target_os = "linux")]
+fn get_process_rss() -> impl std::future::Future<Output = Option<usize>> {
+    read_process_rss()
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +236,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn get_process_rss_returns_value() {
-        let rss = get_process_rss().await;
+        let rss = read_process_rss().await;
         assert!(rss.is_some(), "should be able to read RSS on Linux");
         assert!(
             rss.expect("just checked is_some") > 0,

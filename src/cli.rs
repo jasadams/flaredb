@@ -219,6 +219,7 @@ pub fn parse_memory_size(s: &str) -> Result<usize> {
 }
 
 /// The cgroup v1 sentinel value for "no limit" (`LONG_MAX` page-aligned down to 4096 bytes).
+#[cfg(target_os = "linux")]
 const CGROUP_V1_NO_LIMIT: usize = 9_223_372_036_854_771_712;
 
 /// Detect the available memory on the current system.
@@ -266,8 +267,9 @@ fn detect_available_memory() -> Option<usize> {
     None
 }
 
+/// No cgroup or `/proc/meminfo` source on this platform.
 #[cfg(not(target_os = "linux"))]
-fn detect_available_memory() -> Option<usize> {
+const fn detect_available_memory() -> Option<usize> {
     None
 }
 
