@@ -26,7 +26,7 @@ use tempfile::TempDir;
 use rust_olap::catalog::Catalog;
 use rust_olap::ingestion::flush::flush_batches;
 use rust_olap::ingestion::mutable_segment::MutableSegment;
-use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
+use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::query_exec::{MutableSegmentsRegistry, SegmentQueryPlanner};
 use rust_olap::query_path::{QueryPath, QueryPathInfo, extract_query_path};
 use rust_olap::schema_provider::OlapSchema;
@@ -1729,4 +1729,300 @@ pub fn fla191_read_raw(name: &str) -> datafusion::arrow::record_batch::RecordBat
 /// The `raw.parquet` fixture batch — the FLA-191 ground truth.
 pub fn fla191_raw_batch() -> datafusion::arrow::record_batch::RecordBatch {
     fla191_read_raw("raw.parquet")
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders: clickstream variants (FLA-194 final-sweep finding)
+//
+// `plan_baseline.rs` had copied these harness chains from `query_path_e2e.rs`
+// verbatim; both files now build them here.
+// ---------------------------------------------------------------------------
+
+/// Multi-segment clickstream star-tree fixture — the chain
+/// `metadata_count_star_multi_segment_result_correct` and the plan
+/// baseline's metadata case share.
+pub async fn build_clickstream_multi_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await
+}
+
+/// Multi-segment clickstream star-tree fixture with the second segment's
+/// index skipped — the partial-index case (`partial_index_one_of_two_segments`).
+pub async fn build_clickstream_partial_index_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .star_tree_config(clickstream_star_tree_config())
+        .skip_index_on_second_segment()
+        .build()
+        .await
+}
+
+/// `country` is both a star-tree split dimension and inverted-indexed on the
+/// single clickstream segment — the star-servable filtered-COUNT fixture
+/// (`star_servable_filtered_count_not_inverted_count_path`).
+pub async fn build_clickstream_star_servable_inverted_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .inverted_index_columns(vec!["country".to_owned()])
+        .star_tree_config(clickstream_star_tree_config())
+        .build()
+        .await
+}
+
+/// The same fixture plus a second segment — the non-inverted-dimension
+/// pruning case (`device_predicate_non_inverted`).
+pub async fn build_clickstream_star_servable_two_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .star_tree_config(clickstream_star_tree_config())
+        .inverted_index_columns(vec!["country".to_owned()])
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await
+}
+
+/// Two-segment fixture with only `country` inverted-indexed (no star-tree
+/// config) — the inverted-index pruning case
+/// (`can_prune_still_loads_inverted_for_inverted_dimension`).
+pub async fn build_clickstream_inverted_two_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .inverted_index_columns(vec!["country".to_owned()])
+        .extra_segment(CLICKSTREAM_BATCH2)
+        .build()
+        .await
+}
+
+/// Two-segment inverted-index fixture — the multi-segment inverted COUNT(*) plan.
+pub async fn build_inverted_index_multi_segment_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("inv", INVERTED_CSV)
+        .extra_segment(INVERTED_CSV2)
+        .inverted_index_columns(vec!["tenant_id".to_owned()])
+        .build()
+        .await
+}
+
+/// Two-segment TopK fixture (`TOPK_CSV_SEG1`/`TOPK_CSV_SEG2`) — the plan
+/// baseline's TopK and EXPLAIN cases and qpe's TopK test share it.
+pub async fn build_topk_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("topk", TOPK_CSV_SEG1)
+        .extra_segment(TOPK_CSV_SEG2)
+        .build()
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders: events transform variants (FLA-194 final sweep)
+// ---------------------------------------------------------------------------
+
+/// The clickstream-shaped events table derived by an `HourFromTimestamp`
+/// transform on `event_time`, star-tree keyed on the derived hour.
+pub fn hour_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig::legacy(
+        "event_time",
+        "event_hour",
+        TransformFunction::HourFromTimestamp,
+    )]
+}
+
+pub fn hour_transform_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// `EVENTS_CSV` with the derived `event_hour` dimension and its star-tree.
+pub async fn build_hour_transform_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(hour_transform_configs())
+        .star_tree_config(hour_transform_star_tree_config())
+        .build()
+        .await
+}
+
+/// The same table derived by a `DateFormat` transform expression instead.
+pub fn date_format_transform_configs() -> Vec<TransformConfig> {
+    vec![TransformConfig {
+        derived_column: "event_date".to_owned(),
+        expression: TransformExpression::DateFormat {
+            column: "event_time".to_owned(),
+            pattern: "%Y-%m-%d".to_owned(),
+        },
+    }]
+}
+
+pub fn date_format_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "duration_ms".to_owned(),
+                functions: vec![AggregationFunction::Sum],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// `EVENTS_CSV` with the `DateFormat`-derived `event_date` dimension.
+pub async fn build_date_format_harness() -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(date_format_transform_configs())
+        .star_tree_config(date_format_star_tree_config())
+        .build()
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared fixture builders: HLL fixtures (FLA-194 final sweep)
+// ---------------------------------------------------------------------------
+
+/// The generated tenant/date/hour/country HLL fixture: every
+/// (date, hour, country) bucket's session set repeated five times, so many
+/// rows share few distinct sessions across the starred `event_date` level.
+pub fn hll_grouped_deeper_dim_csv() -> String {
+    let mut csv = String::from("tenant,event_time,country,session_id,duration_ms\n");
+    let dates = ["2026-05-26", "2026-05-27"];
+    // (hour, country) -> its own session set, reused across both dates.
+    let buckets: [(&str, &str, &[&str]); 4] = [
+        ("10", "US", &["s_us_10_a", "s_us_10_b", "s_us_10_c"]),
+        ("11", "US", &["s_us_11_a", "s_us_11_b", "s_us_11_c"]),
+        ("10", "DE", &["s_de_10_a", "s_de_10_b"]),
+        ("11", "DE", &["s_de_11_a", "s_de_11_b"]),
+    ];
+    for date in dates {
+        for (hour, country, sessions) in buckets {
+            // Repeat each bucket's sessions several times: many rows, few
+            // distinct.
+            for _ in 0..5 {
+                for s in sessions {
+                    writeln!(csv, "A,{date} {hour}:30:00,{country},{s},100")
+                        .expect("writing to a String cannot fail");
+                }
+            }
+        }
+    }
+    csv
+}
+
+/// Two transforms (date + hour) over `event_time`, with the split order
+/// `[tenant, event_date, event_hour, country]`: `event_date` is starred while
+/// `event_hour` is grouped and `country` filtered — the deeper-dimension HLL
+/// scoping fixture. `max_leaf_records: 2` forces star nodes at intermediate
+/// dimensions.
+pub fn hll_grouped_deeper_dim_transform_configs() -> Vec<TransformConfig> {
+    vec![
+        TransformConfig::legacy(
+            "event_time",
+            "event_date",
+            TransformFunction::DateFromTimestamp,
+        ),
+        TransformConfig::legacy(
+            "event_time",
+            "event_hour",
+            TransformFunction::HourFromTimestamp,
+        ),
+    ]
+}
+
+pub fn hll_grouped_deeper_dim_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "tenant".to_owned(),
+            "event_date".to_owned(),
+            "event_hour".to_owned(),
+            "country".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+            MetricAggregation {
+                column: "session_id".to_owned(),
+                functions: vec![AggregationFunction::DistinctCountHll],
+            },
+        ],
+        // Small leaf -> forces star nodes at intermediate dimensions, which
+        // is what triggers the scoping decision under test.
+        max_leaf_records: 2,
+    }
+}
+
+/// The deeper-dimension HLL fixture with its UDAF registered.
+pub async fn build_hll_grouped_deeper_dim_harness() -> OptimizationTestHarness {
+    let h = OptimizationTestHarness::builder()
+        .table("events", &hll_grouped_deeper_dim_csv())
+        .transform_configs(hll_grouped_deeper_dim_transform_configs())
+        .star_tree_config(hll_grouped_deeper_dim_star_tree_config())
+        .build()
+        .await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    h
+}
+
+/// Two generated segments of the same shape: tenant A, 100 distinct
+/// `bucket` values per segment, but only 10 distinct `session` values
+/// overall — so `DISTINCTCOUNTHLL(session)` must merge sketches, not sum
+/// per-segment estimates.
+pub fn hll_multi_segment_csvs() -> (String, String) {
+    let mut csv1 = String::from("tenant,bucket,session\n");
+    for i in 0..100 {
+        writeln!(csv1, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
+    }
+    let mut csv2 = String::from("tenant,bucket,session\n");
+    for i in 100..200 {
+        writeln!(csv2, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
+    }
+    (csv1, csv2)
+}
+
+pub fn hll_multi_segment_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
+        metric_aggregations: vec![MetricAggregation {
+            column: "session".to_owned(),
+            functions: vec![AggregationFunction::DistinctCountHll],
+        }],
+        max_leaf_records: 10,
+    }
+}
+
+/// The multi-segment HLL fixture with its UDAF registered.
+pub async fn build_hll_multi_segment_harness() -> OptimizationTestHarness {
+    let (csv1, csv2) = hll_multi_segment_csvs();
+    let h = OptimizationTestHarness::builder()
+        .table("t", &csv1)
+        .extra_segment(&csv2)
+        .star_tree_config(hll_multi_segment_star_tree_config())
+        .build()
+        .await;
+    h.ctx
+        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    h
 }

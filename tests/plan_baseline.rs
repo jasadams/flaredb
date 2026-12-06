@@ -48,10 +48,7 @@ mod common;
 
 use common::*;
 
-use std::fmt::Write as _;
-
 use datafusion::physical_plan::displayable;
-use rust_olap::ingestion::transform::{TransformConfig, TransformExpression, TransformFunction};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 
 // ---------------------------------------------------------------------------
@@ -344,13 +341,7 @@ async fn clickstream_indexed_plans() {
 
 #[tokio::test]
 async fn clickstream_partial_index_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .star_tree_config(clickstream_star_tree_config())
-        .skip_index_on_second_segment()
-        .build()
-        .await;
+    let h = build_clickstream_partial_index_harness().await;
     snap(
         &h,
         "partial_index_one_of_two_segments",
@@ -375,11 +366,7 @@ async fn clickstream_no_config_plans() {
 
 #[tokio::test]
 async fn clickstream_missing_index_file_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await;
+    let h = build_indexed_harness().await;
     // Mirror config_without_index_file_optimizer_matches_segments_scan:
     // delete the star-tree index files so every segment scans.
     delete_star_tree_indexes(&h, "t");
@@ -393,12 +380,7 @@ async fn clickstream_missing_index_file_plans() {
 
 #[tokio::test]
 async fn clickstream_metadata_multi_segment_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await;
+    let h = build_clickstream_multi_segment_harness().await;
     snap(&h, "count_star_multi_segment", "SELECT COUNT(*) FROM t").await;
 }
 
@@ -406,12 +388,7 @@ async fn clickstream_metadata_multi_segment_plans() {
 async fn clickstream_star_servable_inverted_plans() {
     // country is BOTH a star-tree split dimension AND inverted-indexed;
     // COUNT(*) is a configured metric, so the query is star-tree-servable.
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .inverted_index_columns(vec!["country".to_owned()])
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await;
+    let h = build_clickstream_star_servable_inverted_harness().await;
     snap(
         &h,
         "star_servable_filtered_count",
@@ -424,13 +401,7 @@ async fn clickstream_star_servable_inverted_plans() {
 async fn fla119_can_prune_non_inverted_plans() {
     // Predicate on `device` (a dimension with NO inverted index) must still
     // take the SegmentQuery path with zero inverted-index loads.
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .star_tree_config(clickstream_star_tree_config())
-        .inverted_index_columns(vec!["country".to_owned()])
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .build()
-        .await;
+    let h = build_clickstream_star_servable_two_segment_harness().await;
     snap(
         &h,
         "device_predicate_non_inverted",
@@ -489,29 +460,7 @@ async fn events_transform_plans() {
 async fn hour_transform_plans() {
     // Mirrors hour_from_timestamp_range_translated_to_dimension_uses_index:
     // HourFromTimestamp transform over EVENTS_CSV.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(vec![TransformConfig::legacy(
-            "event_time",
-            "event_hour",
-            TransformFunction::HourFromTimestamp,
-        )])
-        .star_tree_config(StarTreeConfig {
-            dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
-            metric_aggregations: vec![
-                MetricAggregation {
-                    column: "duration_ms".to_owned(),
-                    functions: vec![AggregationFunction::Sum],
-                },
-                MetricAggregation {
-                    column: "*".to_owned(),
-                    functions: vec![AggregationFunction::Count],
-                },
-            ],
-            max_leaf_records: 2,
-        })
-        .build()
-        .await;
+    let h = build_hour_transform_harness().await;
     snap(
         &h,
         "hour_from_timestamp_range_translated_to_dimension",
@@ -524,31 +473,7 @@ async fn hour_transform_plans() {
 async fn expression_date_format_plans() {
     // Mirrors expression_date_format_range_translated_to_dimension_uses_index:
     // DateFormat transform expression over EVENTS_CSV.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(vec![TransformConfig {
-            derived_column: "event_date".to_owned(),
-            expression: TransformExpression::DateFormat {
-                column: "event_time".to_owned(),
-                pattern: "%Y-%m-%d".to_owned(),
-            },
-        }])
-        .star_tree_config(StarTreeConfig {
-            dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
-            metric_aggregations: vec![
-                MetricAggregation {
-                    column: "duration_ms".to_owned(),
-                    functions: vec![AggregationFunction::Sum],
-                },
-                MetricAggregation {
-                    column: "*".to_owned(),
-                    functions: vec![AggregationFunction::Count],
-                },
-            ],
-            max_leaf_records: 2,
-        })
-        .build()
-        .await;
+    let h = build_date_format_harness().await;
     snap(
         &h,
         "expression_date_format_range_translated_to_dimension",
@@ -562,62 +487,7 @@ async fn hll_grouped_deeper_dim_plans() {
     // Mirrors hll_grouped_deeper_dim_matches_exact_distinct_e2e: generated
     // tenant/date/hour/country fixture, DEEPER dimension grouped while an
     // earlier level is starred.
-    let mut csv = String::from("tenant,event_time,country,session_id,duration_ms\n");
-    let dates = ["2026-05-26", "2026-05-27"];
-    let buckets: [(&str, &str, &[&str]); 4] = [
-        ("10", "US", &["s_us_10_a", "s_us_10_b", "s_us_10_c"]),
-        ("11", "US", &["s_us_11_a", "s_us_11_b", "s_us_11_c"]),
-        ("10", "DE", &["s_de_10_a", "s_de_10_b"]),
-        ("11", "DE", &["s_de_11_a", "s_de_11_b"]),
-    ];
-    for date in dates {
-        for (hour, country, sessions) in buckets {
-            for _ in 0..5 {
-                for s in sessions {
-                    writeln!(csv, "A,{date} {hour}:30:00,{country},{s},100")
-                        .expect("writing to a String cannot fail");
-                }
-            }
-        }
-    }
-
-    let h = OptimizationTestHarness::builder()
-        .table("events", &csv)
-        .transform_configs(vec![
-            TransformConfig::legacy(
-                "event_time",
-                "event_date",
-                TransformFunction::DateFromTimestamp,
-            ),
-            TransformConfig::legacy(
-                "event_time",
-                "event_hour",
-                TransformFunction::HourFromTimestamp,
-            ),
-        ])
-        .star_tree_config(StarTreeConfig {
-            dimensions_split_order: vec![
-                "tenant".to_owned(),
-                "event_date".to_owned(),
-                "event_hour".to_owned(),
-                "country".to_owned(),
-            ],
-            metric_aggregations: vec![
-                MetricAggregation {
-                    column: "*".to_owned(),
-                    functions: vec![AggregationFunction::Count],
-                },
-                MetricAggregation {
-                    column: "session_id".to_owned(),
-                    functions: vec![AggregationFunction::DistinctCountHll],
-                },
-            ],
-            max_leaf_records: 2,
-        })
-        .build()
-        .await;
-    h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    let h = build_hll_grouped_deeper_dim_harness().await;
 
     snap(
         &h,
@@ -640,31 +510,7 @@ async fn hll_multi_segment_distinct_plans() {
     // Mirrors hll_multi_segment_distinct_not_rowcount: two segments, tenant=A,
     // high-cardinality `bucket`, repeated `session` — the plan that must
     // merge per-segment sketches instead of summing row counts.
-    let mut csv1 = String::from("tenant,bucket,session\n");
-    for i in 0..100 {
-        writeln!(csv1, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
-    }
-    let mut csv2 = String::from("tenant,bucket,session\n");
-    for i in 100..200 {
-        writeln!(csv2, "A,b{i},s{}", i % 10).expect("writing to a String cannot fail");
-    }
-
-    let h = OptimizationTestHarness::builder()
-        .table("t", &csv1)
-        .extra_segment(&csv2)
-        .star_tree_config(StarTreeConfig {
-            dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "session".to_owned(),
-                functions: vec![AggregationFunction::DistinctCountHll],
-            }],
-            max_leaf_records: 10,
-        })
-        .build()
-        .await;
-    h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
-
+    let h = build_hll_multi_segment_harness().await;
     snap(
         &h,
         "hll_multi_segment_distinct_not_rowcount",
@@ -709,12 +555,7 @@ async fn inverted_count_star_plans() {
 
 #[tokio::test]
 async fn inverted_count_star_multi_segment_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("inv", INVERTED_CSV)
-        .extra_segment(INVERTED_CSV2)
-        .inverted_index_columns(vec!["tenant_id".to_owned()])
-        .build()
-        .await;
+    let h = build_inverted_index_multi_segment_harness().await;
     snap(
         &h,
         "inverted_count_star_multi_segment",
@@ -794,11 +635,7 @@ async fn range_index_filtered_select_star_plan() {
 
 #[tokio::test]
 async fn topk_pushdown_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("topk", TOPK_CSV_SEG1)
-        .extra_segment(TOPK_CSV_SEG2)
-        .build()
-        .await;
+    let h = build_topk_harness().await;
 
     snap(
         &h,
@@ -834,11 +671,7 @@ async fn topk_pushdown_plans() {
 /// snapshot the executed output text instead — filtered the same way.
 #[tokio::test]
 async fn topk_explain_output_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("topk", TOPK_CSV_SEG1)
-        .extra_segment(TOPK_CSV_SEG2)
-        .build()
-        .await;
+    let h = build_topk_harness().await;
 
     let explain_sql = "EXPLAIN SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
     let batches = h.execute_sql(explain_sql).await;
@@ -1421,12 +1254,7 @@ async fn stats_pruning_plans() {
 #[tokio::test]
 async fn fla119_inverted_dimension_plans() {
     // No star-tree config: COUNT(*) routes via try_inverted_count_star.
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .inverted_index_columns(vec!["country".to_owned()])
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .build()
-        .await;
+    let h = build_clickstream_inverted_two_segment_harness().await;
     snap(
         &h,
         "can_prune_still_loads_inverted_for_inverted_dimension",

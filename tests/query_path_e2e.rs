@@ -15,7 +15,6 @@ use std::sync::{Arc, RwLock};
 
 use datafusion::prelude::*;
 
-use rust_olap::ingestion::transform::{TransformConfig, TransformFunction};
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -244,13 +243,7 @@ async fn index_grouped_with_multiple_aggs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_index_one_of_two_segments() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .star_tree_config(clickstream_star_tree_config())
-        .skip_index_on_second_segment()
-        .build()
-        .await;
+    let h = build_clickstream_partial_index_harness().await;
 
     h.assert_partial_index("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
         .await;
@@ -277,11 +270,7 @@ async fn no_config_optimizer_does_not_match() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_without_index_file_optimizer_matches_segments_scan() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await;
+    let h = build_indexed_harness().await;
 
     // The harness built the index — delete it to simulate a missing file.
     delete_star_tree_indexes(&h, "t");
@@ -377,31 +366,7 @@ async fn translated_range_without_group_by_match_still_uses_index() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hour_from_timestamp_range_translated_to_dimension_uses_index() {
-    let transforms = vec![TransformConfig::legacy(
-        "event_time",
-        "event_hour",
-        TransformFunction::HourFromTimestamp,
-    )];
-    let star_tree = StarTreeConfig {
-        dimensions_split_order: vec!["event_hour".to_owned(), "event_type".to_owned()],
-        metric_aggregations: vec![
-            MetricAggregation {
-                column: "duration_ms".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            },
-            MetricAggregation {
-                column: "*".to_owned(),
-                functions: vec![AggregationFunction::Count],
-            },
-        ],
-        max_leaf_records: 2,
-    };
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(transforms)
-        .star_tree_config(star_tree)
-        .build()
-        .await;
+    let h = build_hour_transform_harness().await;
 
     h.assert_uses_index(
         "SELECT event_hour, SUM(duration_ms) FROM events \
@@ -412,35 +377,7 @@ async fn hour_from_timestamp_range_translated_to_dimension_uses_index() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expression_date_format_range_translated_to_dimension_uses_index() {
-    use rust_olap::ingestion::transform::TransformExpression;
-
-    let transforms = vec![TransformConfig {
-        derived_column: "event_date".to_owned(),
-        expression: TransformExpression::DateFormat {
-            column: "event_time".to_owned(),
-            pattern: "%Y-%m-%d".to_owned(),
-        },
-    }];
-    let star_tree = StarTreeConfig {
-        dimensions_split_order: vec!["event_date".to_owned(), "event_type".to_owned()],
-        metric_aggregations: vec![
-            MetricAggregation {
-                column: "duration_ms".to_owned(),
-                functions: vec![AggregationFunction::Sum],
-            },
-            MetricAggregation {
-                column: "*".to_owned(),
-                functions: vec![AggregationFunction::Count],
-            },
-        ],
-        max_leaf_records: 2,
-    };
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(transforms)
-        .star_tree_config(star_tree)
-        .build()
-        .await;
+    let h = build_date_format_harness().await;
 
     h.assert_uses_index(
         "SELECT event_date, SUM(duration_ms) FROM events \
@@ -550,33 +487,7 @@ async fn hll_multi_segment_distinct_not_rowcount() {
     // that single-segment tests miss.
     use datafusion::arrow::array::Int64Array;
 
-    let mut csv1 = String::from("tenant,bucket,session\n");
-    for i in 0..100 {
-        csv1.push_str(&format!("A,b{i},s{}\n", i % 10));
-    }
-    let mut csv2 = String::from("tenant,bucket,session\n");
-    for i in 100..200 {
-        csv2.push_str(&format!("A,b{i},s{}\n", i % 10));
-    }
-
-    let config = StarTreeConfig {
-        dimensions_split_order: vec!["tenant".to_owned(), "bucket".to_owned()],
-        metric_aggregations: vec![MetricAggregation {
-            column: "session".to_owned(),
-            functions: vec![AggregationFunction::DistinctCountHll],
-        }],
-        max_leaf_records: 10,
-    };
-
-    let h = OptimizationTestHarness::builder()
-        .table("t", &csv1)
-        .extra_segment(&csv2)
-        .star_tree_config(config)
-        .build()
-        .await;
-
-    h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    let h = build_hll_multi_segment_harness().await;
 
     let df = h
         .ctx
@@ -623,68 +534,8 @@ async fn hll_grouped_deeper_dim_matches_exact_distinct_e2e() {
     // (so true distinct per hour is small) and DIFFER across countries (so a
     // scoping failure that merges countries would inflate the count). Many
     // rows per bucket so the buggy "≈ row count" result is unmistakable.
-    let mut csv = String::from("tenant,event_time,country,session_id,duration_ms\n");
-    let dates = ["2026-05-26", "2026-05-27"];
-    // (hour, country) -> its own session set, reused across both dates.
-    let buckets: [(&str, &str, &[&str]); 4] = [
-        ("10", "US", &["s_us_10_a", "s_us_10_b", "s_us_10_c"]),
-        ("11", "US", &["s_us_11_a", "s_us_11_b", "s_us_11_c"]),
-        ("10", "DE", &["s_de_10_a", "s_de_10_b"]),
-        ("11", "DE", &["s_de_11_a", "s_de_11_b"]),
-    ];
-    for date in dates {
-        for (hour, country, sessions) in buckets {
-            // Repeat each bucket's sessions several times → many rows, few distinct.
-            for _ in 0..5 {
-                for s in sessions {
-                    csv.push_str(&format!("A,{date} {hour}:30:00,{country},{s},100\n"));
-                }
-            }
-        }
-    }
-
-    let transforms = vec![
-        TransformConfig::legacy(
-            "event_time",
-            "event_date",
-            TransformFunction::DateFromTimestamp,
-        ),
-        TransformConfig::legacy(
-            "event_time",
-            "event_hour",
-            TransformFunction::HourFromTimestamp,
-        ),
-    ];
-    let config = StarTreeConfig {
-        dimensions_split_order: vec![
-            "tenant".to_owned(),
-            "event_date".to_owned(),
-            "event_hour".to_owned(),
-            "country".to_owned(),
-        ],
-        metric_aggregations: vec![
-            MetricAggregation {
-                column: "*".to_owned(),
-                functions: vec![AggregationFunction::Count],
-            },
-            MetricAggregation {
-                column: "session_id".to_owned(),
-                functions: vec![AggregationFunction::DistinctCountHll],
-            },
-        ],
-        // Small leaf → forces star nodes at intermediate dimensions, which is
-        // what triggers the scoping decision under test.
-        max_leaf_records: 2,
-    };
-
-    let h = OptimizationTestHarness::builder()
-        .table("events", &csv)
-        .transform_configs(transforms)
-        .star_tree_config(config)
-        .build()
-        .await;
-    h.ctx
-        .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    // The fixture itself lives in `common` (FLA-194 final-sweep finding).
+    let h = build_hll_grouped_deeper_dim_harness().await;
 
     // The HLL query must use the star-tree index path (not fall back to scan).
     let hll_sql = "SELECT event_hour, DISTINCTCOUNTHLL(session_id) AS d FROM events \
@@ -806,12 +657,7 @@ async fn metadata_count_star_result_matches_star_tree_path() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_count_star_multi_segment_result_correct() {
     // Build harness with two segments.
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await;
+    let h = build_clickstream_multi_segment_harness().await;
 
     h.assert_metadata_only("SELECT COUNT(*) FROM t").await;
 
@@ -1029,13 +875,7 @@ async fn can_prune_does_not_load_inverted_for_non_inverted_dimension() {
     // Star-tree dimensions: country, device, browser. Inverted index: country
     // ONLY. The predicate below is on `device`, a dimension with no inverted
     // index.
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .star_tree_config(clickstream_star_tree_config())
-        .inverted_index_columns(vec!["country".to_owned()])
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .build()
-        .await;
+    let h = build_clickstream_star_servable_two_segment_harness().await;
 
     let sql = "SELECT browser, SUM(duration_ms) FROM t WHERE device = 'mobile' GROUP BY browser";
     // Must still be rewritten to the SegmentQuery path (pruning runs here).
@@ -1077,12 +917,7 @@ async fn can_prune_does_not_load_inverted_for_non_inverted_dimension() {
 /// `prune_probe_startree_gate::fix_c_*`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn can_prune_still_loads_inverted_for_inverted_dimension() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .inverted_index_columns(vec!["country".to_owned()])
-        .extra_segment(CLICKSTREAM_BATCH2)
-        .build()
-        .await;
+    let h = build_clickstream_inverted_two_segment_harness().await;
 
     // `country = 'MX'` is absent from every segment but lies WITHIN the column's
     // byte-range stats [BR, US], so stats pruning cannot short the path — the
@@ -1194,12 +1029,7 @@ async fn inverted_count_star_absent_value_returns_zero() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inverted_count_star_multi_segment() {
     // Two segments, both with inverted indexes on tenant_id.
-    let h = OptimizationTestHarness::builder()
-        .table("inv", INVERTED_CSV)
-        .extra_segment(INVERTED_CSV2)
-        .inverted_index_columns(vec!["tenant_id".to_owned()])
-        .build()
-        .await;
+    let h = build_inverted_index_multi_segment_harness().await;
 
     let sql = "SELECT COUNT(*) FROM inv WHERE tenant_id = 'acme'";
     h.assert_inverted_count(sql).await;
@@ -1238,12 +1068,7 @@ async fn inverted_count_star_multi_segment() {
 /// path and the expensive `build_filter()` is short-circuited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startree_servable_filtered_count_not_inverted_count_path() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", CLICKSTREAM_CSV)
-        .inverted_index_columns(vec!["country".to_owned()])
-        .star_tree_config(clickstream_star_tree_config())
-        .build()
-        .await;
+    let h = build_clickstream_star_servable_inverted_harness().await;
 
     // country='US' is a star-tree split dimension AND inverted-indexed; with
     // COUNT(*) a configured metric the query is fully star-tree-servable, so it
@@ -1270,11 +1095,7 @@ async fn topk_pushdown_results_match_expected_order() {
 
     // Build a two-segment harness — no star-tree config needed; TopK pushdown
     // is a physical optimizer that applies to any multi-partition sort+limit.
-    let h = OptimizationTestHarness::builder()
-        .table("topk", TOPK_CSV_SEG1)
-        .extra_segment(TOPK_CSV_SEG2)
-        .build()
-        .await;
+    let h = build_topk_harness().await;
 
     // --- ASC LIMIT 3: expect the 3 lowest values (10, 20, 30) ---
     let asc_sql = "SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
