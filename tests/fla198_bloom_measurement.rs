@@ -850,18 +850,26 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
 
 /// Print one cost table: per lookup and arm, the ticket's columns.
 fn print_cost_table(costs: &std::collections::HashMap<(Lookup, &'static str), Measurement>) {
-    println!("  lookup   | arm    | req  | bytes      | segments | plan      | exec");
+    println!(
+        "  lookup   | arm    | req  | bytes      | footer | bloom (bytes)      | data       | seg | plan      | exec"
+    );
     for lookup in Lookup::ALL {
         for arm in ["today", "native"] {
             let Some(m) = costs.get(&(lookup, arm)) else {
                 continue;
             };
             println!(
-                "  {:<8} | {:<6} | {:>4} | {:>10} | {:>8} | {:>9?} | {:?}",
+                "  {:<8} | {:<6} | {:>4} | {:>10} | {:>6} | {:>4} ({:>9}) | {:>4} ({:>9}) | {:>3} | \
+                 {:>9?} | {:?}",
                 lookup.label(),
                 arm,
                 m.requests,
                 m.bytes,
+                m.footer_requests,
+                m.bloom_requests,
+                m.bloom_bytes,
+                m.data_requests,
+                m.data_bytes,
                 m.segments_opened,
                 m.planning,
                 m.execution,
