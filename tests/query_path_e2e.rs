@@ -277,8 +277,6 @@ async fn no_config_optimizer_does_not_match() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_without_index_file_optimizer_matches_segments_scan() {
-    use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-
     let h = OptimizationTestHarness::builder()
         .table("t", CLICKSTREAM_CSV)
         .star_tree_config(clickstream_star_tree_config())
@@ -286,14 +284,7 @@ async fn config_without_index_file_optimizer_matches_segments_scan() {
         .await;
 
     // The harness built the index — delete it to simulate a missing file.
-    let data_dir = h.tmp_dir.path().join("data");
-    for entry in std::fs::read_dir(data_dir.join("tables").join("t")).unwrap() {
-        let seg_dir = entry.unwrap().path();
-        let idx_path = seg_dir.join(STAR_TREE_INDEX_FILENAME);
-        if idx_path.exists() {
-            std::fs::remove_file(&idx_path).unwrap();
-        }
-    }
+    delete_star_tree_indexes(&h, "t");
 
     let info = h
         .query_path("SELECT country, SUM(duration_ms) FROM t GROUP BY country")
@@ -1792,13 +1783,7 @@ async fn fla93_misaligned_bound_filters_mutable_segment_rows_exactly() {
     // with a misaligned bound. `event_time > '09:10:00'` matches only the
     // 09:40 mutable row → count 1, sum 64. All immutable rows are earlier.
     // Pre-fix: `event_hour > '2026-06-10 09'` matched nothing → count 0.
-    let h = OptimizationTestHarness::builder()
-        .table("events", FLA93_EVENTS_CSV)
-        .transform_configs(fla93_transform_configs())
-        .star_tree_config(fla93_star_tree_config())
-        .mutable_segment(FLA93_MUTABLE_ROWS)
-        .build()
-        .await;
+    let h = build_fla93_mutable_harness(false).await;
 
     let count = fla90_scalar_i64(
         &h.execute_sql("SELECT COUNT(*) FROM events WHERE event_time > '2026-06-10 09:10:00'")
@@ -1825,13 +1810,7 @@ async fn fla103_fanout_agg_snapshot_built_at_most_once_across_repeat_queries() {
     // counter as the FLA-97 full-schema snapshot cache. Running the same
     // aggregation twice through a production-configured SessionContext must
     // build the fan-out snapshot at most once, with identical results.
-    let h = OptimizationTestHarness::builder()
-        .table("events", FLA93_EVENTS_CSV)
-        .transform_configs(fla93_transform_configs())
-        .star_tree_config(fla93_star_tree_config())
-        .mutable_segment(FLA93_MUTABLE_ROWS)
-        .build()
-        .await;
+    let h = build_fla93_mutable_harness(false).await;
     let seg = h
         .mutable_segment
         .as_ref()
@@ -2810,14 +2789,7 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla189_managed_derived_hour_index_and_hot_full_schema() {
-    let h = OptimizationTestHarness::builder()
-        .managed()
-        .table("events", FLA93_EVENTS_CSV)
-        .transform_configs(fla93_transform_configs())
-        .star_tree_config(fla93_star_tree_config())
-        .mutable_segment(FLA93_MUTABLE_ROWS)
-        .build()
-        .await;
+    let h = build_fla93_mutable_harness(true).await;
     let sql = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-06-10 07' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
     let info = h.query_path(sql).await;
     assert_eq!(info.path, QueryPath::SegmentQuery);
@@ -2949,16 +2921,7 @@ async fn fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed
             builder = builder.managed();
         }
         let h = builder.build().await;
-        let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-            .id
-            .clone();
-        let path = h
-            .tmp_dir
-            .path()
-            .join("data/tables/t")
-            .join(id)
-            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
-        std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+        install_legacy_star_tree_index(&h);
         let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
         h.assert_scan_fallback(sql).await;
         assert_eq!(
@@ -3449,17 +3412,7 @@ async fn fla191_managed_cube_min_diagnostic_uses_raw_path() {
         .mutable_segment("")
         .build()
         .await;
-    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-        .id
-        .clone();
-    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
-    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
-        .unwrap();
-    std::fs::copy(
-        fla191_fixture("legacy-cube.parquet"),
-        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
-    )
-    .unwrap();
+    install_legacy_cube_index(&h);
     let sql = "SELECT MIN(duration_ms) FROM t WHERE country = 'US'";
     let path = h.query_path(sql).await;
     assert_eq!(path.path, QueryPath::SegmentQuery);
@@ -3597,30 +3550,7 @@ async fn fla191_mixed_legacy_files_do_not_share_nonnull_proof() {
             builder = builder.managed();
         }
         let h = builder.build().await;
-        let ids: Vec<_> = h
-            .catalog
-            .read()
-            .unwrap()
-            .get_table("t")
-            .unwrap()
-            .segments()
-            .iter()
-            .map(|segment| segment.id.clone())
-            .collect();
-        for (id, fixture) in ids
-            .iter()
-            .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
-        {
-            std::fs::copy(
-                fla191_fixture(fixture),
-                h.tmp_dir
-                    .path()
-                    .join("data/tables/t")
-                    .join(id)
-                    .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
-            )
-            .unwrap();
-        }
+        install_mixed_legacy_indexes(&h);
         let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
         let path = h.query_path(sql).await;
         assert_eq!(path.path, QueryPath::SegmentQuery);

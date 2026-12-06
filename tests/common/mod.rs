@@ -1259,9 +1259,25 @@ pub fn fla90_star_tree_config() -> StarTreeConfig {
     }
 }
 
-pub async fn build_fla90_scan_harness() -> OptimizationTestHarness {
-    use rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+/// Delete the star-tree index files for `table` so every segment scans.
+/// Shared by `query_path_e2e.rs`, `plan_baseline.rs`, and
+/// [`build_fla90_scan_harness`] (FLA-194 round-2 finding 4: the copies had
+/// drifted into three places).
+pub fn delete_star_tree_indexes(h: &OptimizationTestHarness, table: &str) {
+    for entry in std::fs::read_dir(h.tmp_dir.path().join("data").join("tables").join(table))
+        .expect("read segment dirs")
+    {
+        let idx = entry
+            .expect("dir entry")
+            .path()
+            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+        if idx.exists() {
+            std::fs::remove_file(idx).expect("remove star-tree index");
+        }
+    }
+}
 
+pub async fn build_fla90_scan_harness() -> OptimizationTestHarness {
     let h = OptimizationTestHarness::builder()
         .table("events", &fla90_events_csv())
         .transform_configs(vec![TransformConfig::legacy(
@@ -1276,13 +1292,7 @@ pub async fn build_fla90_scan_harness() -> OptimizationTestHarness {
     h.ctx
         .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
 
-    let data_dir = h.tmp_dir.path().join("data");
-    for entry in std::fs::read_dir(data_dir.join("tables").join("events")).unwrap() {
-        let idx_path = entry.unwrap().path().join(STAR_TREE_INDEX_FILENAME);
-        if idx_path.exists() {
-            std::fs::remove_file(&idx_path).unwrap();
-        }
-    }
+    delete_star_tree_indexes(&h, "events");
 
     h
 }
@@ -1349,6 +1359,24 @@ event_time,event_type,user_id,duration_ms,event_hour
 2026-06-10 09:05:00,click,7,32,2026-06-10 09
 2026-06-10 09:40:00,view,8,64,2026-06-10 09
 ";
+
+/// FLA-93 fixture WITH a live mutable segment — the harness of
+/// `fla93_misaligned_bound_filters_mutable_segment_rows_exactly`, FLA-103,
+/// the FLA-189 derived-hour full-schema test, and the plan baseline's
+/// mutable-segment cases (FLA-194 round-2 finding 4: the copies lived in
+/// `query_path_e2e.rs` and `plan_baseline.rs`). `managed` selects the
+/// production admission path (Linux-only `BoottimeClock`).
+pub async fn build_fla93_mutable_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("events", FLA93_EVENTS_CSV)
+        .transform_configs(fla93_transform_configs())
+        .star_tree_config(fla93_star_tree_config())
+        .mutable_segment(FLA93_MUTABLE_ROWS);
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
 
 pub const RANGE_INDEX_CSV: &str = "\
 tenant_id,event_type,value
@@ -1554,4 +1582,71 @@ pub fn fla191_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/fla191")
         .join(name)
+}
+
+/// Install the genuine legacy star-tree index (the FLA-191 fixture whose
+/// precomputed COUNT(column) state is wrong) on segment 0 of table `t`,
+/// exactly like
+/// `fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed`:
+/// native COUNT over a legacy index must scan, other metrics stay
+/// accelerated. Shared with the plan baseline (FLA-194 round-2 finding 4).
+pub fn install_legacy_star_tree_index(h: &OptimizationTestHarness) {
+    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    let path = h
+        .tmp_dir
+        .path()
+        .join("data/tables/t")
+        .join(id)
+        .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
+    std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+}
+
+/// Replace segment 0's star-tree index with the legacy cube index — the
+/// FLA-191 cube-min diagnostic: a legacy cube index cannot certify MIN
+/// semantics, so the native planner must fall back to the raw reader.
+pub fn install_legacy_cube_index(h: &OptimizationTestHarness) {
+    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
+        .id
+        .clone();
+    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
+    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
+        .unwrap();
+    std::fs::copy(
+        fla191_fixture("legacy-cube.parquet"),
+        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
+    )
+    .unwrap();
+}
+
+/// Install the mixed legacy pair on table `t`: segment 0's legacy index
+/// proves `duration_ms` non-NULL and segment 1's does not; neither may bless
+/// the other
+/// (`fla191_mixed_legacy_files_do_not_share_nonnull_proof`).
+pub fn install_mixed_legacy_indexes(h: &OptimizationTestHarness) {
+    let ids: Vec<_> = h
+        .catalog
+        .read()
+        .unwrap()
+        .get_table("t")
+        .unwrap()
+        .segments()
+        .iter()
+        .map(|segment| segment.id.clone())
+        .collect();
+    for (id, fixture) in ids
+        .iter()
+        .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
+    {
+        std::fs::copy(
+            fla191_fixture(fixture),
+            h.tmp_dir
+                .path()
+                .join("data/tables/t")
+                .join(id)
+                .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
+        )
+        .unwrap();
+    }
 }

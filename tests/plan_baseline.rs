@@ -460,21 +460,6 @@ async fn fla119_can_prune_non_inverted_plans() {
     .await;
 }
 
-/// Delete the star-tree index files for `table` so every segment scans.
-fn delete_star_tree_indexes(h: &OptimizationTestHarness, table: &str) {
-    for entry in std::fs::read_dir(h.tmp_dir.path().join("data").join("tables").join(table))
-        .expect("read segment dirs")
-    {
-        let idx = entry
-            .expect("dir entry")
-            .path()
-            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
-        if idx.exists() {
-            std::fs::remove_file(idx).expect("remove star-tree index");
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Corpus: events transform fixtures (DATE_FROM_TIMESTAMP / HourFromTimestamp /
 // DateFormat expressions)
@@ -1144,25 +1129,12 @@ async fn fla93_count_sum_matrix_plans() {
     .await;
 }
 
-/// FLA-93 fixture WITH a live mutable segment — the harness of
-/// `fla93_misaligned_bound_filters_mutable_segment_rows_exactly`, FLA-103,
-/// and the FLA-189 derived-hour full-schema test.
-async fn build_fla93_mutable_harness() -> OptimizationTestHarness {
-    OptimizationTestHarness::builder()
-        .table("events", FLA93_EVENTS_CSV)
-        .transform_configs(fla93_transform_configs())
-        .star_tree_config(fla93_star_tree_config())
-        .mutable_segment(FLA93_MUTABLE_ROWS)
-        .build()
-        .await
-}
-
 #[tokio::test]
 async fn fla93_mutable_segment_plans() {
     // qpe: fla93_misaligned_bound_filters_mutable_segment_rows_exactly — a
     // misaligned bound over immutable + mutable rows: the union plan must
     // filter the mutable rows exactly.
-    let h = build_fla93_mutable_harness().await;
+    let h = build_fla93_mutable_harness(false).await;
     snap(
         &h,
         "fla93_misaligned_bound_filters_mutable_segment_rows_exactly_count",
@@ -1181,7 +1153,7 @@ async fn fla93_mutable_segment_plans() {
 async fn fla103_fanout_grouped_count_plan() {
     // qpe: fla103_fanout_agg_snapshot_built_at_most_once_across_repeat_queries
     // — the grouped COUNT over the mutable-segment fan-out path.
-    let h = build_fla93_mutable_harness().await;
+    let h = build_fla93_mutable_harness(false).await;
     snap(
         &h,
         "fla103_fanout_agg_grouped_count",
@@ -1606,7 +1578,7 @@ async fn fla189_derived_hour_plans() {
     // derived `event_hour` dimension over the FLA-93 fixture WITH a mutable
     // segment (unmanaged variant; the managed case follows under the same
     // fixture).
-    let h = build_fla93_mutable_harness().await;
+    let h = build_fla93_mutable_harness(false).await;
     snap(
         &h,
         "fla189_derived_hour_index_and_hot_full_schema",
@@ -1651,16 +1623,7 @@ async fn fla191_genuine_legacy_native_count_scans_plans() {
     // Install the legacy star-tree index on segment 0, exactly like the
     // e2e test: native COUNT over a legacy index must scan, other metrics
     // stay accelerated.
-    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-        .id
-        .clone();
-    let path = h
-        .tmp_dir
-        .path()
-        .join("data/tables/t")
-        .join(id)
-        .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
-    std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+    install_legacy_star_tree_index(&h);
 
     snap(
         &h,
@@ -1690,17 +1653,7 @@ async fn fla191_cube_min_diagnostic_plan() {
         .mutable_segment("")
         .build()
         .await;
-    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-        .id
-        .clone();
-    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
-    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
-        .unwrap();
-    std::fs::copy(
-        fla191_fixture("legacy-cube.parquet"),
-        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
-    )
-    .unwrap();
+    install_legacy_cube_index(&h);
     snap(
         &h,
         "fla191_cube_min_diagnostic_uses_raw_path",
@@ -1724,30 +1677,7 @@ async fn fla191_mixed_legacy_plans() {
         .star_tree_config(fla191_config())
         .build()
         .await;
-    let ids: Vec<_> = h
-        .catalog
-        .read()
-        .unwrap()
-        .get_table("t")
-        .unwrap()
-        .segments()
-        .iter()
-        .map(|segment| segment.id.clone())
-        .collect();
-    for (id, fixture) in ids
-        .iter()
-        .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
-    {
-        std::fs::copy(
-            fla191_fixture(fixture),
-            h.tmp_dir
-                .path()
-                .join("data/tables/t")
-                .join(id)
-                .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
-        )
-        .unwrap();
-    }
+    install_mixed_legacy_indexes(&h);
     snap(
         &h,
         "fla191_mixed_legacy_files_do_not_share_nonnull_proof",
@@ -2008,14 +1938,7 @@ mod managed_path_plans {
     /// fla189_managed_derived_hour_index_and_hot_full_schema).
     #[tokio::test]
     async fn managed_derived_hour_full_schema_plans() {
-        let h = OptimizationTestHarness::builder()
-            .managed()
-            .table("events", FLA93_EVENTS_CSV)
-            .transform_configs(fla93_transform_configs())
-            .star_tree_config(fla93_star_tree_config())
-            .mutable_segment(FLA93_MUTABLE_ROWS)
-            .build()
-            .await;
+        let h = build_fla93_mutable_harness(true).await;
         snap(
             &h,
             "managed_derived_hour_index_and_hot_full_schema",
@@ -2055,16 +1978,7 @@ mod managed_path_plans {
             .mutable_segment(FLA191_HOT)
             .build()
             .await;
-        let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-            .id
-            .clone();
-        let path = h
-            .tmp_dir
-            .path()
-            .join("data/tables/t")
-            .join(id)
-            .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
-        std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
+        install_legacy_star_tree_index(&h);
         snap(
             &h,
             "managed_genuine_legacy_native_count_scans",
@@ -2087,30 +2001,7 @@ mod managed_path_plans {
             .star_tree_config(fla191_config())
             .build()
             .await;
-        let ids: Vec<_> = h
-            .catalog
-            .read()
-            .unwrap()
-            .get_table("t")
-            .unwrap()
-            .segments()
-            .iter()
-            .map(|segment| segment.id.clone())
-            .collect();
-        for (id, fixture) in ids
-            .iter()
-            .zip(["legacy-nonnull-star-tree.idx", "legacy-star-tree.idx"])
-        {
-            std::fs::copy(
-                fla191_fixture(fixture),
-                h.tmp_dir
-                    .path()
-                    .join("data/tables/t")
-                    .join(id)
-                    .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
-            )
-            .unwrap();
-        }
+        install_mixed_legacy_indexes(&h);
         snap(
             &h,
             "managed_mixed_legacy_files_do_not_share_nonnull_proof",
@@ -2130,19 +2021,7 @@ mod managed_path_plans {
             .mutable_segment("")
             .build()
             .await;
-        let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-            .id
-            .clone();
-        let directory = h.tmp_dir.path().join("data/tables/t").join(id);
-        std::fs::remove_file(
-            directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME),
-        )
-        .unwrap();
-        std::fs::copy(
-            fla191_fixture("legacy-cube.parquet"),
-            directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
-        )
-        .unwrap();
+        install_legacy_cube_index(&h);
         snap(
             &h,
             "managed_cube_min_diagnostic_uses_raw_path",
