@@ -212,7 +212,13 @@ coverage including restart.
 - Snapshots: introduce `TableSnapshot` with atomic swap; delete the publication fence,
   `managed_query.rs` and the `*_unfenced` API family.
 - File lifetime: pin Iceberg snapshots; delete `reader_retirement.rs`, `owned_recovery.rs`,
-  `owned_retirement.rs` and most of `file_lifetime.rs`.
+  `owned_retirement.rs` and most of `file_lifetime.rs`. `storage_drop.rs` is not in any
+  deletion list and still depends on them: it imports
+  `reader_retirement::{RetirementRoot, RetirementState, prepare_writer_root}`
+  (`storage_drop.rs:5`) and calls `file_lifetime::with_local_mutation` and
+  `owned_retirement::journal_owned_drop`, so `DROP TABLE` (reached from
+  `repl/commands/table.rs:63` and `main.rs:306`) must be re-based onto publish-DROP plus
+  snapshot expiry in this same phase.
 - Re-evaluate the vendored `iceberg-rust` patch once its hooks have fewer callers.
 
 Done when: a concurrent ingest-and-query test shows no double count, no dip and no retry
