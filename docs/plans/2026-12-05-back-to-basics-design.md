@@ -253,7 +253,7 @@ ingest holds a bounded number of data files.
 
 | Question | Why it matters | What is known |
 |---|---|---|
-| Does DataFusion's `FileMetadataCache` key correctly for versioned S3 objects and files whose footer size changes? | Decides whether `parquet_metadata_cache.rs` (2.6k lines) can go | Not checked. FLA-120 was a footer-size drift bug. |
+| Does DataFusion's `FileMetadataCache` key correctly for versioned S3 objects and files whose footer size changes? | Decides whether `parquet_metadata_cache.rs` (2.6k lines) can go | **Answered 2026-12-06: replace with listed gaps.** DataFusion caches the footer on a repeated query and reloads it when size or last-modified changes, so the plain local and fixed-object cases work. It does **not** hold the FLA-120 guarantee without a caller-supplied live `HEAD`, it discards the page indexes it fetches, its key is the bare object path (no store authority), and its validation ignores `e_tag`/`version`. Table, prototype numbers and recommendation: [Footer cache](#footer-cache-fla-196). |
 | Does `TopKPushdown` change any plan today? | Decides whether it is deleted in Phase 1 or 4 | DataFusion 55's Parquet source applies TopK dynamic filters at file-open time. |
 | Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | **Answered 2026-12-06: shrunk, not dropped — see [the vendored patch after the reset](#the-vendored-patch-after-the-reset).** Lease admission, prepared admission, the retirement reference constructor and exact-id expiry lose their last caller in Phase 3; the footer and decoded-column cache seams, the upsert row selection and a one-line panic fix stay. The fork itself cannot go while FlareDB is on DataFusion 55: no released `iceberg-rust`/`iceberg-datafusion` accepts it. |
 | Is native Parquet bloom-on-read acceptable on S3 once footers are cached? | Decides whether custom plan-time bloom pruning stays | FLA-132 turned it off because it was uncached. Assume custom pruning stays. |
@@ -428,6 +428,86 @@ This answers the question: the patch shrinks by about a quarter (549 to about 40
 production lines) and loses all its lease/retirement machinery, but it cannot be dropped
 until FlareDB is on a `datafusion-iceberg` release, and a rewrite/overwrite action is
 still an open upstream gap for Phase 5.
+
+### Footer cache (FLA-196)
+
+Read from `src/parquet_metadata_cache.rs` (2,651 lines) and its callers at `c109d80`;
+verified against `datafusion-execution` 55.1.0 and `datafusion-datasource-parquet`
+55.1.0 source in the cargo registry, and by a prototype on
+`feature/fla-196-datafusion-cache-prototype` (`5cde1b2`, never merged) that routes the
+native `SegmentTable` scan through the `RuntimeEnv` cache manager.
+
+DataFusion's pieces are: `CacheManager::get_file_metadata_cache`
+(`cache_manager.rs:402`) returning `FileMetadataCache = dyn Cache<Path,
+CachedFileMetadataEntry>` (`:90`); `CachedFileMetadataEntry::is_valid_for`, which
+compares size and last-modified only (`:284-287`); a byte-bounded LRU
+`DefaultCache` (`default_cache.rs:97-150`) with a 50 MiB default
+(`cache_manager.rs:38`); `DFParquetMetadata::fetch_metadata` (`metadata.rs:188-242`),
+which checks that cache, loads page indexes separately on a hit when the caller wants
+them (`:228-234`), and caches the result (`:274-285`); and
+`datafusion-datasource-parquet::CachedParquetFileReaderFactory` (`reader.rs:122-163`),
+which feeds `ParquetFileReader` and its cache (`:273-295`).
+
+| Requirement our cache meets | Where it is today | DataFusion 55.1 covers it? |
+|---|---|---|
+| **Local key**: absolute path, validated on every lookup by size + mtime, so a compaction/retention replacement invalidates | `CacheKey::Local`, `parquet_metadata_cache.rs:61-62,110-166,362-427` | **Yes.** Key is the object path (`cache_manager.rs:90`); validation is size + last_modified (`:284-287`); `DefaultCache` is LRU with byte accounting (`default_cache.rs:97-150`). The prototype's local path stats the file to build `ObjectMeta`, which is what the validation needs. |
+| **Native/versioned key**: authority + path + size + last_modified + `e_tag` + `version`, plus the reader's decode options and requested index coverage, so two generations or two buckets never share a footer | `CacheKey::Configured`, `parquet_metadata_cache.rs:274-324` | **No.** The key is the bare object path (`cache_manager.rs:90`); validation ignores `e_tag` and `version` (`:284-287`). Measured: an entry whose e_tag and version changed but size and mtime did not is reported valid. A single-bucket deployment does not collide, but the cache cannot tell a replaced versioned object from the original. |
+| **Store authority in the key**, so two buckets holding different objects at the same relative path never serve each other's footer | `store_authority` composed into the key, `parquet_metadata_cache.rs:543-554,685-688`; test `immutable_footer_cache_key_is_bucket_qualified` (`src/table_provider.rs:2207`) | **No.** Measured on the prototype: two buckets, one relative path, one `RuntimeEnv` → `entries=1`, key `tables/cities/shared/data.parquet`, 2 footer reads per bucket alternating. DataFusion keeps one slot and thrashes. |
+| **Page indexes cached with the footer** and upgraded without re-reading the footer | `get_or_load_versioned`, `parquet_metadata_cache.rs:300-324`; policy-qualified key `:300-302`; tests `required_page_indexes_upgrade_cached_footer_without_rereading_it`, `actual_segment_table_selective_sql_reuses_page_indexes_with_zero_or_enabled_decoded_budget` | **No.** The scan asks `get_metadata` for `PageIndexPolicy::Skip` (`opener/mod.rs:909-910`), so the footer is cached but the index never is; when pruning needs the index, DataFusion's opener loads it through `load_page_index` (`opener/mod.rs:1198,1715-1741`) using `ParquetMetaDataReader` directly, which never writes the upgraded metadata back. `DFParquetMetadata`'s own hit path does the same (`metadata.rs:228-234` → `:348-360`). Measured: warm filtered query, page index off → 169 warm bytes; on → 294, the extra `236..361` being index coverage refetched every query. |
+| **FLA-120 footer-size drift**: cold footer offset comes from a live `HEAD`, never the catalog `size_bytes`, so an object replaced at the same key with a different size still reads correctly | `get_or_load_native` / `get_or_load_immutable`, `parquet_metadata_cache.rs:258-268,446-489`; `tests/fla120_s3_footer_size_drift_e2e.rs` | **Only if the caller supplies it.** `fetch_metadata_from_store` derives the footer offset from `self.object_meta.size` (`metadata.rs:293`), i.e. whatever the caller put in `PartitionedFile`. The stock `ParquetFileReader::get_metadata` uses `partitioned_file.object_meta` verbatim (`reader.rs:273`). Measured: wiring DataFusion's factory with the catalog size **fails** `tests/fla120_s3_footer_size_drift_e2e.rs` at its `post-restart SUM(score)` assertion; adding one `HEAD` per file per planned scan makes it pass. |
+| **Bounded memory and eviction** | entry-count LRU, `parquet_metadata_cache.rs:43-47,183-227` | **Better.** Byte-bounded LRU under `CacheManagerConfig::metadata_cache_limit` (`cache_manager.rs:38,357-363`), with real `ParquetMetaData::memory_size()` accounting (`metadata.rs:943-945`). Our cache bounds by entry count, not bytes. |
+| **Miss counting for tests** (`miss_count`, `entry_count`) | `parquet_metadata_cache.rs:40,511-518` | **Partly.** `Cache::list_entries` gives hits and sizes (`default_cache.rs:278-292`) but there is no miss counter; a counting store is the replacement probe (used in the prototype). |
+| **Invalidation after compaction/retention/recovery swaps a file** | `ParquetMetadataCache::invalidate` called from `compaction.rs:333,1288,1674`, `retention.rs:218`, `recovery.rs:771` | **Different mechanism.** DataFusion invalidates implicitly by size/mtime validation, so the five explicit calls go away — but only where the caller can supply reliable live identity. For a same-size rewrite within the same second, validation cannot see the change and the explicit call is the only safety. |
+| **`enable_page_index` prefetch only for filtered scans** | `with_page_index_prefetch`, `parquet_metadata_cache.rs:636-639,840-849`, `table_provider.rs:614-615` | **No policy of its own.** Where the caller passes no policy, DataFusion fetches the index whenever a cache is configured (`metadata.rs:245-258`) — the file-metadata inference paths. Where the caller asks for `Skip`, the opener fetches it later on its own, uncached path. Neither matches "prefetch only when the filter needs it, and keep what you fetched". |
+| **Encryption bypass** (encrypted readers never enter the metadata cache) | `:284-288,841-846`; Iceberg: `metadata_hooks.rs:404-406` | **Yes.** `cache_metadata` is false when `parquet_encryption` is on and decryption properties are present (`metadata.rs:207-208`). The feature is off in this build, so today it caches unconditionally. |
+| **Iceberg configured-reader hook** (cache keyed by authority + path + size + data sequence + schema + lease + full reader options) | `get_or_load_reader`, `parquet_metadata_cache.rs:229-255`; `CachedIcebergReader`, `metadata_hooks.rs:382-422` | **No.** Iceberg hands us its own `AsyncFileReader`; DataFusion's cache lives inside `ParquetFileReader`, which wraps an `ObjectStore` + `PartitionedFile`, so it cannot wrap or replace Iceberg's reader. The hook would need Iceberg to go through DataFusion's reader path. |
+| **Access-plan footer load that is guaranteed to warm the same entry the scan reads** | `table_provider.rs:669-682` calls `load_scan_footer` on the shared key | **Partly.** Calling `DFParquetMetadata::fetch_metadata` with `PageIndexPolicy::Skip` writes the same entry the scan later hits, which the prototype does. It costs one extra lookup but no extra I/O. |
+
+**Prototype results.** `tests/fla196_datafusion_cache_prototype.rs` on
+`feature/fla-196-datafusion-cache-prototype` (`5cde1b2`, from `c109d80`), counting
+`ObjectStore` wrapper around `InMemory`, S3-shaped segments:
+
+| Probe | Result |
+|---|---|
+| Repeated identical query, footer range reads | query 1: ≥1; queries 2 and 3: **0**. The footer cache works for the plain case. |
+| Same-key object replaced, size+mtime change | stale entry rejected, replacement's 3 rows read, ≥1 footer read. FLA-120 *shape* works **when identity is live**. |
+| Same-key replacement with catalog size only (no HEAD) | `tests/fla120_s3_footer_size_drift_e2e.rs` **fails** at `post-restart SUM(score)` — DataFusion trusts the caller's `ObjectMeta.size`. The HEAD must be added. |
+| Warm filtered query, page index off vs on | 169 vs 294 warm bytes; the extra `236..361` is index coverage refetched every query. |
+| Two buckets, one relative path, one `RuntimeEnv` | `entries=1`, 2 footer reads per bucket alternating. |
+| `is_valid_for` with changed `e_tag` and `version`, same size+mtime | **true** — validation is size + last_modified only. |
+| Existing suites on the prototype | `fla120_s3_footer_size_drift_e2e`: pass (with the added HEAD). `parquet_metadata_cache` unit tests: 20 pass, 5 fail. `table_provider` unit tests: 41 pass, 2 fail. `selective_scan_cache_e2e`, `native_cached_lifetime`, `segment_pruning_e2e`: pass. `decoded_column_cache_e2e`: same 4 pre-existing failures as the base branch. |
+
+The 7 failing unit tests are the old cache's own assertions: 5 check
+`ParquetMetadataCache::miss_count`/`entry_count`, which no longer exist on the
+prototype path, and 2 (`native_selective_datafusion_scan_reuses_prefetched_page_indexes`,
+`actual_segment_table_selective_sql_reuses_page_indexes_...`) assert warm runs retain
+page indexes — the gap measured above, not a test defect.
+
+**Recommendation: replace with listed gaps, in two steps.**
+
+1. **Replace the footer load, keep an identity layer.** Delete the four key modes, the
+   reader factories and the LRU from `parquet_metadata_cache.rs` and load footers
+   through `DFParquetMetadata` + the `RuntimeEnv` `FileMetadataCache`. Keep a small
+   piece that gives each `PartitionedFile` live identity — one `HEAD` (remote) or
+   `stat` (local) per file per planned scan, which is what FLA-120 needs and what the
+   prototype proves. That also removes the five explicit `invalidate` calls, because
+   validation replaces them. Budgeted work: a per-scan HEAD fan-out bounded by
+   `max_concurrent_segment_scans()` (it does not exist today, `get_or_load_native`
+   does one `HEAD` per cold load only), plus either accepting loss of the e_tag/version
+   distinction or recording it as an accepted risk for single-bucket deployments.
+2. **Do not move the Iceberg hook or page indexes onto it yet.** `get_or_load_reader`
+   wraps an Iceberg-provided `AsyncFileReader` and cannot route through
+   `ParquetFileReader`; the page-index retention gap is a DataFusion limitation
+   (`metadata.rs:348-360` never writes back). Either keep those two behaviours in a
+   much smaller module, or upstream the write-back and re-evaluate. Net line saving
+   from step 1 is most of the file; the Iceberg hook and a page-index cache are what
+   remain. This answers the deferral in [the vendored patch after the
+   reset](#the-vendored-patch-after-the-reset): the footer-cache half of `wrap_reader`
+   and `CachedIcebergReader` does **not** lose its purpose to DataFusion's cache, so the
+   vendored patch's cache seam stays on current evidence.
+
+If step 1 is deferred, keep the existing cache: the only requirement it fails that
+DataFusion meets better is byte-bounded memory.
 
 ## Open decisions
 
