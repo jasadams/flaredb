@@ -16,36 +16,37 @@
 //! disabled the native path because it appeared to cost uncached object-store
 //! reads; this suite puts numbers on that.
 //!
-//! # Why the two arms are measured with two instruments
+//! # How the two arms are configured and measured
 //!
-//! The arms do their bloom work in different layers, so no single probe can see
-//! both from a test:
+//! Both arms run the **real production provider** (`SegmentTable`), and differ
+//! in exactly two session fields, carried by
+//! `rust_olap::scan_bloom_policy::ScanBloomPolicy`:
 //!
-//! - **Native arm** (`bloom_filter_on_read = true`): bloom bitsets are fetched
-//!   during *execution*, by `DataFusion`'s parquet opener, through the object
-//!   store resolved from the session `RuntimeEnv`. A counting `ObjectStore`
-//!   registered on the session sees every one of those reads.
-//! - **Today's arm** (custom plan-time pruning, native off): bloom bitsets are
-//!   fetched during *planning*, in `ParquetSegment::ensure_bloom`, through
-//!   `object_storage::build_object_store`, which is a private process-global
-//!   store cache — deliberately not the `RuntimeEnv` store. A
-//!   session-registered wrapper cannot see those reads at all.
+//! - **today** — plan-time bloom pruning on, on-read bloom off. This is the
+//!   production default, so it is the configuration the decision has to beat.
+//! - **native** — plan-time pruning off, on-read bloom on. `DataFusion`'s parquet
+//!   opener then prunes row groups from the embedded bitsets while reading.
 //!
-//! So the native arm is measured by the counting store (exact), and today's arm
-//! by the shared `BloomFilterCache` miss counter plus the counting store for its
-//! execution-phase reads. Each table row states which instrument produced it;
-//! neither table claims the other instrument's numbers.
+//! Because both arms are the same provider, **one counting `ObjectStore`
+//! registered on the session sees every read on both**: plan-time footers,
+//! plan-time bloom loads and execution reads. Plan-time I/O reaches that store
+//! because `SegmentTable::scan` resolves the store from the session `RuntimeEnv`
+//! (the FLA-198 seam) and hands it to each segment, instead of resolving its own
+//! through the process-global store cache. The tables below are therefore
+//! directly comparable; no figure is estimated or borrowed from another
+//! instrument.
 //!
-//! # Why a synthetic `ParquetSource` rather than the `SegmentTable` provider
+//! # Which footer cache this measures
 //!
-//! The native arm must run with on-read bloom *on*, and `FlareDB`'s provider pins
-//! it to `false` (`src/table_provider.rs`, the FLA-132 decision this ticket is
-//! evaluating). `ParquetSource::with_bloom_filter_on_read` is public `DataFusion`
-//! API, so the arm is built the same way `DataFusion`'s own parquet tests build
-//! one: a `FileScanConfig` over the same fixture files, using `DataFusion`'s own
-//! `CachedParquetFileReaderFactory` + `FileMetadataCache` (the FLA-196
-//! configuration). That changes no production behaviour and needs no test-only
-//! seam. Today's arm uses the real production path end to end.
+//! Both arms read footers through `FlareDB`'s own
+//! `CachedParquetFileReaderFactory` / `ParquetMetadataCache`, because both are the
+//! real provider. This ticket's design line proposed `DataFusion`'s
+//! `RuntimeEnv` `FileMetadataCache` for the native arm; that is not what runs
+//! here, and the bloom answer does not depend on it. A bloom bitset lives outside
+//! `ParquetMetaData`, addressed by `bloom_filter_offset`/`bloom_filter_length`,
+//! and the opener fetches it with a plain ranged read — so no footer cache of
+//! either kind can serve it. FLA-196 measured `DataFusion`'s cache giving the
+//! same 0 warm footer reads, so the warm footer column would be unchanged.
 //!
 //! # The fixture
 //!
@@ -87,6 +88,18 @@ const ROWS_PER_SEGMENT: usize = 10_000;
 const ROWS_PER_GROUP: usize = 2_000;
 /// Pinned so recorded figures are reproducible (see `measure_provider_arm`).
 const TARGET_PARTITIONS: usize = 4;
+
+/// Today's production default: plan-time bloom pruning on, on-read bloom off.
+const TODAY_POLICY: ScanBloomPolicy = ScanBloomPolicy {
+    on_read: false,
+    plan_time_pruning: true,
+};
+
+/// The alternative under evaluation: plan-time pruning off, on-read bloom on.
+const NATIVE_POLICY: ScanBloomPolicy = ScanBloomPolicy {
+    on_read: true,
+    plan_time_pruning: false,
+};
 
 /// Identical in every segment, so `event_id` min/max can never prune a file.
 const MIN_SENTINEL: &str = "event_aaaaaaaa";
@@ -470,15 +483,19 @@ fn write_segment_parquet(dir: &Path, segment: usize) -> (Vec<u8>, Vec<std::ops::
     (bytes, bloom)
 }
 
-/// Publish all fixture segments into `store` and return each object's size.
+/// Publish all fixture segments into `store`, returning each object's size and
+/// the layout each counting wrapper needs to classify its reads.
 async fn publish_fixture(
     dir: &Path,
     store: &InMemory,
-    counting: &CountingStore,
-) -> Vec<(String, u64)> {
+) -> (
+    Vec<(String, u64)>,
+    std::collections::HashMap<String, ObjectLayout>,
+) {
     use object_store::ObjectStoreExt as _;
 
     let mut files = Vec::with_capacity(SEGMENTS);
+    let mut layouts = std::collections::HashMap::with_capacity(SEGMENTS);
     for segment in 0..SEGMENTS {
         let (bytes, bloom) = write_segment_parquet(dir, segment);
         let object = format!("tables/events/seg{segment}/data.parquet");
@@ -487,37 +504,34 @@ async fn publish_fixture(
             .put(&ObjPath::from(object.as_str()), bytes.clone().into())
             .await
             .expect("publish fixture object");
-        counting.record_layout(&object, size, bloom);
+        layouts.insert(object.clone(), ObjectLayout { size, bloom });
         files.push((object, size));
     }
-    files
+    (files, layouts)
 }
 
 /// A bucket name unique to `tag` within this test process.
 ///
 /// `object_storage::build_object_store` caches one in-memory store per config
-/// identity, and these tests run in parallel in one process, so each test needs
-/// its own bucket or one test's fixture would be visible to another.
+/// identity. A bucket name has to be stable within a test and unique across the
+/// ones that run concurrently in this process, or one test's fixture objects
+/// would be visible to another.
 fn probe_bucket(tag: &str) -> String {
     format!("fla198-bloom-{}-{tag}", std::process::id())
 }
 
 // ---------------------------------------------------------------------------
-// Native arm: DataFusion's caching reader with bloom-on-read
+// The provider both arms run
 // ---------------------------------------------------------------------------
 
-/// A `SegmentTable` over the very same fixture objects the native arm reads.
+/// A `SegmentTable` over the fixture objects, wired as production does when S3 is
+/// configured: `ParquetSegment`s carry the object-store config and the shared
+/// bloom cache, and the session is built from `default_session_config()`.
 ///
-/// The objects are not rewritten: today's arm points each `ParquetSegment` at
-/// the object key and size the fixture published, so both arms read byte-identical
-/// files and the comparison is like-for-like. What differs is only each arm's
-/// pruning and reader wiring — the production provider with custom plan-time
-/// pruning here, `DataFusion`'s caching reader with bloom-on-read in the native arm.
-///
-/// Wired as production does when S3 is configured: `ParquetSegment`s carry the
-/// object-store config and the shared bloom cache, and the session uses
-/// `default_session_config()` (custom pruning on, native on-read bloom pinned off).
-fn todays_arm_table(
+/// Both arms use this provider. They differ only in the `ScanBloomPolicy` their
+/// session carries, so any measured difference comes from the bloom strategy and
+/// not from a different reader, cache or wiring.
+fn provider_table(
     dir: &Path,
     config: &Arc<rust_olap::object_storage::ObjectStorageConfig>,
     bloom_cache: &Arc<BloomFilterCache>,
@@ -573,10 +587,7 @@ fn todays_arm_table(
 async fn fixture() -> Fixture {
     let dir = TempDir::new().expect("fixture dir");
     let inner = Arc::new(InMemory::new());
-    let counting = Arc::new(CountingStore::new(
-        Arc::clone(&inner) as Arc<dyn ObjectStore>
-    ));
-    let files = publish_fixture(dir.path(), inner.as_ref(), counting.as_ref()).await;
+    let (files, layouts) = publish_fixture(dir.path(), inner.as_ref()).await;
     assert_eq!(
         files.len(),
         SEGMENTS,
@@ -585,17 +596,17 @@ async fn fixture() -> Fixture {
     Fixture {
         _dir: dir,
         inner,
-        counting,
+        layouts,
         files,
     }
 }
 
-/// The published fixture: one 50-segment bucket, the counting wrapper over it,
-/// and each object's key, size and exact bytes.
+/// The published fixture: one 50-segment bucket, each object's key and size, and
+/// the read layout each arm's counting wrapper classifies against.
 struct Fixture {
     _dir: TempDir,
     inner: Arc<InMemory>,
-    counting: Arc<CountingStore>,
+    layouts: std::collections::HashMap<String, ObjectLayout>,
     files: Vec<(String, u64)>,
 }
 
@@ -620,7 +631,7 @@ async fn measure_provider_arm(
     // both so a warm query is genuinely warm instead of thrashing an undersized
     // LRU — an artifact that inflated this arm's I/O before it was fixed.
     let metadata_cache = Arc::new(ParquetMetadataCache::new(SEGMENTS * 2));
-    let table = todays_arm_table(
+    let table = provider_table(
         sidecar_root,
         config,
         &bloom_cache,
@@ -650,14 +661,10 @@ async fn measure_provider_arm(
     ));
     for (object, size) in &fixture.files {
         let layout = fixture
-            .counting
-            .layout
-            .lock()
-            .expect("layout lock")
+            .layouts
             .get(object)
-            .cloned()
-            .expect("fixture layout");
-        execution_counter.record_layout(object, *size, layout.bloom);
+            .expect("fixture layout for every published object");
+        execution_counter.record_layout(object, *size, layout.bloom.clone());
     }
     ctx.register_object_store(
         &url::Url::parse(&format!("s3://{}", config.bucket)).expect("bucket URL"),
@@ -741,21 +748,11 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
     let config = common::in_memory_s3_config(&bucket);
     let sidecar_root = TempDir::new().expect("sidecar dir");
 
-    // The two strategies, differing in exactly these two session fields.
-    let today = ScanBloomPolicy {
-        on_read: false,
-        plan_time_pruning: true,
-    };
-    let native = ScanBloomPolicy {
-        on_read: true,
-        plan_time_pruning: false,
-    };
-
     let mut cold = std::collections::HashMap::new();
     let mut warm = std::collections::HashMap::new();
     for lookup in Lookup::ALL {
         println!("FLA-198 {}:", lookup.label());
-        for policy in [today, native] {
+        for policy in [TODAY_POLICY, NATIVE_POLICY] {
             let (cold_m, warm_m) =
                 measure_provider_arm(lookup, &fixture, &config, sidecar_root.path(), policy).await;
             cold.insert((lookup, policy_label(policy)), cold_m);
@@ -768,18 +765,23 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
     println!("FLA-198 WARM cost per lookup:");
     print_cost_table(&warm);
 
-    let get = |phase: &std::collections::HashMap<(Lookup, &'static str), Measurement>,
-               lookup: Lookup,
-               arm: &'static str| {
-        phase
-            .get(&(lookup, arm))
-            .unwrap_or_else(|| panic!("missing {arm} measurement for {}", lookup.label()))
-            .clone()
-    };
+    assert_findings(&cold, &warm);
+}
+
+/// The findings the design doc quotes, asserted against one run's measurements.
+///
+/// `cold` is the first query of each shape (empty footer cache and empty lazy
+/// bloom state); `warm` is the second. Both come from the same counting store as
+/// the tables, so every number here is measured, not derived.
+fn assert_findings(
+    cold: &std::collections::HashMap<(Lookup, &'static str), Measurement>,
+    warm: &std::collections::HashMap<(Lookup, &'static str), Measurement>,
+) {
+    let get = cost_of;
 
     // FINDING 1: plan-time pruning removes whole segments before any execution
     // read, which on-read bloom cannot do — it must open every file first.
-    let today_absent = get(&warm, Lookup::Absent, "today");
+    let today_absent = get(warm, Lookup::Absent, "today");
     assert_eq!(
         today_absent.segments_opened, 0,
         "FLA-198: plan-time bloom must prune every segment for an absent equality; \
@@ -789,7 +791,7 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
 
     // FINDING 2: plan-time pruning cannot see an IN list, so the same values as
     // an IN cost it every segment...
-    let today_in = get(&warm, Lookup::InList, "today");
+    let today_in = get(warm, Lookup::InList, "today");
     assert!(
         today_in.segments_opened > 0,
         "FLA-198: plan-time pruning cannot see an IN list, so it must open segments for \
@@ -804,7 +806,7 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
     );
 
     // ...while on-read bloom DOES prune it, from the same in-file filters.
-    let native_in = get(&warm, Lookup::InList, "native");
+    let native_in = get(warm, Lookup::InList, "native");
     assert!(
         native_in.bytes < today_in.bytes,
         "FLA-198: on-read bloom must prune the IN list that plan-time pruning cannot, and so \
@@ -815,7 +817,7 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
 
     // FINDING 3: on-read bloom re-reads every bitset on every warm query. The
     // footer cache works (zero footer reads warm), so this is purely the bitsets.
-    let native_present = get(&warm, Lookup::Present, "native");
+    let native_present = get(warm, Lookup::Present, "native");
     assert_eq!(
         native_present.footer_requests, 0,
         "the warm on-read query must not re-read footers: the FLA-196 cache works"
@@ -831,11 +833,64 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
         "the re-read bloom bitsets must account for real bytes"
     );
 
+    // THE DECIDING COLD FINDING: on a first (cold) query, our plan-time bloom load
+    // issues one bounded read per (row group, column) where DataFusion's opener
+    // coalesces a file's bitsets into one, so pruning the SAME equality costs
+    // today's arm strictly more bloom requests. The comparison is per equality
+    // only: an `IN` list never reaches our bloom loader at all (finding 2), so its
+    // bloom count is zero by definition, not by being cheaper. Assertions are
+    // strict with a wide margin, so the documented ~2% cold jitter cannot flip
+    // them.
+    for lookup in [Lookup::Present, Lookup::Absent] {
+        let ours = get(cold, lookup, "today");
+        let theirs = get(cold, lookup, "native");
+        assert!(
+            ours.bloom_requests > theirs.bloom_requests,
+            "FLA-198: on a cold {} query, plan-time bloom must issue MORE requests than the \
+             opener's coalesced reads (one per row group versus one per file): today {} vs \
+             native {}",
+            lookup.label(),
+            ours.bloom_requests,
+            theirs.bloom_requests
+        );
+    }
+
+    // Finding 2 restated as a measurement: our bloom loader is never invoked for an
+    // `IN` list, so it issues no bloom requests and pays for a full scan instead,
+    // while the opener prunes the same list from the same in-file filters.
+    let today_in_cold = get(cold, Lookup::InList, "today");
+    let native_in_cold = get(cold, Lookup::InList, "native");
+    assert_eq!(
+        today_in_cold.bloom_requests, 0,
+        "FLA-198: plan-time pruning must not load bloom for an IN list, because \
+         collect_equality_predicates never extracts one; got {} bloom requests",
+        today_in_cold.bloom_requests
+    );
+    assert!(
+        native_in_cold.bloom_requests > 0,
+        "the opener must prune the same IN list from the embedded bitsets"
+    );
+
+    // On every shape, a cold native query reads fewer total bytes than a cold
+    // plan-time one. This is the claim the "replace" recommendation rests on.
+    for lookup in Lookup::ALL {
+        let ours = get(cold, lookup, "today");
+        let theirs = get(cold, lookup, "native");
+        assert!(
+            theirs.bytes < ours.bytes,
+            "FLA-198: on a cold {} query, on-read bloom must read FEWER total bytes than \
+             plan-time pruning: today {} vs native {}",
+            lookup.label(),
+            ours.bytes,
+            theirs.bytes
+        );
+    }
+
     // Both arms must do storage work for anything they cannot prune, so a zero
     // cannot come from a silently empty fixture.
     for lookup in Lookup::ALL {
         for arm in ["today", "native"] {
-            let m = get(&warm, lookup, arm);
+            let m = get(warm, lookup, arm);
             if !(lookup == Lookup::Absent && arm == "today") {
                 assert!(
                     m.requests > 0,
@@ -846,6 +901,18 @@ async fn plan_time_pruning_versus_native_bloom_on_read() {
             }
         }
     }
+}
+
+/// One arm's measurement for one lookup and phase.
+fn cost_of(
+    phase: &std::collections::HashMap<(Lookup, &'static str), Measurement>,
+    lookup: Lookup,
+    arm: &'static str,
+) -> Measurement {
+    phase
+        .get(&(lookup, arm))
+        .unwrap_or_else(|| panic!("missing {arm} measurement for {}", lookup.label()))
+        .clone()
 }
 
 /// Print one cost table: per lookup and arm, the ticket's columns.
