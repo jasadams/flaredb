@@ -1,7 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: text
----
-ProjectionExec: expr=[count(t.duration_ms)@0 as count(t.duration_ms), count(Int64(1))@1 as count(*), sum(t.duration_ms)@2 as sum(t.duration_ms)]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[], aggregates=3

@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(duration_ms) FROM t WHERE page_url >= '/home'"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.duration_ms)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.duration_ms)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+        LeaseExec: files=1
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[duration_ms], file_type=parquet, predicate=page_url@3 >= /home AND page_url@3 >= /home, pruning_predicate=page_url_null_count@1 != row_count@2 AND page_url_max@0 >= /home AND page_url_null_count@1 != row_count@2 AND page_url_max@0 >= /home, required_guarantees=[]

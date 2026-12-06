@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT browser, COUNT(*) FROM t WHERE device = 'mobile' GROUP BY browser"
+expression: text
+---
+ProjectionExec: expr=[browser@0 as browser, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[browser], aggregates=1

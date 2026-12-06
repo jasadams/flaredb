@@ -1,10 +1,40 @@
-//! Shared integration-test fixtures (FLA-194).
+//! Shared integration-test fixtures (FLA-194, FLA-201).
 //!
 //! Fixture builders, the optimization test harness, and shared CSV/schema
 //! data moved here from `query_path_e2e.rs` so `plan_baseline.rs` can
 //! snapshot physical plans over exactly the fixtures the query-path
 //! contract tests exercise, without copying a second harness. Each test
 //! crate includes this module with `mod common;`.
+//!
+//! # Plan snapshots (FLA-201)
+//!
+//! Every statement a test plans or executes through
+//! [`OptimizationTestHarness`] — `physical_plan`, `query_path`, the
+//! `assert_*` methods, and `execute_sql` — records an insta snapshot of its
+//! normalised physical plan on the spot, so the query-path contract cannot
+//! grow a statement without a plan guard. insta's file name is the running
+//! test (from the test thread's name) plus a sequence number, so loops and
+//! generated SQL are covered without a hand-written name list:
+//!
+//! ```text
+//! query_path_e2e__index_total_sum__1.snap
+//! query_path_e2e__fla93_exclusive_lower_bound_mid_granule__2.snap
+//! ```
+//!
+//! Statements a test plans through a bespoke path the harness cannot reach
+//! (a `ManagedQuery` admitted before an append, a directly built physical
+//! planner, or a plain `SessionContext` ground-truth oracle) are recorded
+//! with [`record_plan`], which uses the same rendering, filters, naming, and
+//! per-test sequence as the harness.
+//!
+//! Planning the same statement twice in one test (for example `query_path`
+//! then `execute_sql`) records it once; a repeat that renders a different
+//! plan records a second snapshot, so a plan change is never hidden.
+//!
+//! `tests/plan_baseline.rs` keeps the FLA-194 named snapshots for the cases
+//! `query_path_e2e.rs` does not exercise; it plans through
+//! [`OptimizationTestHarness::plan_unrecorded`] so one statement never gets
+//! two snapshots.
 //!
 //! The module exposes a fixture superset; individual crates use only what
 //! they need (hence `allow(dead_code)`).
@@ -14,12 +44,13 @@
     reason = "each test crate uses a subset of the shared fixtures"
 )]
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use datafusion::execution::SessionStateBuilder;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::*;
 use tempfile::TempDir;
 
@@ -33,6 +64,136 @@ use rust_olap::schema_provider::OlapSchema;
 use rust_olap::segment::{build_star_tree_for_segment, write_segment};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
 use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
+
+// ---------------------------------------------------------------------------
+// Plan rendering, normalisation, and snapshots (FLA-194, FLA-201)
+// ---------------------------------------------------------------------------
+
+/// The only run-specific text a rendered plan can contain: the local
+/// scan-lease path of a Parquet file
+/// (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`).
+/// The `{generation}` basename is a hash over source path + length + mtime +
+/// inode (`generation_identity` in `src/file_lifetime.rs`), so it changes on
+/// every run and machine — the whole lease path token becomes a placeholder.
+/// Stable basenames stay visible; the S3-backed segment path
+/// (`tables/{table}/{segment_id}/data.parquet`) is deterministic and passes
+/// through untouched, so a pruning change that scans the wrong segment shows
+/// up in the diff.
+const SCAN_LEASE_PATH_FILTER: &str = r"[^\s\[\],]*\.flaredb-scan-leases/[^\s\[\],]*\.parquet";
+const SCAN_LEASE_PLACEHOLDER: &str = "<SCAN_FILE>";
+
+/// The insta settings every plan snapshot runs under — the single
+/// scan-lease filter. Both the harness recorder and
+/// `tests/plan_baseline.rs`'s named snapshots use this one builder, so a
+/// filter change cannot make one of them normalise differently.
+pub fn plan_snapshot_settings() -> insta::Settings {
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
+    settings
+}
+
+/// Render a plan exactly the way every baseline snapshot stores it.
+pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
+    displayable(plan).indent(true).to_string()
+}
+
+/// Next plan-snapshot sequence number per running test. insta derives a
+/// file snapshot's name from the function containing the macro, which is
+/// this module's helper rather than the test, so the running test's thread
+/// name is the name source and this map supplies the per-test sequence
+/// ("loops and generated SQL are covered without hand-written names").
+static PLAN_SNAPSHOT_SEQUENCES: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Every plan already recorded by the running test, keyed by test name:
+/// `(statement, rendered plan)` → the snapshot name it was recorded under.
+/// A test that plans the same statement twice (`query_path` then
+/// `execute_sql`, a retried admission, a repeated loop iteration) records it
+/// once; a repeat whose plan changed still records a new snapshot, so the
+/// guard never loses a distinct plan.
+static RECORDED_PLANS: LazyLock<Mutex<HashMap<String, HashMap<(String, String), String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The test currently executing, as libtest's harness names its thread:
+/// the full test path inside the test binary, e.g. `index_total_sum` or
+/// `managed_path_plans::some_case`. `::` becomes `__` so the name is a
+/// conventional snapshot file stem.
+fn running_test_name() -> String {
+    std::thread::current()
+        .name()
+        .filter(|name| !name.is_empty())
+        .map_or_else(
+            || "unnamed_test".to_owned(),
+            |name| name.replace("::", "__"),
+        )
+}
+
+/// Record `plan` as the plan-snapshot for `sql` in the running test.
+///
+/// The snapshot is named `<test crate>__<running test>__<sequence>`, so it
+/// is stable for a deterministic test and needs no hand-written list; the
+/// statement itself is stored in the snapshot's description so a reviewer
+/// can tell what each guard covers.
+pub fn record_plan(sql: &str, plan: &dyn ExecutionPlan) {
+    record_plan_text(sql, &render_plan(plan));
+}
+
+/// [`record_plan`] for plan text produced another way (an executed `EXPLAIN`
+/// result). Shares the name, sequence, filters and dedup of every plan
+/// snapshot.
+pub fn record_plan_text(sql: &str, text: &str) {
+    let test = running_test_name();
+    let key = (sql.to_owned(), text.to_owned());
+
+    let mut recorded = RECORDED_PLANS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let for_test = recorded.entry(test.clone()).or_default();
+    if for_test.contains_key(&key) {
+        // The same statement already rendered this exact plan in this test.
+        return;
+    }
+    let sequence = {
+        let mut sequences = PLAN_SNAPSHOT_SEQUENCES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = sequences.entry(test.clone()).or_insert(0);
+        *next += 1;
+        *next
+    };
+    let name = format!("{}__{}__{}", env!("CARGO_CRATE_NAME"), test, sequence);
+    for_test.insert(key, name.clone());
+    drop(recorded);
+
+    let mut settings = plan_snapshot_settings();
+    // The shared helper lives in this crate, so insta's module prefix would
+    // be `common` for every snapshot; the name above already carries the
+    // test crate and the test.
+    settings.set_prepend_module_to_snapshot(false);
+    // Resolve relative to `tests/common` (the file this macro lives in) so
+    // harness snapshots sit beside the named `plan_baseline` ones.
+    settings.set_snapshot_path(Path::new("..").join("snapshots"));
+    settings.set_description(sql);
+    settings.bind(|| insta::assert_snapshot!(name, text));
+}
+
+/// The plan text an `EXPLAIN` execution prints, from its result batches.
+pub fn explain_output_text(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> String {
+    use datafusion::arrow::array::{Array as _, StringArray};
+
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("EXPLAIN plan column should be Utf8");
+            (0..column.len()).map(move |row| column.value(row).to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 pub struct OptimizationTestHarness {
     pub ctx: SessionContext,
@@ -73,10 +234,22 @@ impl OptimizationTestHarness {
     /// `src/query_exec.rs` takes a different planning branch there: admitted
     /// catalog/bitmaps/segment cache, and native views clear
     /// `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
-    /// and through the plain `SessionContext` otherwise. The single planning
-    /// entry point shared by [`Self::query_path`] and the FLA-194 plan
-    /// baseline snapshots, so both always observe the same plan object.
+    /// and through the plain `SessionContext` otherwise.
+    ///
+    /// Records the rendered plan as this test's next plan snapshot
+    /// (FLA-201): every statement a `query_path_e2e` test plans through the
+    /// harness is guarded with no hand-maintained list.
     pub async fn physical_plan(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
+        let plan = self.plan_unrecorded(sql).await;
+        record_plan(sql, plan.as_ref());
+        plan
+    }
+
+    /// Same planning path as [`Self::physical_plan`] without recording a
+    /// snapshot. `tests/plan_baseline.rs` uses this: its cases are the
+    /// statements `query_path_e2e.rs` does not exercise, and they keep the
+    /// FLA-194 named snapshots instead of a second, unnamed one.
+    pub async fn plan_unrecorded(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
         if self.managed {
             let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
                 .await
@@ -219,26 +392,68 @@ impl OptimizationTestHarness {
         );
     }
 
+    /// Execute `sql` and return its batches, recording the physical plan it
+    /// executes as this test's next plan snapshot (FLA-201). The plan is
+    /// created once and both snapshotted and executed, so the guard covers
+    /// exactly the plan that ran. An `EXPLAIN` statement records its executed
+    /// output text (the plan it prints) rather than the bare `ExplainExec`
+    /// node, matching the FLA-194 `topk_explain` snapshot.
     pub async fn execute_sql(
         &self,
         sql: &str,
     ) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
-        if self.managed {
-            return rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+        let (plan, task_ctx) = self.execute_plan(sql).await;
+        if plan.name() == "ExplainExec" {
+            let batches = datafusion::physical_plan::collect(Arc::clone(&plan), task_ctx)
                 .await
-                .unwrap()
-                .collect(sql)
-                .await
-                .unwrap();
+                .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"));
+            record_plan_text(sql, &explain_output_text(&batches));
+            return batches;
         }
-        let df = self
-            .ctx
-            .sql(sql)
-            .await
-            .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}"));
-        df.collect()
+        record_plan(sql, plan.as_ref());
+        datafusion::physical_plan::collect(plan, task_ctx)
             .await
             .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
+    }
+
+    /// [`Self::execute_sql`] without recording a snapshot, for
+    /// `tests/plan_baseline.rs`'s named cases.
+    pub async fn execute_sql_unrecorded(
+        &self,
+        sql: &str,
+    ) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+        let (plan, task_ctx) = self.execute_plan(sql).await;
+        datafusion::physical_plan::collect(plan, task_ctx)
+            .await
+            .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
+    }
+
+    /// The plan and task context `execute_sql` runs: a fresh `ManagedQuery`
+    /// admission when the harness is managed, the plain `SessionContext`
+    /// otherwise — the same planning path as [`Self::plan_unrecorded`].
+    async fn execute_plan(
+        &self,
+        sql: &str,
+    ) -> (
+        Arc<dyn ExecutionPlan>,
+        Arc<datafusion::execution::TaskContext>,
+    ) {
+        if self.managed {
+            let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
+                .await
+                .unwrap();
+            let plan = query
+                .plan(
+                    query
+                        .sql(sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("SQL parse failed for: {sql}\nerror: {e}")),
+                )
+                .await
+                .expect("managed physical plan");
+            return (plan, query.ctx.task_ctx());
+        }
+        (self.plan_unrecorded(sql).await, self.ctx.task_ctx())
     }
 }
 

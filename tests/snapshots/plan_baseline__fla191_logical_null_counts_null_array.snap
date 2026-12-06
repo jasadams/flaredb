@@ -1,6 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: text
----
-ProjectionExec: expr=[0 as count(raw.value), 2 as count(*)]
-  PlaceholderRowExec

@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as value]
+  CooperativeExec
+    SegmentQueryExec: segments=3, group_by=[], aggregates=1

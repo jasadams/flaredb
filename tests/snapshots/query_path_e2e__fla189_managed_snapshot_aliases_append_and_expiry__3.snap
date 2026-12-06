@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: SELECT COUNT(*) FROM events
+expression: text
+---
+LifetimeExec
+  LifetimeExec
+    ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+      LifetimeExec
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          SegmentQueryExec: segments=3, group_by=[], aggregates=1

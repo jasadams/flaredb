@@ -1,7 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: normalize(&text)
----
-ProjectionExec: expr=[event_hour@0 as event_hour, distinctcounthll(events.session_id)@1 as d]
-  CooperativeExec
-    SegmentQueryExec: segments=1, group_by=[event_hour], aggregates=1

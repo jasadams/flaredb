@@ -1,7 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: text
----
-ProjectionExec: expr=[distinctcounthll(t.session)@0 as d]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[], aggregates=1

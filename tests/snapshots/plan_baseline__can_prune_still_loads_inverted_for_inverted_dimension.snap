@@ -1,7 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: normalize(&text)
----
-ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=0, group_by=[], aggregates=1

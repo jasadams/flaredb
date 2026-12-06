@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(value),COUNT(*) FROM raw"
+expression: text
+---
+ProjectionExec: expr=[0 as count(raw.value), 2 as count(*)]
+  PlaceholderRowExec

@@ -1,7 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: normalize(&text)
----
-ProjectionExec: expr=[tenant_id@0 as tenant_id, count(Int64(1))@1 as count(*)]
-  CooperativeExec
-    SegmentQueryExec: segments=2, group_by=[tenant_id], aggregates=1

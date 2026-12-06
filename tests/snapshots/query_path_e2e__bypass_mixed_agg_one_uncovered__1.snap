@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(duration_ms), AVG(duration_ms) FROM t"
+expression: text
+---
+AggregateExec: mode=Single, gby=[], aggr=[sum(t.duration_ms), avg(t.duration_ms)]
+  LeaseExec: files=1
+    DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[duration_ms], file_type=parquet

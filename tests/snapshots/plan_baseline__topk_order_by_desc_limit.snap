@@ -1,9 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: text
----
-SortPreservingMergeExec: [value@1 DESC], fetch=3
-  LeaseExec: files=2
-    SortPreservingMergeExec: [value@1 DESC], fetch=3
-      SortExec: TopK(fetch=3), expr=[value@1 DESC], preserve_partitioning=[true]
-        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[value@1 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible
