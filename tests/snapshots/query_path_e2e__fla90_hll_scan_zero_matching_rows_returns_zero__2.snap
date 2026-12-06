@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT DISTINCTCOUNTHLL(session_id) AS d FROM events WHERE event_time >= '2026-05-26 00:00:00' AND event_time < '2026-05-27 00:00:00'"
+expression: text
+---
+ProjectionExec: expr=[distinctcounthll(events.session_id)@0 as d]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[], aggregates=1

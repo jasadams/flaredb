@@ -1,0 +1,15 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(DISTINCT session_id) AS d FROM events WHERE event_time >= '2026-05-27 00:00:00'"
+expression: text
+---
+ProjectionExec: expr=[count(alias1)@0 as d]
+  AggregateExec: mode=Final, gby=[], aggr=[count(alias1)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[count(alias1)]
+        AggregateExec: mode=FinalPartitioned, gby=[alias1@0 as alias1], aggr=[]
+          RepartitionExec: partitioning=Hash([alias1@0], 4), input_partitions=4
+            AggregateExec: mode=Partial, gby=[session_id@0 as alias1], aggr=[]
+              RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                LeaseExec: files=1
+                  DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[session_id], file_type=parquet, predicate=event_time@0 >= 1779840000 AND event_time@0 >= 1779840000, pruning_predicate=event_time_null_count@1 != row_count@2 AND event_time_max@0 >= 1779840000 AND event_time_null_count@1 != row_count@2 AND event_time_max@0 >= 1779840000, required_guarantees=[]

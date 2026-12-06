@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'"
+expression: text
+---
+LifetimeExec
+  LifetimeExec
+    ProjectionExec: expr=[count(Int64(1))@0 as value]
+      LifetimeExec
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          SegmentQueryExec: segments=2, group_by=[], aggregates=1

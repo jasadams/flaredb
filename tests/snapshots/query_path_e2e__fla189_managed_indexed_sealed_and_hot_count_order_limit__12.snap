@@ -1,0 +1,13 @@
+---
+source: tests/common/mod.rs
+description: "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1"
+expression: text
+---
+LifetimeExec
+  LifetimeExec
+    SortPreservingMergeExec: [count(*)@1 DESC, event_type@0 ASC NULLS LAST], fetch=1
+      ProjectionExec: expr=[event_type@0 as event_type, count(Int64(1))@1 as count(*)]
+        SortExec: TopK(fetch=1), expr=[count(Int64(1))@1 DESC, event_type@0 ASC NULLS LAST], preserve_partitioning=[true]
+          LifetimeExec
+            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+              SegmentQueryExec: segments=3, group_by=[event_type], aggregates=1

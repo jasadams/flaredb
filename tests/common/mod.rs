@@ -27,14 +27,16 @@
 //! with [`record_plan`], which uses the same rendering, filters, naming, and
 //! per-test sequence as the harness.
 //!
-//! Planning the same statement twice in one test (for example `query_path`
-//! then `execute_sql`) records it once; a repeat that renders a different
-//! plan records a second snapshot, so a plan change is never hidden.
+//! Every planning call takes the next sequence number in call order, with no
+//! dedupe: a test that plans the same statement more than once (for example
+//! over several column shapes in one loop) gets one snapshot per call, so a
+//! later plan that collapses onto an earlier one changes the snapshot it
+//! lands on instead of being skipped.
 //!
 //! `tests/plan_baseline.rs` keeps the FLA-194 named snapshots for the cases
 //! `query_path_e2e.rs` does not exercise; it plans through
-//! [`OptimizationTestHarness::plan_unrecorded`] so one statement never gets
-//! two snapshots.
+//! [`OptimizationTestHarness::plan_unrecorded`] so those cases keep one
+//! named guard each rather than an extra harness snapshot.
 //!
 //! The module exposes a fixture superset; individual crates use only what
 //! they need (hence `allow(dead_code)`).
@@ -102,21 +104,13 @@ pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
 /// this module's helper rather than the test, so the running test's thread
 /// name is the name source and this map supplies the per-test sequence
 /// ("loops and generated SQL are covered without hand-written names").
+///
+/// Every planning call takes the next number in call order. There is
+/// deliberately no dedupe: a test that plans the same statement twice (for
+/// example over three column shapes in one loop) gets one snapshot per call,
+/// so a later plan that collapses onto an earlier one changes the snapshot
+/// it lands on instead of being skipped.
 static PLAN_SNAPSHOT_SEQUENCES: LazyLock<Mutex<HashMap<String, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// A recorded plan: the statement and its rendered plan text.
-type RecordedPlanKey = (String, String);
-/// The snapshot name each already-recorded plan was stored under.
-type RecordedPlansByTest = HashMap<String, HashMap<RecordedPlanKey, String>>;
-
-/// Every plan already recorded by the running test, keyed by test name:
-/// statement + rendered plan → the snapshot name it was recorded under.
-/// A test that plans the same statement twice (`query_path` then
-/// `execute_sql`, a retried admission, a repeated loop iteration) records it
-/// once; a repeat whose plan changed still records a new snapshot, so the
-/// guard never loses a distinct plan.
-static RECORDED_PLANS: LazyLock<Mutex<RecordedPlansByTest>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The next plan-snapshot sequence number for `case`, in the running test.
@@ -137,14 +131,22 @@ fn next_sequence(case: &str) -> usize {
 /// the full test path inside the test binary, e.g. `index_total_sum` or
 /// `managed_path_plans::some_case`. `::` becomes `__` so the name is a
 /// conventional snapshot file stem.
+///
+/// Panics when the thread has no name, or carries one of the runtime/process
+/// names rather than a test's, because a plan recorded there has no stable
+/// owner: two such callers would share a sequence and could compare against
+/// another test's snapshot.
 fn running_test_name() -> String {
-    std::thread::current()
-        .name()
-        .filter(|name| !name.is_empty())
-        .map_or_else(
-            || "unnamed_test".to_owned(),
-            |name| name.replace("::", "__"),
-        )
+    let name = std::thread::current().name().map(str::to_owned);
+    match name.as_deref() {
+        Some(name) if !name.is_empty() && name != "main" && name != "tokio-runtime-worker" => {
+            name.replace("::", "__")
+        }
+        other => panic!(
+            "plan snapshots must be recorded from the test thread, but this is {other:?}; \
+             record the plan inside the test body, not in a spawned task"
+        ),
+    }
 }
 
 /// Record `plan` as the plan-snapshot for `sql` in the running test.
@@ -158,24 +160,11 @@ pub fn record_plan(sql: &str, plan: &dyn ExecutionPlan) {
 }
 
 /// [`record_plan`] for plan text produced another way (an executed `EXPLAIN`
-/// result). Shares the name, sequence, filters and dedup of every plan
-/// snapshot.
+/// result). Shares the name, sequence, and filters of every plan snapshot.
 pub fn record_plan_text(sql: &str, text: &str) {
     let case = running_test_name();
-    let key = (sql.to_owned(), text.to_owned());
-
-    let mut recorded = RECORDED_PLANS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let already_recorded = recorded.entry(case.clone()).or_default();
-    if already_recorded.contains_key(&key) {
-        // The same statement already rendered this exact plan in this test.
-        return;
-    }
     let sequence = next_sequence(&case);
     let name = format!("{}__{}__{}", env!("CARGO_CRATE_NAME"), case, sequence);
-    already_recorded.insert(key, name.clone());
-    drop(recorded);
 
     let mut settings = plan_snapshot_settings();
     // The shared helper lives in this crate, so insta's module prefix would
@@ -410,46 +399,15 @@ impl OptimizationTestHarness {
     /// exactly the plan that ran. An `EXPLAIN` statement records its executed
     /// output text (the plan it prints) rather than the bare `ExplainExec`
     /// node, matching the FLA-194 `topk_explain` snapshot.
+    ///
+    /// The managed branch keeps the admitted query and runs the collect
+    /// inside its `ReadLifetime`, exactly as `ManagedQuery::collect` does, so
+    /// a test that drives `execute_sql` still gets the deadline/cancel
+    /// wrapper production queries have.
     pub async fn execute_sql(
         &self,
         sql: &str,
     ) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
-        let (plan, task_ctx) = self.execute_plan(sql).await;
-        if plan.name() == "ExplainExec" {
-            let batches = datafusion::physical_plan::collect(Arc::clone(&plan), task_ctx)
-                .await
-                .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"));
-            record_plan_text(sql, &explain_output_text(&batches));
-            return batches;
-        }
-        record_plan(sql, plan.as_ref());
-        datafusion::physical_plan::collect(plan, task_ctx)
-            .await
-            .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
-    }
-
-    /// [`Self::execute_sql`] without recording a snapshot, for
-    /// `tests/plan_baseline.rs`'s named cases.
-    pub async fn execute_sql_unrecorded(
-        &self,
-        sql: &str,
-    ) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
-        let (plan, task_ctx) = self.execute_plan(sql).await;
-        datafusion::physical_plan::collect(plan, task_ctx)
-            .await
-            .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
-    }
-
-    /// The plan and task context `execute_sql` runs: a fresh `ManagedQuery`
-    /// admission when the harness is managed, the plain `SessionContext`
-    /// otherwise — the same planning path as [`Self::plan_unrecorded`].
-    async fn execute_plan(
-        &self,
-        sql: &str,
-    ) -> (
-        Arc<dyn ExecutionPlan>,
-        Arc<datafusion::execution::TaskContext>,
-    ) {
         if self.managed {
             let query = rust_olap::managed_query::ManagedQuery::begin(&self.ctx, None)
                 .await
@@ -463,9 +421,30 @@ impl OptimizationTestHarness {
                 )
                 .await
                 .expect("managed physical plan");
-            return (plan, query.ctx.task_ctx());
+            record_plan(sql, plan.as_ref());
+            return query
+                .lifetime
+                .run(datafusion::physical_plan::collect(
+                    Arc::clone(&plan),
+                    query.ctx.task_ctx(),
+                ))
+                .await
+                .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
+                .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"));
         }
-        (self.plan_unrecorded(sql).await, self.ctx.task_ctx())
+        let plan = self.plan_unrecorded(sql).await;
+        if plan.name() == "ExplainExec" {
+            let batches =
+                datafusion::physical_plan::collect(Arc::clone(&plan), self.ctx.task_ctx())
+                    .await
+                    .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"));
+            record_plan_text(sql, &explain_output_text(&batches));
+            return batches;
+        }
+        record_plan(sql, plan.as_ref());
+        datafusion::physical_plan::collect(plan, self.ctx.task_ctx())
+            .await
+            .unwrap_or_else(|e| panic!("SQL collect failed for: {sql}\nerror: {e}"))
     }
 }
 

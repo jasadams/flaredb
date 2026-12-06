@@ -1,13 +1,8 @@
 ---
 source: tests/common/mod.rs
-description: "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480"
+description: "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-30 00'"
 expression: text
 ---
-LifetimeExec
-  LifetimeExec
-    SortPreservingMergeExec: [time_bucket@0 ASC NULLS LAST, event_type@1 ASC NULLS LAST], fetch=480
-      ProjectionExec: expr=[event_hour@0 as time_bucket, event_type@1 as event_type, count(Int64(1))@2 as value]
-        SortExec: TopK(fetch=480), expr=[event_hour@0 ASC NULLS LAST, event_type@1 ASC NULLS LAST], preserve_partitioning=[true]
-          LifetimeExec
-            RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-              SegmentQueryExec: segments=3, group_by=[event_hour, event_type], aggregates=1
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=0, group_by=[], aggregates=1

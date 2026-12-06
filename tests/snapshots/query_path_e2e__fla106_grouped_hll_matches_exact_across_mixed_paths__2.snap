@@ -1,17 +1,8 @@
 ---
 source: tests/common/mod.rs
-description: "SELECT event_date, COUNT(DISTINCT user_id) AS d FROM events WHERE event_time >= '2026-06-01 09:00:00.500' GROUP BY event_date"
+description: "SELECT event_date, DISTINCTCOUNTHLL(user_id) AS d FROM events WHERE event_time >= '2026-06-01 09:00:00.500' GROUP BY event_date"
 expression: text
 ---
-ProjectionExec: expr=[event_date@0 as event_date, count(alias1)@1 as d]
-  AggregateExec: mode=FinalPartitioned, gby=[event_date@0 as event_date], aggr=[count(alias1)]
-    RepartitionExec: partitioning=Hash([event_date@0], 4), input_partitions=4
-      AggregateExec: mode=Partial, gby=[event_date@0 as event_date], aggr=[count(alias1)]
-        AggregateExec: mode=FinalPartitioned, gby=[event_date@0 as event_date, alias1@1 as alias1], aggr=[]
-          RepartitionExec: partitioning=Hash([event_date@0, alias1@1], 4), input_partitions=4
-            AggregateExec: mode=Partial, gby=[event_date@1 as event_date, user_id@0 as alias1], aggr=[]
-              UnionExec
-                LeaseExec: files=3
-                  DataSourceExec: file_groups={3 groups: [[<SCAN_FILE>], [<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[user_id, event_date], file_type=parquet, predicate=event_time@0 >= 1780304400500 AND event_time@0 >= 1780304400500, pruning_predicate=event_time_null_count@1 != row_count@2 AND event_time_max@0 >= 1780304400500 AND event_time_null_count@1 != row_count@2 AND event_time_max@0 >= 1780304400500, required_guarantees=[]
-                FilterExec: event_time@0 >= 1780304400500, projection=[user_id@1, event_date@2]
-                  DataSourceExec: partitions=1, partition_sizes=[1]
+ProjectionExec: expr=[event_date@0 as event_date, distinctcounthll(events.user_id)@1 as d]
+  CooperativeExec
+    SegmentQueryExec: segments=4, group_by=[event_date], aggregates=1

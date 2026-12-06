@@ -1,9 +1,8 @@
 ---
 source: tests/common/mod.rs
-description: "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1"
+description: "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'"
 expression: text
 ---
-ProjectionExec: expr=[event_type@0 as event_type, count(Int64(1))@1 as count(*)]
-  SortExec: TopK(fetch=1), expr=[count(Int64(1))@1 DESC, event_type@0 ASC NULLS LAST], preserve_partitioning=[false]
-    CooperativeExec
-      SegmentQueryExec: segments=3, group_by=[event_type], aggregates=1
+ProjectionExec: expr=[count(Int64(1))@0 as value]
+  CooperativeExec
+    SegmentQueryExec: segments=3, group_by=[], aggregates=1

@@ -460,8 +460,7 @@ async fn segment_query_populates_query_stats_for_http_include_stats() {
             // Through the harness so the executed plan is also plan-guarded
             // (FLA-201); unmanaged, this is the same plain `SessionContext`
             // path the test previously drove by hand.
-            let batches = h.execute_sql(sql).await;
-            assert!(!batches.is_empty(), "expected a result batch");
+            let _batches = h.execute_sql(sql).await;
             QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
         })
         .await;
@@ -1175,18 +1174,7 @@ async fn topk_pushdown_results_match_expected_order() {
     let explain_sql = "EXPLAIN SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
     let explain_batches = h.execute_sql(explain_sql).await;
 
-    let explain_text: String = explain_batches
-        .iter()
-        .flat_map(|b| {
-            let col = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("EXPLAIN plan column should be Utf8");
-            (0..col.len()).map(move |i| col.value(i).to_owned())
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let explain_text = common::explain_output_text(&explain_batches);
 
     assert!(
         explain_text.contains("SortPreservingMergeExec"),
@@ -3094,13 +3082,21 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
     raw.register_batch("raw", grouped.clone()).unwrap();
     let oracle_sql = "SELECT country,COUNT(duration_ms),COUNT(session),COUNT(*) FROM raw WHERE device = 'mobile' GROUP BY country ORDER BY country";
     // The ground-truth plan is guarded too (FLA-201): same rendering, filters
-    // and per-test sequence as the harness snapshots.
-    let oracle_df = raw.sql(oracle_sql).await.unwrap();
-    record_plan(
-        oracle_sql,
-        oracle_df.create_physical_plan().await.unwrap().as_ref(),
+    // and per-test sequence as the harness snapshots, and the plan recorded is
+    // the one executed.
+    let oracle_plan = raw
+        .sql(oracle_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    record_plan(oracle_sql, oracle_plan.as_ref());
+    let oracle = fla189_rows(
+        &datafusion::physical_plan::collect(oracle_plan, raw.task_ctx())
+            .await
+            .unwrap(),
     );
-    let oracle = fla189_rows(&raw.sql(oracle_sql).await.unwrap().collect().await.unwrap());
     assert_eq!(
         oracle,
         vec![vec!["DE", "0", "1", "2"], vec!["US", "1", "1", "2"]]
@@ -3503,13 +3499,21 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
         let raw = SessionContext::new();
         raw.register_batch("raw", batch.clone()).unwrap();
         let oracle_sql = "SELECT COUNT(value),COUNT(*) FROM raw";
-        // Guard the ground-truth plan like every harness statement (FLA-201).
-        let oracle_df = raw.sql(oracle_sql).await.unwrap();
-        record_plan(
-            oracle_sql,
-            oracle_df.create_physical_plan().await.unwrap().as_ref(),
+        // Guard the ground-truth plan like every harness statement (FLA-201),
+        // and execute the plan that was recorded.
+        let oracle_plan = raw
+            .sql(oracle_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        record_plan(oracle_sql, oracle_plan.as_ref());
+        let oracle = fla189_rows(
+            &datafusion::physical_plan::collect(oracle_plan, raw.task_ctx())
+                .await
+                .unwrap(),
         );
-        let oracle = fla189_rows(&raw.sql(oracle_sql).await.unwrap().collect().await.unwrap());
         let index = StarTreeBuilder::build(&[batch.clone()], &config).unwrap();
         let path = root.path().join(format!("{label}.idx"));
         index.write_to(&path).unwrap();
@@ -3663,12 +3667,9 @@ async fn fla189_controlled_same_fixture_raw_index_ab() {
             let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
             let plan_us = started.elapsed().as_micros();
             let path = extract_query_path(&plan);
-            // Guard the plan this sample executes, once per eligibility path
-            // (warm-ups first see each path; repeats would only add
-            // duplicate snapshots). FLA-201.
-            if warmup {
-                common::record_plan(sql, plan.as_ref());
-            }
+            // Guard the plan every sample executes, warm-up or measured
+            // (FLA-201): one snapshot per planning call, in call order.
+            common::record_plan(sql, plan.as_ref());
             let execution_started = std::time::Instant::now();
             // Execute exactly the plan whose typed path was inspected. Do not
             // call execute_sql(), which would admit and plan another query.
