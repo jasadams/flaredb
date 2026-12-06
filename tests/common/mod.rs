@@ -801,6 +801,20 @@ pub fn batch_from_csv(
 /// stable input. 4 matches the ubuntu-latest CI runner's vCPU count.
 pub const TEST_TARGET_PARTITIONS: usize = 4;
 
+/// A bare `DataFusion` session with [`TEST_TARGET_PARTITIONS`] pinned.
+///
+/// Test harnesses built by [`build_test_harness`] already pin this, but a
+/// ground-truth oracle that registers its own batch on a fresh
+/// `SessionContext::new()` would otherwise render a plan whose
+/// `RepartitionExec`/`RoundRobinBatch` count is the host core count — stable
+/// on this machine, different on a CI runner. Use this for every oracle
+/// session whose plan is snapshotted.
+pub fn oracle_session() -> SessionContext {
+    SessionContext::new_with_config(
+        SessionConfig::new().with_target_partitions(TEST_TARGET_PARTITIONS),
+    )
+}
+
 /// The single test session builder — mirrors the inline builder in
 /// `src/main.rs` (~lines 336-422) for the parts that shape plans:
 ///

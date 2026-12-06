@@ -13,8 +13,6 @@ mod http_api;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use datafusion::prelude::*;
-
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -3078,7 +3076,9 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
         ],
     )
     .unwrap();
-    let raw = SessionContext::new();
+    // Pinned partitions: this oracle's plan is snapshotted, and a bare
+    // session would embed the host core count in RepartitionExec.
+    let raw = common::oracle_session();
     raw.register_batch("raw", grouped.clone()).unwrap();
     let oracle_sql = "SELECT country,COUNT(duration_ms),COUNT(session),COUNT(*) FROM raw WHERE device = 'mobile' GROUP BY country ORDER BY country";
     // The ground-truth plan is guarded too (FLA-201): same rendering, filters
@@ -3496,7 +3496,9 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
             vec![Arc::new(StringArray::from(vec!["US", "US"])), values],
         )
         .unwrap();
-        let raw = SessionContext::new();
+        // Pinned partitions, as above: a bare session would make the recorded
+        // plan depend on the host core count.
+        let raw = common::oracle_session();
         raw.register_batch("raw", batch.clone()).unwrap();
         let oracle_sql = "SELECT COUNT(value),COUNT(*) FROM raw";
         // Guard the ground-truth plan like every harness statement (FLA-201),
