@@ -286,7 +286,7 @@ source type, by running each UDAF's `state_fields` (see
 and HLL already stores exactly the accumulator's state bytes. A practical Phase 4
 option is to require `Int64`/`Float64` metric columns for index eligibility and
 reject narrower ones when they are `MIN`/`MAX`/`SUM`, which keeps the storage
-change to item 1 only; either choice needs stating in the ticket.
+change to item 1 only; either choice is recorded as open decision 6.
 
 `AVG` is not a gap in this mapping, because it is not star-tree-expressible as one
 metric at all: DataFusion's `avg` state is two fields (`UInt64` count and `Float64`
@@ -336,6 +336,15 @@ These are flagged, not resolved here.
    cancelled FLA-170). In scope for the reset or not.
 5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
    puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
+6. **`MIN`/`MAX` partial state for narrower metric columns.** FLA-199 found that
+   DataFusion's `MIN`/`MAX` state keeps the source type (`Int32`, `UInt64`, `Float32`)
+   while the star-tree widens every integer to `Int64` and every float to `Float64`, so
+   DataFusion's narrower state type cannot be supplied as stored. Phase 4 either records
+   the source type per metric (or stores the value in it), which costs one small field in
+   the index format, or restricts index eligibility to `Int64`/`Float64` metric columns,
+   which costs coverage on narrower columns but keeps the format unchanged. The second
+   storage gap FLA-199 found — `SUM`/`MIN`/`MAX` nodes that saw only NULLs — is not a
+   choice: it needs a per-metric "saw a non-NULL value" bit either way.
 
 ## Backlog disposition
 
