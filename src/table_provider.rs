@@ -575,8 +575,14 @@ impl SegmentTable {
                 == crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
             && options.limit.is_none()
             && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
+        // FLA-198: on-read bloom is session-scoped so a measurement can compare it
+        // against plan-time pruning. The default is exactly today's value (off),
+        // so a session that does not set `ScanBloomPolicy` behaves
+        // byte-for-byte as before. See `crate::scan_bloom_policy` for why this is
+        // not DataFusion's own `bloom_filter_on_read` option yet.
+        let bloom_policy = crate::scan_bloom_policy::ScanBloomPolicy::from_session(state.config());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
-            .with_bloom_filter_on_read(false)
+            .with_bloom_filter_on_read(bloom_policy.on_read)
             .with_reorder_filters(state.config_options().execution.parquet.reorder_filters)
             .with_enable_page_index(state.config_options().execution.parquet.enable_page_index);
         if let Some(pred) = options.predicate.filter(|_| !complete_columns) {
