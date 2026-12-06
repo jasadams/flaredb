@@ -126,9 +126,12 @@ Four small interfaces carry the design. Names are provisional.
   rebuilt.
 - **Indexes stay sidecar blobs**, local or in the index store, keyed by Iceberg snapshot
   and data file. They are rebuildable from ground truth.
-- **File lifetime** is Iceberg's snapshot model: a query pins a snapshot, and files are
-  removed only by snapshot expiry. The hardlink generations, lease operator and retirement
-  journal go.
+- **File lifetime** is Iceberg's snapshot model: a query pins a snapshot, and files become
+  unreachable when a snapshot expires. The pinned `iceberg-rust` expiry only rewrites
+  metadata and removes no files (`ExpireSnapshotsAction`, vendor
+  `crates/iceberg/src/transaction/expire_snapshots.rs:32-35`), so reclaiming space needs a
+  separate physical cleanup that honours snapshot reachability. The hardlink generations,
+  lease operator and retirement journal go.
 
 ### Ingestion
 
@@ -238,7 +241,8 @@ Phase 0 baseline or better, and `query_exec.rs` no longer exists in its current 
 ### Phase 5: Maintenance and crates
 
 - Compaction and retention as Iceberg rewrite and snapshot expiry, with index coverage
-  restored after a rewrite.
+  restored after a rewrite. Because expiry only rewrites metadata (see "Storage" above),
+  retention also needs a physical cleanup that removes files no live snapshot reaches.
 - Split into the three crates.
 
 Done when: `cargo tree -p flaredb-engine` shows no `rdkafka`, and a table under continuous
@@ -435,9 +439,11 @@ These are flagged, not resolved here.
 2. **Compaction mechanism.** The pinned revision has `fast_append` and `expire_snapshots`
    (the action is upstream, not part of our patch), and no rewrite or overwrite action.
    Phase 5 needs either an upstream release that has one or a narrow addition to the fork.
-   The unmerged branch `feature/fla-150-iceberg-maintenance` holds a metadata-only rewrite
-   action worth reviewing as input. See the vendored-patch answer above for what upstream
-   has since shipped.
+   It also needs physical file cleanup: `ExpireSnapshotsAction` removes no files, so
+   reclaiming space is a second mechanism that must honour snapshot reachability (for
+   example orphan-file removal). The unmerged branch `feature/fla-150-iceberg-maintenance`
+   holds a metadata-only rewrite action worth reviewing as input. See the vendored-patch
+   answer above for what upstream has since shipped.
 3. **Read replica.** Built, and proven only by container tests that do not run by
    default. Keep it through the reset, or remove it and restore it on the new snapshot
    model.
