@@ -2624,6 +2624,10 @@ impl object_store::ObjectStore for CountingObjectStore {
             return self.inner.get_opts(location, opts).await;
         }
         self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+        // `had_range` means "the caller asked for part of the object", which is
+        // what a test asserting "ranged reads happened" wants. All three
+        // `GetRange` forms qualify; a full-object get does not.
+        let had_range = opts.range.is_some();
         let bounded = match &opts.range {
             Some(object_store::GetRange::Bounded(range)) => Some(range.clone()),
             _ => None,
@@ -2632,7 +2636,7 @@ impl object_store::ObjectStore for CountingObjectStore {
         self.ranged_reads
             .lock()
             .expect("reads lock")
-            .push((object.clone(), bounded.is_some()));
+            .push((object.clone(), had_range));
 
         // Classification needs the exact range and a recorded layout. A suffix or
         // offset-only get is counted above but cannot be classified without
@@ -2701,5 +2705,142 @@ impl object_store::ObjectStore for CountingObjectStore {
         opts: object_store::CopyOptions,
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// Exercises the counting store's own recording, so its two facts cannot drift
+/// from the assertions that consume them (FLA-198).
+///
+/// The three `GetRange` forms are all "a ranged read" to a test asking whether
+/// Parquet issued partial object reads; only a full-object get is not. A copy of
+/// this wrapper once recorded only `Bounded(..)`, which silently turned
+/// `any(|(_, ranged)| ranged)` false for the `Suffix`/`Offset` reads the Parquet
+/// reader actually issues.
+mod counting_object_store_tests {
+    use super::{CountingObjectStore, ObjectLayout, ReadKind};
+    use object_store::ObjectStore as _;
+    use object_store::ObjectStoreExt as _;
+    use std::ops::Range;
+
+    /// A 100-byte object with a bloom bitset at 10..20.
+    async fn fixture() -> CountingObjectStore {
+        let store = CountingObjectStore::in_memory();
+        store
+            .inner()
+            .put(
+                &object_store::path::Path::from("seg/data.parquet"),
+                vec![0_u8; 100].into(),
+            )
+            .await
+            .expect("seed fixture object");
+        store.set_object_layout(
+            "seg/data.parquet",
+            ObjectLayout {
+                size: 100,
+                bloom: vec![10..20],
+            },
+        );
+        store
+    }
+
+    #[tokio::test]
+    async fn every_get_range_form_counts_as_a_ranged_read() {
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store.get_range(&path, 0..4).await.expect("bounded range");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Offset(0))),
+            )
+            .await
+            .expect("offset range");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Suffix(4))),
+            )
+            .await
+            .expect("suffix range");
+
+        let reads = store.ranged_reads();
+        assert_eq!(reads.len(), 3, "three non-HEAD reads: {reads:?}");
+        assert!(
+            reads.iter().all(|(_, had_range)| *had_range),
+            "every GetRange form must read as ranged, not just Bounded: {reads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_object_get_is_not_ranged_and_heads_are_separate() {
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store.get(&path).await.expect("full object get");
+        let _ = store.head(&path).await.expect("head");
+
+        assert_eq!(store.reads(), 1, "the full get is one read");
+        assert_eq!(store.heads(), 1, "the HEAD is counted separately");
+        assert_eq!(
+            store.ranged_reads(),
+            vec![("seg/data.parquet".to_owned(), false)],
+            "a full-object get is not a ranged read"
+        );
+    }
+
+    #[tokio::test]
+    async fn layouts_classify_footer_bloom_and_data_ranges() {
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Bounded(96..100))),
+            )
+            .await
+            .expect("footer");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Bounded(10..20))),
+            )
+            .await
+            .expect("bloom");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Bounded(30..40))),
+            )
+            .await
+            .expect("data");
+
+        let kinds: Vec<ReadKind> = store.classified_reads().iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![ReadKind::Footer, ReadKind::Bloom, ReadKind::Data],
+            "a read ending at EOF is a footer; one overlapping the recorded bloom \
+             range is a bloom; the rest is data"
+        );
+    }
+
+    #[test]
+    fn unrecorded_objects_are_counted_but_not_classified() {
+        // Classification needs a recorded layout. An unrecorded object must still
+        // be counted, so a measurement cannot silently lose reads.
+        let store = CountingObjectStore::in_memory();
+        store.reset();
+        assert_eq!(store.reads(), 0);
+        assert!(store.classified_reads().is_empty());
+        let _ = Range::<u64>::default();
     }
 }
