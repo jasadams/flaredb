@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT event_date, COUNT(*) FROM events WHERE event_time < '2026-05-28 00:00:00' GROUP BY event_date"
+expression: text
+---
+ProjectionExec: expr=[event_date@0 as event_date, count(Int64(1))@1 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[event_date], aggregates=1

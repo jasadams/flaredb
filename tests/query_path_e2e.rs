@@ -13,8 +13,6 @@ mod http_api;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use datafusion::prelude::*;
-
 use rust_olap::query_exec::SegmentQueryPlanner;
 use rust_olap::query_path::{QueryPath, extract_query_path};
 use rust_olap::star_tree::config::{AggregationFunction, MetricAggregation, StarTreeConfig};
@@ -457,8 +455,10 @@ async fn segment_query_populates_query_stats_for_http_include_stats() {
     let sql = "SELECT country, SUM(duration_ms) FROM t GROUP BY country";
     let stats = QUERY_STATS
         .scope(rust_olap::query_exec::QueryStatsSlot::default(), async {
-            let df = h.ctx.sql(sql).await.expect("SQL parse");
-            let _batches = df.collect().await.expect("collect");
+            // Through the harness so the executed plan is also plan-guarded
+            // (FLA-201); unmanaged, this is the same plain `SessionContext`
+            // path the test previously drove by hand.
+            let _batches = h.execute_sql(sql).await;
             QUERY_STATS.with(|slot| slot.snapshot().expect("query statistics lock"))
         })
         .await;
@@ -489,12 +489,8 @@ async fn hll_multi_segment_distinct_not_rowcount() {
 
     let h = build_hll_multi_segment_harness().await;
 
-    let df = h
-        .ctx
-        .sql("SELECT DISTINCTCOUNTHLL(session) AS d FROM t WHERE tenant = 'A'")
-        .await
-        .expect("sql");
-    let batches = df.collect().await.expect("collect");
+    let hll_sql = "SELECT DISTINCTCOUNTHLL(session) AS d FROM t WHERE tenant = 'A'";
+    let batches = h.execute_sql(hll_sql).await;
     let est = batches[0]
         .column(0)
         .as_any()
@@ -546,7 +542,6 @@ async fn hll_grouped_deeper_dim_matches_exact_distinct_e2e() {
     // Parquet (not a star-tree metric), independent of the index.
     let exact_sql = "SELECT event_hour, COUNT(DISTINCT session_id) AS d FROM events \
                      WHERE tenant = 'A' AND country = 'US' GROUP BY event_hour";
-
     let collect_map = |batches: Vec<datafusion::arrow::record_batch::RecordBatch>| {
         let mut m: HashMap<String, i64> = HashMap::new();
         for b in &batches {
@@ -567,8 +562,8 @@ async fn hll_grouped_deeper_dim_matches_exact_distinct_e2e() {
         m
     };
 
-    let hll = collect_map(h.ctx.sql(hll_sql).await.unwrap().collect().await.unwrap());
-    let exact = collect_map(h.ctx.sql(exact_sql).await.unwrap().collect().await.unwrap());
+    let hll = collect_map(h.execute_sql(hll_sql).await);
+    let exact = collect_map(h.execute_sql(exact_sql).await);
 
     assert_eq!(
         hll.keys().collect::<std::collections::HashSet<_>>(),
@@ -1177,18 +1172,7 @@ async fn topk_pushdown_results_match_expected_order() {
     let explain_sql = "EXPLAIN SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
     let explain_batches = h.execute_sql(explain_sql).await;
 
-    let explain_text: String = explain_batches
-        .iter()
-        .flat_map(|b| {
-            let col = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("EXPLAIN plan column should be Utf8");
-            (0..col.len()).map(move |i| col.value(i).to_owned())
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let explain_text = common::explain_output_text(&explain_batches);
 
     assert!(
         explain_text.contains("SortPreservingMergeExec"),
@@ -2317,6 +2301,9 @@ async fn fla189_managed_snapshot_aliases_append_and_expiry() {
     );
     segment.append(appended, 1).unwrap();
     let plan = query.plan(df).await.unwrap();
+    // An admission bound before an append: the harness cannot replay it, so
+    // guard the bound plan directly (FLA-201).
+    common::record_plan(sql, plan.as_ref());
     assert_eq!(extract_query_path(&plan).indexed_segments, 2);
     let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
         .await
@@ -2326,6 +2313,16 @@ async fn fla189_managed_snapshot_aliases_append_and_expiry() {
         vec![vec!["click", "4"], vec!["view", "3"]]
     );
     let aliases = "SELECT (SELECT COUNT(*) FROM events a WHERE a.event_hour >= '2026-10-29 13') AS a,(SELECT COUNT(*) FROM events b WHERE b.event_hour >= '2026-10-29 13') AS b";
+    // `ManagedQuery::collect` plans and executes internally; guard the plan
+    // it runs from the same admitted state (FLA-201).
+    common::record_plan(
+        aliases,
+        query
+            .plan(query.sql(aliases).await.unwrap())
+            .await
+            .unwrap()
+            .as_ref(),
+    );
     assert_eq!(
         fla189_rows(&query.collect(aliases).await.unwrap()),
         vec![vec!["7", "7"]]
@@ -2344,6 +2341,7 @@ async fn fla189_managed_snapshot_aliases_append_and_expiry() {
         .unwrap();
     let df = expired.sql(sql).await.unwrap();
     let plan = df.create_physical_plan().await.unwrap();
+    common::record_plan(sql, plan.as_ref());
     assert_eq!(extract_query_path(&plan).indexed_segments, 2);
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     fla189_assert_lifetime_error(
@@ -2379,6 +2377,10 @@ async fn fla189_http_managed_streaming_uses_sealed_indexes() {
             metrics_handle: None,
         };
         let sql = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
+        // The HTTP handler admits through `ManagedQuery::begin`, the same
+        // admission `query_path` uses; recording it here guards the plan the
+        // endpoint executes (FLA-201).
+        let _ = h.query_path(sql).await;
         let response = http_api::create_router(state)
             .oneshot(
                 Request::builder()
@@ -2464,6 +2466,9 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         .unwrap();
     assert_eq!(source.num_rows(), 0);
     let plan = query.plan(df).await.unwrap();
+    // Admission captured before the flush published: guard the bound plan
+    // directly (FLA-201).
+    common::record_plan(sql, plan.as_ref());
     assert_eq!(
         extract_query_path(&plan).indexed_segments,
         2,
@@ -2507,7 +2512,20 @@ async fn fla189_managed_nullable_count_and_mutable_invalidation() {
             .map(|b| b.column(4).null_count())
             .collect::<Vec<_>>()
     );
-    let direct = h.ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    // The direct (unmanaged) plan of the same statement, guarded like every
+    // harness statement: planned once, recorded, then executed.
+    let direct_plan = h
+        .ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    record_plan(sql, direct_plan.as_ref());
+    let direct = datafusion::physical_plan::collect(direct_plan, h.ctx.task_ctx())
+        .await
+        .unwrap();
     println!("FLA189 nullable direct_index={:?}", fla189_rows(&direct));
     assert_eq!(fla189_rows(&raw), vec![vec!["2", "4", "30"]]);
     let query = rust_olap::managed_query::ManagedQuery::begin(&h.ctx, None)
@@ -2520,6 +2538,9 @@ async fn fla189_managed_nullable_count_and_mutable_invalidation() {
         .invalidate_row(0)
         .unwrap();
     let plan = query.plan(df).await.unwrap();
+    // Admitted before the row invalidation: guard the bound plan directly
+    // (FLA-201).
+    common::record_plan(sql, plan.as_ref());
     assert_eq!(extract_query_path(&plan).indexed_segments, 1);
     let batches = datafusion::physical_plan::collect(plan, query.ctx.task_ctx())
         .await
@@ -2569,6 +2590,9 @@ async fn fla189_managed_all_valid_capture_ignores_later_disk_bitmap() {
         .serialize_into(std::fs::File::create(path).unwrap())
         .unwrap();
     let plan = query.plan(df).await.unwrap();
+    // Admitted before the later disk bitmap: guard the bound plan directly
+    // (FLA-201).
+    common::record_plan(sql, plan.as_ref());
     assert_eq!(
         extract_query_path(&plan).indexed_segments,
         2,
@@ -2649,6 +2673,10 @@ async fn fla189_direct_extension_plan_keeps_original_admitted_deadline() {
             extract_query_path(&plan).path,
             QueryPath::SegmentQuery | QueryPath::MetadataOnly
         ));
+        // Built by a bespoke planner over the admitted state, so the harness
+        // cannot record it: guard it here with the same naming and filters
+        // (FLA-201).
+        common::record_plan(sql, plan.as_ref());
         plans.push(plan);
     }
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -3048,9 +3076,27 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
         ],
     )
     .unwrap();
-    let raw = SessionContext::new();
+    // Pinned partitions: this oracle's plan is snapshotted, and a bare
+    // session would embed the host core count in RepartitionExec.
+    let raw = common::oracle_session();
     raw.register_batch("raw", grouped.clone()).unwrap();
-    let oracle = fla189_rows(&raw.sql("SELECT country,COUNT(duration_ms),COUNT(session),COUNT(*) FROM raw WHERE device = 'mobile' GROUP BY country ORDER BY country").await.unwrap().collect().await.unwrap());
+    let oracle_sql = "SELECT country,COUNT(duration_ms),COUNT(session),COUNT(*) FROM raw WHERE device = 'mobile' GROUP BY country ORDER BY country";
+    // The ground-truth plan is guarded too (FLA-201): same rendering, filters
+    // and per-test sequence as the harness snapshots, and the plan recorded is
+    // the one executed.
+    let oracle_plan = raw
+        .sql(oracle_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    record_plan(oracle_sql, oracle_plan.as_ref());
+    let oracle = fla189_rows(
+        &datafusion::physical_plan::collect(oracle_plan, raw.task_ctx())
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         oracle,
         vec![vec!["DE", "0", "1", "2"], vec!["US", "1", "1", "2"]]
@@ -3450,13 +3496,23 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
             vec![Arc::new(StringArray::from(vec!["US", "US"])), values],
         )
         .unwrap();
-        let raw = SessionContext::new();
+        // Pinned partitions, as above: a bare session would make the recorded
+        // plan depend on the host core count.
+        let raw = common::oracle_session();
         raw.register_batch("raw", batch.clone()).unwrap();
+        let oracle_sql = "SELECT COUNT(value),COUNT(*) FROM raw";
+        // Guard the ground-truth plan like every harness statement (FLA-201),
+        // and execute the plan that was recorded.
+        let oracle_plan = raw
+            .sql(oracle_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        record_plan(oracle_sql, oracle_plan.as_ref());
         let oracle = fla189_rows(
-            &raw.sql("SELECT COUNT(value),COUNT(*) FROM raw")
-                .await
-                .unwrap()
-                .collect()
+            &datafusion::physical_plan::collect(oracle_plan, raw.task_ctx())
                 .await
                 .unwrap(),
         );
@@ -3613,6 +3669,9 @@ async fn fla189_controlled_same_fixture_raw_index_ab() {
             let plan = query.plan(query.sql(sql).await.unwrap()).await.unwrap();
             let plan_us = started.elapsed().as_micros();
             let path = extract_query_path(&plan);
+            // Guard the plan every sample executes, warm-up or measured
+            // (FLA-201): one snapshot per planning call, in call order.
+            common::record_plan(sql, plan.as_ref());
             let execution_started = std::time::Instant::now();
             // Execute exactly the plan whose typed path was inspected. Do not
             // call execute_sql(), which would admit and plan another query.

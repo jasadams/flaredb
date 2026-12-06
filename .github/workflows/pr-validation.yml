@@ -63,8 +63,26 @@ jobs:
       - name: Lint production targets strictly
         run: scripts/dev-build cargo clippy --locked --lib --bins -- -D warnings
 
-      - name: Run default-profile tests
-        run: scripts/dev-build cargo test --locked --no-fail-fast
+      # The snapshot check needs cargo-insta, which rejects .snap files no test
+      # refers to any more (sequence naming means a dropped statement leaves
+      # its snapshot behind). Pin the tool to the insta crate version so the
+      # check cannot drift; rust-cache restores ~/.cargo/bin, so this install
+      # is usually a no-op.
+      - name: Install pinned cargo-insta
+        run: cargo install cargo-insta --version 1.49.0 --locked
+
+      # One test run covering both contracts: `cargo insta test` runs the
+      # same default-profile suite as `cargo test --no-fail-fast` (it passes
+      # --no-fail-fast itself and lets every target run), then fails on any
+      # unreferenced snapshot after a successful run.
+      #
+      # `--locked` cannot be forwarded: cargo-insta 1.49 sends its trailing
+      # arguments to libtest, not to cargo. The lockfile is still enforced in
+      # this job by `cargo check --locked --tests` above, which resolves the
+      # same dependency graph before any test binary is compiled. `--no-quiet`
+      # keeps per-test output so a failing case stays visible.
+      - name: Run default-profile tests and reject unreferenced snapshots
+        run: scripts/dev-build cargo insta test --unreferenced=reject --no-quiet
 
       - name: Check finite ingestion benchmark supervisor
         run: python3 -m unittest discover -s scripts/tests -p test_benchmark_native_polling.py -v

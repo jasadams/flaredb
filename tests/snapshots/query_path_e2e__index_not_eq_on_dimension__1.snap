@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT device, SUM(duration_ms) FROM t WHERE device != '' GROUP BY device"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=1, group_by=[device], aggregates=1

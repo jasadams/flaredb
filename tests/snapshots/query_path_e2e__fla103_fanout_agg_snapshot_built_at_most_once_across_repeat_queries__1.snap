@@ -1,0 +1,9 @@
+---
+source: tests/common/mod.rs
+description: "SELECT event_type, COUNT(*) AS c FROM events GROUP BY event_type ORDER BY event_type"
+expression: text
+---
+ProjectionExec: expr=[event_type@0 as event_type, count(Int64(1))@1 as c]
+  SortExec: expr=[event_type@0 ASC NULLS LAST], preserve_partitioning=[false]
+    CooperativeExec
+      SegmentQueryExec: segments=2, group_by=[event_type], aggregates=1

@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(*) FROM events WHERE event_time < '2026-06-02 23:00:00'"
+expression: text
+---
+ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=2, group_by=[], aggregates=1

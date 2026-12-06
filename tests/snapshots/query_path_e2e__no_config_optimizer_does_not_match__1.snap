@@ -1,0 +1,10 @@
+---
+source: tests/common/mod.rs
+description: "SELECT country, SUM(duration_ms) FROM t GROUP BY country"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[country@0 as country], aggr=[sum(t.duration_ms)]
+  RepartitionExec: partitioning=Hash([country@0], 4), input_partitions=1
+    AggregateExec: mode=Partial, gby=[country@0 as country], aggr=[sum(t.duration_ms)]
+      LeaseExec: files=1
+        DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[country, duration_ms], file_type=parquet

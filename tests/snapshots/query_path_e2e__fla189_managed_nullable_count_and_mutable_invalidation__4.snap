@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'"
+expression: text
+---
+LifetimeExec
+  LifetimeExec
+    ProjectionExec: expr=[count(t.duration_ms)@0 as count(t.duration_ms), count(Int64(1))@1 as count(*), sum(t.duration_ms)@2 as sum(t.duration_ms)]
+      LifetimeExec
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+          SegmentQueryExec: segments=2, group_by=[], aggregates=3

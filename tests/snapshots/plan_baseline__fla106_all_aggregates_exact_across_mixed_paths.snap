@@ -1,7 +1,0 @@
----
-source: tests/plan_baseline.rs
-expression: text
----
-ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(events.duration_ms)@1 as sum(events.duration_ms), min(events.duration_ms)@2 as min(events.duration_ms), max(events.duration_ms)@3 as max(events.duration_ms), distinctcounthll(events.user_id)@4 as distinctcounthll(events.user_id)]
-  CooperativeExec
-    SegmentQueryExec: segments=4, group_by=[], aggregates=5

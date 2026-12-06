@@ -17,6 +17,8 @@ use rust_olap::segment_query::{
     finalize_hll_columns,
 };
 
+mod common;
+
 fn write_fixture(directory: &Path) -> Arc<Schema> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("label", DataType::Utf8, false),
@@ -56,14 +58,7 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
         let segment = ParquetSegment::new(temporary.path().to_owned(), schema, None, bitmap, 4);
         return (temporary, segment);
     }
-    let config = Arc::new(rust_olap::object_storage::ObjectStorageConfig {
-        endpoint: rust_olap::object_storage::IN_MEMORY_ENDPOINT.to_owned(),
-        bucket: format!("selective-cache-{}", ulid::Ulid::new()),
-        access_key_id: "test".to_owned(),
-        secret_access_key: "test".to_owned(),
-        region: "us-east-1".to_owned(),
-        allow_http: true,
-    });
+    let config = common::in_memory_s3_config(&format!("selective-cache-{}", ulid::Ulid::new()));
     let bytes = std::fs::read(temporary.path().join("data.parquet")).unwrap();
     let size = u64::try_from(bytes.len()).unwrap();
     rust_olap::object_storage::build_object_store(&config)

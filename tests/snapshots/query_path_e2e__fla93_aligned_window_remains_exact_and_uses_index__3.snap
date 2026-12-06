@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-10 07:00:00' AND event_time < '2026-06-10 08:00:00'"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=1, group_by=[], aggregates=1

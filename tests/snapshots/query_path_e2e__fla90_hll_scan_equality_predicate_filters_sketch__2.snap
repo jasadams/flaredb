@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT DISTINCTCOUNTHLL(session_id) AS d FROM events WHERE tenant = 'acme'"
+expression: text
+---
+ProjectionExec: expr=[distinctcounthll(events.session_id)@0 as d]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[], aggregates=1
