@@ -87,6 +87,10 @@ impl CountingStore {
         self.file_size.store(size, Ordering::SeqCst);
     }
 
+    fn file_size(&self) -> u64 {
+        self.file_size.load(Ordering::SeqCst)
+    }
+
     /// Bounded range reads since the last `reset`.
     fn reads(&self) -> Vec<std::ops::Range<u64>> {
         self.reads.lock().expect("reads lock").clone()
@@ -401,16 +405,114 @@ async fn datafusion_metadata_cache_reloads_after_same_key_footer_size_change() {
     );
 }
 
-/// A filtered query with page-index pruning. DataFusion's opener asks
-/// `get_metadata` for `PageIndexPolicy::Skip` and then loads the index through
-/// `ParquetMetaDataReader::load_page_index`, which never writes the upgraded
-/// metadata back into `FileMetadataCache`. So the footer is cached but the index
-/// region is re-fetched on every filtered query.
+/// MAJOR 3: cross-bucket is a correctness risk, not just thrash.
 ///
-/// Measured by toggling `enable_page_index` on otherwise identical warm runs:
-/// the extra ranges that appear only with the page index on are index reads.
+/// `FileMetadataCache`'s key is the bucket-relative `Path` and nothing else
+/// (`cache_manager.rs:90`), and validation is size + last_modified
+/// (`:284-287`). Two buckets can hold different objects at the same relative
+/// path with the same size, written in the same second (S3 timestamps are
+/// second-granular). This drives exactly that through the public cache API and
+/// shows bucket B being served bucket A's entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn datafusion_metadata_cache_does_not_retain_page_indexes_for_warm_filtered_scans() {
+async fn same_path_same_identity_crosses_buckets_with_a_wrong_footer() {
+    use datafusion::datasource::physical_plan::parquet::CachedParquetMetaData;
+    use datafusion::execution::cache::Cache as _;
+    use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let two_rows = parquet_bytes(
+        tmp.path(),
+        "two",
+        "city,country,population\nTokyo,JP,13960000\nOsaka,JP,2750000\n",
+    )
+    .await;
+    let three_rows = parquet_bytes(
+        tmp.path(),
+        "three",
+        "city,country,population\nLondon,UK,8982000\nParis,FR,2161000\nBerlin,DE,3645000\n",
+    )
+    .await;
+    let parse = |bytes: &[u8]| {
+        Arc::new(
+            parquet::file::metadata::ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes::Bytes::copy_from_slice(bytes))
+                .expect("parse metadata"),
+        )
+    };
+    let meta_two = parse(&two_rows);
+    let meta_three = parse(&three_rows);
+    assert_ne!(
+        meta_two.file_metadata().num_rows(),
+        meta_three.file_metadata().num_rows(),
+        "the two buckets must hold genuinely different footers"
+    );
+
+    let path = ObjPath::from("tables/cities/shared/data.parquet");
+    // Identical size and last-modified: the only difference between the two
+    // buckets that DataFusion would ignore is which object is there.
+    let identity = ObjectMeta {
+        location: path.clone(),
+        last_modified: chrono::DateTime::UNIX_EPOCH,
+        size: 4096,
+        e_tag: Some("bucket-a-generation".to_owned()),
+        version: None,
+    };
+    let bucket_b = ObjectMeta {
+        e_tag: Some("bucket-b-generation".to_owned()),
+        ..identity.clone()
+    };
+    assert_eq!(
+        identity.size, bucket_b.size,
+        "the fixture's point is equal size"
+    );
+    assert_eq!(
+        identity.last_modified, bucket_b.last_modified,
+        "the fixture's point is equal last-modified"
+    );
+
+    let ctx = session("fla196-bucket-a", Arc::new(CountingStore::new(4096)));
+    let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    cache.put(
+        &path,
+        CachedFileMetadataEntry::new(
+            identity.clone(),
+            Arc::new(CachedParquetMetaData::new(meta_two)),
+        ),
+    );
+
+    let hit = cache
+        .get(&path)
+        .expect("entry is present under the bare path");
+    assert!(
+        hit.is_valid_for(&bucket_b),
+        "bucket B's object validates against bucket A's entry because neither          the key nor the validation distinguishes buckets"
+    );
+    let served = hit
+        .file_metadata
+        .as_any()
+        .downcast_ref::<CachedParquetMetaData>()
+        .expect("parquet metadata")
+        .parquet_metadata()
+        .file_metadata()
+        .num_rows();
+    println!(
+        "PROTOTYPE cross-bucket wrong-footer: bucket B would read a {served}-row footer \
+         while its own object has a different one"
+    );
+}
+
+/// With the provider's prefetching factory (below), a warm filtered scan must
+/// cost the same as the same query with page indexes disabled: the index bytes
+/// were fetched once and are now retained by `FileMetadataCache`.
+///
+/// This is the review's decisive experiment. The opener always requests
+/// `PageIndexPolicy::Skip` (`opener/mod.rs:909-910`, forwarded at
+/// `reader.rs:285-291`), so a stock factory never reaches
+/// `DFParquetMetadata`'s footer-only write-back branch. Asking for `Optional`
+/// does reach it (`metadata.rs:228-234`), which turns "page indexes are never
+/// cached" from a DataFusion limitation into a caller choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefetching_factory_retains_page_indexes_across_warm_filtered_scans() {
     let tmp = TempDir::new().expect("tempdir");
     let (store, segment) = publish(
         tmp.path(),
@@ -437,7 +539,7 @@ async fn datafusion_metadata_cache_does_not_retain_page_indexes_for_warm_filtere
         ctx.register_table("cities", Arc::new(provider(Arc::clone(&segment))))
             .expect("register table");
 
-        // Cold run populates the footer cache; the warm run is what we measure.
+        // Cold run populates footer and index coverage; measure the warm run.
         assert_eq!(rows(&ctx, filtered).await, 1, "filter matches one row");
         store.reset();
         assert_eq!(rows(&ctx, filtered).await, 1, "warm filter matches one row");
@@ -452,14 +554,101 @@ async fn datafusion_metadata_cache_does_not_retain_page_indexes_for_warm_filtere
     let (_, without_index, ranges_without) = &warm_reads[0];
     let (_, with_index, ranges_with) = &warm_reads[1];
     println!(
-        "PROTOTYPE warm filtered: page_index=off bytes={without_index} ranges={ranges_without:?}"
+        "PROTOTYPE prefetch: indexes-off warm bytes={without_index} ranges={ranges_without:?}"
     );
-    println!("PROTOTYPE warm filtered: page_index=on  bytes={with_index} ranges={ranges_with:?}");
+    println!("PROTOTYPE prefetch: indexes-on  warm bytes={with_index} ranges={ranges_with:?}");
+    assert_eq!(
+        with_index, without_index,
+        "with the prefetching factory, a warm filtered scan must not re-fetch index \
+         bytes: {with_index} vs {without_index}, ranges {ranges_with:?} vs {ranges_without:?}"
+    );
+}
+
+/// MAJOR 4: prove, rather than assert, that DataFusion's cache cannot keep
+/// FLA-120 by itself.
+///
+/// DataFusion derives the footer offset from whatever `ObjectMeta` the caller
+/// puts in `PartitionedFile` (`metadata.rs:293`, `reader.rs:273`), so a drop-in
+/// replacement that trusts the catalog `size_bytes` reads the wrong footer
+/// suffix once the object is replaced at the same key with a different size.
+///
+/// The prototype's provider HEADs each file per planned scan, which is why
+/// `fla120_s3_footer_size_drift_e2e` passes. This test drives the
+/// `with_catalog_size_only` arm, which skips that HEAD, and asserts the read
+/// does not see the grown object — the failure the design doc describes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_size_wiring_misreads_after_a_same_key_growth() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bucket = "fla196-catalog-size";
+    let object_key = "tables/cities/seg-cat/data.parquet";
+    let (store, segment) = publish(
+        tmp.path(),
+        bucket,
+        object_key,
+        "city,country,population\nTokyo,JP,13960000\nOsaka,JP,2750000\n",
+    )
+    .await;
+    let catalog_size = store.file_size();
+
+    // Grow the object at the same key. The catalog size the provider was built
+    // with is now stale, which is exactly FLA-120's shape.
+    let grown = parquet_bytes(
+        &tmp.path().join("grown"),
+        "grown",
+        "city,country,population\nTokyo,JP,13960000\nOsaka,JP,2750000\nKyoto,JP,1464000\n\
+         Nara,JP,1352000\nTakamatsu,JP,420000\nMatsuyama,JP,510000\nOita,JP,478000\n",
+    )
+    .await;
     assert!(
-        with_index > without_index,
-        "the page-index run must fetch more warm bytes than the same query without \
-         page indexes, which are the index bytes it never retained"
+        grown.len() as u64 > catalog_size,
+        "the replacement must be larger than the catalog size"
     );
+    store
+        .inner
+        .put(&ObjPath::from(object_key), grown.clone().into())
+        .await
+        .expect("rewrite the object at the same key");
+    store.set_file_size(grown.len() as u64);
+
+    // The catalog-size arm: no HEAD, so the reader is told the old size.
+    let table = SegmentTable::new(
+        schema(),
+        vec![segment],
+        Arc::new(ParquetMetadataCache::new(0)),
+    )
+    .with_catalog_size_only();
+    let ctx = session(bucket, Arc::clone(&store));
+    ctx.register_table("cities", Arc::new(table))
+        .expect("register table");
+
+    let result = async {
+        ctx.sql(SQL)
+            .await
+            .map_err(|error| error.to_string())?
+            .collect()
+            .await
+            .map_err(|error| format!("{error:#}"))
+    }
+    .await;
+
+    match result {
+        Ok(batches) => {
+            let returned: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            println!(
+                "PROTOTYPE catalog-size arm returned {returned} rows from the grown object \
+                 (catalog size {catalog_size}, live size {})",
+                grown.len()
+            );
+            assert_ne!(
+                returned, 8,
+                "the catalog-size arm must not read all 8 rows of the grown object; if this \
+                 starts passing, DataFusion began using live identity and the FLA-120 gap is gone"
+            );
+        }
+        Err(error) => {
+            println!("PROTOTYPE catalog-size arm errored as expected: {error}");
+        }
+    }
 }
 
 /// `CachedFileMetadataEntry::is_valid_for` compares `size` and `last_modified`
@@ -594,5 +783,13 @@ async fn datafusion_metadata_cache_thrashes_on_cross_bucket_same_path() {
         entries.len(),
         1,
         "one cache slot serves both buckets because the key is path-only"
+    );
+    // MINOR 9: assert the read counts, not just the entry count. With one slot
+    // the two buckets evict each other, so every query re-reads both footers.
+    assert!(
+        store_a.footer_reads() >= 2 && store_b.footer_reads() >= 2,
+        "one shared slot must thrash: bucket a={} bucket b={} footer reads over 3 queries",
+        store_a.footer_reads(),
+        store_b.footer_reads()
     );
 }

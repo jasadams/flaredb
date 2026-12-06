@@ -18,6 +18,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::scalar::ScalarValue;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
+use object_store::ObjectStoreExt as _;
 use roaring::RoaringBitmap;
 
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
@@ -45,6 +46,9 @@ pub struct SegmentTable {
     reader_policy: Option<crate::read_lifetime::ReaderPolicy>,
     admitted_lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     scan_policy: crate::cached_parquet_source::DecodedScanPolicy,
+    /// PROTOTYPE (FLA-196): experiment arm that skips the live HEAD and trusts
+    /// the catalog `size_bytes`, to demonstrate the FLA-120 failure.
+    catalog_size_only: bool,
 }
 
 /// Query options shared by each homogeneous storage group.
@@ -80,7 +84,15 @@ impl SegmentTable {
             reader_policy: None,
             admitted_lifetime: None,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
+            catalog_size_only: false,
         }
+    }
+
+    /// PROTOTYPE (FLA-196): run the catalog-size experiment arm.
+    #[must_use]
+    pub const fn with_catalog_size_only(mut self) -> Self {
+        self.catalog_size_only = true;
+        self
     }
 
     pub(crate) fn with_admitted_lifetime(
@@ -122,6 +134,7 @@ impl SegmentTable {
             reader_policy: self.reader_policy.clone(),
             admitted_lifetime: self.admitted_lifetime.clone(),
             scan_policy: self.scan_policy,
+            catalog_size_only: self.catalog_size_only,
         })
     }
 
@@ -445,8 +458,15 @@ impl SegmentTable {
         &self,
         state: &dyn Session,
         store: &Arc<dyn object_store::ObjectStore>,
+        page_index_prefetch: bool,
     ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
         let metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        if page_index_prefetch {
+            return Arc::new(PrefetchingParquetFileReaderFactory {
+                store: Arc::clone(store),
+                metadata_cache,
+            });
+        }
         Arc::new(
             datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory::new(
                 Arc::clone(store),
@@ -454,7 +474,132 @@ impl SegmentTable {
             ),
         )
     }
+}
 
+/// PROTOTYPE (FLA-196): a `ParquetFileReaderFactory` that is DataFusion's own
+/// caching reader with one difference — it asks for `PageIndexPolicy::Optional`
+/// instead of inheriting the opener's `Skip`.
+///
+/// This is the experiment the FLA-196 review asked for: it shows whether the
+/// cache's page-index write-back (`metadata.rs:228-234`) can retain index
+/// coverage when a caller asks for it, which would make the "page indexes are
+/// never cached" gap a caller decision rather than a DataFusion limitation.
+#[derive(Debug)]
+struct PrefetchingParquetFileReaderFactory {
+    store: Arc<dyn object_store::ObjectStore>,
+    metadata_cache: Arc<datafusion::execution::cache::cache_manager::FileMetadataCache>,
+}
+
+impl datafusion::datasource::physical_plan::ParquetFileReaderFactory
+    for PrefetchingParquetFileReaderFactory
+{
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        partitioned_file: PartitionedFile,
+        metadata_size_hint: Option<usize>,
+        metrics: &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+    ) -> datafusion::common::Result<Box<dyn parquet::arrow::async_reader::AsyncFileReader + Send>>
+    {
+        Ok(Box::new(PrefetchingParquetFileReader {
+            file_metrics: datafusion::datasource::physical_plan::ParquetFileMetrics::new(
+                partition_index,
+                partitioned_file.object_meta.location.as_ref(),
+                metrics,
+            ),
+            store: Arc::clone(&self.store),
+            partitioned_file,
+            metadata_cache: Arc::clone(&self.metadata_cache),
+            metadata_size_hint,
+        }))
+    }
+}
+
+/// The reader behind [`PrefetchingParquetFileReaderFactory`]. Byte reads and
+/// metrics mirror DataFusion's `ParquetFileReader`; only `get_metadata` differs.
+struct PrefetchingParquetFileReader {
+    file_metrics: datafusion::datasource::physical_plan::ParquetFileMetrics,
+    store: Arc<dyn object_store::ObjectStore>,
+    partitioned_file: PartitionedFile,
+    metadata_cache: Arc<datafusion::execution::cache::cache_manager::FileMetadataCache>,
+    metadata_size_hint: Option<usize>,
+}
+
+impl std::fmt::Debug for PrefetchingParquetFileReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefetchingParquetFileReader")
+            .field("location", &self.partitioned_file.object_meta.location)
+            .finish_non_exhaustive()
+    }
+}
+
+impl parquet::arrow::async_reader::AsyncFileReader for PrefetchingParquetFileReader {
+    fn get_bytes(
+        &mut self,
+        range: std::ops::Range<u64>,
+    ) -> futures::future::BoxFuture<'_, parquet::errors::Result<bytes::Bytes>> {
+        let bytes_scanned = range.end - range.start;
+        #[allow(clippy::cast_possible_truncation)]
+        self.file_metrics.bytes_scanned.add(bytes_scanned as usize);
+        let store = Arc::clone(&self.store);
+        let location = self.partitioned_file.object_meta.location.clone();
+        Box::pin(async move {
+            store
+                .get_range(&location, range)
+                .await
+                .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))
+        })
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> futures::future::BoxFuture<'_, parquet::errors::Result<Vec<bytes::Bytes>>>
+    where
+        Self: Send,
+    {
+        let total: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        #[allow(clippy::cast_possible_truncation)]
+        self.file_metrics.bytes_scanned.add(total as usize);
+        let store = Arc::clone(&self.store);
+        let location = self.partitioned_file.object_meta.location.clone();
+        Box::pin(async move {
+            store
+                .get_ranges(&location, &ranges)
+                .await
+                .map_err(|error| parquet::errors::ParquetError::External(Box::new(error)))
+        })
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a parquet::arrow::arrow_reader::ArrowReaderOptions>,
+    ) -> futures::future::BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+        let object_meta = self.partitioned_file.object_meta.clone();
+        let metadata_cache = Arc::clone(&self.metadata_cache);
+        let store = Arc::clone(&self.store);
+        let metadata_size_hint = self.metadata_size_hint;
+        // Always ask for the index. That is what lets `fetch_metadata` take its
+        // footer-only cache-hit branch and run the write-back at metadata.rs:231.
+        let policy = options.map_or(parquet::file::metadata::PageIndexPolicy::Optional, |_| {
+            parquet::file::metadata::PageIndexPolicy::Optional
+        });
+        Box::pin(async move {
+            datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(
+                store.as_ref(),
+                &object_meta,
+            )
+            .with_file_metadata_cache(Some(metadata_cache))
+            .with_metadata_size_hint(metadata_size_hint)
+            .with_page_index_policy(Some(policy))
+            .fetch_metadata()
+            .await
+            .map_err(|error| parquet::errors::ParquetError::General(error.to_string()))
+        })
+    }
+}
+
+impl SegmentTable {
     /// PROTOTYPE (FLA-196): DataFusion's file metadata cache validates an entry
     /// against the `ObjectMeta` the caller puts in `PartitionedFile`, so the
     /// prototype must supply live storage identity rather than a catalog size.
@@ -483,6 +628,18 @@ impl SegmentTable {
                 location: obj_path.clone(),
                 last_modified: chrono::DateTime::<chrono::Utc>::from(modified),
                 size: metadata.len(),
+                e_tag: None,
+                version: None,
+            })
+        } else if self.catalog_size_only {
+            // PROTOTYPE (FLA-196) experiment arm. Reproduces a stock drop-in
+            // replacement that trusts the catalog `size_bytes` and skips the
+            // HEAD, so a test can demonstrate the FLA-120 failure rather than
+            // assert it. Defaults to false; production wiring never sets it.
+            Ok(object_store::ObjectMeta {
+                location: obj_path.clone(),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size: catalog_size,
                 e_tag: None,
                 version: None,
             })
@@ -634,8 +791,21 @@ impl SegmentTable {
         // validates on size + last_modified against the `ObjectMeta` in each
         // `PartitionedFile`, so the per-file loop below must supply live
         // storage identity.
-        source =
-            source.with_parquet_file_reader_factory(self.metadata_reader_factory(state, &store));
+        //
+        // FLA-196 review fix: the opener always asks the reader for
+        // `PageIndexPolicy::Skip` (opener/mod.rs:909-910, forwarded by
+        // reader.rs:285-291), so a plain DataFusion factory never causes the
+        // cache's page-index write-back to run. Requesting `Optional` here makes
+        // `DFParquetMetadata::fetch_metadata` load the index on a footer-only
+        // cache hit and store the upgraded metadata (metadata.rs:228-234), which
+        // is the write-back path the review identified as the real fix.
+        let page_index_prefetch =
+            source.filter().is_some() && state.config_options().execution.parquet.enable_page_index;
+        source = source.with_parquet_file_reader_factory(self.metadata_reader_factory(
+            state,
+            &store,
+            page_index_prefetch,
+        ));
 
         // Build a FileScanConfig with one file per segment. Each segment file
         // becomes its own partition, enabling parallel reads.

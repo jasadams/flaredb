@@ -180,16 +180,23 @@ impl FileSource for CachedParquetSource {
             // PROTOTYPE (FLA-196): DataFusion's caching factory validates on
             // size + last_modified only, so it must be wired here and given the
             // live metadata that `file_identity` puts in each `PartitionedFile`.
-            let factory =
-                datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory::new(
-                    Arc::clone(&store),
-                    Arc::clone(cache),
-                );
-            inner = Arc::new(
-                parquet
-                    .clone()
-                    .with_parquet_file_reader_factory(Arc::new(factory)),
-            );
+            //
+            // Review fix: the inner `ParquetSource` already carries whatever
+            // factory the provider chose (plain caching, or the prefetching one
+            // that asks for `Optional` so the cache's page-index write-back
+            // runs). Keep it instead of overwriting it.
+            let factory: Arc<
+                dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory,
+            > = match parquet.parquet_file_reader_factory() {
+                Some(existing) => Arc::clone(existing),
+                None => Arc::new(
+                    datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory::new(
+                        Arc::clone(&store),
+                        Arc::clone(cache),
+                    ),
+                ),
+            };
+            inner = Arc::new(parquet.clone().with_parquet_file_reader_factory(factory));
         }
         let original = inner.create_morselizer(Arc::clone(&store), config, partition)?;
         // Caching a filtered or truncated stream would corrupt physical row
