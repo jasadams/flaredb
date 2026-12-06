@@ -767,10 +767,9 @@ pub const S3_COUNTRY_CYCLE: [&str; 4] = ["US", "DE", "JP", "BR"];
 /// cast. The cycle length is derived from the array itself — no hand-kept
 /// constant to drift (FLA-194 round-2 finding 6).
 pub fn s3_country_for(id: i64) -> &'static str {
-    let cycle_len =
-        i64::try_from(S3_COUNTRY_CYCLE.len()).expect("cycle length fits in i64");
-    S3_COUNTRY_CYCLE[usize::try_from(id.rem_euclid(cycle_len))
-        .expect("remainder is within the cycle length")]
+    let cycle_len = i64::try_from(S3_COUNTRY_CYCLE.len()).expect("cycle length fits in i64");
+    S3_COUNTRY_CYCLE
+        [usize::try_from(id.rem_euclid(cycle_len)).expect("remainder is within the cycle length")]
 }
 
 pub fn s3_events_schema() -> datafusion::arrow::datatypes::SchemaRef {
