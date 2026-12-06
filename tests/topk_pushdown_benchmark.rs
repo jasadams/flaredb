@@ -315,7 +315,10 @@ async fn topk_pushdown_release_latency() {
             "TopKPushdown rewrote the benchmark plan for: {sql}"
         );
 
-        // Alternate which session runs first to spread any machine drift.
+        // Fixed order, with-rule then without-rule, for every shape. Results
+        // are byte-identical, so the timings are supporting evidence only; a
+        // systematic drift would show as a consistent same-sign delta, which
+        // is why the doc reports the sign rather than a best-of.
         let (with_ms, with_rows) = median_latency(&with_rule, sql).await;
         let (without_ms, without_rows) = median_latency(&without_rule, sql).await;
         assert_eq!(

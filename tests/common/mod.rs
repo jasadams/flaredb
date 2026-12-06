@@ -100,63 +100,34 @@ pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
 }
 
 /// Render a plan for a **with/without-rule comparison** (FLA-195): identical
-/// to [`render_plan`] after erasing the two things a rendered plan carries
-/// that are decided outside any physical optimizer rule.
+/// to [`render_plan`] after erasing the one thing a rendered plan carries that
+/// is decided outside any physical optimizer rule.
 ///
-/// 1. The local scan-lease path
-///    (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`)
-///    becomes `<LEASE_DIR>/{generation}.parquet`. The namespace directory is
-///    process-wide; the generation basename is a hash over the source file and
-///    is therefore stable between two sessions over one fixture, so segment
-///    identity stays visible.
-/// 2. A `DataSourceExec`'s `file_groups={N groups: [...]}` becomes
-///    `file_groups={N groups: [<files>: <sorted file/ranges>]}`. Both the
-///    *order* of the groups and which files land in which group come from
-///    `SegmentTable::scan`'s `buffer_unordered` segment acquisition
-///    (`src/table_provider.rs`) plus `repartition_file_scans`, so the same
-///    session can render a different grouping run to run. The group count and
-///    the exact set of files and byte ranges are order-independent facts that
-///    a real plan change still moves.
+/// A `DataSourceExec`'s `file_groups={N groups: [...]}` becomes
+/// `file_groups={N groups: [<files>]}`. Both the *order* of the groups and
+/// which files land in which group come from `SegmentTable::scan`'s
+/// `buffer_unordered` segment acquisition (`src/table_provider.rs`) plus
+/// `repartition_file_scans`, so the same session can render a different
+/// grouping on two runs.
 ///
-/// Nothing else is normalised: operator names, tree order, `fetch`/`skip`,
-/// sort expressions, projections, predicates and per-node properties compare
+/// Nothing else is normalised, including the scan-lease paths: both sessions
+/// here share one data directory, and the lease namespace is a process-wide
+/// `OnceLock` (`src/file_lifetime.rs:484-487`), so the lease path is already
+/// identical between them. Operator names, tree order, `fetch`/`skip`, sort
+/// expressions, projections, predicates and per-node properties compare
 /// verbatim.
 pub fn render_plan_for_comparison(plan: &dyn ExecutionPlan) -> String {
-    render_plan(plan)
-        .lines()
-        .map(|line| canonicalise_file_groups(&normalise_lease_paths(line)))
-        .collect::<Vec<_>>()
-        .join("\n")
+    normalise_plan_text(&render_plan(plan))
 }
 
-fn normalise_lease_paths(line: &str) -> String {
-    const MARKER: &str = "/.flaredb-scan-leases/";
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(index) = rest.find(MARKER) {
-        let head = &rest[..index];
-        // The path token starts after the preceding `[` or `,` of the
-        // `file_groups` list; dropping everything from there removes the temp
-        // root along with the namespace directory. Separator spaces stay so the
-        // list keeps its rendered shape.
-        let mut cut = head.rfind(['[', ',']).map_or(0, |position| position + 1);
-        while head.as_bytes().get(cut) == Some(&b' ') {
-            cut += 1;
-        }
-        out.push_str(&head[..cut]);
-        out.push_str("<LEASE_DIR>/");
-        let after = &rest[index + MARKER.len()..];
-        // Skip the `{pid}_{uuid}/` namespace directory; everything after it is
-        // the stable generation basename.
-        if let Some(slash) = after.find('/') {
-            rest = &after[slash + 1..];
-        } else {
-            rest = after;
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
+/// [`render_plan_for_comparison`] for already-rendered plan text. Split out so
+/// its own tests can drive the exact path the comparison takes on multi-line
+/// text without inventing a `dyn ExecutionPlan`.
+fn normalise_plan_text(text: &str) -> String {
+    text.lines()
+        .map(canonicalise_file_groups)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Rewrite `file_groups={N groups: [...]}` into a layout-independent form.
@@ -2408,24 +2379,7 @@ pub async fn build_hll_multi_segment_harness() -> OptimizationTestHarness {
 
 #[cfg(test)]
 mod comparison_rendering_tests {
-    use super::{canonicalise_file_groups, normalise_lease_paths};
-
-    #[test]
-    fn lease_path_keeps_the_generation_basename() {
-        assert_eq!(
-            normalise_lease_paths(
-                "DataSourceExec: file_groups={1 groups: [[/tmp/T/.tmpabc/data/.flaredb-scan-leases/765_69e8-a710/0781dead.parquet]]}"
-            ),
-            "DataSourceExec: file_groups={1 groups: [[<LEASE_DIR>/0781dead.parquet]]}"
-        );
-        // Two entries keep their own separator/spacing; only the directory goes.
-        assert_eq!(
-            normalise_lease_paths(
-                "file_groups={1 groups: [[/t/.flaredb-scan-leases/1_a/x.parquet, /t/.flaredb-scan-leases/1_a/y.parquet]]}"
-            ),
-            "file_groups={1 groups: [[<LEASE_DIR>/x.parquet, <LEASE_DIR>/y.parquet]]}"
-        );
-    }
+    use super::{canonicalise_file_groups, normalise_plan_text};
 
     #[test]
     fn file_groups_become_layout_independent_but_keep_coverage_facts() {
@@ -2474,16 +2428,38 @@ mod comparison_rendering_tests {
         );
     }
 
-    /// The normaliser must not hide a real operator difference: these two
-    /// plans differ by one `fetch` value and by one extra node, and the
-    /// rendering must keep both distinct.
+    /// The normaliser must not hide a real plan difference: every operator,
+    /// `fetch` value and node count survives the full multi-line path, so a
+    /// plan that differs only by one `fetch` number still differs.
     #[test]
     fn unrelated_plan_differences_survive() {
-        let a = "SortPreservingMergeExec: [v@0 ASC], fetch=3\n  LeaseExec: files=1\n    SortExec: TopK(fetch=3), expr=[v@0 ASC]";
-        let b = "SortPreservingMergeExec: [v@0 ASC], fetch=4\n  LeaseExec: files=1\n    SortExec: TopK(fetch=4), expr=[v@0 ASC]";
+        let fetch_three = "SortPreservingMergeExec: [v@0 ASC], fetch=3\n\
+                           \x20 LeaseExec: files=2\n\
+                           \x20   SortExec: TopK(fetch=3), expr=[v@0 ASC], preserve_partitioning=[true]\n\
+                           \x20     DataSourceExec: file_groups={2 groups: [[a.parquet, b.parquet]]}";
+        let fetch_four = "SortPreservingMergeExec: [v@0 ASC], fetch=4\n\
+                          \x20 LeaseExec: files=2\n\
+                          \x20   SortExec: TopK(fetch=4), expr=[v@0 ASC], preserve_partitioning=[true]\n\
+                          \x20     DataSourceExec: file_groups={2 groups: [[a.parquet, b.parquet]]}";
         assert_ne!(
-            a.lines().map(normalise_lease_paths).collect::<Vec<_>>(),
-            b.lines().map(normalise_lease_paths).collect::<Vec<_>>()
+            normalise_plan_text(fetch_three),
+            normalise_plan_text(fetch_four)
+        );
+
+        // A different set of files behind the same group count differs.
+        let two_files = "DataSourceExec: file_groups={2 groups: [[a.parquet, b.parquet]]}";
+        let one_file = "DataSourceExec: file_groups={2 groups: [[a.parquet]]}";
+        assert_ne!(
+            normalise_plan_text(two_files),
+            normalise_plan_text(one_file)
+        );
+
+        // The one layout difference it DOES erase, it erases across lines too.
+        let groups_ab = "LeaseExec: files=2\n  DataSourceExec: file_groups={2 groups: [[a.parquet], [b.parquet]]}";
+        let groups_ba = "LeaseExec: files=2\n  DataSourceExec: file_groups={2 groups: [[b.parquet], [a.parquet]]}";
+        assert_eq!(
+            normalise_plan_text(groups_ab),
+            normalise_plan_text(groups_ba)
         );
     }
 }

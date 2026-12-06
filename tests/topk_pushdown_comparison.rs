@@ -27,26 +27,22 @@
 //!
 //! ## Why the two-session comparison normalises the scan node
 //!
-//! Two things in a rendered plan are run-specific rather than plan-specific:
-//!
-//! - the local scan-lease path
-//!   (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`):
-//!   the `{pid}_{uuid}` namespace directory changes per process. The
-//!   `{generation}` basename is a hash over the source file's path, length,
-//!   mtime and inode, so it is identical across two sessions over one fixture
-//!   and stays in the comparison — a different segment cannot hide behind it.
-//! - a `DataSourceExec`'s file-group *layout*: both the order of the groups
-//!   and which files land in which group come from `SegmentTable::scan`'s
-//!   `buffer_unordered` segment acquisition (`src/table_provider.rs`) plus
-//!   `repartition_file_scans`, so the same session can render a different
-//!   grouping on two runs. The group count and the exact set of files and
-//!   byte ranges are order-independent, so those stay.
+//! One thing in a rendered plan is run-specific rather than plan-specific: a
+//! `DataSourceExec`'s file-group *layout*. Both the order of the groups and
+//! which files land in which group come from `SegmentTable::scan`'s
+//! `buffer_unordered` segment acquisition (`src/table_provider.rs`) plus
+//! `repartition_file_scans`, so the same session can render a different
+//! grouping on two runs. The group count, the set of files and how many bytes
+//! of each file the scan reads are order-independent, so those stay.
 //!
 //! [`render_plan_for_comparison`] (in the shared harness, with its own unit
-//! test) erases exactly those two, and nothing else: operator names, tree
-//! order, `fetch`/`skip`, sort expressions, projections, predicates and every
-//! other property compare verbatim, so a one-node difference cannot be
-//! filtered away.
+//! test) erases exactly that, and nothing else. In particular it does not
+//! touch the scan-lease paths: both sessions share one data directory and the
+//! lease namespace is a process-wide `OnceLock` (`src/file_lifetime.rs:484`),
+//! so those paths are already identical. Operator names, tree order,
+//! `fetch`/`skip`, sort expressions, projections, predicates and every other
+//! property compare verbatim, so a one-node difference cannot be filtered
+//! away.
 
 mod common;
 
@@ -317,10 +313,12 @@ async fn twin_sessions_differ_only_in_the_rule() {
 /// multi-partition child) and assert the rule still rewrites it into the
 /// per-partition `TopK` + merge cascade.
 ///
-/// What the rule produces here is node-for-node the plan `DataFusion`'s own
+/// What the rule produces here is equivalent to the plan `DataFusion`'s own
 /// `EnsureRequirements`/`LimitPushdown` already produce for the real
-/// statements above — which is the finding: the rule is not broken, it is
-/// simply never handed its input any more.
+/// statements above: the same per-partition Top-K under a sort-preserving
+/// merge, plus a redundant `GlobalLimitExec(skip=0)` the rule keeps
+/// (`topk_pushdown.rs:172-174`). That is the finding: the rule is not broken,
+/// it is simply never handed its input any more.
 #[test]
 fn rule_still_fires_when_its_pattern_is_present() {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
