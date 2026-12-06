@@ -501,6 +501,70 @@ async fn same_path_same_identity_crosses_buckets_with_a_wrong_footer() {
     );
 }
 
+/// Condition 2: keep the stock-factory cost reproducible. A bare drop-in
+/// replacement uses DataFusion's `CachedParquetFileReaderFactory` unchanged, and
+/// because the opener always asks for `PageIndexPolicy::Skip`
+/// (`opener/mod.rs:909-910` via `reader.rs:285-291`) the cache never reaches its
+/// page-index write-back (`metadata.rs:228-234`). A warm filtered scan therefore
+/// re-fetches index coverage every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_factory_refetches_page_indexes_on_every_warm_filtered_scan() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, segment) = publish(
+        tmp.path(),
+        "fla196-stock",
+        "tables/cities/seg-stock/data.parquet",
+        "city,country,population\nTokyo,JP,13960000\nOsaka,JP,2750000\nKyoto,JP,1464000\n",
+    )
+    .await;
+    let filtered = "SELECT city FROM cities WHERE population = 2750000";
+
+    let mut warm_reads = Vec::new();
+    for page_index in [false, true] {
+        let mut config = default_session_config();
+        config.options_mut().execution.parquet.enable_page_index = page_index;
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("s3://fla196-stock/").expect("bucket url"),
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        );
+        let table = SegmentTable::new(
+            schema(),
+            vec![Arc::clone(&segment)],
+            Arc::new(ParquetMetadataCache::new(0)),
+        )
+        .with_stock_factory_only();
+        ctx.register_table("cities", Arc::new(table))
+            .expect("register table");
+
+        assert_eq!(rows(&ctx, filtered).await, 1, "filter matches one row");
+        store.reset();
+        assert_eq!(rows(&ctx, filtered).await, 1, "warm filter matches one row");
+        assert_eq!(
+            store.footer_reads(),
+            0,
+            "page_index={page_index}: the footer is still cached"
+        );
+        warm_reads.push((page_index, store.non_footer_bytes(), store.reads()));
+    }
+
+    let (_, without_index, ranges_without) = &warm_reads[0];
+    let (_, with_index, ranges_with) = &warm_reads[1];
+    println!(
+        "PROTOTYPE stock factory: indexes-off warm bytes={without_index} ranges={ranges_without:?}"
+    );
+    println!("PROTOTYPE stock factory: indexes-on  warm bytes={with_index} ranges={ranges_with:?}");
+    assert!(
+        with_index > without_index,
+        "the stock factory must re-fetch index bytes on a warm filtered scan: \
+         {with_index} vs {without_index}, ranges {ranges_with:?} vs {ranges_without:?}"
+    );
+}
+
 /// With the provider's prefetching factory (below), a warm filtered scan must
 /// cost the same as the same query with page indexes disabled: the index bytes
 /// were fetched once and are now retained by `FileMetadataCache`.
@@ -631,24 +695,24 @@ async fn catalog_size_wiring_misreads_after_a_same_key_growth() {
     }
     .await;
 
-    match result {
-        Ok(batches) => {
-            let returned: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            println!(
-                "PROTOTYPE catalog-size arm returned {returned} rows from the grown object \
-                 (catalog size {catalog_size}, live size {})",
-                grown.len()
-            );
-            assert_ne!(
-                returned, 8,
-                "the catalog-size arm must not read all 8 rows of the grown object; if this \
-                 starts passing, DataFusion began using live identity and the FLA-120 gap is gone"
-            );
-        }
-        Err(error) => {
-            println!("PROTOTYPE catalog-size arm errored as expected: {error}");
-        }
-    }
+    // Review condition 1: assert the exact failure, not "some error" and not
+    // "some other row count". A stale size makes the reader slice the footer at
+    // the old offset, so the Thrift footer magic is wrong and the parquet reader
+    // reports a corrupt footer. Object-not-found or a wrong row count would not
+    // demonstrate that.
+    let error = result.err().unwrap_or_else(|| {
+        panic!(
+            "the catalog-size arm must fail to read the grown object (catalog size \
+             {catalog_size}, live size {}); if this starts succeeding, DataFusion began \
+             using live identity and the FLA-120 gap is gone",
+            grown.len()
+        )
+    });
+    println!("PROTOTYPE catalog-size arm errored as expected: {error}");
+    assert!(
+        error.contains("Corrupt footer"),
+        "the failure must be the stale-offset wrong-footer read, not another error: {error}"
+    );
 }
 
 /// `CachedFileMetadataEntry::is_valid_for` compares `size` and `last_modified`

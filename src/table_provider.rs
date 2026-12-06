@@ -49,6 +49,9 @@ pub struct SegmentTable {
     /// PROTOTYPE (FLA-196): experiment arm that skips the live HEAD and trusts
     /// the catalog `size_bytes`, to demonstrate the FLA-120 failure.
     catalog_size_only: bool,
+    /// PROTOTYPE (FLA-196): experiment arm that uses DataFusion's stock caching
+    /// factory instead of the prefetching one, to measure the default cost.
+    stock_factory_only: bool,
 }
 
 /// Query options shared by each homogeneous storage group.
@@ -85,6 +88,7 @@ impl SegmentTable {
             admitted_lifetime: None,
             scan_policy: crate::cached_parquet_source::DecodedScanPolicy::Selective,
             catalog_size_only: false,
+            stock_factory_only: false,
         }
     }
 
@@ -92,6 +96,14 @@ impl SegmentTable {
     #[must_use]
     pub const fn with_catalog_size_only(mut self) -> Self {
         self.catalog_size_only = true;
+        self
+    }
+
+    /// PROTOTYPE (FLA-196): use DataFusion's stock caching factory, so the
+    /// default page-index cost can be measured.
+    #[must_use]
+    pub const fn with_stock_factory_only(mut self) -> Self {
+        self.stock_factory_only = true;
         self
     }
 
@@ -135,6 +147,7 @@ impl SegmentTable {
             admitted_lifetime: self.admitted_lifetime.clone(),
             scan_policy: self.scan_policy,
             catalog_size_only: self.catalog_size_only,
+            stock_factory_only: self.stock_factory_only,
         })
     }
 
@@ -799,8 +812,9 @@ impl SegmentTable {
         // `DFParquetMetadata::fetch_metadata` load the index on a footer-only
         // cache hit and store the upgraded metadata (metadata.rs:228-234), which
         // is the write-back path the review identified as the real fix.
-        let page_index_prefetch =
-            source.filter().is_some() && state.config_options().execution.parquet.enable_page_index;
+        let page_index_prefetch = source.filter().is_some()
+            && state.config_options().execution.parquet.enable_page_index
+            && !self.stock_factory_only;
         source = source.with_parquet_file_reader_factory(self.metadata_reader_factory(
             state,
             &store,
