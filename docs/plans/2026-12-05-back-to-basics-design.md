@@ -244,7 +244,7 @@ ingest holds a bounded number of data files.
 |---|---|---|
 | Does DataFusion's `FileMetadataCache` key correctly for versioned S3 objects and files whose footer size changes? | Decides whether `parquet_metadata_cache.rs` (2.6k lines) can go | Not checked. FLA-120 was a footer-size drift bug. |
 | Does `TopKPushdown` change any plan today? | Decides whether it is deleted in Phase 1 or 4 | DataFusion 55's Parquet source applies TopK dynamic filters at file-open time. |
-| Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | Patch adds reader hooks for footer and decoded-column caches plus `expire_snapshots`. |
+| Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | **Answered 2026-12-06: shrunk, not dropped — see [the vendored patch after the reset](#the-vendored-patch-after-the-reset).** Lease admission, prepared admission, the retirement reference constructor, exact-id expiry and a bundled panic fix lose their last caller in Phase 3; the footer and decoded-column cache seams and the upsert row selection stay. The fork itself cannot go while FlareDB is on DataFusion 55: no released `iceberg-rust`/`iceberg-datafusion` accepts it. |
 | Is native Parquet bloom-on-read acceptable on S3 once footers are cached? | Decides whether custom plan-time bloom pruning stays | FLA-132 turned it off because it was uncached. Assume custom pruning stays. |
 | Is `cube_index` enabled by any deployed configuration? | Safe to delete in Phase 1 | **Answered 2026-12-05: no.** No production code path passes a cube config, and the table configuration format has no cube field, so no deployment can enable it. |
 | Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | **Answered 2026-12-06: yes for every function, with two small storage changes.** DataFusion 55.1's state layouts match the star-tree's stored types for `COUNT`, HLL and `Int64`/`Float64` metric columns, and a spike (`tests/star_tree_partial_state_spike.rs`) proves it through `StarTreeQuerier`: `AggregateExec(Final)` over the union of star-tree state and `AggregateExec(Partial)` over a raw scan returns the same answer as a plain aggregate, grouped and ungrouped, with NULLs. Two gaps need storage work: `SUM`/`MIN`/`MAX` return their accumulator seed instead of NULL so an all-NULL group diverges, and `SUM` on unsigned / `MIN`/`MAX` on narrower or unsigned or `Float32` columns cannot supply DataFusion's state type as stored. Per-function mapping: [Partial-state mapping](#partial-state-mapping-fla-199). |
@@ -318,6 +318,104 @@ Narrower tests pin the limits above so the table cannot drift from the code: an
 all-NULL group driven through both plans, the state type measured for every source
 width `Int8`–`UInt64` and `Float32`/`Float64` against the stored type, the exact
 seed values, and `avg`'s two-field state.
+
+### The vendored patch after the reset
+
+Measured against upstream `665c64e48e8d33797ecb1a421f327edd9b024879` (the pin) by diffing
+every file in `vendor/iceberg-rust`. The patch adds one new file,
+`crates/iceberg/src/arrow/reader/hooks.rs` (148 lines), and in the production part of the
+13 other changed files adds 401 lines and removes 51 — 549 added production lines in
+total. The fork is 296 files and 132,028 Rust lines, so the patch is those 549 lines, not
+the tree.
+
+Another 364 added lines sit inside Iceberg's own `mod tests` blocks, where the patch
+extends upstream tests, so a whole-file diff of the 14 Rust files reports 765 additions.
+Read 549 as an upper bound on the functional change: some of those 401 lines are rustfmt
+reflow of existing upstream code (`where` clauses and call arguments), which the fork
+introduced across otherwise untouched code.
+
+"Post-reset verdict" means after Phase 3 as written: `reader_retirement.rs`,
+`owned_retirement.rs`, `owned_recovery.rs`, most of `file_lifetime.rs`,
+`read_lifetime.rs`, `deadline_storage.rs` and `LifetimeExec` are gone, and a query
+pins an Iceberg snapshot instead of taking a lease.
+
+| Hook / entry point | Callers in `src/` | Purpose it serves | Verdict after the reset | Upstream equivalent at `665c64e` |
+|---|---|---|---|---|
+| `ParquetReadHooks` (trait), `ParquetReadContext`, `ScanLease` (`arrow/reader/hooks.rs`) | `cache_hooks.rs:186`, `scan_segment.rs:468` (`VisibilityHooks`), `tests/iceberg_mor_postdelete.rs:1608` | Umbrella trait the four methods below hang off; `ScanLease` is the opaque guard `admit_tasks` returns | **Keep the trait, delete `ScanLease`.** `admit_tasks` is the only producer of leases and it goes with retirement; `wrap_reader`, `read_raw` and `row_selection` are still needed | **None.** No hook, factory or reader-replacement seam exists at the pin or on `main` |
+| `wrap_reader` | `cache_hooks.rs:233` → `metadata_hooks.rs:257` `wrap_reader_with_lifetime` → `metadata_hooks.rs:285` `wrap_metadata_reader` | Footer cache for every Iceberg data and delete file; the same wrapper also acquires the per-reader S3 lease (`LeasedIcebergReader`) | **Keep the cache half, delete the lease half (`LeasedIcebergReader`, `ensure_lease`; keep `CachedIcebergReader`).** Caveat: the design's "Caches" table hands Parquet footers to DataFusion's `FileMetadataCache` *subject to* the open check in the row above. If that check says DataFusion's cache covers versioned S3 objects and drifting footer sizes, this hook loses its purpose too and the patch shrinks further. That decision belongs to whoever answers the footer row, not to this ticket | **None.** `ArrowFileReader` is constructed inside `pipeline.rs` with no injection point; `record_batch_transformer` is `pub(crate)` |
+| `RawParquetScan` + `read_raw` | `cache_hooks.rs:261` `read_raw` → `cache_hooks.rs:78` `raw_stream`; `scan_segment.rs:511` forwards it | Decoded-column cache: hands Iceberg's already-planned physical scan to a DataFusion `CachedParquetSource` so decoded columns come from the worker cache | **Keep.** Decoded columns are an explicit Phase 0 keeper and `read_raw` is the only seam that lets a DataFusion source replace Iceberg's own stream for an eligible whole file | **None.** `TableScan::to_arrow` builds its own `ArrowReaderBuilder` and the per-file task reader is private |
+| `row_selection` | `scan_segment.rs:524` (`VisibilityHooks`) | Upsert validity as a Parquet `RowSelection` intersected with Iceberg deletes and predicates | **Keep, and it is the survivor that matters most.** Phase 4 states that "upsert validity becomes a row selection on the scan" (design "Query path"); this hook is what makes that possible without a second reader | **None.** `RowSelection` is used internally for page-index pruning only; no external contribution exists |
+| `admit_tasks` | `cache_hooks.rs:187`, `scan_segment.rs:469` (validates the frozen visibility map, then forwards) | File leases acquired at planning time and held for the stream's life; also the check that a frozen upsert visibility map covers every admitted file | **Delete the lease part; fold the visibility check into plan construction.** With snapshots pinned by Iceberg, `admit_tasks` has no work left except a map lookup that `scan_segment` can do itself. `ScanLease` disappears with it | **None** |
+| `PreparedTableScan` / `prepare_with_hooks` (`scan/mod.rs`) | `scan_segment.rs:335` builds it, `scan_segment.rs:365` stores it, `scan_segment.rs:428` streams it | Metadata-only admission: plan tasks once, hold the leases, then open fresh readers per execution without re-planning | **Delete.** Its whole reason is that leases must outlive planning. Pinning the snapshot replaces it: `scan_segment` can call `table.scan()...build()?.to_arrow_with_hooks(hooks)` per execution | **Partly.** `TableScan::plan_files`, `TableScan::to_arrow` and `ArrowReader::read` are already public, so re-planning per execution works upstream today; only the hook injection is missing |
+| `to_arrow_with_hooks` (`scan/mod.rs`) | `scan_segment.rs:428`; `PreparedTableScan::to_arrow` calls it with its stored hooks | Threads hooks into the per-scan `ArrowReaderBuilder` | **Keep, narrowed to the two-line builder call it already is.** This replaces `PreparedTableScan::to_arrow` | **None.** `to_arrow` takes no options at the pin; `ArrowReaderOptions` as a `to_arrow` parameter arrives upstream in #3514, after this commit |
+| `IcebergParquetReadHooks` + `IcebergParquetReadHooksFactory` (`datafusion/.../physical_plan/scan.rs`) and `IcebergTableScan::new(state, ...)` | `cache_hooks.rs:57` `WorkerIcebergReadHooks::extension` installs the factory; `scan_segment.rs:623` `storage_hooks` reads it back; `main.rs:390` and `read_replica.rs:272` register it on the `SessionConfig` | Routes foreign-Iceberg SQL (through `iceberg-datafusion`'s `IcebergTableProvider`) into the same worker caches, and makes `IcebergTableScan` admit tasks during async physical planning | **Keep.** This is the only path by which foreign Iceberg tables reach the caches, and Phase 3 does not remove foreign tables. The `Session` parameter on `new` exists for that admission; if `PreparedTableScan` goes, `new` can go back to being synchronous and the factory alone survives | **None.** Upstream's `IcebergTableScan::new` takes no `Session`; nothing pulls worker state out of the `TaskContext` |
+| FileIO `cache_identity` (`io/file_io.rs`) | `metadata_hooks.rs:53` (cache key) and `metadata_hooks.rs:114` (retirement key) | Process-local identity so two identically configured `FileIO`s (especially memory/custom stores) cannot alias each other's cache entries | **Keep, and it stays necessary.** The cache-key half is independent of retirement: without it, two separately constructed `FileIO`s with the same configuration produce the same footer cache key. Delete only the retirement-key call site | **None.** `FileIO` has no identity; `serialize_all` exists but identical configs serialise identically |
+| `expire_snapshots`: `expire_exact_snapshot_ids` + `exact_ids_only` (`transaction/expire_snapshots.rs`) | `iceberg_sink.rs:453` inside `expire_owned_snapshot_ids`, reached only from `owned_retirement.rs:91` | Expire exactly the snapshots a retirement root proved unreachable, ignoring age-based selection, and assert every non-`main` ref in the same commit | **Delete.** The action itself is upstream, and its caller (`owned_retirement.rs`) is deleted in Phase 3. Phase 5 snapshot expiry wants the upstream age/`retain_last` behaviour, not exact-id selection. **Correct the "What is known" column: upstream at the pin already has `expire_snapshots`** (`Transaction::expire_snapshots`, `expire_snapshot_ids`, `expire_older_than_ms`, `retain_last`, PR #2591 in the v0.10.0 changelog) | **The action, yes.** `expire_snapshots()` with `expire_snapshot_ids`, `expire_older_than_ms`, `retain_last`, `history.expire.*` defaults and per-branch retention. **Missing:** the exact-id-only mode and the all-refs requirement. Same code on `main` |
+| `TableCommit::set_snapshot_reference` (`catalog/mod.rs`) | `iceberg_sink.rs:475` `set_owned_snapshot_reference`; production callers: none (only `tests/reader_lifetime_e2e.rs`) | Publish a branch/tag reference with a UUID and per-ref requirement in one commit, under the owner gate | **Delete.** Its only caller is the retirement gate's reference-race test, and that gate goes in Phase 3. Upstream's `TableCommit` builder is `pub(crate)`, which is why this constructor had to live in the fork; if Phase 5 needs branch publication, `TableUpdate::SetSnapshotRef` is public and the requirement list can be rebuilt through a small upstream addition | **Partly.** `TableUpdate::SetSnapshotRef` is public; `TableCommit`'s builder is `pub(crate)`, so it cannot be constructed outside the crate |
+| `admit_current_table` (`datafusion/.../table/mod.rs`) | `managed_query.rs:258` | Load one authoritative table view for the query, through the catalog rather than the provider's cached copy | **Keep.** This is query-scoped snapshot pinning, which is exactly what replaces leases. It is also the reason the `Session` parameter on `IcebergTableScan::new` can shrink later | **None.** Upstream's `IcebergTableProvider` exposes no way to reload its table |
+| `strict_metrics_evaluator` `#[cfg(test)]` (`expr/visitors/mod.rs`) | none in production | Silences a dead-code warning once the crate is built as a path dependency | **Keep, or drop with the lint.** Upstream `main` now calls it from a `#[cfg(test)]` path in `parquet_writer.rs`, so the marking may become unnecessary | **Fixed upstream in effect** (the module has a test-only caller on `main`); not at the pin |
+| `object_cache.rs`: `snapshot.schema(table_metadata)?` replacing `snapshot.schema_id().unwrap()` | none directly; reached through every Iceberg manifest-list load | Replaces a panic on a snapshot with no `schema-id` (legal in v1 metadata) with an error | **Keep.** A one-line panic fix in Iceberg's own metadata cache, unrelated to retirement. It is the smallest independent hunk in the patch | **Fixed differently upstream.** `main` removed `schema-id` (and format version) from the manifest-list cache key entirely (PR #3235, 2026-09-21; PR #3259, 2026-09-22), which deletes the `unwrap`. Still present in the latest release, `v0.11.0` |
+
+**The smallest patch that would remain.** After Phase 3, four capabilities still have
+no upstream equivalent: (1) injecting a footer-cache wrapper before metadata load,
+(2) replacing a planned whole-file flat Parquet stream with a DataFusion source,
+(3) contributing a `RowSelection` for upsert validity, and (4) making the
+`iceberg-datafusion` provider use worker caches and a query-scoped table view.
+
+Today the patch adds 549 production lines: 401 in the 13 changed files plus the 148-line
+`hooks.rs`. Removing the machinery Phase 3 deletes takes out about 145 of them:
+
+- `admit_tasks` and `ScanLease` in `hooks.rs`, 12 lines;
+- `PreparedTableScan` (35 lines) and `prepare_with_hooks` (17 lines) in `scan/mod.rs`,
+  52 of that file's 79; `to_arrow_with_hooks` and `read_tasks` stay;
+- all 33 lines of `transaction/expire_snapshots.rs` and all 12 of `catalog/mod.rs`;
+- the prepared-admission half of the DataFusion integration, about 40 of
+  `physical_plan/scan.rs`'s 86: the `prepared` field, the `prepare_with_hooks` call in
+  `IcebergTableScan::new`, and the prepared arm of `get_batch_stream` with its threaded
+  parameter. The `SessionConfig` factory, its lookup in `execute` and
+  `admit_current_table` stay.
+
+That leaves about **400 production lines, roughly three-quarters of today's patch**.
+Nothing in `pipeline.rs` (99 lines), `reader/mod.rs` (14), `delete_file_loader.rs` (16),
+`caching_delete_file_loader.rs` (12), `file_io.rs` (15) or `object_cache.rs` (1) is
+removed, because each serves a kept capability. The 364 added lines inside Iceberg's own
+test modules stay where they are, where they exercise both the hook plumbing and the
+upstream reader.
+
+**Can the fork itself go?** Not while FlareDB is on DataFusion 55. Released
+`iceberg-datafusion` 0.10.1 wants DataFusion 53.1 and 0.11.0 wants "54" (both checked on
+crates.io); the DataFusion 55 integration only ever existed on `iceberg-rust` `main`,
+which deleted it in `a1de3a10f` (2026-09-17, "chore: remove migrated DataFusion
+integration crates") and moved it to `apache/datafusion-iceberg`. That repository still
+calls the crate `iceberg-datafusion` (at 0.12.0) but has published nothing to crates.io
+under that version, takes `iceberg` by git rev, needs DataFusion **56** today (55.0.0
+before `344c0d7ca` "prepare for DataFusion 56"), and exposes no reader hook, no
+snapshot-expiry surface of its own (expiry lives in `iceberg` core and is unchanged), and
+a `DataSource`-based read path that replaces `IcebergTableScan` entirely. So an upstream
+move means a DataFusion 55→56 upgrade first, and even then the four capabilities above
+still have to be added somewhere.
+
+**Upstream status checked 2026-12-06** (`main` = `ea17ba2d`, 2026-12-05):
+
+- `expire_snapshots`: released in `iceberg` 0.10.0 (PR #2591, merged 2026-06-17) and
+  present on `main`; no exact-id mode.
+- Rewrite/overwrite: `cow_rewrite` landed on `main` (PR #2752, 2026-10-01, commit
+  `19603861d`) — it plans and rewrites files and returns removed/added file lists, but
+  commits nothing. The commit action is still open: PR #3046 adds
+  `RewriteFilesAction` and `MergingSnapshotProducer` and is **unmerged**, issue #1607
+  is open, and epic #2269 closed 2026-10-03 with the action unimplemented. `main` also
+  gained producer-level support for reporting removed files (PR #3253, merged
+  2026-10-15). A rewrite action reachable from a release is therefore still missing.
+- Reader extension points: none. `main` has `ArrowReaderBuilder`/`ArrowReaderOptions`
+  and public `plan_files`, but the per-file reader is still constructed internally; the
+  DataFusion-side hooks were removed with the integration crate.
+- DataFusion 55: `main` builds against Arrow/Parquet 60.2 and has no integration crate;
+  `iceberg-datafusion` 0.11.0 is the last published one and wants DataFusion 54.
+
+This answers the question: the patch shrinks by about a quarter (549 to about 400
+production lines) and loses all its lease/retirement machinery, but it cannot be dropped
+until FlareDB is on a `datafusion-iceberg` release, and a rewrite/overwrite action is
+still an open upstream gap for Phase 5.
 
 ## Open decisions
 
