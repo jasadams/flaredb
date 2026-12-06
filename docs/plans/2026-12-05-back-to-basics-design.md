@@ -329,7 +329,8 @@ total. The fork is 296 files and 132,028 Rust lines, so the patch is those 549 l
 the tree.
 
 Another 391 added lines sit inside Iceberg's own `mod tests` blocks, where the patch
-extends upstream tests, so a whole-file diff of those 15 Rust files reports 792 additions.
+extends upstream tests, so a whole-file diff of the 14 modified Rust files reports 792
+additions (940 counting the new `hooks.rs`).
 Read 549 as an upper bound on the functional change: some of those 401 lines are rustfmt
 reflow of existing upstream code (`where` clauses and call arguments), which the fork
 introduced across otherwise untouched code.
