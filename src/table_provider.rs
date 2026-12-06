@@ -53,6 +53,8 @@ struct GroupScanOptions<'a> {
     projection: Option<&'a Vec<usize>>,
     limit: Option<usize>,
     statistics: Option<(Option<usize>, bool)>,
+    /// Session-scoped bloom strategy for this scan (FLA-198).
+    bloom_policy: crate::scan_bloom_policy::ScanBloomPolicy,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -246,6 +248,14 @@ impl TableProvider for SegmentTable {
             exclusion_predicates: vec![],
         };
 
+        // FLA-198: both bloom strategies are session-scoped so a measurement can
+        // compare them. Defaults are exactly today's values (on-read off,
+        // plan-time pruning on), so a session that does not set
+        // `ScanBloomPolicy` behaves byte-for-byte as before. See
+        // `crate::scan_bloom_policy` for why on-read bloom is not DataFusion's
+        // own `bloom_filter_on_read` option yet.
+        let bloom_policy = crate::scan_bloom_policy::ScanBloomPolicy::from_session(state.config());
+
         // Storage acquisition and local index/validity selection are one
         // atomic snapshot. Filesystem/index work stays off Tokio workers.
         let acquisitions: Vec<_> = self
@@ -266,6 +276,7 @@ impl TableProvider for SegmentTable {
                     ),
                     filter_request.clone(),
                     self.index_pushdown,
+                    bloom_policy.plan_time_pruning,
                 )
             })
             .collect();
@@ -400,6 +411,7 @@ impl TableProvider for SegmentTable {
                         projection,
                         limit,
                         statistics: single_group.then_some((total_rows, filters.is_empty())),
+                        bloom_policy,
                     },
                 )
                 .await?;
@@ -575,14 +587,8 @@ impl SegmentTable {
                 == crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
             && options.limit.is_none()
             && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
-        // FLA-198: on-read bloom is session-scoped so a measurement can compare it
-        // against plan-time pruning. The default is exactly today's value (off),
-        // so a session that does not set `ScanBloomPolicy` behaves
-        // byte-for-byte as before. See `crate::scan_bloom_policy` for why this is
-        // not DataFusion's own `bloom_filter_on_read` option yet.
-        let bloom_policy = crate::scan_bloom_policy::ScanBloomPolicy::from_session(state.config());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
-            .with_bloom_filter_on_read(bloom_policy.on_read)
+            .with_bloom_filter_on_read(options.bloom_policy.on_read)
             .with_reorder_filters(state.config_options().execution.parquet.reorder_filters)
             .with_enable_page_index(state.config_options().execution.parquet.enable_page_index);
         if let Some(pred) = options.predicate.filter(|_| !complete_columns) {
@@ -1068,10 +1074,13 @@ type NativeScanSnapshot = (
     String,
 );
 
+/// `plan_time_bloom` gates only the plan-time bloom load; statistics and
+/// inverted-index pruning are unaffected (FLA-198).
 async fn acquire_scan_snapshot(
     segment: Arc<ParquetSegment>,
     request: crate::segment_query::AggregationRequest,
     index_pushdown: bool,
+    plan_time_bloom: bool,
 ) -> anyhow::Result<Option<NativeScanSnapshot>> {
     let initial_request = request.clone();
     let captured = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -1126,7 +1135,9 @@ async fn acquire_scan_snapshot(
     // sidecar row positions are then captured under the replacement barrier,
     // only when their original directory generation still exists.
     indexes.ensure_column_stats().await?;
-    indexes.ensure_bloom(&request.predicates).await?;
+    if plan_time_bloom {
+        indexes.ensure_bloom(&request.predicates).await?;
+    }
     tokio::task::spawn_blocking(move || {
         indexes.check_lifetime()?;
         crate::file_lifetime::with_local_mutation(|| {

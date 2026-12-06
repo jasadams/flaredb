@@ -30,7 +30,7 @@
 
 /// Which bloom strategies a scan may use.
 ///
-/// The switches are independent because the engine has two bloom paths: the
+/// The two switches are independent because the engine has two bloom paths: the
 /// plan-time pruning that IS our index (FLA-128) and `DataFusion`'s on-read
 /// pruning that FLA-132 turned off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +42,23 @@ pub struct ScanBloomPolicy {
     /// Default `false`, which is today's production behaviour: the provider
     /// pins the source's flag off so on-read bloom never runs (FLA-132).
     pub on_read: bool,
+    /// Use the engine's own plan-time bloom pruning, which loads a segment's
+    /// bloom filters while planning and prunes whole segments whose filter
+    /// proves the predicate absent (FLA-128).
+    ///
+    /// Default `true`, which is today's production behaviour. Turning it off
+    /// leaves statistics and inverted-index pruning untouched; only the
+    /// plan-time bloom stage is skipped.
+    pub plan_time_pruning: bool,
 }
 
 impl Default for ScanBloomPolicy {
-    /// Today's production behaviour: on-read bloom off.
+    /// Today's production behaviour: on-read bloom off, plan-time pruning on.
     fn default() -> Self {
-        Self { on_read: false }
+        Self {
+            on_read: false,
+            plan_time_pruning: true,
+        }
     }
 }
 
@@ -73,6 +84,10 @@ mod tests {
             !policy.on_read,
             "production pins on-read bloom off (FLA-132); the default must not enable it"
         );
+        assert!(
+            policy.plan_time_pruning,
+            "production relies on plan-time bloom pruning (FLA-128); the default must keep it"
+        );
     }
 
     #[test]
@@ -86,12 +101,18 @@ mod tests {
     }
 
     #[test]
-    fn session_extension_overrides_the_switch() {
-        let config = datafusion::prelude::SessionConfig::new()
-            .with_extension(std::sync::Arc::new(ScanBloomPolicy { on_read: true }));
+    fn session_extension_overrides_each_switch_independently() {
+        let config = datafusion::prelude::SessionConfig::new().with_extension(std::sync::Arc::new(
+            ScanBloomPolicy {
+                on_read: true,
+                plan_time_pruning: false,
+            },
+        ));
+        let policy = ScanBloomPolicy::from_session(&config);
+        assert!(policy.on_read, "on_read must come from the session");
         assert!(
-            ScanBloomPolicy::from_session(&config).on_read,
-            "on_read must come from the session"
+            !policy.plan_time_pruning,
+            "plan_time_pruning must come from the session"
         );
     }
 }
