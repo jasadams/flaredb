@@ -1569,12 +1569,19 @@ async fn fla189_derived_hour_plans() {
 async fn upsert_nullable_count_plan() {
     // qpe: fla189_managed_nullable_count_and_mutable_invalidation — the
     // upsert table with a NULL-able metric; COUNT(duration_ms) must skip
-    // NULLs through the upsert/mutable union.
+    // NULLs through the upsert/mutable union. The qpe test plan-checks the
+    // country = 'US' statement (round-2 finding 1: it had no baseline).
     let h = build_upsert_nullable_harness(false).await;
     snap(
         &h,
         "fla189_nullable_count_and_mutable_invalidation",
         "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE page_url IN ('/a','/b')",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_nullable_count_country_us",
+        "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'",
     )
     .await;
 }
@@ -1906,6 +1913,108 @@ mod managed_path_plans {
         .await;
     }
 
+    /// Managed variant of `fla189_count_order_limit_plans`: qpe's
+    /// fla189_count_order_limit plan-checks its LIMIT-480 statement for both
+    /// hot variants and runs the result-only COUNT variants over the same
+    /// fixture (the pooled COUNT variants the snapshot_aliases,
+    /// captured_hot_survives, all_valid_capture, and direct-extension tests
+    /// also execute). The grouped-publication and grouped-range statements
+    /// already have managed snapshots above, under their own test names
+    /// (round-2 finding 2).
+    #[tokio::test]
+    async fn managed_count_order_limit_plans() {
+        const FLA189_COUNT_SQL: &str = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
+
+        let h = fla189_harness(FLA189_HOT, true, false).await;
+        snap(
+            &h,
+            "managed_indexed_sealed_and_hot_count_order_limit",
+            FLA189_COUNT_SQL,
+        )
+        .await;
+        snap(&h, "managed_count_star_all", "SELECT COUNT(*) FROM events").await;
+        snap(
+            &h,
+            "managed_count_star_range",
+            "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_count_star_range_next_hour",
+            "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_count_star_value_alias",
+            "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_count_star_out_of_range",
+            "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-30 00'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_count_star_grouped_top1",
+            "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_count_star_subquery_aliases",
+            "SELECT (SELECT COUNT(*) FROM events a WHERE a.event_hour >= '2026-10-29 13') AS a,(SELECT COUNT(*) FROM events b WHERE b.event_hour >= '2026-10-29 13') AS b",
+        )
+        .await;
+
+        let h = fla189_harness("", true, false).await;
+        snap(
+            &h,
+            "managed_indexed_sealed_and_empty_hot_count_order_limit",
+            FLA189_COUNT_SQL,
+        )
+        .await;
+    }
+
+    /// qpe's fla189_managed_all_valid_capture_ignores_later_disk_bitmap
+    /// (round-2 finding 2): a `valid_docs.bitmap` written after admission is
+    /// ignored by the captured admission — its plan equals the plain
+    /// `managed_count_star_range` above, which is the regression this guards.
+    /// This case baselines the fresh admission the bitmap does change: the
+    /// sealed rows it invalidates drop out of the indexed set.
+    #[tokio::test]
+    async fn managed_all_valid_capture_ignores_later_disk_bitmap() {
+        let h = fla189_harness(FLA189_HOT, true, false).await;
+        let id = h
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("events")
+            .unwrap()
+            .segments()[0]
+            .id
+            .clone();
+        let path = h
+            .tmp_dir
+            .path()
+            .join("data/tables/events")
+            .join(id)
+            .join("valid_docs.bitmap");
+        let bitmap = roaring::RoaringBitmap::from_iter([0, 1]);
+        bitmap
+            .serialize_into(std::fs::File::create(path).unwrap())
+            .unwrap();
+        snap(
+            &h,
+            "managed_all_valid_capture_ignores_later_disk_bitmap",
+            "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-29 13'",
+        )
+        .await;
+    }
+
     /// Managed variant of `fla189_derived_hour_plans` (qpe:
     /// fla189_managed_derived_hour_index_and_hot_full_schema).
     #[tokio::test]
@@ -1936,6 +2045,13 @@ mod managed_path_plans {
             "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE page_url IN ('/a','/b')",
         )
         .await;
+        // The statement qpe plan-checks (round-2 finding 1).
+        snap(
+            &h,
+            "managed_nullable_count_country_us",
+            "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'",
+        )
+        .await;
     }
 
     /// Managed variant of `fla191_genuine_legacy_native_count_scans_plans`
@@ -1955,6 +2071,17 @@ mod managed_path_plans {
             &h,
             "managed_genuine_legacy_native_count_scans",
             "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'",
+        )
+        .await;
+        // qpe's second statement (round-2 finding 2): COUNT(*)/SUM/HLL stay
+        // accelerated over the legacy index; the HLL UDAF registration is
+        // part of the fixture.
+        h.ctx
+            .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+        snap(
+            &h,
+            "managed_other_metrics_stay_indexed",
+            "SELECT COUNT(*),SUM(duration_ms),DISTINCTCOUNTHLL(session) FROM t WHERE country = 'US'",
         )
         .await;
     }
