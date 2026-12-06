@@ -1569,13 +1569,7 @@ async fn fla91_range_outside_all_immutable_segments_takes_pruned_path() {
 async fn fla91_pruned_path_with_empty_live_mutable_segment() {
     // The post-flush state of a live table: the registered mutable segment
     // is empty. It must not keep the query off the PRUNED path.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(events_transform_configs())
-        .star_tree_config(events_star_tree_config())
-        .mutable_segment("")
-        .build()
-        .await;
+    let h = build_fla91_events_harness("").await;
     h.assert_pruned(
         "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
     )
@@ -1587,13 +1581,7 @@ async fn fla91_pruned_path_with_out_of_range_live_mutable_segment() {
     // The mutable segment holds buffered rows that are ALSO outside the
     // query window — its in-memory min/max stats must prune it just like
     // Parquet stats prune immutable segments.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(events_transform_configs())
-        .star_tree_config(events_star_tree_config())
-        .mutable_segment(MUTABLE_ROWS_JUNE)
-        .build()
-        .await;
+    let h = build_fla91_events_harness(MUTABLE_ROWS_JUNE).await;
     h.assert_pruned(
         "SELECT SUM(duration_ms) FROM events WHERE event_time >= '2027-01-01 00:00:00'",
     )
@@ -1605,13 +1593,7 @@ async fn fla91_in_range_mutable_segment_is_not_pruned() {
     // Over-pruning guard: the window covers ONLY the mutable segment's rows
     // (immutable segments are all May, mutable rows are June 15). The
     // mutable segment must survive pruning and be scanned.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(events_transform_configs())
-        .star_tree_config(events_star_tree_config())
-        .mutable_segment(MUTABLE_ROWS_JUNE)
-        .build()
-        .await;
+    let h = build_fla91_events_harness(MUTABLE_ROWS_JUNE).await;
     let info = h
         .query_path("SELECT SUM(duration_ms) FROM events WHERE event_time >= '2026-06-01 00:00:00'")
         .await;
@@ -2872,18 +2854,6 @@ fn fla189_assert_lifetime_error(
     );
 }
 
-fn fla191_raw_batch() -> datafusion::arrow::record_batch::RecordBatch {
-    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-        std::fs::File::open(fla191_fixture("raw.parquet")).unwrap(),
-    )
-    .unwrap()
-    .build()
-    .unwrap()
-    .next()
-    .unwrap()
-    .unwrap()
-}
-
 fn fla191_star_count(
     index: &rust_olap::star_tree::builder::StarTreeIndex,
     column: &str,
@@ -2913,14 +2883,7 @@ fn fla191_request(column: &str) -> rust_olap::segment_query::AggregationRequest 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_genuine_legacy_native_count_scans_but_other_metrics_stay_indexed() {
     for managed in [false, true] {
-        let mut builder = OptimizationTestHarness::builder()
-            .table("t", FLA191_SEALED)
-            .star_tree_config(fla191_config())
-            .mutable_segment(FLA191_HOT);
-        if managed {
-            builder = builder.managed();
-        }
-        let h = builder.build().await;
+        let h = build_fla191_legacy_harness(managed).await;
         install_legacy_star_tree_index(&h);
         let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
         h.assert_scan_fallback(sql).await;
@@ -3405,13 +3368,7 @@ async fn fla191_cube_malformed_count_marker_fails_closed_before_raw_or_union() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_managed_cube_min_diagnostic_uses_raw_path() {
-    let h = OptimizationTestHarness::builder()
-        .managed()
-        .table("t", FLA191_SEALED)
-        .star_tree_config(fla191_config())
-        .mutable_segment("")
-        .build()
-        .await;
+    let h = build_fla191_cube_min_harness(true).await;
     install_legacy_cube_index(&h);
     let sql = "SELECT MIN(duration_ms) FROM t WHERE country = 'US'";
     let path = h.query_path(sql).await;
@@ -3433,18 +3390,6 @@ async fn fla191_managed_cube_min_diagnostic_uses_raw_path() {
     println!(
         "FLA192 bounded MIN diagnostic raw_oracle=10 managed={managed} direct_legacy_cube={direct} managed_path={path:?}; cube NULL MIN tracked separately, COUNT marker certifies no MIN semantics"
     );
-}
-
-fn fla191_read_raw(name: &str) -> datafusion::arrow::record_batch::RecordBatch {
-    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-        std::fs::File::open(fla191_fixture(name)).unwrap(),
-    )
-    .unwrap()
-    .build()
-    .unwrap()
-    .next()
-    .unwrap()
-    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3543,13 +3488,7 @@ async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_mixed_legacy_files_do_not_share_nonnull_proof() {
     for managed in [false, true] {
-        let mut builder = OptimizationTestHarness::builder()
-            .table("t", "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n")
-            .extra_segment(FLA191_SEALED).star_tree_config(fla191_config());
-        if managed {
-            builder = builder.managed();
-        }
-        let h = builder.build().await;
+        let h = build_fla191_mixed_harness(managed).await;
         install_mixed_legacy_indexes(&h);
         let sql = "SELECT COUNT(duration_ms),COUNT(*),SUM(duration_ms) FROM t WHERE country = 'US'";
         let path = h.query_path(sql).await;

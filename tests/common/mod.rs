@@ -1010,6 +1010,20 @@ pub async fn build_events_harness() -> OptimizationTestHarness {
         .await
 }
 
+/// The FLA-91 events fixture with a mutable segment holding `mutable_rows`
+/// (the empty string is the post-flush state). One builder for the whole
+/// pruning corpus — the chain had been copied three times in each test
+/// file (FLA-194 round-3 finding 2).
+pub async fn build_fla91_events_harness(mutable_rows: &str) -> OptimizationTestHarness {
+    OptimizationTestHarness::builder()
+        .table("events", EVENTS_CSV)
+        .transform_configs(events_transform_configs())
+        .star_tree_config(events_star_tree_config())
+        .mutable_segment(mutable_rows)
+        .build()
+        .await
+}
+
 pub const PRUNING_CSV_OLD: &str = "\
 tenant_id,event_type,event_time,country,value
 acme,page_view,2026-01-01 10:00:00,US,100
@@ -1647,4 +1661,72 @@ pub fn install_mixed_legacy_indexes(h: &OptimizationTestHarness) {
         )
         .unwrap();
     }
+}
+
+/// The small two-row segment of the mixed legacy pair: its legacy index
+/// proves `duration_ms` non-NULL while the `FLA191_SEALED` segment's does
+/// not. The literal had been copied into three builder chains (FLA-194
+/// round-3 finding 1).
+pub const FLA191_MIXED_ROWS: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n";
+
+/// FLA-191 legacy fixture: the `FLA191_SEALED` segment plus the
+/// `FLA191_HOT` mutable segment with the FLA-191 star-tree config — the
+/// chain `install_legacy_star_tree_index` installs into. Had been copied
+/// into three builder chains (FLA-194 round-3 finding 1).
+pub async fn build_fla191_legacy_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .mutable_segment(FLA191_HOT);
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+/// FLA-191 cube-min diagnostic fixture: the sealed segment with an empty
+/// mutable segment — the chain `install_legacy_cube_index` installs into.
+pub async fn build_fla191_cube_min_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", FLA191_SEALED)
+        .star_tree_config(fla191_config())
+        .mutable_segment("");
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+/// FLA-191 mixed legacy fixture: the two-row `FLA191_MIXED_ROWS` segment
+/// plus `FLA191_SEALED` as its second segment — the chain
+/// `install_mixed_legacy_indexes` installs into.
+pub async fn build_fla191_mixed_harness(managed: bool) -> OptimizationTestHarness {
+    let mut builder = OptimizationTestHarness::builder()
+        .table("t", FLA191_MIXED_ROWS)
+        .extra_segment(FLA191_SEALED)
+        .star_tree_config(fla191_config());
+    if managed {
+        builder = builder.managed();
+    }
+    builder.build().await
+}
+
+/// The first batch of a FLA-191 fixture Parquet file. Shared so
+/// `query_path_e2e` and the plan baseline use one reader (FLA-194
+/// round-3 finding 3).
+pub fn fla191_read_raw(name: &str) -> datafusion::arrow::record_batch::RecordBatch {
+    datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(fla191_fixture(name)).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+}
+
+/// The `raw.parquet` fixture batch — the FLA-191 ground truth.
+pub fn fla191_raw_batch() -> datafusion::arrow::record_batch::RecordBatch {
+    fla191_read_raw("raw.parquet")
 }

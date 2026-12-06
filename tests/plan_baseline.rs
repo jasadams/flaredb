@@ -85,13 +85,21 @@ async fn snap(h: &OptimizationTestHarness, name: &str, sql: &str) {
     snap_text(name, &text);
 }
 
+/// The insta settings every baseline snapshot runs under — the single
+/// scan-lease filter. `snap_text` and the guard test share this one
+/// builder, so the guard checks exactly what `snap` applies (FLA-194
+/// round-3 finding 4).
+fn snapshot_settings() -> insta::Settings {
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
+    settings
+}
+
 /// Filter + snapshot raw plan text under `name` with the same filters `snap`
 /// installs. Shared with the EXPLAIN-output case, which snapshots executed
 /// plan text instead of a `create_physical_plan` result.
 fn snap_text(name: &str, text: &str) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
-    settings.bind(|| insta::assert_snapshot!(name, text));
+    snapshot_settings().bind(|| insta::assert_snapshot!(name, text));
 }
 
 /// Guard for the baseline's core contract: the snapshot filters must erase
@@ -102,12 +110,13 @@ fn snap_text(name: &str, text: &str) {
 /// and magnitudes (`bytes=`) stay visible, so a wrong-segment scan or a
 /// hidden `batch_size=-1` cannot slip through.
 ///
-/// The check runs the plan through the exact filters `snap` installs — an
-/// insta `Settings` bound around an inline snapshot (FLA-194 round-2
-/// finding 5: no direct `regex` dev-dependency) — so the inline value IS
-/// the filtered plan: the lease path must be gone, every operator, ordering,
-/// and count must survive verbatim, and the stable S3-backed path must keep
-/// its segment identity.
+/// The check runs the plan through the exact settings `snap` applies —
+/// `snapshot_settings()`, the one `Settings` builder both share, bound
+/// around an inline snapshot (FLA-194 round-2 finding 5: no direct
+/// `regex` dev-dependency; round-3 finding 4: the guard cannot drift from
+/// `snap`) — so the inline value IS the filtered plan: the lease path must
+/// be gone, every operator, ordering, and count must survive verbatim, and
+/// the stable S3-backed path must keep its segment identity.
 #[test]
 fn snapshot_filters_preserve_operators_and_fetch_values() {
     let plan = "CooperativeExec\n\
@@ -119,9 +128,7 @@ fn snapshot_filters_preserve_operators_and_fetch_values() {
 projection=[name, value], file_type=parquet, predicate=DynamicFilter [ empty ], \
 sort_order_for_reorder=[value@1 ASC NULLS LAST], dynamic_rg_pruning=eligible, bytes=4096";
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(SCAN_LEASE_PATH_FILTER, SCAN_LEASE_PLACEHOLDER);
-    settings.bind(|| {
+    snapshot_settings().bind(|| {
         // The `plan` literal's `\`-continuations leave every operator at
         // column 0, exactly like the inline value insta dedents here.
         insta::assert_snapshot!(plan, @r"
@@ -930,13 +937,7 @@ async fn fla91_pruned_path_plans() {
     .await;
 
     // Post-flush state: registered mutable segment is empty.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(events_transform_configs())
-        .star_tree_config(events_star_tree_config())
-        .mutable_segment("")
-        .build()
-        .await;
+    let h = build_fla91_events_harness("").await;
     snap(
         &h,
         "fla91_pruned_path_with_empty_live_mutable_segment",
@@ -946,13 +947,7 @@ async fn fla91_pruned_path_plans() {
 
     // Mutable segment holds buffered rows ALSO outside the Parquet stats
     // window; it must survive pruning.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(events_transform_configs())
-        .star_tree_config(events_star_tree_config())
-        .mutable_segment(MUTABLE_ROWS_JUNE)
-        .build()
-        .await;
+    let h = build_fla91_events_harness(MUTABLE_ROWS_JUNE).await;
     snap(
         &h,
         "fla91_pruned_path_with_out_of_range_live_mutable_segment",
@@ -966,13 +961,7 @@ async fn fla91_in_range_mutable_segment_is_not_pruned_plans() {
     // Over-pruning guard: the window covers the mutable segment's rows
     // (June 15); the mutable segment must survive pruning. Direct
     // query_path assertion in query_path_e2e — plan shape matters here.
-    let h = OptimizationTestHarness::builder()
-        .table("events", EVENTS_CSV)
-        .transform_configs(events_transform_configs())
-        .star_tree_config(events_star_tree_config())
-        .mutable_segment(MUTABLE_ROWS_JUNE)
-        .build()
-        .await;
+    let h = build_fla91_events_harness(MUTABLE_ROWS_JUNE).await;
     snap(
         &h,
         "fla91_in_range_mutable_segment_is_not_pruned",
@@ -1592,12 +1581,7 @@ async fn upsert_nullable_count_plan() {
 
 #[tokio::test]
 async fn fla191_genuine_legacy_native_count_scans_plans() {
-    let h = OptimizationTestHarness::builder()
-        .table("t", FLA191_SEALED)
-        .star_tree_config(fla191_config())
-        .mutable_segment(FLA191_HOT)
-        .build()
-        .await;
+    let h = build_fla191_legacy_harness(false).await;
 
     // Install the legacy star-tree index on segment 0, exactly like the
     // e2e test: native COUNT over a legacy index must scan, other metrics
@@ -1626,12 +1610,7 @@ async fn fla191_cube_min_diagnostic_plan() {
     // qpe: fla191_managed_cube_min_diagnostic_uses_raw_path (unmanaged
     // equivalent) — a legacy cube index cannot certify MIN semantics, so the
     // native planner must fall back to the raw reader.
-    let h = OptimizationTestHarness::builder()
-        .table("t", FLA191_SEALED)
-        .star_tree_config(fla191_config())
-        .mutable_segment("")
-        .build()
-        .await;
+    let h = build_fla191_cube_min_harness(false).await;
     install_legacy_cube_index(&h);
     snap(
         &h,
@@ -1647,15 +1626,7 @@ async fn fla191_mixed_legacy_plans() {
     // variant) — one segment's legacy index proves duration_ms non-NULL and
     // the other's does not; neither may bless the other, so COUNT(duration_ms)
     // and the accelerated metrics split across scan/index paths.
-    let h = OptimizationTestHarness::builder()
-        .table(
-            "t",
-            "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n",
-        )
-        .extra_segment(FLA191_SEALED)
-        .star_tree_config(fla191_config())
-        .build()
-        .await;
+    let h = build_fla191_mixed_harness(false).await;
     install_mixed_legacy_indexes(&h);
     snap(
         &h,
@@ -1673,16 +1644,7 @@ async fn fla191_in_memory_null_aware_counts_plan() {
     // plan producing the ground-truth COUNTs is baselined too.
     use datafusion::arrow::array::{Int64Array, StringArray};
     let h = build_indexed_harness().await;
-    let source =
-        datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(fla191_fixture("raw.parquet")).unwrap(),
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
+    let source = fla191_raw_batch();
     let schema = source.schema();
     let grouped = datafusion::arrow::record_batch::RecordBatch::try_new(
         schema,
@@ -2059,13 +2021,7 @@ mod managed_path_plans {
     /// one production uses).
     #[tokio::test]
     async fn managed_genuine_legacy_native_count_scans_plan() {
-        let h = OptimizationTestHarness::builder()
-            .managed()
-            .table("t", FLA191_SEALED)
-            .star_tree_config(fla191_config())
-            .mutable_segment(FLA191_HOT)
-            .build()
-            .await;
+        let h = build_fla191_legacy_harness(true).await;
         install_legacy_star_tree_index(&h);
         snap(
             &h,
@@ -2090,16 +2046,7 @@ mod managed_path_plans {
     /// fla191_mixed_legacy_files_do_not_share_nonnull_proof runs both modes).
     #[tokio::test]
     async fn managed_mixed_legacy_plans() {
-        let h = OptimizationTestHarness::builder()
-            .managed()
-            .table(
-                "t",
-                "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,20,b\n",
-            )
-            .extra_segment(FLA191_SEALED)
-            .star_tree_config(fla191_config())
-            .build()
-            .await;
+        let h = build_fla191_mixed_harness(true).await;
         install_mixed_legacy_indexes(&h);
         snap(
             &h,
@@ -2113,13 +2060,7 @@ mod managed_path_plans {
     /// fla191_managed_cube_min_diagnostic_uses_raw_path).
     #[tokio::test]
     async fn managed_cube_min_diagnostic_plan() {
-        let h = OptimizationTestHarness::builder()
-            .managed()
-            .table("t", FLA191_SEALED)
-            .star_tree_config(fla191_config())
-            .mutable_segment("")
-            .build()
-            .await;
+        let h = build_fla191_cube_min_harness(true).await;
         install_legacy_cube_index(&h);
         snap(
             &h,
