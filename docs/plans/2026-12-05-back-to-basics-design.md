@@ -294,8 +294,10 @@ One further difference the spike records rather than fixes: `StarTreeQuerier` de
 every metric field non-nullable (`src/star_tree/query.rs`), while `SUM`, `MIN`, `MAX`
 and HLL state is nullable and only `COUNT` state is not. Measured, the consequence is
 milder than it looks: `AggregateExec(Final)` accepts a non-nullable input declaration
-and takes its output nullability from `state_fields`, and `UnionExec` accepts it too.
-What is rejected — by `RecordBatch` construction — is a real NULL under a non-nullable
+and takes its output nullability from `state_fields`, and `UnionExec` accepts it too —
+it makes each union field nullable when *either* input declares it nullable, so a
+non-nullable star-tree input cannot make the union non-nullable on its own. What is
+rejected — by `RecordBatch` construction — is a real NULL under a non-nullable
 declaration. So the mismatch stays latent while the star-tree never emits NULL, and
 becomes a hard error exactly when the all-NULL fix above starts emitting one; that fix
 must therefore also make the field nullable.

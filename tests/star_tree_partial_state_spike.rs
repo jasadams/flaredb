@@ -483,6 +483,38 @@ fn group_by_by(column: Option<&str>, schema: &SchemaRef) -> PhysicalGroupBy {
     )])
 }
 
+/// Returns `batch` with every field re-declared non-nullable.
+///
+/// The batch must contain no NULLs; `RecordBatch::try_new` rejects that, which
+/// is the behaviour the nullability test pins.
+fn non_nullable_declared(batch: &RecordBatch) -> RecordBatch {
+    let fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| Field::new(field.name(), field.data_type().clone(), false))
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
+        .expect("a batch with no nulls is valid under a non-nullable schema")
+}
+
+/// Number of distinct regions (star-tree groups) in `rows`.
+fn distinct_regions(rows: &[Row]) -> usize {
+    rows.iter()
+        .map(|row| row.region)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// The declared nullability of every field in `schema`.
+fn field_nullability(schema: &Schema) -> Vec<bool> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| field.is_nullable())
+        .collect()
+}
+
 /// Wraps one state batch as an execution plan input.
 fn state_source(batch: RecordBatch) -> Arc<dyn ExecutionPlan> {
     let schema = batch.schema();
@@ -814,40 +846,24 @@ mod tests {
         }
     }
 
-    /// What a nullability mismatch between the querier and the state fields
-    /// actually causes.
+    /// Every metric the querier emits is declared non-nullable, while only
+    /// `COUNT` state is non-nullable in `DataFusion`.
     ///
-    /// `StarTreeQuerier` marks every metric field non-nullable, while `SUM`,
-    /// `MIN`, `MAX` and HLL state is nullable and `COUNT` state is not. This
-    /// pins the measured consequence, which is milder than "schema validation
-    /// fails":
-    ///
-    /// - `AggregateExec(Final)` accepts a non-nullable input declaration; its
-    ///   output nullability comes from `state_fields`, not from the input.
-    /// - `UnionExec` also accepts it and keeps the declaration.
-    /// - What *is* rejected is a batch that really contains a NULL in a column
-    ///   declared non-nullable, at `RecordBatch` construction.
-    ///
-    /// So the mismatch is latent while the star-tree never emits NULL, and
-    /// becomes a hard error at the point the all-NULL fix starts emitting one.
-    #[tokio::test]
-    async fn non_nullable_metric_fields_are_latent_until_a_null_is_emitted() {
+    /// `SUM`, `MIN`, `MAX` and HLL state is nullable; `COUNT` state is not.
+    #[test]
+    fn querier_metric_fields_are_non_nullable_but_sum_min_max_state_is_nullable() {
         let schema = table_schema();
         let tree = StarTree::from_rows(&covered_rows());
-
-        // Every metric the querier emits is declared non-nullable.
-        let star = tree.state_batch(&schema, &[]);
         let queried = StarTreeQuerier::new(&tree.index)
             .query(&[], &[], &[], &[], &StarTree::star_specs())
             .expect("the querier must serve the fixture");
+
         for (idx, func) in AggFn::ALL.iter().enumerate() {
             assert!(
                 !queried.schema().field(idx).is_nullable(),
                 "{}: the querier marks metrics non-nullable",
                 func.alias()
             );
-            // Only COUNT is non-nullable in DataFusion's state; SUM, MIN, MAX
-            // and HLL are all nullable.
             let is_count = matches!(func, AggFn::CountAmount | AggFn::CountStar);
             assert_eq!(
                 single_state_field(*func, &schema).is_nullable(),
@@ -856,44 +872,108 @@ mod tests {
                 func.alias()
             );
         }
+    }
+
+    /// What a nullability mismatch actually causes: nothing, until a NULL is
+    /// emitted.
+    ///
+    /// Measured consequences, each asserted here:
+    ///
+    /// - `AggregateExec(Final)` accepts a non-nullable input declaration; its
+    ///   output nullability comes from `state_fields`, not from the input.
+    /// - `UnionExec` also accepts it, and makes each output field nullable when
+    ///   *either* input declares it nullable, so a non-nullable star-tree input
+    ///   cannot make the union non-nullable on its own.
+    /// - What *is* rejected is a batch that really contains a NULL in a column
+    ///   declared non-nullable, at `RecordBatch` construction.
+    ///
+    /// So the mismatch stays latent while the star-tree never emits NULL, and
+    /// becomes a hard error at the point the all-NULL fix starts emitting one.
+    #[tokio::test]
+    async fn non_nullable_declarations_are_accepted_until_a_null_is_emitted() {
+        let schema = table_schema();
+        let tree = StarTree::from_rows(&covered_rows());
+        let star = tree.state_batch(&schema, &[]);
 
         // A Final aggregate accepts a non-nullable input declaration and takes
         // its output nullability from the state fields.
-        let non_nullable_fields: Vec<Field> = star
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| Field::new(field.name(), field.data_type().clone(), false))
-            .collect();
-        let non_nullable = RecordBatch::try_new(
-            Arc::new(Schema::new(non_nullable_fields)),
-            star.columns().to_vec(),
-        )
-        .expect("a batch with no nulls is valid under a non-nullable schema");
-        let plan = final_over_state(non_nullable, None);
+        let plan = final_over_state(non_nullable_declared(&star), None);
         let expected: Vec<bool> = AggFn::ALL
             .iter()
             .map(|func| single_state_field(*func, &schema).is_nullable())
             .collect();
-        let actual: Vec<bool> = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.is_nullable())
-            .collect();
         assert_eq!(
-            actual, expected,
+            field_nullability(&plan.schema()),
+            expected,
             "Final output nullability must come from state_fields"
         );
-        let out = run_one(Arc::new(plan)).await;
-        assert_eq!(out.num_rows(), 1);
+        assert_eq!(run_one(Arc::new(plan)).await.num_rows(), 1);
 
-        // What is actually rejected is a real NULL under a non-nullable
-        // declaration. The all-NULL fix will need the field to be nullable.
-        let with_null = Arc::new(Int64Array::from(vec![None]));
+        // A UnionExec accepts it, and is nullable where either input is.
+        let grouped = tree.state_batch(&schema, &["region"]);
+        let non_nullable = non_nullable_declared(&grouped);
+        let raw = raw_partial_state(&raw_rows(), &schema, Some("region")).await;
+        let union = UnionExec::try_new(vec![
+            state_source(non_nullable.clone()),
+            state_source(raw.clone()),
+        ])
+        .expect("a union of non-nullable-declared state and raw partial state must build");
+        assert!(
+            field_nullability(&non_nullable.schema())
+                .iter()
+                .all(|nullable| !nullable),
+            "the star batch under test must be declared fully non-nullable"
+        );
+        let expected: Vec<bool> = field_nullability(&non_nullable.schema())
+            .iter()
+            .zip(&field_nullability(&raw.schema()))
+            .map(|(star, raw)| *star || *raw)
+            .collect();
+        assert_eq!(
+            field_nullability(&union.schema()),
+            expected,
+            "a union field is nullable when either input declares it nullable"
+        );
+        let expected_rows = distinct_regions(&covered_rows()) + distinct_regions(&raw_rows());
+        assert_eq!(
+            collect(union, Arc::new(TaskContext::default()))
+                .await
+                .expect("the union must execute")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            expected_rows,
+            "union must emit one row per input group"
+        );
+
+        // With every input non-nullable the union stays non-nullable.
+        let both_non_nullable = UnionExec::try_new(vec![
+            state_source(non_nullable),
+            state_source(non_nullable_declared(&raw)),
+        ])
+        .expect("a union of two non-nullable-declared inputs must build");
+        assert!(
+            field_nullability(&both_non_nullable.schema())
+                .iter()
+                .all(|nullable| !nullable),
+            "a union of non-nullable inputs stays non-nullable"
+        );
+        assert_eq!(
+            collect(both_non_nullable, Arc::new(TaskContext::default()))
+                .await
+                .expect("the non-nullable union must execute")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            expected_rows,
+            "the non-nullable union must emit the same rows"
+        );
+
+        // What is actually rejected: a real NULL under a non-nullable field.
         let non_nullable = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        let error = RecordBatch::try_new(non_nullable, vec![with_null])
-            .expect_err("a NULL under a non-nullable declaration must be rejected");
+        let error =
+            RecordBatch::try_new(non_nullable, vec![Arc::new(Int64Array::from(vec![None]))])
+                .expect_err("a NULL under a non-nullable declaration must be rejected");
         assert!(
             error.to_string().contains("non-nullable"),
             "unexpected error: {error}"
