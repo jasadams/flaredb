@@ -1512,6 +1512,28 @@ async fn fla189_count_order_limit_plans() {
         FLA189_COUNT_SQL,
     )
     .await;
+    // qpe runs the COUNT-value-alias, out-of-range, and grouped top-1
+    // statements over the empty-hot fixture too, and the two LIMIT-480
+    // snapshots differ there (segments=3 hot vs 2 empty-hot), so the
+    // empty-hot plans really differ (round-3 finding 5).
+    snap(
+        &h,
+        "fla189_indexed_sealed_and_empty_hot_count_star_value_alias",
+        "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_indexed_sealed_and_empty_hot_count_star_out_of_range",
+        "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-30 00'",
+    )
+    .await;
+    snap(
+        &h,
+        "fla189_indexed_sealed_and_empty_hot_count_star_grouped_top1",
+        "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1882,7 +1904,11 @@ mod managed_path_plans {
     /// captured_hot_survives, all_valid_capture, and direct-extension tests
     /// also execute). The grouped-publication and grouped-range statements
     /// already have managed snapshots above, under their own test names
-    /// (round-2 finding 2).
+    /// (round-2 finding 2). qpe also runs the COUNT-value-alias,
+    /// out-of-range, and grouped top-1 statements over the empty-hot
+    /// fixture, and the two LIMIT-480 snapshots differ there
+    /// (segments=3 hot vs 2 empty-hot), so the empty-hot plans really
+    /// differ (round-3 finding 5).
     #[tokio::test]
     async fn managed_count_order_limit_plans() {
         const FLA189_COUNT_SQL: &str = "SELECT event_hour AS time_bucket,event_type,COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13' GROUP BY time_bucket,event_type ORDER BY time_bucket ASC,event_type ASC LIMIT 480";
@@ -1937,6 +1963,24 @@ mod managed_path_plans {
             &h,
             "managed_indexed_sealed_and_empty_hot_count_order_limit",
             FLA189_COUNT_SQL,
+        )
+        .await;
+        snap(
+            &h,
+            "managed_indexed_sealed_and_empty_hot_count_star_value_alias",
+            "SELECT COUNT(*) AS value FROM events WHERE event_hour >= '2026-10-29 13'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_indexed_sealed_and_empty_hot_count_star_out_of_range",
+            "SELECT COUNT(*) FROM events WHERE event_hour >= '2026-10-30 00'",
+        )
+        .await;
+        snap(
+            &h,
+            "managed_indexed_sealed_and_empty_hot_count_star_grouped_top1",
+            "SELECT event_type,COUNT(*) FROM events WHERE event_hour >= '2026-10-29 14' GROUP BY event_type ORDER BY COUNT(*) DESC,event_type LIMIT 1",
         )
         .await;
     }
