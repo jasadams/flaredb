@@ -2321,7 +2321,9 @@ mod versioned_footer_tests {
             Arc::new(crate::column_cache::DecodedColumnCache::new(budget)),
             "s3://page-index-fixture/".to_owned(),
         )
-        .with_metadata_cache(Arc::clone(cache));
+        // PROTOTYPE (FLA-196): the decoded-source adapter now takes DataFusion's
+        // FileMetadataCache, so this fixture attaches its own cache manager entry.
+        .with_metadata_cache(ctx.runtime_env().cache_manager.get_file_metadata_cache());
         assert!(
             source.filter().is_none(),
             "factory is configured before late predicate pushdown"

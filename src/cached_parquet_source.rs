@@ -79,7 +79,8 @@ pub struct CachedParquetSource {
     cache: Arc<DecodedColumnCache>,
     store_authority: String,
     scan_policy: DecodedScanPolicy,
-    metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    /// PROTOTYPE (FLA-196): DataFusion's own file-embedded metadata cache.
+    metadata_cache: Option<Arc<datafusion::execution::cache::cache_manager::FileMetadataCache>>,
     lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
@@ -124,7 +125,7 @@ impl CachedParquetSource {
 
     pub(crate) fn with_metadata_cache(
         mut self,
-        cache: Arc<crate::parquet_metadata_cache::ParquetMetadataCache>,
+        cache: Arc<datafusion::execution::cache::cache_manager::FileMetadataCache>,
     ) -> Self {
         self.metadata_cache = Some(cache);
         self
@@ -176,15 +177,13 @@ impl FileSource for CachedParquetSource {
             && let Some(cache) = self.metadata_cache.as_ref()
             && let Some(parquet) = inner.downcast_ref::<ParquetSource>()
         {
+            // PROTOTYPE (FLA-196): DataFusion's caching factory validates on
+            // size + last_modified only, so it must be wired here and given the
+            // live metadata that `file_identity` puts in each `PartitionedFile`.
             let factory =
-                crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
-                    Arc::clone(cache),
+                datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory::new(
                     Arc::clone(&store),
-                    self.store_authority.clone(),
-                )
-                .with_page_index_prefetch(
-                    parquet.filter().is_some()
-                        && parquet.table_parquet_options().global.enable_page_index,
+                    Arc::clone(cache),
                 );
             inner = Arc::new(
                 parquet
@@ -399,7 +398,7 @@ struct CachedScan {
     projection: Vec<usize>,
     store_authority: String,
     schema_fingerprint: String,
-    metadata_cache: Option<Arc<crate::parquet_metadata_cache::ParquetMetadataCache>>,
+    metadata_cache: Option<Arc<datafusion::execution::cache::cache_manager::FileMetadataCache>>,
     lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
 }
 
@@ -669,13 +668,15 @@ impl CachedScan {
         })?;
         let factory: Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> =
             match self.metadata_cache.as_ref() {
+                // PROTOTYPE (FLA-196): the decoded-cache fill path already
+                // rewrote `file.object_meta` from a live HEAD, and DataFusion's
+                // cache validates on exactly that, so no separate
+                // `with_verified_metadata` handoff is needed.
                 Some(cache) => Arc::new(
-                    crate::parquet_metadata_cache::CachedParquetFileReaderFactory::new_versioned(
-                        Arc::clone(cache),
+                    datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory::new(
                         Arc::clone(&self.store),
-                        self.store_authority.clone(),
-                    )
-                    .with_verified_metadata(file.object_meta.clone()),
+                        Arc::clone(cache),
+                    ),
                 ),
                 None => Arc::new(DefaultParquetFileReaderFactory::new(Arc::clone(
                     &self.store,

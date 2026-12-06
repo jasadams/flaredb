@@ -23,7 +23,7 @@ use roaring::RoaringBitmap;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 
-use crate::parquet_metadata_cache::{CachedParquetFileReaderFactory, ParquetMetadataCache};
+use crate::parquet_metadata_cache::ParquetMetadataCache;
 use crate::parquet_segment::ParquetSegment;
 use crate::segment_query::Segment;
 
@@ -437,38 +437,71 @@ impl TableProvider for SegmentTable {
 }
 
 impl SegmentTable {
-    /// Bind footer cache entries to the query's immutable storage generations.
+    /// PROTOTYPE (FLA-196): route the native scan through DataFusion's own
+    /// `CachedParquetFileReaderFactory` and the `FileMetadataCache` configured
+    /// on the session's `RuntimeEnv` cache manager, instead of the hand-written
+    /// `ParquetMetadataCache` factory.
     fn metadata_reader_factory(
         &self,
+        state: &dyn Session,
         store: &Arc<dyn object_store::ObjectStore>,
-        store_url: &ObjectStoreUrl,
-        is_local: bool,
-        files: &[&NativeScanFile],
-        page_index_prefetch: bool,
     ) -> Arc<dyn datafusion::datasource::physical_plan::ParquetFileReaderFactory> {
+        let metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        Arc::new(
+            datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory::new(
+                Arc::clone(store),
+                metadata_cache,
+            ),
+        )
+    }
+
+    /// PROTOTYPE (FLA-196): DataFusion's file metadata cache validates an entry
+    /// against the `ObjectMeta` the caller puts in `PartitionedFile`, so the
+    /// prototype must supply live storage identity rather than a catalog size.
+    /// One HEAD (remote) or stat (local) per file per planned scan.
+    async fn live_object_meta(
+        &self,
+        store: &Arc<dyn object_store::ObjectStore>,
+        is_local: bool,
+        url: &str,
+        obj_path: &object_store::path::Path,
+        catalog_size: u64,
+    ) -> datafusion::common::Result<object_store::ObjectMeta> {
         if is_local {
-            let sources = files
-                .iter()
-                .filter_map(|(alias, _, _, original)| {
-                    original
-                        .as_ref()
-                        .map(|original| (std::path::PathBuf::from(alias), original.clone()))
-                })
-                .collect();
-            let factory = CachedParquetFileReaderFactory::new(
-                Arc::clone(&self.parquet_metadata_cache),
-                Arc::clone(store),
-            )
-            .with_local_sources(sources);
-            Arc::new(factory)
+            let path = std::path::PathBuf::from(format!("/{}", obj_path.as_ref()));
+            let metadata = tokio::fs::metadata(&path).await.map_err(|error| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "stat native segment {url}: {error}"
+                ))
+            })?;
+            let modified = metadata.modified().map_err(|error| {
+                datafusion::common::DataFusionError::Execution(format!(
+                    "mtime for native segment {url}: {error}"
+                ))
+            })?;
+            Ok(object_store::ObjectMeta {
+                location: obj_path.clone(),
+                last_modified: chrono::DateTime::<chrono::Utc>::from(modified),
+                size: metadata.len(),
+                e_tag: None,
+                version: None,
+            })
         } else {
-            let factory = CachedParquetFileReaderFactory::new_versioned(
-                Arc::clone(&self.parquet_metadata_cache),
-                Arc::clone(store),
-                store_url.as_str().to_owned(),
-            )
-            .with_page_index_prefetch(page_index_prefetch);
-            Arc::new(factory)
+            let mut meta = object_store::ObjectStoreExt::head(store.as_ref(), obj_path)
+                .await
+                .map_err(|error| {
+                    datafusion::common::DataFusionError::Execution(error.to_string())
+                })?;
+            if meta.size != catalog_size {
+                tracing::warn!(
+                    url,
+                    catalog_size,
+                    live_size = meta.size,
+                    "native segment catalog size differs from live object (FLA-120)"
+                );
+            }
+            meta.location = obj_path.clone();
+            Ok(meta)
         }
     }
 
@@ -487,39 +520,31 @@ impl SegmentTable {
             .filter(|cache| cache.budget_bytes() > 0)
     }
 
+    /// PROTOTYPE (FLA-196): load a planning-time footer through DataFusion's
+    /// own `DFParquetMetadata` + `FileMetadataCache`.
     async fn load_scan_footer(
         &self,
+        state: &dyn Session,
         store: &Arc<dyn object_store::ObjectStore>,
-        store_url: &ObjectStoreUrl,
         is_local: bool,
         url: &str,
-        obj_path: &str,
-        original_source: Option<&std::path::PathBuf>,
+        object_meta: &object_store::ObjectMeta,
     ) -> datafusion::common::Result<Arc<parquet::file::metadata::ParquetMetaData>> {
-        let metadata = if is_local {
-            match original_source {
-                Some(original) => {
-                    self.parquet_metadata_cache
-                        .get_or_load_for_source(store, Path::new(url), original)
-                        .await
-                }
-                None => {
-                    self.parquet_metadata_cache
-                        .get_or_load(store, Path::new(url))
-                        .await
-                }
-            }
-        } else {
-            let key = object_store::path::Path::from(obj_path);
-            // Access-plan row counts need only a generation-qualified
-            // footer. The scan reader requests its own index coverage.
-            self.parquet_metadata_cache
-                .get_or_load_native(store, &key, store_url.as_str(), None)
-                .await
-        }
-        .map_err(|e| {
+        let metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let metadata =
+            datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(
+            store.as_ref(),
+            object_meta,
+        )
+        .with_file_metadata_cache(Some(metadata_cache))
+        // Planning only needs file-level row counts; leave page index I/O to
+        // the scan's own reader.
+        .with_page_index_policy(Some(parquet::file::metadata::PageIndexPolicy::Skip))
+        .fetch_metadata()
+        .await
+        .map_err(|error| {
             datafusion::common::DataFusionError::Execution(format!(
-                "load parquet metadata for {url}: {e}"
+                "load parquet metadata for {url} (local={is_local}): {error}"
             ))
         })?;
         Ok(metadata)
@@ -605,21 +630,12 @@ impl SegmentTable {
             )) as Arc<dyn object_store::ObjectStore>,
             None => store,
         };
-        // Wire the metadata cache as the file reader factory so footer reads are
-        // served from the in-process cache on all queries after the first.
-        // Planning pre-warms the cache (see the per-file loop) so that
-        // execution's get_metadata call always gets a hit. Local groups validate
-        // by size/mtime; S3 groups validate actual object generation and qualify
-        // reader options and requested index coverage independently.
-        let page_index_prefetch =
-            source.filter().is_some() && state.config_options().execution.parquet.enable_page_index;
-        source = source.with_parquet_file_reader_factory(self.metadata_reader_factory(
-            &store,
-            store_url,
-            is_local,
-            files,
-            page_index_prefetch,
-        ));
+        // PROTOTYPE (FLA-196): wire DataFusion's caching reader factory. It
+        // validates on size + last_modified against the `ObjectMeta` in each
+        // `PartitionedFile`, so the per-file loop below must supply live
+        // storage identity.
+        source =
+            source.with_parquet_file_reader_factory(self.metadata_reader_factory(state, &store));
 
         // Build a FileScanConfig with one file per segment. Each segment file
         // becomes its own partition, enabling parallel reads.
@@ -639,7 +655,14 @@ impl SegmentTable {
                     .config()
                     .get_extension::<crate::read_lifetime::ReadLifetime>(),
             )
-            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache))
+            // PROTOTYPE (FLA-196): the decoded-cache adapter uses DataFusion's
+            // file metadata cache directly.
+            .with_metadata_cache(
+                state
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache(),
+            )
             .with_scan_policy(if complete_columns {
                 crate::cached_parquet_source::DecodedScanPolicy::PreferCompletePhysicalColumns
             } else {
@@ -648,34 +671,32 @@ impl SegmentTable {
         );
         let mut builder = FileScanConfigBuilder::new(store_url.clone(), source);
 
-        for (url, file_size, bitmap, original_source) in files {
+        for (url, file_size, bitmap, _original_source) in files {
             // For local paths, strip the leading "/" so the object store path
             // doesn't double up the slash. For S3 URLs, strip the
             // "s3://bucket/" prefix — the object store path is relative to
             // the bucket root.
             let obj_path = url_to_object_store_path(url);
-            // clone: PartitionedFile::new takes ownership; obj_path is reused below for the S3 metadata key
-            let mut file = PartitionedFile::new(obj_path.clone(), *file_size);
+            let object_path = object_store::path::Path::from(obj_path.clone());
+            // PROTOTYPE (FLA-196): DataFusion's `FileMetadataCache` validates
+            // on size + last_modified, so the `PartitionedFile` must carry live
+            // storage identity. A catalog `size_bytes` that drifted from the
+            // live object (FLA-120) would otherwise make every lookup a cache
+            // miss, and a stale size would read the wrong footer suffix.
+            let live_meta = self
+                .live_object_meta(&store, is_local, url, &object_path, *file_size)
+                .await?;
+            let mut file = PartitionedFile::new_from_meta(live_meta);
 
             // If the inverted index produced a match bitmap for this segment,
             // load the Parquet footer metadata (pre-warming the cache for
             // execution) and build a ParquetAccessPlan that skips row groups
             // with zero matches. The bitmap holds global row positions within
             // the segment's Parquet file, which align with the file's row groups
-            // identically for local and S3 segments — so both attach the access
-            // plan. They differ only in how footer metadata is sourced: local
-            // segments validate by path size/mtime; S3 segments load via the
-            // per-URL immutable cache (footer offset from a live-size HEAD).
+            // identically for local and S3 segments.
             if let Some(bm) = bitmap {
                 let metadata = self
-                    .load_scan_footer(
-                        &store,
-                        store_url,
-                        is_local,
-                        url,
-                        &obj_path,
-                        original_source.as_ref(),
-                    )
+                    .load_scan_footer(state, &store, is_local, url, &file.object_meta)
                     .await?;
                 let access_plan = checked_bitmap_access_plan(&metadata, bm, url)?;
                 file = file.with_extension(access_plan);
