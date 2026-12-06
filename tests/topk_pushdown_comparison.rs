@@ -25,7 +25,7 @@
 //! the same question; it is `#[ignore]`d because it needs a quiet machine and a
 //! multi-million-row fixture.
 //!
-//! ## Why the two-session comparison normalises two tokens
+//! ## Why the two-session comparison normalises the scan node
 //!
 //! Two things in a rendered plan are run-specific rather than plan-specific:
 //!
@@ -35,15 +35,18 @@
 //!   `{generation}` basename is a hash over the source file's path, length,
 //!   mtime and inode, so it is identical across two sessions over one fixture
 //!   and stays in the comparison — a different segment cannot hide behind it.
-//! - `DataSourceExec` file-group order, which comes from
-//!   `SegmentTable::scan`'s `buffer_unordered` segment acquisition
-//!   (`src/table_provider.rs`): the same session can render the groups in
-//!   either order, so the group list is sorted before comparison.
+//! - a `DataSourceExec`'s file-group *layout*: both the order of the groups
+//!   and which files land in which group come from `SegmentTable::scan`'s
+//!   `buffer_unordered` segment acquisition (`src/table_provider.rs`) plus
+//!   `repartition_file_scans`, so the same session can render a different
+//!   grouping on two runs. The group count and the exact set of files and
+//!   byte ranges are order-independent, so those stay.
 //!
-//! Both are removed by [`normalise_plan_text`], which has its own tests below.
-//! Everything else — operator names, order, `fetch`/`skip`, sort expressions,
-//! projections, predicates, file names — is compared verbatim, so a one-node
-//! difference cannot be filtered away.
+//! [`render_plan_for_comparison`] (in the shared harness, with its own unit
+//! test) erases exactly those two, and nothing else: operator names, tree
+//! order, `fetch`/`skip`, sort expressions, projections, predicates and every
+//! other property compare verbatim, so a one-node difference cannot be
+//! filtered away.
 
 mod common;
 
@@ -93,8 +96,8 @@ async fn assert_rule_changes_nothing(h: &OptimizationTestHarness, sql: &str) -> 
     let base_plan = physical_plan(&without, sql).await;
     let with_plan = physical_plan(&h.ctx, sql).await;
 
-    let base_text = normalise_plan_text(&render_plan(base_plan.as_ref()));
-    let with_text = normalise_plan_text(&render_plan(with_plan.as_ref()));
+    let base_text = render_plan_for_comparison(base_plan.as_ref());
+    let with_text = render_plan_for_comparison(with_plan.as_ref());
 
     assert_eq!(
         with_text, base_text,
@@ -124,147 +127,6 @@ async fn assert_rule_changes_nothing(h: &OptimizationTestHarness, sql: &str) -> 
     );
 
     with_text
-}
-
-// ---------------------------------------------------------------------------
-// Plan-text normalisation (only the two run-specific tokens above)
-// ---------------------------------------------------------------------------
-
-/// Erase the run-specific parts of a rendered plan tree:
-///
-/// 1. replace `{…}/.flaredb-scan-leases/{pid}_{uuid}/` with `<LEASE_DIR>/`,
-///    keeping the generation basename (the segment identity); and
-/// 2. sort the file-group list of every `file_groups={N groups: [...]}`, whose
-///    order is decided by concurrent segment acquisition.
-fn normalise_plan_text(text: &str) -> String {
-    text.lines()
-        .map(|line| sort_file_groups(&normalise_lease_paths(line)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn normalise_lease_paths(line: &str) -> String {
-    const MARKER: &str = "/.flaredb-scan-leases/";
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(index) = rest.find(MARKER) {
-        let head = &rest[..index];
-        // The path token starts after the preceding `[` or `,` of the
-        // `file_groups` list; dropping everything from there removes the temp
-        // root along with the namespace directory. Separator spaces stay so
-        // the list keeps its rendered shape.
-        let mut cut = head.rfind(['[', ',']).map_or(0, |position| position + 1);
-        while head.as_bytes().get(cut) == Some(&b' ') {
-            cut += 1;
-        }
-        out.push_str(&head[..cut]);
-        out.push_str("<LEASE_DIR>/");
-        let after = &rest[index + MARKER.len()..];
-        // Skip the `{pid}_{uuid}/` namespace directory; everything after it is
-        // the stable generation basename.
-        if let Some(slash) = after.find('/') {
-            rest = &after[slash + 1..];
-        } else {
-            rest = after;
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn sort_file_groups(line: &str) -> String {
-    const MARKER: &str = "file_groups={";
-    let Some(start) = line.find(MARKER) else {
-        return line.to_owned();
-    };
-    let body_start = start + MARKER.len();
-    let Some(end_rel) = line[body_start..].find('}') else {
-        return line.to_owned();
-    };
-    let body_end = body_start + end_rel;
-    let body = &line[body_start..body_end];
-    let Some(colon) = body.find(':') else {
-        return line.to_owned();
-    };
-    let head = &body[..colon];
-    let list = body[colon + 1..].trim();
-    let mut groups = split_group_list(list);
-    groups.sort();
-    format!(
-        "{}{head}: [{}]{}",
-        &line[..body_start],
-        groups.join(", "),
-        &line[body_end..]
-    )
-}
-
-/// Split `[[a], [b], …]` into its `[a]`, `[b]`, … members. Members contain no
-/// brackets of their own, so a depth-1 split is exact.
-fn split_group_list(list: &str) -> Vec<String> {
-    let inner = list
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(list);
-    let mut groups = Vec::new();
-    let mut depth = 0_usize;
-    let mut start = 0_usize;
-    for (index, ch) in inner.char_indices() {
-        match ch {
-            '[' => {
-                if depth == 0 {
-                    start = index;
-                }
-                depth += 1;
-            }
-            ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    groups.push(inner[start..=index].to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    if groups.is_empty() {
-        vec![inner.to_owned()]
-    } else {
-        groups
-    }
-}
-
-#[test]
-fn normalisation_erases_only_run_specific_tokens() {
-    // Lease path: temp root and namespace directory go, the generation stays.
-    assert_eq!(
-        normalise_lease_paths(
-            "DataSourceExec: file_groups={1 groups: [[/tmp/T/.tmpabc/data/.flaredb-scan-leases/765_69e8-a710/0781dead.parquet]]}"
-        ),
-        "DataSourceExec: file_groups={1 groups: [[<LEASE_DIR>/0781dead.parquet]]}"
-    );
-    // Two files in one group keep their order: only the group list is sorted.
-    assert_eq!(
-        normalise_lease_paths(
-            "file_groups={1 groups: [[/t/.flaredb-scan-leases/1_a/x.parquet, /t/.flaredb-scan-leases/1_a/y.parquet]]}"
-        ),
-        "file_groups={1 groups: [[<LEASE_DIR>/x.parquet, <LEASE_DIR>/y.parquet]]}"
-    );
-    // File groups: the group list is sorted, members keep their own order.
-    assert_eq!(
-        sort_file_groups("DataSourceExec: file_groups={2 groups: [[b], [a]]}, projection=[name]"),
-        "DataSourceExec: file_groups={2 groups: [[a], [b]]}, projection=[name]"
-    );
-    // A count mismatch would be a plan difference and is preserved verbatim.
-    assert_eq!(
-        sort_file_groups("DataSourceExec: file_groups={1 groups: [[a]]}"),
-        "DataSourceExec: file_groups={1 groups: [[a]]}"
-    );
-    // Lines without file groups pass through untouched.
-    assert_eq!(
-        sort_file_groups("SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST]"),
-        "SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST]"
-    );
-    assert_eq!(split_group_list("[[a], [b, c]]"), vec!["[a]", "[b, c]"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +161,7 @@ async fn single_segment_shapes_are_unchanged() {
     for sql in TOPK_SHAPES {
         let plan = assert_rule_changes_nothing(&h, sql).await;
         assert!(
-            plan.contains("file_groups={1 group:"),
+            plan.contains("file_groups={1 groups: ["),
             "expected a single-segment scan plan for: {sql}\nplan:\n{plan}"
         );
     }

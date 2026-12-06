@@ -9,8 +9,11 @@
 //! million rows. It records the median of 20 timed runs per shape per session
 //! and asserts both sessions return the same rows.
 //!
-//! It is `#[ignore]`d because it needs a quiet machine, a release build and a
-//! few gigabytes of scratch space. Run it exactly as:
+//! It is `#[ignore]`d because it takes over 60 s (observed 139 s on a 10-core
+//! Apple M1 Max): a release build, a six-million-row fixture, and 10 × 20
+//! timed executions including one 6M-row `OFFSET` shape per session. It also
+//! needs a quiet machine and a few gigabytes of scratch space. Run it exactly
+//! as:
 //!
 //! ```sh
 //! scripts/dev-build cargo test --release --locked --test topk_pushdown_benchmark \
@@ -133,6 +136,20 @@ async fn build_fixture() -> (tempfile::TempDir, Arc<RwLock<Catalog>>) {
     (tmp, catalog)
 }
 
+/// A short, human-readable description of the host, so a recorded median can
+/// be read against the machine it came from. Best effort: it prints what the
+/// OS exposes and never fails the benchmark.
+fn machine_note() -> String {
+    std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "unknown CPU".to_owned())
+}
+
 fn session_for(
     catalog: &Arc<RwLock<Catalog>>,
     tmp: &tempfile::TempDir,
@@ -231,7 +248,8 @@ fn benchmark_shapes() -> Vec<&'static str> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "release-mode timing: needs a quiet machine and ~6M rows; \
+#[ignore = "runtime over 60 s (139 s observed on a 10-core Apple M1 Max): release build, \
+            6M-row fixture and 10 x 20 timed runs. Needs a quiet machine; \
             run with `cargo test --release -- --ignored --nocapture`"]
 async fn topk_pushdown_release_latency() {
     let (tmp, catalog) = build_fixture().await;
@@ -260,7 +278,13 @@ async fn topk_pushdown_release_latency() {
     );
 
     println!(
-        "\nFLA-195 TopKPushdown release-mode latency: {row_count} rows over {SEGMENT_COUNT} segments, median of {RUNS} runs\n"
+        "\nFLA-195 TopKPushdown release-mode latency: {row_count} rows over {SEGMENT_COUNT} segments, median of {RUNS} runs"
+    );
+    println!(
+        "machine: {} {} {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        machine_note()
     );
     println!(
         "{:<66} {:>14} {:>14} {:>10}",
@@ -269,21 +293,25 @@ async fn topk_pushdown_release_latency() {
 
     for sql in benchmark_shapes() {
         // The plans must be identical, or the timings compare different work.
-        let with_text = render_plan(plan_for(&with_rule, sql).await.as_ref());
-        let without_text = render_plan(plan_for(&without_rule, sql).await.as_ref());
+        // Grouping layout is normalised (segment acquisition order); see
+        // `render_plan_for_comparison`.
+        let with_text = render_plan_for_comparison(plan_for(&with_rule, sql).await.as_ref());
+        let without_plan = plan_for(&without_rule, sql).await;
+        let without_text = render_plan_for_comparison(without_plan.as_ref());
         assert_eq!(
             with_text, without_text,
             "TopKPushdown changed the plan at benchmark scale for: {sql}"
         );
+        // Apply the rule to the *same* plan, so its file-group layout is fixed.
         let optimized = TopKPushdown
             .optimize(
-                plan_for(&without_rule, sql).await,
+                Arc::clone(&without_plan),
                 &datafusion::config::ConfigOptions::default(),
             )
             .expect("TopKPushdown.optimize");
         assert_eq!(
             render_plan(optimized.as_ref()),
-            without_text,
+            render_plan(without_plan.as_ref()),
             "TopKPushdown rewrote the benchmark plan for: {sql}"
         );
 

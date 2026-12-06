@@ -99,6 +99,139 @@ pub fn render_plan(plan: &dyn ExecutionPlan) -> String {
     displayable(plan).indent(true).to_string()
 }
 
+/// Render a plan for a **with/without-rule comparison** (FLA-195): identical
+/// to [`render_plan`] after erasing the two things a rendered plan carries
+/// that are decided outside any physical optimizer rule.
+///
+/// 1. The local scan-lease path
+///    (`{tmp}/data/.flaredb-scan-leases/{pid}_{uuid}/{generation}.parquet`)
+///    becomes `<LEASE_DIR>/{generation}.parquet`. The namespace directory is
+///    process-wide; the generation basename is a hash over the source file and
+///    is therefore stable between two sessions over one fixture, so segment
+///    identity stays visible.
+/// 2. A `DataSourceExec`'s `file_groups={N groups: [...]}` becomes
+///    `file_groups={N groups: [<files>: <sorted file/ranges>]}`. Both the
+///    *order* of the groups and which files land in which group come from
+///    `SegmentTable::scan`'s `buffer_unordered` segment acquisition
+///    (`src/table_provider.rs`) plus `repartition_file_scans`, so the same
+///    session can render a different grouping run to run. The group count and
+///    the exact set of files and byte ranges are order-independent facts that
+///    a real plan change still moves.
+///
+/// Nothing else is normalised: operator names, tree order, `fetch`/`skip`,
+/// sort expressions, projections, predicates and per-node properties compare
+/// verbatim.
+pub fn render_plan_for_comparison(plan: &dyn ExecutionPlan) -> String {
+    render_plan(plan)
+        .lines()
+        .map(|line| canonicalise_file_groups(&normalise_lease_paths(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn normalise_lease_paths(line: &str) -> String {
+    const MARKER: &str = "/.flaredb-scan-leases/";
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(index) = rest.find(MARKER) {
+        let head = &rest[..index];
+        // The path token starts after the preceding `[` or `,` of the
+        // `file_groups` list; dropping everything from there removes the temp
+        // root along with the namespace directory. Separator spaces stay so the
+        // list keeps its rendered shape.
+        let mut cut = head.rfind(['[', ',']).map_or(0, |position| position + 1);
+        while head.as_bytes().get(cut) == Some(&b' ') {
+            cut += 1;
+        }
+        out.push_str(&head[..cut]);
+        out.push_str("<LEASE_DIR>/");
+        let after = &rest[index + MARKER.len()..];
+        // Skip the `{pid}_{uuid}/` namespace directory; everything after it is
+        // the stable generation basename.
+        if let Some(slash) = after.find('/') {
+            rest = &after[slash + 1..];
+        } else {
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rewrite `file_groups={N groups: [...]}` into a layout-independent form.
+///
+/// The rendered list is groups of `file[:start..end]` entries. Two things in
+/// it are decided outside any physical rule:
+///
+/// - the *order* of the groups and which files land in which group, from
+///   `SegmentTable::scan`'s `buffer_unordered` segment acquisition; and
+/// - *which* file gets split into byte ranges, because
+///   `FileGroupPartitioner::repartition_evenly_by_size`
+///   (`datafusion-datasource-55.1.0/src/file_groups.rs:204-267`) walks the
+///   files in that same order, filling each partition up to a byte budget.
+///
+/// The invariant facts are the group count, the set of files, and how many
+/// bytes of each file the scan reads. So each file is emitted once, sorted,
+/// as `file@<sum of its range lengths>` (or `file@whole` when unsplit). A plan
+/// that scans a different file, drops a file, reads fewer bytes of one, or
+/// changes the number of groups still differs.
+fn canonicalise_file_groups(line: &str) -> String {
+    use std::collections::BTreeMap;
+
+    const MARKER: &str = "file_groups={";
+    let Some(start) = line.find(MARKER) else {
+        return line.to_owned();
+    };
+    let body_start = start + MARKER.len();
+    let Some(end_rel) = line[body_start..].find('}') else {
+        return line.to_owned();
+    };
+    let body_end = body_start + end_rel;
+    let body = &line[body_start..body_end];
+    let Some(colon) = body.find(':') else {
+        return line.to_owned();
+    };
+    let group_count = body[..colon].split_whitespace().next().unwrap_or_default();
+
+    // file -> (bytes read, saw an explicit range)
+    let mut per_file: BTreeMap<&str, (u64, bool)> = BTreeMap::new();
+    for entry in split_group_entries(&body[colon + 1..]) {
+        let (path, range) = entry.split_once(':').unwrap_or((entry, "whole"));
+        let entry = per_file.entry(path).or_insert((0, false));
+        if let Some((from, to)) = range.split_once("..")
+            && let (Ok(from), Ok(to)) = (from.parse::<u64>(), to.parse::<u64>())
+        {
+            entry.0 += to.saturating_sub(from);
+            entry.1 = true;
+        }
+    }
+    let files: Vec<String> = per_file
+        .into_iter()
+        .map(|(path, (bytes, ranged))| {
+            if ranged {
+                format!("{path}@{bytes}")
+            } else {
+                format!("{path}@whole")
+            }
+        })
+        .collect();
+    format!(
+        "{}{group_count} groups: [{}]{}",
+        &line[..body_start],
+        files.join(", "),
+        &line[body_end..]
+    )
+}
+
+/// Flatten `[[a, b], [c]]` into `["a", "b", "c"]`.
+fn split_group_entries(list: &str) -> Vec<&str> {
+    list.split([',', '[', ']'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
 /// Next plan-snapshot sequence number per running test. insta derives a
 /// file snapshot's name from the function containing the macro, which is
 /// this module's helper rather than the test, so the running test's thread
@@ -226,7 +359,6 @@ impl OptimizationTestHarness {
             inverted_index_columns: None,
             range_index_columns: None,
             mutable_segment_csv: None,
-            topk_pushdown: true,
         }
     }
 
@@ -468,10 +600,6 @@ pub struct HarnessBuilder {
     /// (base + derived), as the ingestion task applies transforms before
     /// appending.
     pub mutable_segment_csv: Option<String>,
-    /// Register FlareDB's `TopKPushdown` physical rule on the session.
-    /// Production always turns it on (`src/main.rs`); FLA-195's comparison
-    /// test builds otherwise-identical sessions with it off.
-    pub topk_pushdown: bool,
 }
 
 impl HarnessBuilder {
@@ -518,14 +646,6 @@ impl HarnessBuilder {
 
     pub fn range_index_columns(mut self, columns: Vec<String>) -> Self {
         self.range_index_columns = Some(columns);
-        self
-    }
-
-    /// Build the session without FlareDB's `TopKPushdown` physical rule, for
-    /// the FLA-195 with/without plan comparison. Production always registers
-    /// the rule.
-    pub const fn without_topk_pushdown(mut self) -> Self {
-        self.topk_pushdown = false;
         self
     }
 
@@ -662,7 +782,7 @@ impl HarnessBuilder {
             range_cache,
             mutable_registry,
             None,
-            self.topk_pushdown,
+            true,
         );
 
         // Mirror production (recovery.rs): register a MutableTableProvider
@@ -879,7 +999,7 @@ pub fn oracle_session() -> SessionContext {
 /// recovery) must register it here too or `select_hybrid_input` never takes
 /// its provider branch in tests.
 ///
-/// `topk_pushdown` controls FlareDB's own `TopKPushdown` rule only; every
+/// `topk_pushdown` controls `FlareDB`'s own `TopKPushdown` rule only; every
 /// other rule, the query planner and the catalog wiring stay identical, so
 /// `false` gives the DataFusion-only comparison session for FLA-195.
 pub fn create_test_session(
@@ -2280,4 +2400,90 @@ pub async fn build_hll_multi_segment_harness() -> OptimizationTestHarness {
     h.ctx
         .register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
     h
+}
+
+// ---------------------------------------------------------------------------
+// Plan rendering for with/without-rule comparisons (FLA-195)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod comparison_rendering_tests {
+    use super::{canonicalise_file_groups, normalise_lease_paths};
+
+    #[test]
+    fn lease_path_keeps_the_generation_basename() {
+        assert_eq!(
+            normalise_lease_paths(
+                "DataSourceExec: file_groups={1 groups: [[/tmp/T/.tmpabc/data/.flaredb-scan-leases/765_69e8-a710/0781dead.parquet]]}"
+            ),
+            "DataSourceExec: file_groups={1 groups: [[<LEASE_DIR>/0781dead.parquet]]}"
+        );
+        // Two entries keep their own separator/spacing; only the directory goes.
+        assert_eq!(
+            normalise_lease_paths(
+                "file_groups={1 groups: [[/t/.flaredb-scan-leases/1_a/x.parquet, /t/.flaredb-scan-leases/1_a/y.parquet]]}"
+            ),
+            "file_groups={1 groups: [[<LEASE_DIR>/x.parquet, <LEASE_DIR>/y.parquet]]}"
+        );
+    }
+
+    #[test]
+    fn file_groups_become_layout_independent_but_keep_coverage_facts() {
+        // Group order and membership differ; files and group count do not.
+        assert_eq!(
+            canonicalise_file_groups(
+                "DataSourceExec: file_groups={2 groups: [[b.parquet], [a.parquet]]}"
+            ),
+            canonicalise_file_groups(
+                "DataSourceExec: file_groups={2 groups: [[a.parquet], [b.parquet]]}"
+            )
+        );
+        // WHICH file the partitioner splits is positional, so the same total
+        // coverage must normalise identically regardless of the split point.
+        assert_eq!(
+            canonicalise_file_groups(
+                "DataSourceExec: file_groups={4 groups: [[a.parquet:0..10, b.parquet:0..5], [b.parquet:5..15], [c.parquet:0..10], [d.parquet:0..10]]}"
+            ),
+            canonicalise_file_groups(
+                "DataSourceExec: file_groups={4 groups: [[a.parquet:0..5, b.parquet:0..5], [a.parquet:5..10, b.parquet:5..15], [c.parquet:0..10], [d.parquet:0..10]]}"
+            )
+        );
+        // Reading less of a file is different work and stays different.
+        assert_ne!(
+            canonicalise_file_groups("DataSourceExec: file_groups={1 groups: [[a.parquet:0..10]]}"),
+            canonicalise_file_groups("DataSourceExec: file_groups={1 groups: [[a.parquet:0..20]]}")
+        );
+        // A missing file is a different plan and stays different.
+        assert_ne!(
+            canonicalise_file_groups(
+                "DataSourceExec: file_groups={1 groups: [[a.parquet, b.parquet]]}"
+            ),
+            canonicalise_file_groups("DataSourceExec: file_groups={1 groups: [[a.parquet]]}")
+        );
+        // A different group count is a different plan and stays different.
+        assert_ne!(
+            canonicalise_file_groups("DataSourceExec: file_groups={1 group: [[a.parquet]]}"),
+            canonicalise_file_groups(
+                "DataSourceExec: file_groups={2 groups: [[a.parquet], [b.parquet]]}"
+            )
+        );
+        // Lines without file groups pass through untouched.
+        assert_eq!(
+            canonicalise_file_groups("SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST]"),
+            "SortExec: TopK(fetch=3), expr=[value@1 ASC NULLS LAST]"
+        );
+    }
+
+    /// The normaliser must not hide a real operator difference: these two
+    /// plans differ by one `fetch` value and by one extra node, and the
+    /// rendering must keep both distinct.
+    #[test]
+    fn unrelated_plan_differences_survive() {
+        let a = "SortPreservingMergeExec: [v@0 ASC], fetch=3\n  LeaseExec: files=1\n    SortExec: TopK(fetch=3), expr=[v@0 ASC]";
+        let b = "SortPreservingMergeExec: [v@0 ASC], fetch=4\n  LeaseExec: files=1\n    SortExec: TopK(fetch=4), expr=[v@0 ASC]";
+        assert_ne!(
+            a.lines().map(normalise_lease_paths).collect::<Vec<_>>(),
+            b.lines().map(normalise_lease_paths).collect::<Vec<_>>()
+        );
+    }
 }
