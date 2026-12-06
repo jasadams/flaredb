@@ -131,10 +131,34 @@ impl BloomFilterSet {
         requested: &[String],
         lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
     ) -> Result<Self> {
+        Self::load_columns_from_object_store_with_store(
+            None, config, url, metadata, requested, lifetime,
+        )
+        .await
+    }
+
+    /// As [`Self::load_columns_from_object_store_bounded`], but reads through
+    /// `store` when the caller already resolved the session's store (FLA-198).
+    ///
+    /// Storage access keeps owning the reads; this only selects the handle, so a
+    /// single accounting wrapper can see plan-time bloom loads as well as
+    /// execution ones. Deadline wrapping is applied here in both cases, so the
+    /// deadline semantics do not depend on which store was supplied.
+    pub(crate) async fn load_columns_from_object_store_with_store(
+        store: Option<&Arc<dyn object_store::ObjectStore>>,
+        config: &ObjectStorageConfig,
+        url: &str,
+        metadata: Arc<ParquetMetaData>,
+        requested: &[String],
+        lifetime: Option<Arc<crate::read_lifetime::ReadLifetime>>,
+    ) -> Result<Self> {
         if let Some(token) = &lifetime {
             token.check()?;
         }
-        let store = object_storage::build_object_store(config)?;
+        let store = match store {
+            Some(store) => Arc::clone(store),
+            None => object_storage::build_object_store(config)?,
+        };
         let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &lifetime {
             Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
                 store,

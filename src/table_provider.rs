@@ -258,22 +258,34 @@ impl TableProvider for SegmentTable {
 
         // Storage acquisition and local index/validity selection are one
         // atomic snapshot. Filesystem/index work stays off Tokio workers.
+        //
+        // FLA-198: hand each segment the store this session already resolved, so
+        // its plan-time footer and bloom loads travel the same store the
+        // execution scan reads through. One store source instead of two; the
+        // reads themselves stay in the storage layer. Where the session has no
+        // store registered for a segment, the entry is `None` and the previous
+        // resolution path runs unchanged — the scan config built below resolves
+        // the same URL and fails loudly, so nothing is masked here.
+        let plan_stores = self.resolve_plan_stores(state)?;
         let acquisitions: Vec<_> = self
             .segments
             .iter()
-            .map(|segment| {
+            .zip(plan_stores)
+            .map(|(segment, plan_store)| {
+                let mut snapshot = segment
+                    .as_ref()
+                    .clone()
+                    .with_lifetime(
+                        state
+                            .config()
+                            .get_extension::<crate::read_lifetime::ReadLifetime>(),
+                    )
+                    .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
+                if let Some(store) = plan_store {
+                    snapshot = snapshot.with_scan_store(store);
+                }
                 acquire_scan_snapshot(
-                    Arc::new(
-                        segment
-                            .as_ref()
-                            .clone()
-                            .with_lifetime(
-                                state
-                                    .config()
-                                    .get_extension::<crate::read_lifetime::ReadLifetime>(),
-                            )
-                            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache)),
-                    ),
+                    Arc::new(snapshot),
                     filter_request.clone(),
                     self.index_pushdown,
                     bloom_policy.plan_time_pruning,
@@ -497,6 +509,37 @@ impl SegmentTable {
                     .find_map(|segment| segment.column_cache())
             })
             .filter(|cache| cache.budget_bytes() > 0)
+    }
+
+    /// Resolve, per segment, the object store its plan-time reads should use.
+    ///
+    /// This is the same resolution the execution scan performs a few lines below
+    /// (`RuntimeEnv::object_store` for the segment's store URL), deliberately: two
+    /// different store sources meant a test could account for execution reads and
+    /// silently miss plan-time ones (FLA-198). Storage access still owns the
+    /// reads; this only decides which handle serves them.
+    ///
+    /// Returns one entry per segment, `None` where the segment has no remote
+    /// location. A segment whose store is not registered also yields `None` and
+    /// keeps its previous resolution path; the scan config that follows resolves
+    /// the same URL and fails loudly, so no error is swallowed here.
+    fn resolve_plan_stores(
+        &self,
+        state: &dyn Session,
+    ) -> datafusion::common::Result<Vec<Option<Arc<dyn object_store::ObjectStore>>>> {
+        self.segments
+            .iter()
+            .map(|segment| {
+                let Some(url) = segment.parquet_path() else {
+                    return Ok(None);
+                };
+                if !url.starts_with("s3://") {
+                    return Ok(None);
+                }
+                let store_url = object_store_url_for_url(&url)?;
+                Ok(state.runtime_env().object_store(store_url).ok())
+            })
+            .collect()
     }
 
     async fn load_scan_footer(
