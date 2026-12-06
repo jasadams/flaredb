@@ -247,7 +247,77 @@ ingest holds a bounded number of data files.
 | Can the vendored `iceberg-rust` patch be dropped or shrunk? | 132k lines of fork | Patch adds reader hooks for footer and decoded-column caches plus `expire_snapshots`. |
 | Is native Parquet bloom-on-read acceptable on S3 once footers are cached? | Decides whether custom plan-time bloom pruning stays | FLA-132 turned it off because it was uncached. Assume custom pruning stays. |
 | Is `cube_index` enabled by any deployed configuration? | Safe to delete in Phase 1 | **Answered 2026-12-05: no.** No production code path passes a cube config, and the table configuration format has no cube field, so no deployment can enable it. |
-| Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | Not checked. SUM, COUNT, MIN, MAX are direct; AVG and HLL need their state layouts matched. |
+| Is star-tree partial state expressible as DataFusion partial-aggregate output for every supported function, including HLL? | Core of Phase 4 | **Answered 2026-12-06: yes for every function, with two small storage changes.** DataFusion 55.1's state layouts match the star-tree's stored types for `COUNT`, HLL and `Int64`/`Float64` metric columns, and a spike (`tests/star_tree_partial_state_spike.rs`) proves it through `StarTreeQuerier`: `AggregateExec(Final)` over the union of star-tree state and `AggregateExec(Partial)` over a raw scan returns the same answer as a plain aggregate, grouped and ungrouped, with NULLs. Two gaps need storage work: `SUM`/`MIN`/`MAX` return their accumulator seed instead of NULL so an all-NULL group diverges, and `SUM` on unsigned / `MIN`/`MAX` on narrower or unsigned or `Float32` columns cannot supply DataFusion's state type as stored. Per-function mapping: [Partial-state mapping](#partial-state-mapping-fla-199). |
+
+### Partial-state mapping (FLA-199)
+
+DataFusion 55.1's partial state per function is read from the accumulator's own
+`state_fields` (the same call `AggregateExec(Final)` uses to build its merge
+expressions), not from documentation. "Star-tree stores today" is what
+`star_tree/aggregate.rs` writes and `format.rs` serializes; a node holds one
+value per metric.
+
+| Function | DataFusion 55.1 partial state | Star-tree stores today | Exact? |
+|---|---|---|---|
+| `SUM(int)` | Coerced: `Int8`/`Int16`/`Int32` ⇒ `Int64`, `UInt8`/`UInt16`/`UInt32` ⇒ **`UInt64`**, `Int64` ⇒ `Int64`; nullable; empty accumulator state is NULL | `Int64` widened sum, seeded `0` | `Int64` sources only; **unsigned sources cannot supply `UInt64` state**; all-NULL groups diverge |
+| `SUM(float)` | `Float64` (`Float32` is coerced up to it); nullable; empty state is NULL | `Float64` widened sum, seeded `0.0` | Yes for `Float64`/`Float32`; all-NULL groups diverge |
+| `COUNT(*)` | `Int64`, **non-nullable**, counts rows | `Int64` `*_COUNT`, counts rows | Yes |
+| `COUNT(column)` | `Int64`, **non-nullable**, counts non-NULL values | `Int64` non-NULL count (`NON_NULL_COUNT_TAG` = 5, FLA-191) | Yes |
+| `MIN`/`MAX(int)` | `Int64` for an `Int64` source; **keeps the source type** otherwise (`MIN(int32)` ⇒ `Int32`, `MIN(uint64)` ⇒ `UInt64`); nullable; empty state is NULL | `Int64` widened (every integer width), seeded `i64::MAX` / `i64::MIN` | Only for `Int64` sources; all-NULL groups diverge |
+| `MIN`/`MAX(float)` | `Float64` for a `Float64` source; **`Float32` for a `Float32` source**; nullable; empty state is NULL | `Float64` widened, seeded `+inf` / `-inf` | Only for `Float64` sources; all-NULL groups diverge |
+| `DISTINCT_COUNT_HLL` | `Binary` field `hll_sketch`, nullable, holding `HyperLogLog::serialize()` (`[log2m] ++ registers`) | `Binary`, the same `HyperLogLog::serialize()`, merged with `HyperLogLog::merge` | Yes, byte-identical; `log2m` must agree (`DEFAULT_LOG2M` = 8) |
+
+**Two storage changes, both small.** The state-type column above is measured, per
+source type, through DataFusion's own coercion and `state_fields` (see
+`source_type_state_types_vs_star_tree_storage` in the spike):
+
+1. `SUM`/`MIN`/`MAX` must be able to emit NULL for a node that saw no non-NULL
+   value. Their accumulators seed with `0`, `i64::MAX`/`i64::MIN` or `±inf`, and
+   the star-tree stores that seed, so a `Final` aggregate emits a non-NULL
+   sentinel where SQL says NULL: the seed as stored for integers, and
+   `f64::MAX`/`f64::MIN` for float `MIN`/`MAX`, because the groups accumulator
+   starts there. One "saw a non-NULL value" bit per metric per node fixes this.
+2. A metric whose DataFusion state type differs from `Int64`/`Float64` cannot be
+   supplied as stored. That covers **`SUM` on `UInt8`/`UInt16`/`UInt32`** (state
+   `UInt64`, star-tree `Int64`), `SUM` on `UInt64`, and `MIN`/`MAX` on
+   `Int8`/`Int16`/`Int32`/`UInt8`/`UInt16`/`UInt32`/`UInt64`/`Float32`. The node
+   records the source type (or stores the value in it), or Phase 4 restricts
+   eligibility as below.
+
+`COUNT` and HLL need neither change: `COUNT` is already non-nullable and matches,
+and HLL already stores exactly the accumulator's state bytes. A practical Phase 4
+option is to require `Int64`/`Float64` metric columns for index eligibility and
+reject narrower or unsigned ones when they are `MIN`/`MAX`/`SUM`, which keeps the
+storage change to item 1 only; either choice is recorded as open decision 6.
+
+One further difference the spike records rather than fixes: `StarTreeQuerier` declares
+every metric field non-nullable (`src/star_tree/query.rs`), while `SUM`, `MIN`, `MAX`
+and HLL state is nullable and only `COUNT` state is not. Measured, the consequence is
+milder than it looks: `AggregateExec(Final)` accepts a non-nullable input declaration
+and takes its output nullability from `state_fields`, and `UnionExec` accepts it too —
+it makes each union field nullable when *either* input declares it nullable, so a
+non-nullable star-tree input cannot make the union non-nullable on its own. What is
+rejected — by `RecordBatch` construction — is a real NULL under a non-nullable
+declaration. So the mismatch stays latent while the star-tree never emits NULL, and
+becomes a hard error exactly when the all-NULL fix above starts emitting one; that fix
+must therefore also make the field nullable.
+
+`AVG` is not a gap in this mapping, because it is not star-tree-expressible as one
+metric at all: DataFusion's `avg` state is two fields (`UInt64` count and `Float64`
+sum), while a star-tree node stores one value per metric. `AVG` was never in the
+star-tree's function set (`star_tree/config.rs`) and is out of scope here;
+supporting it would mean storing both count and sum. That is a different decision
+from whether the functions that *are* supported can feed a `Final` aggregate.
+
+**The spike.** `tests/star_tree_partial_state_spike.rs` reads state from the
+production `StarTreeQuerier` and runs `AggregateExec(Final)` over
+`UnionExec(star-tree state, AggregateExec(Partial) over a raw scan)`, comparing it
+with a plain `AggregateExec(Single)`, grouped and ungrouped, with NULLs present.
+
+Narrower tests pin the limits above so the table cannot drift from the code: an
+all-NULL group driven through both plans, the state type measured for every source
+width `Int8`–`UInt64` and `Float32`/`Float64` against the stored type, the exact
+seed values, and `avg`'s two-field state.
 
 ## Open decisions
 
@@ -270,6 +340,17 @@ These are flagged, not resolved here.
    cancelled FLA-170). In scope for the reset or not.
 5. **Server crate granularity.** FLA-154 asks for one crate per transport; this design
    puts HTTP, Flight SQL and the REPL in one `flaredb-server` crate.
+6. **Partial state when DataFusion's state type is narrower or unsigned.** FLA-199
+   found that `MIN`/`MAX` keep the source type in DataFusion's state (`Int8`/`Int16`/
+   `Int32`/`UInt8`/`UInt16`/`UInt32`/`UInt64`/`Float32`), while the star-tree widens
+   every integer to `Int64` and every float to `Float64`; and that `SUM` over
+   `UInt8`/`UInt16`/`UInt32` is coerced to `UInt64`, which the star-tree's `Int64`
+   also cannot supply. Phase 4 either records the source type per metric (or stores
+   the value in it), which costs one small field in the index format, or restricts
+   index eligibility to `Int64`/`Float64` metric columns, which costs coverage on
+   narrower and unsigned columns but keeps the format unchanged. The second storage
+   gap FLA-199 found — `SUM`/`MIN`/`MAX` nodes that saw only NULLs — is not a choice:
+   it needs a per-metric "saw a non-NULL value" bit either way.
 
 ## Backlog disposition
 
