@@ -324,12 +324,12 @@ seed values, and `avg`'s two-field state.
 Measured against upstream `665c64e48e8d33797ecb1a421f327edd9b024879` (the pin) by diffing
 every file in `vendor/iceberg-rust`. The patch adds one new file,
 `crates/iceberg/src/arrow/reader/hooks.rs` (148 lines), and in the production part of the
-13 other changed files adds 401 lines and removes 51 — 549 added production lines in
+14 other changed files adds 401 lines and removes 51 — 549 added production lines in
 total. The fork is 296 files and 132,028 Rust lines, so the patch is those 549 lines, not
 the tree.
 
 Another 391 added lines sit inside Iceberg's own `mod tests` blocks, where the patch
-extends upstream tests, so a whole-file diff of the 14 Rust files reports 792 additions.
+extends upstream tests, so a whole-file diff of those 15 Rust files reports 792 additions.
 Read 549 as an upper bound on the functional change: some of those 401 lines are rustfmt
 reflow of existing upstream code (`where` clauses and call arguments), which the fork
 introduced across otherwise untouched code.
@@ -344,7 +344,7 @@ pins an Iceberg snapshot instead of taking a lease.
 | `ParquetReadHooks` (trait), `ParquetReadContext`, `ScanLease` (`arrow/reader/hooks.rs`) | `cache_hooks.rs:186`, `scan_segment.rs:468` (`VisibilityHooks`), `tests/iceberg_mor_postdelete.rs:1608` | Umbrella trait the four methods below hang off; `ScanLease` is the opaque guard `admit_tasks` returns | **Keep the trait, delete `ScanLease`.** `admit_tasks` is the only producer of leases and it goes with retirement; `wrap_reader`, `read_raw` and `row_selection` are still needed | **None.** No hook, factory or reader-replacement seam exists at the pin or on `main` |
 | `wrap_reader` | `cache_hooks.rs:233` → `metadata_hooks.rs:257` `wrap_reader_with_lifetime` → `metadata_hooks.rs:285` `wrap_metadata_reader` | Footer cache for every Iceberg data and delete file; the same wrapper also acquires the per-reader S3 lease (`LeasedIcebergReader`) | **Keep the cache half, delete the lease half (`LeasedIcebergReader`, `ensure_lease`; keep `CachedIcebergReader`).** Caveat: the design's "Caches" table hands Parquet footers to DataFusion's `FileMetadataCache` *subject to* the open check in the row above. If that check says DataFusion's cache covers versioned S3 objects and drifting footer sizes, this hook loses its purpose too and the patch shrinks further. That decision belongs to whoever answers the footer row, not to this ticket | **None.** `ArrowFileReader` is constructed inside `pipeline.rs` with no injection point; `record_batch_transformer` is `pub(crate)` |
 | `RawParquetScan` + `read_raw` | `cache_hooks.rs:261` `read_raw` → `cache_hooks.rs:78` `raw_stream`; `scan_segment.rs:511` forwards it | Decoded-column cache: hands Iceberg's already-planned physical scan to a DataFusion `CachedParquetSource` so decoded columns come from the worker cache | **Keep, but its only implementation must be rewritten.** Decoded columns are an explicit Phase 0 keeper, and `read_raw` is the only seam that lets a DataFusion source replace Iceberg's stream for an eligible whole file. Today `raw_stream` is built around leases: it calls `acquire_scan_lease` (line 82), folds `lease.generation()` into the cache identity (line 105), and wraps the plan in `file_lifetime::LeaseExec` (line 174). Phase 3 deletes all three, so this is real work in the 549→400 estimate | **None.** `TableScan::to_arrow` builds its own `ArrowReaderBuilder` and the per-file task reader is private |
-| `row_selection` | `scan_segment.rs:524` (`VisibilityHooks`) | Upsert validity as a Parquet `RowSelection` intersected with Iceberg deletes and predicates | **Keep, but narrow the claim.** It is the only way to apply validity on an **Iceberg** read, where deletes are already resolved inside Iceberg's pipeline and there is no DataFusion `ParquetAccessPlan` to extend. The owned-table path after Phase 4 does not need it: `table_provider.rs:839`'s `build_access_plan_from_bitmap` already turns validity into a Parquet access plan over `DataSourceExec` (design target: "DataSourceExec over Parquet (row selection)"). So the hook survives for foreign and owned-Iceberg snapshots, not as the general validity mechanism | **None.** `RowSelection` is used internally for page-index pruning only; no external contribution exists |
+| `row_selection` | `scan_segment.rs:524` (`VisibilityHooks`) | Upsert validity as a Parquet `RowSelection` intersected with Iceberg deletes and predicates | **Keep, but narrow the claim.** It is the only way to apply validity on an **Iceberg** read, where deletes are already resolved inside Iceberg's pipeline and there is no DataFusion `ParquetAccessPlan` to extend. The owned-table path after Phase 4 does not need it: `table_provider.rs:839`'s `build_access_plan_from_bitmap` already turns validity into a Parquet access plan over `DataSourceExec` (design target: "DataSourceExec over Parquet (row selection)"). So the hook survives for foreign and owned-Iceberg snapshots, not as the general validity mechanism | **None.** Upstream builds a `RowSelection` internally for predicate pruning and for positional deletes (`positional_deletes.rs:35`), but offers no external contribution point |
 | `admit_tasks` | `cache_hooks.rs:187`, `scan_segment.rs:469` (validates the frozen visibility map, then forwards) | File leases acquired at planning time and held for the stream's life; also the check that a frozen upsert visibility map covers every admitted file | **Delete the lease part; fold the visibility check into plan construction.** With snapshots pinned by Iceberg, `admit_tasks` has no work left except a map lookup that `scan_segment` can do itself. `ScanLease` disappears with it | **None** |
 | `PreparedTableScan` / `prepare_with_hooks` (`scan/mod.rs`) | `scan_segment.rs:335` builds it, `scan_segment.rs:365` stores it, `scan_segment.rs:428` streams it | Metadata-only admission: plan tasks once, hold the leases, then open fresh readers per execution without re-planning | **Delete.** Its whole reason is that leases must outlive planning. Pinning the snapshot replaces it: `scan_segment` can call `table.scan()...build()?.to_arrow_with_hooks(hooks)` per execution | **Partly.** `TableScan::plan_files`, `TableScan::to_arrow` and `ArrowReader::read` are already public, so re-planning per execution works upstream today; only the hook injection is missing |
 | `to_arrow_with_hooks` (`scan/mod.rs`) | `scan_segment.rs:428`; `PreparedTableScan::to_arrow` calls it with its stored hooks | Threads hooks into the per-scan `ArrowReaderBuilder` | **Keep, narrowed to the two-line builder call it already is.** This replaces `PreparedTableScan::to_arrow` | **None.** `to_arrow` takes no options at the pin; `ArrowReaderOptions` as a `to_arrow` parameter arrives upstream in #3514, after this commit |
@@ -362,12 +362,12 @@ no upstream equivalent: (1) injecting a footer-cache wrapper before metadata loa
 (3) contributing a `RowSelection` for upsert validity, and (4) making the
 `iceberg-datafusion` provider use worker caches and a query-scoped table view.
 
-Today the patch adds 549 production lines: 401 in the 13 changed files plus the 148-line
-`hooks.rs`. Removing the machinery Phase 3 deletes takes out about 145 of them:
+Today the patch adds 549 production lines: 401 in the 14 changed files plus the 148-line
+`hooks.rs`. Removing the machinery Phase 3 deletes takes out 148 of them:
 
 - `admit_tasks` and `ScanLease` in `hooks.rs`, 12 lines;
-- `PreparedTableScan` (35 lines) and `prepare_with_hooks` (17 lines) in `scan/mod.rs`,
-  52 of that file's 79; `to_arrow_with_hooks` and `read_tasks` stay;
+- `PreparedTableScan` (35 lines) and `prepare_with_hooks` (16 lines) in `scan/mod.rs`,
+  51 of that file's 79; `to_arrow_with_hooks` and `read_tasks` stay;
 - all 33 lines of `transaction/expire_snapshots.rs` and all 12 of `catalog/mod.rs`;
 - the prepared-admission half of the DataFusion integration, about 40 of
   `physical_plan/scan.rs`'s 86: the `prepared` field, the `prepare_with_hooks` call in
@@ -376,11 +376,11 @@ Today the patch adds 549 production lines: 401 in the 13 changed files plus the 
   `admit_current_table` stays depends on Phase 3 re-homing its one caller (see its row).
 
 That leaves about **400 production lines, roughly three-quarters of today's patch**.
-Nothing in `pipeline.rs` (99 lines), `reader/mod.rs` (14), `delete_file_loader.rs` (16),
+Nothing in `pipeline.rs` (99 lines), `delete_file_loader.rs` (16),
 `caching_delete_file_loader.rs` (12), `file_io.rs` (15) or `object_cache.rs` (1) is
-removed, because each serves a kept capability. The 391 added lines inside Iceberg's own
-test modules stay where they are, where they exercise both the hook plumbing and the
-upstream reader.
+removed, because each serves a kept capability; `reader/mod.rs` keeps its 14 lines bar the
+one-word `ScanLease` re-export. The 391 added lines inside Iceberg's own test modules stay
+where they are, where they exercise both the hook plumbing and the upstream reader.
 
 **Can the fork itself go?** Not while FlareDB is on DataFusion 55. Released
 `iceberg-datafusion` 0.10.1 wants DataFusion 53.1 and 0.11.0 wants "54" (both checked on
