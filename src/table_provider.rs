@@ -262,10 +262,9 @@ impl TableProvider for SegmentTable {
         // FLA-198: hand each segment the store this session already resolved, so
         // its plan-time footer and bloom loads travel the same store the
         // execution scan reads through. One store source instead of two; the
-        // reads themselves stay in the storage layer. Where the session has no
-        // store registered for a segment, the entry is `None` and the previous
-        // resolution path runs unchanged — the scan config built below resolves
-        // the same URL and fails loudly, so nothing is masked here.
+        // reads themselves stay in the storage layer. A segment whose store is
+        // not registered fails here rather than falling back, because the scan
+        // config built below resolves the same URL from the same registry.
         let plan_stores = self.resolve_plan_stores(state)?;
         let acquisitions: Vec<_> = self
             .segments
@@ -520,9 +519,10 @@ impl SegmentTable {
     /// reads; this only decides which handle serves them.
     ///
     /// Returns one entry per segment, `None` where the segment has no remote
-    /// location. A segment whose store is not registered also yields `None` and
-    /// keeps its previous resolution path; the scan config that follows resolves
-    /// the same URL and fails loudly, so no error is swallowed here.
+    /// location. A remote segment whose store is not registered on the session is
+    /// an error, not a silent fallback: the execution scan a few lines later
+    /// resolves the same URL through this same registry and would fail anyway, so
+    /// surfacing it here keeps one failure mode and one message.
     fn resolve_plan_stores(
         &self,
         state: &dyn Session,
@@ -537,7 +537,7 @@ impl SegmentTable {
                     return Ok(None);
                 }
                 let store_url = object_store_url_for_url(&url)?;
-                Ok(state.runtime_env().object_store(store_url).ok())
+                Ok(Some(state.runtime_env().object_store(store_url)?))
             })
             .collect()
     }
