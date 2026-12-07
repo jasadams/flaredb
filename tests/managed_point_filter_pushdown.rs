@@ -794,6 +794,24 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
     // happen) and no row data is ever read from it.
     let classified = h.io.as_ref().unwrap().classified_reads();
     let cold_id = &h.cold[0].id;
+
+    // Every read of the candidate must be classified, so the checks below cannot
+    // be satisfied by a read that escaped classification. The store resolves every
+    // `GetRange` form (and a full-object get) against the recorded layout, so the
+    // counts must agree exactly.
+    let candidate_read_paths = reads
+        .iter()
+        .filter(|(path, _)| path.contains(cold_id.as_str()))
+        .count();
+    let candidate_classified = classified
+        .iter()
+        .filter(|read| read.object.contains(cold_id.as_str()))
+        .count();
+    assert_eq!(
+        candidate_read_paths, candidate_classified,
+        "every read of the Bloom-negative candidate must be classified, or the \
+         no-row-data check could be bypassed"
+    );
     let candidate_reads: Vec<_> = classified
         .iter()
         .filter(|read| read.object.contains(cold_id.as_str()))

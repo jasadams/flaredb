@@ -2497,6 +2497,26 @@ pub struct CountingObjectStore {
     classified: std::sync::Mutex<Vec<ClassifiedRead>>,
 }
 
+/// Resolve a requested `GetRange` against the object's size, so every read form
+/// becomes a concrete byte range that can be classified.
+///
+/// `None` means "the whole object", which is the most important case to resolve:
+/// a full fetch of a bloom-negative candidate is exactly the raw-data read these
+/// tests exist to rule out.
+fn resolve_read_range(
+    requested: Option<&object_store::GetRange>,
+    size: u64,
+) -> Option<std::ops::Range<u64>> {
+    match requested {
+        Some(object_store::GetRange::Bounded(range)) => Some(range.clone()),
+        // Open-ended: everything from `offset` to EOF.
+        Some(object_store::GetRange::Offset(offset)) => Some((*offset).min(size)..size),
+        // The last `n` bytes.
+        Some(object_store::GetRange::Suffix(n)) => Some(size.saturating_sub(*n)..size),
+        None => Some(0..size),
+    }
+}
+
 /// Where the interesting bytes are in one object, for read classification.
 #[derive(Debug, Clone)]
 pub struct ObjectLayout {
@@ -2516,7 +2536,11 @@ pub struct ObjectLayout {
 /// What class of bytes one read touched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadKind {
-    /// Reaches EOF: a Parquet footer load.
+    /// Overlaps the Parquet footer region: metadata block plus trailer.
+    ///
+    /// A footer load is normally two reads — the trailing 8 bytes (metadata
+    /// length and magic) and the metadata block before them — so this is an
+    /// overlap test against metadata-start..EOF, not "reaches EOF".
     Footer,
     /// Overlaps an embedded bloom bitset.
     Bloom,
@@ -2635,49 +2659,53 @@ impl object_store::ObjectStore for CountingObjectStore {
         // what a test asserting "ranged reads happened" wants. All three
         // `GetRange` forms qualify; a full-object get does not.
         let had_range = opts.range.is_some();
-        let bounded = match &opts.range {
-            Some(object_store::GetRange::Bounded(range)) => Some(range.clone()),
-            _ => None,
-        };
+        let requested = opts.range.clone();
         let object = location.as_ref().to_owned();
         self.ranged_reads
             .lock()
             .expect("reads lock")
             .push((object.clone(), had_range));
 
-        // Classification needs the exact range and a recorded layout. A suffix or
-        // offset-only get is counted above but cannot be classified without
-        // resolving it, so it is skipped here rather than guessed.
-        if let Some(range) = bounded {
-            let layout = self
-                .layout
+        // Classify EVERY read of an object with a recorded layout, not just the
+        // `Bounded` ones. A caller can ask for the object's tail, an open-ended
+        // offset range, or the whole object, and a consumer asserting "no row
+        // data was read" must see all of those. `ObjectLayout::size` makes each
+        // form resolvable to a concrete range, so nothing is left unclassified
+        // and nothing is guessed.
+        let layout = self
+            .layout
+            .lock()
+            .expect("layout lock")
+            .get(&object)
+            .cloned();
+        if let Some(layout) = layout
+            && let Some(range) = resolve_read_range(requested.as_ref(), layout.size)
+        {
+            // CONTAINMENT, not overlap. A footer load may be split into the
+            // trailing trailer and the metadata block, and both lie wholly inside
+            // [metadata_start, size), so both classify as footer. A read that only
+            // overlaps a region — most importantly a whole-object fetch, which
+            // spans row data and the footer — did read row data, so it must be
+            // `Data`. Overlap would label a whole-file fetch as `Footer` and let a
+            // "no row data" assertion pass while the entire file was fetched.
+            let contains = |candidate: &std::ops::Range<u64>| {
+                range.start >= candidate.start && range.end <= candidate.end
+            };
+            let kind = if contains(&layout.footer) {
+                ReadKind::Footer
+            } else if layout.bloom.iter().any(contains) {
+                ReadKind::Bloom
+            } else {
+                ReadKind::Data
+            };
+            self.classified
                 .lock()
-                .expect("layout lock")
-                .get(&object)
-                .cloned();
-            if let Some(layout) = layout {
-                // Overlap, not containment: a footer load may be split into the
-                // trailing trailer and the metadata block, so both must classify
-                // as footer for the same load.
-                let overlaps = |candidate: &std::ops::Range<u64>| {
-                    range.start < candidate.end && candidate.start < range.end
-                };
-                let kind = if overlaps(&layout.footer) {
-                    ReadKind::Footer
-                } else if layout.bloom.iter().any(overlaps) {
-                    ReadKind::Bloom
-                } else {
-                    ReadKind::Data
-                };
-                self.classified
-                    .lock()
-                    .expect("classified lock")
-                    .push(ClassifiedRead {
-                        object,
-                        range,
-                        kind,
-                    });
-            }
+                .expect("classified lock")
+                .push(ClassifiedRead {
+                    object,
+                    range,
+                    kind,
+                });
         }
 
         self.inner.get_opts(location, opts).await
@@ -2839,19 +2867,110 @@ mod counting_object_store_tests {
         assert_eq!(
             kinds,
             vec![ReadKind::Footer, ReadKind::Bloom, ReadKind::Data],
-            "a read ending at EOF is a footer; one overlapping the recorded bloom \
-             range is a bloom; the rest is data"
+            "a read overlapping the footer region (metadata through EOF) is a footer; \
+             one overlapping the recorded bloom range is a bloom; the rest is data"
         );
     }
 
     #[test]
-    fn unrecorded_objects_are_counted_but_not_classified() {
-        // Classification needs a recorded layout. An unrecorded object must still
-        // be counted, so a measurement cannot silently lose reads.
-        let store = CountingObjectStore::in_memory();
+    fn every_get_range_form_resolves_to_a_concrete_range() {
+        use super::resolve_read_range;
+        use object_store::GetRange;
+
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Bounded(10..20)), 100),
+            Some(10..20)
+        );
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Offset(30)), 100),
+            Some(30..100),
+            "an offset read runs to EOF"
+        );
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Suffix(8)), 100),
+            Some(92..100),
+            "a suffix read is the object's tail"
+        );
+        assert_eq!(
+            resolve_read_range(None, 100),
+            Some(0..100),
+            "a full-object get must resolve, or a whole-file fetch could go unclassified"
+        );
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Suffix(200)), 100),
+            Some(0..100),
+            "a suffix larger than the object is the whole object"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_object_get_of_a_laid_out_object_is_classified_as_data() {
+        // The reviewer's case: a full GET of the bloom-negative candidate must not
+        // escape classification. Nothing about it overlaps the footer, so it is a
+        // row-data read.
+        use object_store::ObjectStoreExt as _;
+
+        let store = fixture().await;
         store.reset();
-        assert_eq!(store.reads(), 0);
-        assert!(store.classified_reads().is_empty());
-        let _ = Range::<u64>::default();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store.get(&path).await.expect("full object get");
+
+        let classified = store.classified_reads();
+        assert_eq!(
+            classified.len(),
+            1,
+            "the full GET must be classified, not skipped because it has no bounded range: \
+             {classified:?}"
+        );
+        assert_eq!(classified[0].range, 0..100, "it covers the whole object");
+        // A whole-object read spans row data and the footer, so under containment
+        // classification it is row data. This is the case an overlap rule would
+        // have mislabelled as `Footer`, hiding a full-file fetch from a
+        // "no row data" assertion.
+        assert_eq!(
+            classified[0].kind,
+            ReadKind::Data,
+            "a whole-object fetch spans row data, so it must classify as Data: {:?}",
+            classified[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecorded_objects_are_counted_but_not_classified() {
+        // Classification needs a recorded layout. An unrecorded object must still
+        // be counted, so a measurement cannot silently lose reads — but it must
+        // not be classified against a guess.
+        use object_store::ObjectStoreExt as _;
+
+        let store = CountingObjectStore::in_memory();
+        store
+            .inner()
+            .put(
+                &object_store::path::Path::from("unrecorded/data.parquet"),
+                vec![7_u8; 64].into(),
+            )
+            .await
+            .expect("seed unrecorded object");
+        store.reset();
+
+        store
+            .get_range(
+                &object_store::path::Path::from("unrecorded/data.parquet"),
+                0..8,
+            )
+            .await
+            .expect("read the unrecorded object");
+
+        assert_eq!(store.reads(), 1, "the read must still be counted");
+        assert_eq!(
+            store.ranged_reads(),
+            vec![("unrecorded/data.parquet".to_owned(), true)],
+            "the read must still appear in the ranged list"
+        );
+        assert!(
+            store.classified_reads().is_empty(),
+            "an object with no recorded layout must not be classified against a guess"
+        );
     }
 }
