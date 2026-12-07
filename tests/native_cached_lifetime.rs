@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The native cached file source retains its original query deadline.
+mod common;
+
 use anyhow::{Context as _, Result};
 use datafusion::{
     arrow::{
@@ -12,12 +14,7 @@ use datafusion::{
     physical_plan::ExecutionPlan,
     prelude::{SessionConfig, SessionContext},
 };
-use futures::stream::BoxStream;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
-    path::Path as ObjectPath,
-};
+use object_store::ObjectStore;
 use rust_olap::{
     cached_parquet_source::CachedParquetSource,
     column_cache::DecodedColumnCache,
@@ -30,7 +27,7 @@ use rust_olap::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -105,23 +102,24 @@ async fn native_cached_source_rejects_expired_original_token_before_io() -> Resu
     // A fresh caller context cannot renew the token already captured by the source.
     let fresh = ReadLifetime::with_clock(Duration::from_nanos(100), clock.clone())?;
     fresh.check()?;
-    let store = Arc::new(CountingStore::default());
+    let store = Arc::new(common::CountingObjectStore::in_memory());
     // Deliberately bypass LifetimeExec: this checks the source's own storage boundary.
-    let error = match config
-        .file_source
-        .create_morselizer(store.clone(), config, 0)
-    {
-        Ok(_) => anyhow::bail!("expired native cached source admitted a morselizer"),
-        Err(error) => error,
-    };
+    let error =
+        match config
+            .file_source
+            .create_morselizer(store.clone() as Arc<dyn ObjectStore>, config, 0)
+        {
+            Ok(_) => anyhow::bail!("expired native cached source admitted a morselizer"),
+            Err(error) => error,
+        };
     assert!(
         anyhow::Error::from(error)
             .chain()
             .any(|error| error.downcast_ref::<ReadLifetimeError>()
                 == Some(&ReadLifetimeError::DeadlineExceeded))
     );
-    assert_eq!(store.heads.load(Ordering::SeqCst), 0);
-    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.heads(), 0);
+    assert_eq!(store.reads(), 0);
     let after = cache.stats();
     assert_eq!(
         (
@@ -140,72 +138,4 @@ async fn native_cached_source_rejects_expired_original_token_before_io() -> Resu
         )
     );
     Ok(())
-}
-
-#[derive(Debug, Default)]
-struct CountingStore {
-    inner: InMemory,
-    reads: AtomicUsize,
-    heads: AtomicUsize,
-}
-impl std::fmt::Display for CountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CountingStore")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for CountingStore {
-    async fn put_opts(
-        &self,
-        path: &ObjectPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(path, payload, opts).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        path: &ObjectPath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, opts).await
-    }
-    async fn get_opts(
-        &self,
-        path: &ObjectPath,
-        opts: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if opts.head {
-            self.heads.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-        }
-        self.inner.get_opts(path, opts).await
-    }
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<ObjectPath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(paths)
-    }
-    fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &ObjectPath,
-        to: &ObjectPath,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
 }

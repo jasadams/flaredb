@@ -40,6 +40,7 @@ pub mod read_lifetime;
 pub mod read_replica;
 pub mod reader_retirement;
 pub mod retention;
+pub mod scan_bloom_policy;
 pub mod schema_provider;
 pub mod segment;
 pub mod segment_indexes;

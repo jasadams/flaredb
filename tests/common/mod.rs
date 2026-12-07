@@ -2463,3 +2463,514 @@ mod comparison_rendering_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Shared counting object store (FLA-198)
+// ---------------------------------------------------------------------------
+
+/// An `ObjectStore` wrapper that records what a test's reads actually issue.
+///
+/// Four suites had their own copy of this wrapper (decoded-column cache, managed
+/// point-filter pushdown, native cached lifetime, and the FLA-198 bloom
+/// measurement), each recording a slightly different subset. This one covers all
+/// of them:
+///
+/// - [`Self::reads`] / [`Self::heads`]: monotonic counters, for "this warm query
+///   must read zero Parquet bytes" style assertions.
+/// - [`Self::ranged_reads`]: every non-HEAD read as `(path, had_range)`, for tests
+///   that assert which object a request touched and whether it was ranged.
+/// - [`Self::set_object_layout`] plus [`Self::classified_reads`]: optional
+///   footer/bloom/data classification, for the bloom measurement. Objects with no
+///   recorded layout are simply not classified; the counters above still apply.
+///
+/// It delegates every other method to the wrapped store, so it is a transparent
+/// pass-through for the caller's storage semantics. Reads are counted at the same
+/// `get_opts` choke point `get_range`/`get_ranges` funnel through, so a coalesced
+/// multi-range read counts once, exactly as the store issued it.
+#[derive(Debug)]
+pub struct CountingObjectStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    reads: std::sync::atomic::AtomicUsize,
+    heads: std::sync::atomic::AtomicUsize,
+    ranged_reads: std::sync::Mutex<Vec<(String, bool)>>,
+    layout: std::sync::Mutex<std::collections::HashMap<String, ObjectLayout>>,
+    classified: std::sync::Mutex<Vec<ClassifiedRead>>,
+}
+
+/// Resolve a requested `GetRange` against the object's size, so every read form
+/// becomes a concrete byte range that can be classified.
+///
+/// `None` means "the whole object", which is the most important case to resolve:
+/// a full fetch of a bloom-negative candidate is exactly the raw-data read these
+/// tests exist to rule out.
+fn resolve_read_range(
+    requested: Option<&object_store::GetRange>,
+    size: u64,
+) -> Option<std::ops::Range<u64>> {
+    match requested {
+        Some(object_store::GetRange::Bounded(range)) => Some(range.clone()),
+        // Open-ended: everything from `offset` to EOF.
+        Some(object_store::GetRange::Offset(offset)) => Some((*offset).min(size)..size),
+        // The last `n` bytes.
+        Some(object_store::GetRange::Suffix(n)) => Some(size.saturating_sub(*n)..size),
+        None => Some(0..size),
+    }
+}
+
+/// Where the interesting bytes are in one object, for read classification.
+#[derive(Debug, Clone)]
+pub struct ObjectLayout {
+    /// Total object size.
+    pub size: u64,
+    /// The Parquet footer byte range: from the start of the metadata to EOF.
+    ///
+    /// A footer load is normally TWO reads — the trailing 8 bytes (metadata
+    /// length and magic, which end at EOF) and the metadata block before them.
+    /// Classifying only reads that end at EOF therefore mistakes the metadata
+    /// block for row data, so the whole trailing region is recorded instead.
+    pub footer: std::ops::Range<u64>,
+    /// Byte ranges holding embedded Parquet bloom bitsets.
+    pub bloom: Vec<std::ops::Range<u64>>,
+}
+
+/// What class of bytes one read touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    /// Overlaps the Parquet footer region: metadata block plus trailer.
+    ///
+    /// A footer load is normally two reads — the trailing 8 bytes (metadata
+    /// length and magic) and the metadata block before them — so this is an
+    /// overlap test against metadata-start..EOF, not "reaches EOF".
+    Footer,
+    /// Overlaps an embedded bloom bitset.
+    Bloom,
+    /// Anything else: data pages, page indexes, dictionary pages.
+    Data,
+}
+
+/// One classified read.
+#[derive(Debug, Clone)]
+pub struct ClassifiedRead {
+    pub object: String,
+    pub range: std::ops::Range<u64>,
+    pub kind: ReadKind,
+}
+
+impl CountingObjectStore {
+    /// Wrap `inner`, ready to record.
+    pub fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self {
+            inner,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            heads: std::sync::atomic::AtomicUsize::new(0),
+            ranged_reads: std::sync::Mutex::new(Vec::new()),
+            layout: std::sync::Mutex::new(std::collections::HashMap::new()),
+            classified: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wrap a fresh in-memory store.
+    pub fn in_memory() -> Self {
+        Self::new(Arc::new(object_store::memory::InMemory::new()))
+    }
+
+    /// The wrapped store, for tests that need to seed it directly.
+    pub fn inner(&self) -> Arc<dyn object_store::ObjectStore> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Record where an object's footer-EOF and bloom bytes are, enabling
+    /// [`Self::classified_reads`] for that object.
+    pub fn set_object_layout(&self, object: &str, layout: ObjectLayout) {
+        self.layout
+            .lock()
+            .expect("layout lock")
+            .insert(object.to_owned(), layout);
+    }
+
+    /// Non-HEAD reads since construction.
+    pub fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// HEAD reads since construction.
+    pub fn heads(&self) -> usize {
+        self.heads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Every non-HEAD read as `(path, had_a_bounded_range)`.
+    pub fn ranged_reads(&self) -> Vec<(String, bool)> {
+        self.ranged_reads.lock().expect("reads lock").clone()
+    }
+
+    /// Every non-HEAD read with its classification, for objects whose layout was
+    /// recorded. Reads on unrecorded objects are left out.
+    pub fn classified_reads(&self) -> Vec<ClassifiedRead> {
+        self.classified.lock().expect("classified lock").clone()
+    }
+
+    /// Zero the counters and recorded reads, so a test can measure one query.
+    pub fn reset(&self) {
+        self.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.heads.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.ranged_reads.lock().expect("reads lock").clear();
+        self.classified.lock().expect("classified lock").clear();
+    }
+}
+
+impl std::fmt::Display for CountingObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingObjectStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for CountingObjectStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        if opts.head {
+            self.heads.fetch_add(1, AtomicOrdering::SeqCst);
+            return self.inner.get_opts(location, opts).await;
+        }
+        self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+        // `had_range` means "the caller asked for part of the object", which is
+        // what a test asserting "ranged reads happened" wants. All three
+        // `GetRange` forms qualify; a full-object get does not.
+        let had_range = opts.range.is_some();
+        let requested = opts.range.clone();
+        let object = location.as_ref().to_owned();
+        self.ranged_reads
+            .lock()
+            .expect("reads lock")
+            .push((object.clone(), had_range));
+
+        // Classify EVERY read of an object with a recorded layout, not just the
+        // `Bounded` ones. A caller can ask for the object's tail, an open-ended
+        // offset range, or the whole object, and a consumer asserting "no row
+        // data was read" must see all of those. `ObjectLayout::size` makes each
+        // form resolvable to a concrete range, so nothing is left unclassified
+        // and nothing is guessed.
+        let layout = self
+            .layout
+            .lock()
+            .expect("layout lock")
+            .get(&object)
+            .cloned();
+        if let Some(layout) = layout
+            && let Some(range) = resolve_read_range(requested.as_ref(), layout.size)
+        {
+            // CONTAINMENT, not overlap. A footer load may be split into the
+            // trailing trailer and the metadata block, and both lie wholly inside
+            // [metadata_start, size), so both classify as footer. A read that only
+            // overlaps a region — most importantly a whole-object fetch, which
+            // spans row data and the footer — did read row data, so it must be
+            // `Data`. Overlap would label a whole-file fetch as `Footer` and let a
+            // "no row data" assertion pass while the entire file was fetched.
+            let contains = |candidate: &std::ops::Range<u64>| {
+                range.start >= candidate.start && range.end <= candidate.end
+            };
+            let kind = if contains(&layout.footer) {
+                ReadKind::Footer
+            } else if layout.bloom.iter().any(contains) {
+                ReadKind::Bloom
+            } else {
+                ReadKind::Data
+            };
+            self.classified
+                .lock()
+                .expect("classified lock")
+                .push(ClassifiedRead {
+                    object,
+                    range,
+                    kind,
+                });
+        }
+
+        self.inner.get_opts(location, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// Exercises the counting store's own recording, so its two facts cannot drift
+/// from the assertions that consume them (FLA-198).
+///
+/// The three `GetRange` forms are all "a ranged read" to a test asking whether
+/// Parquet issued partial object reads; only a full-object get is not. A copy of
+/// this wrapper once recorded only `Bounded(..)`, which silently turned
+/// `any(|(_, ranged)| ranged)` false for the `Suffix`/`Offset` reads the Parquet
+/// reader actually issues.
+mod counting_object_store_tests {
+    use super::{CountingObjectStore, ObjectLayout, ReadKind};
+    use object_store::ObjectStore as _;
+    use object_store::ObjectStoreExt as _;
+    use std::ops::Range;
+
+    /// A 100-byte object whose bloom bitset sits at 10..20 and blanket footer at
+    /// 90..100, matching the real ordering (blooms before the footer).
+    async fn fixture() -> CountingObjectStore {
+        let store = CountingObjectStore::in_memory();
+        store
+            .inner()
+            .put(
+                &object_store::path::Path::from("seg/data.parquet"),
+                vec![0_u8; 100].into(),
+            )
+            .await
+            .expect("seed fixture object");
+        store.set_object_layout(
+            "seg/data.parquet",
+            ObjectLayout {
+                size: 100,
+                footer: 90..100,
+                bloom: vec![10..20],
+            },
+        );
+        store
+    }
+
+    #[tokio::test]
+    async fn every_get_range_form_counts_as_a_ranged_read() {
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store.get_range(&path, 0..4).await.expect("bounded range");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Offset(0))),
+            )
+            .await
+            .expect("offset range");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Suffix(4))),
+            )
+            .await
+            .expect("suffix range");
+
+        let reads = store.ranged_reads();
+        assert_eq!(reads.len(), 3, "three non-HEAD reads: {reads:?}");
+        assert!(
+            reads.iter().all(|(_, had_range)| *had_range),
+            "every GetRange form must read as ranged, not just Bounded: {reads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_object_get_is_not_ranged_and_heads_are_separate() {
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store.get(&path).await.expect("full object get");
+        let _ = store.head(&path).await.expect("head");
+
+        assert_eq!(store.reads(), 1, "the full get is one read");
+        assert_eq!(store.heads(), 1, "the HEAD is counted separately");
+        assert_eq!(
+            store.ranged_reads(),
+            vec![("seg/data.parquet".to_owned(), false)],
+            "a full-object get is not a ranged read"
+        );
+    }
+
+    #[tokio::test]
+    async fn layouts_classify_footer_bloom_and_data_ranges() {
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Bounded(96..100))),
+            )
+            .await
+            .expect("footer");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Bounded(10..20))),
+            )
+            .await
+            .expect("bloom");
+        store
+            .get_opts(
+                &path,
+                object_store::GetOptions::default()
+                    .with_range(Some(object_store::GetRange::Bounded(30..40))),
+            )
+            .await
+            .expect("data");
+
+        let kinds: Vec<ReadKind> = store.classified_reads().iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![ReadKind::Footer, ReadKind::Bloom, ReadKind::Data],
+            "a read overlapping the footer region (metadata through EOF) is a footer; \
+             one overlapping the recorded bloom range is a bloom; the rest is data"
+        );
+    }
+
+    #[test]
+    fn every_get_range_form_resolves_to_a_concrete_range() {
+        use super::resolve_read_range;
+        use object_store::GetRange;
+
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Bounded(10..20)), 100),
+            Some(10..20)
+        );
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Offset(30)), 100),
+            Some(30..100),
+            "an offset read runs to EOF"
+        );
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Suffix(8)), 100),
+            Some(92..100),
+            "a suffix read is the object's tail"
+        );
+        assert_eq!(
+            resolve_read_range(None, 100),
+            Some(0..100),
+            "a full-object get must resolve, or a whole-file fetch could go unclassified"
+        );
+        assert_eq!(
+            resolve_read_range(Some(&GetRange::Suffix(200)), 100),
+            Some(0..100),
+            "a suffix larger than the object is the whole object"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_object_get_of_a_laid_out_object_is_classified_as_data() {
+        // The reviewer's case: a full GET of the bloom-negative candidate must not
+        // escape classification. Nothing about it overlaps the footer, so it is a
+        // row-data read.
+        use object_store::ObjectStoreExt as _;
+
+        let store = fixture().await;
+        store.reset();
+        let path = object_store::path::Path::from("seg/data.parquet");
+
+        store.get(&path).await.expect("full object get");
+
+        let classified = store.classified_reads();
+        assert_eq!(
+            classified.len(),
+            1,
+            "the full GET must be classified, not skipped because it has no bounded range: \
+             {classified:?}"
+        );
+        assert_eq!(classified[0].range, 0..100, "it covers the whole object");
+        // A whole-object read spans row data and the footer, so under containment
+        // classification it is row data. This is the case an overlap rule would
+        // have mislabelled as `Footer`, hiding a full-file fetch from a
+        // "no row data" assertion.
+        assert_eq!(
+            classified[0].kind,
+            ReadKind::Data,
+            "a whole-object fetch spans row data, so it must classify as Data: {:?}",
+            classified[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecorded_objects_are_counted_but_not_classified() {
+        // Classification needs a recorded layout. An unrecorded object must still
+        // be counted, so a measurement cannot silently lose reads — but it must
+        // not be classified against a guess.
+        use object_store::ObjectStoreExt as _;
+
+        let store = CountingObjectStore::in_memory();
+        store
+            .inner()
+            .put(
+                &object_store::path::Path::from("unrecorded/data.parquet"),
+                vec![7_u8; 64].into(),
+            )
+            .await
+            .expect("seed unrecorded object");
+        store.reset();
+
+        store
+            .get_range(
+                &object_store::path::Path::from("unrecorded/data.parquet"),
+                0..8,
+            )
+            .await
+            .expect("read the unrecorded object");
+
+        assert_eq!(store.reads(), 1, "the read must still be counted");
+        assert_eq!(
+            store.ranged_reads(),
+            vec![("unrecorded/data.parquet".to_owned(), true)],
+            "the read must still appear in the ranged list"
+        );
+        assert!(
+            store.classified_reads().is_empty(),
+            "an object with no recorded layout must not be classified against a guess"
+        );
+    }
+}

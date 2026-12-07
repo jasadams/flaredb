@@ -1,8 +1,10 @@
 //! FLA-193: real managed native point scans retain cold Bloom hints and an
 //! exact upper residual over the same admitted cold/hot snapshot.
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
@@ -15,12 +17,7 @@ use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
 use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
 use datafusion::physical_plan::{ExecutionPlan, filter::FilterExec, union::UnionExec};
 use datafusion::prelude::*;
-use futures::stream::BoxStream;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    path::Path as ObjectPath,
-};
+use object_store::{ObjectStoreExt as _, path::Path as ObjectPath};
 use rust_olap::bitmap_registry::{self, BitmapRegistry};
 use rust_olap::bloom_filter::BloomFilterSet;
 use rust_olap::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
@@ -148,7 +145,7 @@ struct Fixture {
     provider: Arc<MutableTableProvider>,
     cold: Vec<SegmentMetadata>,
     remote: Option<Arc<ObjectStorageConfig>>,
-    io: Option<Arc<CountingStore>>,
+    io: Option<Arc<common::CountingObjectStore>>,
     tmp: TempDir,
 }
 impl Fixture {
@@ -278,10 +275,9 @@ impl Fixture {
         ctx.register_table("public.events", provider.clone() as Arc<dyn TableProvider>)
             .unwrap();
         let io = config.as_ref().map(|config| {
-            let store = Arc::new(CountingStore {
-                inner: object_storage::build_object_store(config).unwrap(),
-                reads: Mutex::new(Vec::new()),
-            });
+            let store = Arc::new(common::CountingObjectStore::new(
+                object_storage::build_object_store(config).unwrap(),
+            ));
             ctx.register_object_store(
                 &url::Url::parse(&format!("s3://{}", config.bucket)).unwrap(),
                 store.clone(),
@@ -343,7 +339,59 @@ impl Fixture {
                     BloomFilterSet::load_from_path(&path).unwrap(),
                 )
             };
-            let reader = SerializedFileReader::new(bytes).unwrap();
+            let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+            // Record where this object's footer-EOF and bloom bitsets are, so the
+            // shared counting store can classify its reads as footer, bloom or
+            // data. The fixture already reads this object; recording costs no IO.
+            if let (Some(config), Some(io)) = (&self.remote, &self.io) {
+                let location = metadata.parquet_location.as_ref().unwrap();
+                let key = location
+                    .strip_prefix(&format!("s3://{}/", config.bucket))
+                    .unwrap();
+                let bloom = reader
+                    .metadata()
+                    .row_groups()
+                    .iter()
+                    .flat_map(datafusion::parquet::file::metadata::RowGroupMetaData::columns)
+                    .filter_map(|column| {
+                        column.bloom_filter_offset().map(|offset| {
+                            let start = u64::try_from(offset).unwrap();
+                            let length =
+                                u64::try_from(column.bloom_filter_length().unwrap()).unwrap();
+                            start..start + length
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    !bloom.is_empty(),
+                    "cold segment {} must embed bloom bitsets",
+                    metadata.id
+                );
+                // Compute the footer region exactly from the trailer, which is
+                // authoritative: Parquet ends with 4 bytes of magic preceded by a
+                // 4-byte little-endian metadata length, and the footer metadata
+                // block immediately precedes that. Inferring the start from column
+                // or bloom offsets is not reliable — embedded bloom filters sit
+                // between the row data and the footer, so either offset can fall
+                // on the wrong side.
+                let size = u64::try_from(bytes.len()).unwrap();
+                let trailer = 8_u64;
+                let length_at = usize::try_from(size - trailer).unwrap();
+                let metadata_len = u64::from(u32::from_le_bytes(
+                    bytes[length_at..length_at + 4]
+                        .try_into()
+                        .expect("four-byte Parquet metadata length"),
+                ));
+                let footer_start = size - trailer - metadata_len;
+                io.set_object_layout(
+                    key,
+                    common::ObjectLayout {
+                        size,
+                        footer: footer_start..size,
+                        bloom,
+                    },
+                );
+            }
             for group in reader.metadata().row_groups() {
                 let stats = group.column(0).statistics().unwrap();
                 for target in [b"m500".as_slice(), b"h700".as_slice(), b"n550".as_slice()] {
@@ -709,7 +757,7 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
     let planned_bloom_loads = h.bloom.miss_count();
     let result = collect(&query, Arc::clone(&plan)).await;
     let actual = rows(&result);
-    let reads = h.io.as_ref().unwrap().reads.lock().unwrap().clone();
+    let reads = h.io.as_ref().unwrap().ranged_reads();
     println!(
         "FLA193 remote exact eleven-field row oracle rows={actual:?} shared_raw_reads={reads:?}"
     );
@@ -731,76 +779,71 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
         reads.iter().any(|(_, range)| *range),
         "shared Parquet reader must issue actual ranged object reads"
     );
-    assert!(
-        reads.iter().all(|(path, _)| !path.contains(&h.cold[0].id)),
-        "Bloom-negative candidate must never reach shared raw object IO: {reads:?}"
-    );
-}
 
-#[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn ObjectStore>,
-    reads: Mutex<Vec<(String, bool)>>,
-}
-impl std::fmt::Display for CountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FLA193 shared counting object store")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for CountingStore {
-    async fn put_opts(
-        &self,
-        path: &ObjectPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(path, payload, opts).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        path: &ObjectPath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, opts).await
-    }
-    async fn get_opts(
-        &self,
-        path: &ObjectPath,
-        opts: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if !opts.head {
-            self.reads
-                .lock()
-                .unwrap()
-                .push((path.to_string(), opts.range.is_some()));
-        }
-        self.inner.get_opts(path, opts).await
-    }
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<ObjectPath>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(paths)
-    }
-    fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &ObjectPath,
-        to: &ObjectPath,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
+    // The Bloom-negative candidate must never reach shared raw object IO.
+    //
+    // "IO" here means row DATA, not the Bloom probe. Plan-time pruning has to
+    // touch a candidate object to prove it absent — it reads the footer and the
+    // bitset, which is what makes plan-time pruning never free. Those probe reads
+    // became visible to this store when plan-time reads started resolving the
+    // session's object store (FLA-198 seam C); before that they went through a
+    // separate store and this wrapper could not see them, so the old assertion
+    // only passed because the probe was invisible.
+    //
+    // So assert the real intent: the candidate is probed (footer/bloom reads
+    // happen) and no row data is ever read from it.
+    let classified = h.io.as_ref().unwrap().classified_reads();
+    let cold_id = &h.cold[0].id;
+
+    // Every read of the candidate must be classified, so the checks below cannot
+    // be satisfied by a read that escaped classification. The store resolves every
+    // `GetRange` form (and a full-object get) against the recorded layout, so the
+    // counts must agree exactly.
+    let candidate_read_paths = reads
+        .iter()
+        .filter(|(path, _)| path.contains(cold_id.as_str()))
+        .count();
+    let candidate_classified = classified
+        .iter()
+        .filter(|read| read.object.contains(cold_id.as_str()))
+        .count();
+    assert_eq!(
+        candidate_read_paths, candidate_classified,
+        "every read of the Bloom-negative candidate must be classified, or the \
+         no-row-data check could be bypassed"
+    );
+    let candidate_reads: Vec<_> = classified
+        .iter()
+        .filter(|read| read.object.contains(cold_id.as_str()))
+        .collect();
+    assert!(
+        !candidate_reads.is_empty(),
+        "FLA-198: plan-time pruning must probe the Bloom-negative candidate \
+         ({cold_id}) to exclude it; the counting store saw no reads for it"
+    );
+    assert!(
+        candidate_reads
+            .iter()
+            .all(|read| read.kind != common::ReadKind::Data),
+        "FLA-198: the Bloom-negative candidate must never reach shared raw row data. \
+         Every read on {cold_id} must be a footer or Bloom probe; got {:?}",
+        candidate_reads
+    );
+    assert!(
+        candidate_reads
+            .iter()
+            .any(|read| read.kind == common::ReadKind::Bloom),
+        "FLA-198: the candidate must be excluded by its Bloom bitsets, so at least \
+         one classified read on {cold_id} must be a Bloom probe; got {:?}",
+        candidate_reads
+    );
+    // The survivor is read for real: row data reads must exist somewhere, so a
+    // zero above cannot come from classification silently dropping everything.
+    assert!(
+        classified
+            .iter()
+            .any(|read| read.kind == common::ReadKind::Data),
+        "the surviving candidate must still be read for row data, so the \
+         classification above is meaningful: {classified:?}"
+    );
 }

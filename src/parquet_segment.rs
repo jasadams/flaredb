@@ -121,6 +121,17 @@ pub struct ParquetSegment {
     /// Remote backend configuration for standalone scans. Worker scans retain
     /// the invoking execution context's registered storage and resources.
     object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
+    /// The store a planning scan should read through, when the caller already
+    /// resolved it from the session's `RuntimeEnv` (FLA-198).
+    ///
+    /// Storage access keeps owning these reads; this only says *which* handle to
+    /// use. It lets plan-time footer and bloom loads travel the same store the
+    /// execution scan uses, so one accounting wrapper sees both and a test can
+    /// measure requests without a production-visible injection point.
+    ///
+    /// `None` keeps the construction-time behaviour: resolve the store from
+    /// [`Self::object_store_config`] via the process-global store cache.
+    scan_store: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
     /// Shared storage cache for complete decoded physical columns.
     column_cache: Option<Arc<DecodedColumnCache>>,
     /// Cached Parquet footer metadata, used to build the validity access plan
@@ -286,6 +297,7 @@ impl ParquetSegment {
             parquet_size_bytes_cached,
             catalog_size_bytes: parquet_size_bytes_cached,
             object_store_config: None,
+            scan_store: None,
             column_cache: None,
             metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
                 1024,
@@ -419,6 +431,7 @@ impl ParquetSegment {
             parquet_size_bytes_cached,
             catalog_size_bytes: size_bytes,
             object_store_config: None,
+            scan_store: None,
             column_cache: None,
             metadata_cache: Arc::new(crate::parquet_metadata_cache::ParquetMetadataCache::new(
                 1024,
@@ -458,6 +471,21 @@ impl ParquetSegment {
         config: std::sync::Arc<crate::object_storage::ObjectStorageConfig>,
     ) -> Self {
         self.object_store_config = Some(config);
+        self
+    }
+
+    /// Read plan-time footers and bloom filters through `store` instead of
+    /// resolving one from this segment's own object-store config (FLA-198).
+    ///
+    /// The caller supplies the store it already resolved from the session's
+    /// `RuntimeEnv`, which is the same store the execution scan reads through.
+    /// Storage access still owns every read; this only selects the handle. The
+    /// per-read deadline wrapping is unchanged: callers of this builder keep
+    /// applying the same [`crate::deadline_storage::DeadlineObjectStore`] they
+    /// applied before, so deadline semantics are identical.
+    #[must_use]
+    pub fn with_scan_store(mut self, store: Arc<dyn object_store::ObjectStore>) -> Self {
+        self.scan_store = Some(store);
         self
     }
 
@@ -970,7 +998,13 @@ impl ParquetSegment {
             return Ok(Arc::clone(metadata));
         }
         let metadata = if let Some((url, config)) = s3 {
-            let store = crate::object_storage::build_object_store(config)?;
+            let store = if let Some(store) = self.scan_store.as_ref() {
+                Arc::clone(store)
+            } else {
+                crate::object_storage::build_object_store(config)?
+            };
+            // Deadline wrapping stays exactly as before: applied once, here, to
+            // whichever store this segment reads through.
             let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &self.lifetime {
                 Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
                     store,
@@ -1617,6 +1651,7 @@ impl ParquetSegment {
             cell.get_or_try_init(|| async {
                 let bloom =
                     crate::bloom_filter::BloomFilterSet::load_columns_from_object_store_bounded(
+                        self.scan_store.as_ref(),
                         cfg,
                         url,
                         Arc::clone(&metadata),

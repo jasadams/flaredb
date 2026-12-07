@@ -53,6 +53,8 @@ struct GroupScanOptions<'a> {
     projection: Option<&'a Vec<usize>>,
     limit: Option<usize>,
     statistics: Option<(Option<usize>, bool)>,
+    /// Session-scoped bloom strategy for this scan (FLA-198).
+    bloom_policy: crate::scan_bloom_policy::ScanBloomPolicy,
 }
 
 impl fmt::Debug for SegmentTable {
@@ -246,26 +248,46 @@ impl TableProvider for SegmentTable {
             exclusion_predicates: vec![],
         };
 
+        // FLA-198: both bloom strategies are session-scoped so a measurement can
+        // compare them. Defaults are exactly today's values (on-read off,
+        // plan-time pruning on), so a session that does not set
+        // `ScanBloomPolicy` behaves byte-for-byte as before. See
+        // `crate::scan_bloom_policy` for why on-read bloom is not DataFusion's
+        // own `bloom_filter_on_read` option yet.
+        let bloom_policy = crate::scan_bloom_policy::ScanBloomPolicy::from_session(state.config());
+
         // Storage acquisition and local index/validity selection are one
         // atomic snapshot. Filesystem/index work stays off Tokio workers.
+        //
+        // FLA-198: hand each segment the store this session already resolved, so
+        // its plan-time footer and bloom loads travel the same store the
+        // execution scan reads through. One store source instead of two; the
+        // reads themselves stay in the storage layer. A segment whose store is
+        // not registered fails here rather than falling back, because the scan
+        // config built below resolves the same URL from the same registry.
+        let plan_stores = self.resolve_plan_stores(state)?;
         let acquisitions: Vec<_> = self
             .segments
             .iter()
-            .map(|segment| {
+            .zip(plan_stores)
+            .map(|(segment, plan_store)| {
+                let mut snapshot = segment
+                    .as_ref()
+                    .clone()
+                    .with_lifetime(
+                        state
+                            .config()
+                            .get_extension::<crate::read_lifetime::ReadLifetime>(),
+                    )
+                    .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache));
+                if let Some(store) = plan_store {
+                    snapshot = snapshot.with_scan_store(store);
+                }
                 acquire_scan_snapshot(
-                    Arc::new(
-                        segment
-                            .as_ref()
-                            .clone()
-                            .with_lifetime(
-                                state
-                                    .config()
-                                    .get_extension::<crate::read_lifetime::ReadLifetime>(),
-                            )
-                            .with_metadata_cache(Arc::clone(&self.parquet_metadata_cache)),
-                    ),
+                    Arc::new(snapshot),
                     filter_request.clone(),
                     self.index_pushdown,
+                    bloom_policy.plan_time_pruning,
                 )
             })
             .collect();
@@ -400,6 +422,7 @@ impl TableProvider for SegmentTable {
                         projection,
                         limit,
                         statistics: single_group.then_some((total_rows, filters.is_empty())),
+                        bloom_policy,
                     },
                 )
                 .await?;
@@ -485,6 +508,38 @@ impl SegmentTable {
                     .find_map(|segment| segment.column_cache())
             })
             .filter(|cache| cache.budget_bytes() > 0)
+    }
+
+    /// Resolve, per segment, the object store its plan-time reads should use.
+    ///
+    /// This is the same resolution the execution scan performs a few lines below
+    /// (`RuntimeEnv::object_store` for the segment's store URL), deliberately: two
+    /// different store sources meant a test could account for execution reads and
+    /// silently miss plan-time ones (FLA-198). Storage access still owns the
+    /// reads; this only decides which handle serves them.
+    ///
+    /// Returns one entry per segment, `None` where the segment has no remote
+    /// location. A remote segment whose store is not registered on the session is
+    /// an error, not a silent fallback: the execution scan a few lines later
+    /// resolves the same URL through this same registry and would fail anyway, so
+    /// surfacing it here keeps one failure mode and one message.
+    fn resolve_plan_stores(
+        &self,
+        state: &dyn Session,
+    ) -> datafusion::common::Result<Vec<Option<Arc<dyn object_store::ObjectStore>>>> {
+        self.segments
+            .iter()
+            .map(|segment| {
+                let Some(url) = segment.parquet_path() else {
+                    return Ok(None);
+                };
+                if !url.starts_with("s3://") {
+                    return Ok(None);
+                }
+                let store_url = object_store_url_for_url(&url)?;
+                Ok(Some(state.runtime_env().object_store(store_url)?))
+            })
+            .collect()
     }
 
     async fn load_scan_footer(
@@ -576,7 +631,7 @@ impl SegmentTable {
             && options.limit.is_none()
             && files.iter().all(|(_, _, bitmap, _)| bitmap.is_none());
         let mut source = ParquetSource::new(Arc::clone(&self.schema))
-            .with_bloom_filter_on_read(false)
+            .with_bloom_filter_on_read(options.bloom_policy.on_read)
             .with_reorder_filters(state.config_options().execution.parquet.reorder_filters)
             .with_enable_page_index(state.config_options().execution.parquet.enable_page_index);
         if let Some(pred) = options.predicate.filter(|_| !complete_columns) {
@@ -1062,10 +1117,13 @@ type NativeScanSnapshot = (
     String,
 );
 
+/// `plan_time_bloom` gates only the plan-time bloom load; statistics and
+/// inverted-index pruning are unaffected (FLA-198).
 async fn acquire_scan_snapshot(
     segment: Arc<ParquetSegment>,
     request: crate::segment_query::AggregationRequest,
     index_pushdown: bool,
+    plan_time_bloom: bool,
 ) -> anyhow::Result<Option<NativeScanSnapshot>> {
     let initial_request = request.clone();
     let captured = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -1120,7 +1178,9 @@ async fn acquire_scan_snapshot(
     // sidecar row positions are then captured under the replacement barrier,
     // only when their original directory generation still exists.
     indexes.ensure_column_stats().await?;
-    indexes.ensure_bloom(&request.predicates).await?;
+    if plan_time_bloom {
+        indexes.ensure_bloom(&request.predicates).await?;
+    }
     tokio::task::spawn_blocking(move || {
         indexes.check_lifetime()?;
         crate::file_lifetime::with_local_mutation(|| {

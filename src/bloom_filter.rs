@@ -110,21 +110,22 @@ impl BloomFilterSet {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        Self::load_columns_from_object_store(config, url, metadata, &requested).await
+        Self::load_columns_from_object_store_bounded(None, config, url, metadata, &requested, None)
+            .await
     }
 
     /// Load requested physical columns only, retaining conservative row-group
     /// coverage. The caller may request other columns independently later.
-    pub(crate) async fn load_columns_from_object_store(
-        config: &ObjectStorageConfig,
-        url: &str,
-        metadata: Arc<ParquetMetaData>,
-        requested: &[String],
-    ) -> Result<Self> {
-        Self::load_columns_from_object_store_bounded(config, url, metadata, requested, None).await
-    }
-
+    ///
+    /// `store` selects the handle the reads travel. `None` resolves one from
+    /// `config` through the process-global store cache, which suits a caller with
+    /// no session store to hand. `Some(store)` reuses the handle the caller
+    /// already resolved, so plan-time bloom loads and the execution scan share one
+    /// store — and therefore one accounting wrapper (FLA-198). Storage access owns
+    /// every read either way, and the deadline wrapping below is identical in both
+    /// cases, so deadline semantics never depend on which store was supplied.
     pub(crate) async fn load_columns_from_object_store_bounded(
+        store: Option<&Arc<dyn object_store::ObjectStore>>,
         config: &ObjectStorageConfig,
         url: &str,
         metadata: Arc<ParquetMetaData>,
@@ -134,7 +135,10 @@ impl BloomFilterSet {
         if let Some(token) = &lifetime {
             token.check()?;
         }
-        let store = object_storage::build_object_store(config)?;
+        let store = match store {
+            Some(store) => Arc::clone(store),
+            None => object_storage::build_object_store(config)?,
+        };
         let store: Arc<dyn object_store::ObjectStore> = if let Some(token) = &lifetime {
             Arc::new(crate::deadline_storage::DeadlineObjectStore::new(
                 store,
