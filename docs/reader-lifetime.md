@@ -3,8 +3,11 @@
 FLA-143 keeps execution deadlines in query coordination, batch processing in
 DataFusion, and object reachability/deletion in storage. ReaderPolicy version 1
 advertises one immutable policy with a policy ID, Q and H. Linux readers use
-rustix CLOCK_BOOTTIME with the linux_raw backend; suspension consumes the same
-nonrenewable deadline as catalog resolution, planning and execution.
+rustix CLOCK_BOOTTIME with the linux_raw backend; macOS readers use rustix
+CLOCK_MONOTONIC, which keeps counting while the system sleeps; other operating
+systems are unsupported and every query fails with `UnsupportedClock`.
+Suspension consumes the same nonrenewable deadline as catalog resolution,
+planning and execution.
 
 `--query-timeout-secs` / `FLARE_QUERY_TIMEOUT_SECS` defaults to 30 for HTTP,
 Flight, REPL and ManagedQuery library executions. `--reader-lifetime-max-secs`

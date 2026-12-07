@@ -231,10 +231,7 @@ impl FlightSqlService for FlareFlightSqlService {
             .await
             .map_err(|error| query_status(&error))?;
         let schema = df.schema().inner().clone();
-        execution
-            .lifetime
-            .check()
-            .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+        execution.lifetime.check().map_err(lifetime_status)?;
 
         // Encode the SQL directly into the ticket so do_get_statement can
         // decode and execute it (stateless — no server-side handle map).
@@ -293,10 +290,7 @@ impl FlightSqlService for FlareFlightSqlService {
         let flight_data_stream = futures::stream::try_unfold(
             (Box::pin(flight_data_stream), lifetime),
             |(mut stream, lifetime)| async move {
-                let next = lifetime
-                    .run(stream.next())
-                    .await
-                    .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+                let next = lifetime.run(stream.next()).await.map_err(lifetime_status)?;
                 match next {
                     Some(item) => Ok(Some((item?, (stream, lifetime)))),
                     None => Ok(None),
@@ -1008,16 +1002,48 @@ mod tests {
             status.code()
         );
     }
+
+    #[test]
+    fn only_deadline_expiry_is_deadline_exceeded() {
+        use rust_olap::read_lifetime::ReadLifetimeError as E;
+        for (error, code) in [
+            (E::DeadlineExceeded, tonic::Code::DeadlineExceeded),
+            (E::Cancelled, tonic::Code::Cancelled),
+            (E::UnsupportedClock, tonic::Code::Internal),
+            (E::ClockInvalid, tonic::Code::Internal),
+            (E::MissingLifetime, tonic::Code::Internal),
+            (E::InvalidTimeout, tonic::Code::Internal),
+        ] {
+            let status = query_status(&anyhow::Error::new(error));
+            assert_eq!(status.code(), code, "{error:?}");
+            assert!(status.message().contains(&error.to_string()), "{error:?}");
+        }
+        let other = query_status(&anyhow::anyhow!("bad sql"));
+        assert_eq!(other.code(), tonic::Code::InvalidArgument);
+    }
+}
+
+/// Only a real deadline expiry is `DEADLINE_EXCEEDED`; a cancelled lifetime is
+/// `CANCELLED`; anything else (an unusable clock, a missing lifetime) is a server
+/// fault and keeps its own message.
+fn lifetime_status(error: rust_olap::read_lifetime::ReadLifetimeError) -> Status {
+    use rust_olap::read_lifetime::ReadLifetimeError;
+    match error {
+        ReadLifetimeError::DeadlineExceeded => Status::deadline_exceeded(error.to_string()),
+        ReadLifetimeError::Cancelled => Status::cancelled(error.to_string()),
+        ReadLifetimeError::ClockInvalid
+        | ReadLifetimeError::UnsupportedClock
+        | ReadLifetimeError::MissingLifetime
+        | ReadLifetimeError::InvalidTimeout => Status::internal(error.to_string()),
+    }
 }
 
 fn query_status(error: &anyhow::Error) -> Status {
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<rust_olap::read_lifetime::ReadLifetimeError>()
-            .is_some()
-    }) {
-        Status::deadline_exceeded(error.to_string())
-    } else {
-        Status::invalid_argument(error.to_string())
-    }
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<rust_olap::read_lifetime::ReadLifetimeError>())
+        .map_or_else(
+            || Status::invalid_argument(error.to_string()),
+            |lifetime| lifetime_status(*lifetime),
+        )
 }

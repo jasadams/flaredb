@@ -152,9 +152,18 @@ pub trait ReaderClock: fmt::Debug + Send + Sync {
 pub struct BoottimeClock;
 impl ReaderClock for BoottimeClock {
     fn now_ns(&self) -> Result<u64, ReadLifetimeError> {
-        #[cfg(target_os = "linux")]
+        // Linux: CLOCK_BOOTTIME keeps counting while the system is suspended.
+        // macOS: CLOCK_MONOTONIC keeps counting while the system sleeps (Apple's
+        // clock_gettime(3): it "will continue to increment while the system is
+        // asleep"); the clock that pauses is CLOCK_UPTIME_RAW, which is not used.
+        // rustix's Apple `ClockId::Monotonic` is `libc::CLOCK_MONOTONIC`.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let time = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+            #[cfg(target_os = "linux")]
+            let id = rustix::time::ClockId::Boottime;
+            #[cfg(target_os = "macos")]
+            let id = rustix::time::ClockId::Monotonic;
+            let time = rustix::time::clock_gettime(id);
             u64::try_from(time.tv_sec)
                 .ok()
                 .and_then(|seconds| seconds.checked_mul(1_000_000_000))
@@ -165,7 +174,7 @@ impl ReaderClock for BoottimeClock {
                 })
                 .ok_or(ReadLifetimeError::ClockInvalid)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Err(ReadLifetimeError::UnsupportedClock)
         }
@@ -610,9 +619,24 @@ mod tests {
             &lifetime
         ));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn production_boottime_clock_is_available() {
         assert!(BoottimeClock.now_ns().unwrap() > 0);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn production_boottime_clock_never_goes_backwards() {
+        let first = BoottimeClock.now_ns().unwrap();
+        let second = BoottimeClock.now_ns().unwrap();
+        assert!(second >= first);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn production_boottime_clock_is_unsupported_off_linux_and_macos() {
+        assert_eq!(
+            BoottimeClock.now_ns(),
+            Err(ReadLifetimeError::UnsupportedClock)
+        );
     }
 }
