@@ -339,7 +339,59 @@ impl Fixture {
                     BloomFilterSet::load_from_path(&path).unwrap(),
                 )
             };
-            let reader = SerializedFileReader::new(bytes).unwrap();
+            let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+            // Record where this object's footer-EOF and bloom bitsets are, so the
+            // shared counting store can classify its reads as footer, bloom or
+            // data. The fixture already reads this object; recording costs no IO.
+            if let (Some(config), Some(io)) = (&self.remote, &self.io) {
+                let location = metadata.parquet_location.as_ref().unwrap();
+                let key = location
+                    .strip_prefix(&format!("s3://{}/", config.bucket))
+                    .unwrap();
+                let bloom = reader
+                    .metadata()
+                    .row_groups()
+                    .iter()
+                    .flat_map(datafusion::parquet::file::metadata::RowGroupMetaData::columns)
+                    .filter_map(|column| {
+                        column.bloom_filter_offset().map(|offset| {
+                            let start = u64::try_from(offset).unwrap();
+                            let length =
+                                u64::try_from(column.bloom_filter_length().unwrap()).unwrap();
+                            start..start + length
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    !bloom.is_empty(),
+                    "cold segment {} must embed bloom bitsets",
+                    metadata.id
+                );
+                // Compute the footer region exactly from the trailer, which is
+                // authoritative: Parquet ends with 4 bytes of magic preceded by a
+                // 4-byte little-endian metadata length, and the footer metadata
+                // block immediately precedes that. Inferring the start from column
+                // or bloom offsets is not reliable — embedded bloom filters sit
+                // between the row data and the footer, so either offset can fall
+                // on the wrong side.
+                let size = u64::try_from(bytes.len()).unwrap();
+                let trailer = 8_u64;
+                let length_at = usize::try_from(size - trailer).unwrap();
+                let metadata_len = u64::from(u32::from_le_bytes(
+                    bytes[length_at..length_at + 4]
+                        .try_into()
+                        .expect("four-byte Parquet metadata length"),
+                ));
+                let footer_start = size - trailer - metadata_len;
+                io.set_object_layout(
+                    key,
+                    common::ObjectLayout {
+                        size,
+                        footer: footer_start..size,
+                        bloom,
+                    },
+                );
+            }
             for group in reader.metadata().row_groups() {
                 let stats = group.column(0).statistics().unwrap();
                 for target in [b"m500".as_slice(), b"h700".as_slice(), b"n550".as_slice()] {
@@ -727,8 +779,53 @@ async fn fla193_managed_remote_point_uses_bloom_candidates_and_shared_range_read
         reads.iter().any(|(_, range)| *range),
         "shared Parquet reader must issue actual ranged object reads"
     );
+
+    // The Bloom-negative candidate must never reach shared raw object IO.
+    //
+    // "IO" here means row DATA, not the Bloom probe. Plan-time pruning has to
+    // touch a candidate object to prove it absent — it reads the footer and the
+    // bitset, which is what makes plan-time pruning never free. Those probe reads
+    // became visible to this store when plan-time reads started resolving the
+    // session's object store (FLA-198 seam C); before that they went through a
+    // separate store and this wrapper could not see them, so the old assertion
+    // only passed because the probe was invisible.
+    //
+    // So assert the real intent: the candidate is probed (footer/bloom reads
+    // happen) and no row data is ever read from it.
+    let classified = h.io.as_ref().unwrap().classified_reads();
+    let cold_id = &h.cold[0].id;
+    let candidate_reads: Vec<_> = classified
+        .iter()
+        .filter(|read| read.object.contains(cold_id.as_str()))
+        .collect();
     assert!(
-        reads.iter().all(|(path, _)| !path.contains(&h.cold[0].id)),
-        "Bloom-negative candidate must never reach shared raw object IO: {reads:?}"
+        !candidate_reads.is_empty(),
+        "FLA-198: plan-time pruning must probe the Bloom-negative candidate \
+         ({cold_id}) to exclude it; the counting store saw no reads for it"
+    );
+    assert!(
+        candidate_reads
+            .iter()
+            .all(|read| read.kind != common::ReadKind::Data),
+        "FLA-198: the Bloom-negative candidate must never reach shared raw row data. \
+         Every read on {cold_id} must be a footer or Bloom probe; got {:?}",
+        candidate_reads
+    );
+    assert!(
+        candidate_reads
+            .iter()
+            .any(|read| read.kind == common::ReadKind::Bloom),
+        "FLA-198: the candidate must be excluded by its Bloom bitsets, so at least \
+         one classified read on {cold_id} must be a Bloom probe; got {:?}",
+        candidate_reads
+    );
+    // The survivor is read for real: row data reads must exist somewhere, so a
+    // zero above cannot come from classification silently dropping everything.
+    assert!(
+        classified
+            .iter()
+            .any(|read| read.kind == common::ReadKind::Data),
+        "the surviving candidate must still be read for row data, so the \
+         classification above is meaningful: {classified:?}"
     );
 }

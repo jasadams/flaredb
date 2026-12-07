@@ -242,7 +242,27 @@ fn fixture_ids(segment: usize) -> Vec<String> {
 
 /// Write one segment's Parquet with an embedded bloom filter on `event_id` and
 /// return its bytes plus the bloom byte ranges recorded in its footer.
-fn write_segment_parquet(dir: &Path, segment: usize) -> (Vec<u8>, Vec<std::ops::Range<u64>>) {
+/// The Parquet footer byte range, from the trailing metadata length.
+///
+/// The trailer is authoritative: 4 bytes of little-endian metadata length then
+/// the 4-byte magic. Inferring the footer start from column or bloom offsets is
+/// unreliable, because embedded bloom filters sit between the row data and the
+/// footer.
+fn footer_range(bytes: &[u8]) -> std::ops::Range<u64> {
+    let size = u64::try_from(bytes.len()).expect("object fits u64");
+    let length_at = usize::try_from(size - 8).expect("trailer offset fits usize");
+    let metadata_len = u64::from(u32::from_le_bytes(
+        bytes[length_at..length_at + 4]
+            .try_into()
+            .expect("four-byte Parquet metadata length"),
+    ));
+    (size - 8 - metadata_len)..size
+}
+
+fn write_segment_parquet(
+    dir: &Path,
+    segment: usize,
+) -> (Vec<u8>, std::ops::Range<u64>, Vec<std::ops::Range<u64>>) {
     use datafusion::arrow::array::StringArray;
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::parquet::basic::Compression;
@@ -301,7 +321,8 @@ fn write_segment_parquet(dir: &Path, segment: usize) -> (Vec<u8>, Vec<std::ops::
         "fixture invariant: segment {segment} must carry embedded bloom filters \
          (without them this suite would measure statistics pruning, not bloom)"
     );
-    (bytes, bloom)
+    let footer = footer_range(&bytes);
+    (bytes, footer, bloom)
 }
 
 /// Publish all fixture segments into `store`, returning each object's size and
@@ -318,14 +339,21 @@ async fn publish_fixture(
     let mut files = Vec::with_capacity(SEGMENTS);
     let mut layouts = std::collections::HashMap::with_capacity(SEGMENTS);
     for segment in 0..SEGMENTS {
-        let (bytes, bloom) = write_segment_parquet(dir, segment);
+        let (bytes, footer, bloom) = write_segment_parquet(dir, segment);
         let object = format!("tables/events/seg{segment}/data.parquet");
         let size = bytes.len() as u64;
         store
             .put(&ObjPath::from(object.as_str()), bytes.clone().into())
             .await
             .expect("publish fixture object");
-        layouts.insert(object.clone(), ObjectLayout { size, bloom });
+        layouts.insert(
+            object.clone(),
+            ObjectLayout {
+                size,
+                footer,
+                bloom,
+            },
+        );
         files.push((object, size));
     }
     (files, layouts)

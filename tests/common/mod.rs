@@ -2500,8 +2500,15 @@ pub struct CountingObjectStore {
 /// Where the interesting bytes are in one object, for read classification.
 #[derive(Debug, Clone)]
 pub struct ObjectLayout {
-    /// Total object size. A read that ends here is a footer load.
+    /// Total object size.
     pub size: u64,
+    /// The Parquet footer byte range: from the start of the metadata to EOF.
+    ///
+    /// A footer load is normally TWO reads — the trailing 8 bytes (metadata
+    /// length and magic, which end at EOF) and the metadata block before them.
+    /// Classifying only reads that end at EOF therefore mistakes the metadata
+    /// block for row data, so the whole trailing region is recorded instead.
+    pub footer: std::ops::Range<u64>,
     /// Byte ranges holding embedded Parquet bloom bitsets.
     pub bloom: Vec<std::ops::Range<u64>>,
 }
@@ -2649,13 +2656,15 @@ impl object_store::ObjectStore for CountingObjectStore {
                 .get(&object)
                 .cloned();
             if let Some(layout) = layout {
-                let kind = if range.end == layout.size {
+                // Overlap, not containment: a footer load may be split into the
+                // trailing trailer and the metadata block, so both must classify
+                // as footer for the same load.
+                let overlaps = |candidate: &std::ops::Range<u64>| {
+                    range.start < candidate.end && candidate.start < range.end
+                };
+                let kind = if overlaps(&layout.footer) {
                     ReadKind::Footer
-                } else if layout
-                    .bloom
-                    .iter()
-                    .any(|bloom| range.start < bloom.end && bloom.start < range.end)
-                {
+                } else if layout.bloom.iter().any(overlaps) {
                     ReadKind::Bloom
                 } else {
                     ReadKind::Data
@@ -2722,7 +2731,8 @@ mod counting_object_store_tests {
     use object_store::ObjectStoreExt as _;
     use std::ops::Range;
 
-    /// A 100-byte object with a bloom bitset at 10..20.
+    /// A 100-byte object whose bloom bitset sits at 10..20 and blanket footer at
+    /// 90..100, matching the real ordering (blooms before the footer).
     async fn fixture() -> CountingObjectStore {
         let store = CountingObjectStore::in_memory();
         store
@@ -2737,6 +2747,7 @@ mod counting_object_store_tests {
             "seg/data.parquet",
             ObjectLayout {
                 size: 100,
+                footer: 90..100,
                 bloom: vec![10..20],
             },
         );
