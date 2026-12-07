@@ -578,11 +578,11 @@ async fn query_sql(
                     .await
                 {
                     Ok(result) => result,
-                    Err(_) => Err(QueryError::Timeout(state.query_timeout)),
+                    Err(error) => Err(lifetime_query_error(error, state.query_timeout)),
                 },
                 Err(error) => match error.downcast::<rust_olap::read_lifetime::ReadLifetimeError>()
                 {
-                    Ok(_) => Err(QueryError::Timeout(state.query_timeout)),
+                    Ok(error) => Err(lifetime_query_error(error, state.query_timeout)),
                     Err(error) => Err(QueryError::Planning(
                         datafusion::common::DataFusionError::External(error.into()),
                     )),
@@ -659,6 +659,22 @@ async fn query_sql(
             )
                 .into_response()
         }
+    }
+}
+
+/// Only a real deadline expiry is a timeout. Every other reader-lifetime failure
+/// (an unusable clock, a cancelled or missing lifetime) is a server fault and keeps
+/// its own message, instead of being reported to the client as a 30s timeout.
+fn lifetime_query_error(
+    error: rust_olap::read_lifetime::ReadLifetimeError,
+    timeout: Duration,
+) -> QueryError {
+    use rust_olap::read_lifetime::ReadLifetimeError;
+    match error {
+        ReadLifetimeError::DeadlineExceeded => QueryError::Timeout(timeout),
+        other => QueryError::Execution(datafusion::error::DataFusionError::External(Box::new(
+            other,
+        ))),
     }
 }
 
@@ -1560,5 +1576,28 @@ mod tests {
             Some(0),
             "rows_scanned should be 0 for pure DataFusion queries"
         );
+    }
+
+    #[test]
+    fn only_deadline_expiry_is_reported_as_a_timeout() {
+        use rust_olap::read_lifetime::ReadLifetimeError as E;
+        let timeout = Duration::from_secs(30);
+        assert!(matches!(
+            lifetime_query_error(E::DeadlineExceeded, timeout),
+            QueryError::Timeout(d) if d == timeout
+        ));
+        for error in [
+            E::UnsupportedClock,
+            E::ClockInvalid,
+            E::Cancelled,
+            E::MissingLifetime,
+            E::InvalidTimeout,
+        ] {
+            let mapped = lifetime_query_error(error, timeout);
+            assert!(matches!(mapped, QueryError::Execution(_)), "{error:?}");
+            let message = mapped.to_string();
+            assert!(message.contains(&error.to_string()), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        }
     }
 }
