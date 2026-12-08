@@ -747,14 +747,8 @@ impl HarnessBuilder {
             ))
         });
 
-        let (ctx, inverted_cache, table_providers) = create_test_session(
-            &catalog,
-            &data_dir,
-            range_cache,
-            mutable_registry,
-            None,
-            true,
-        );
+        let (ctx, inverted_cache, table_providers) =
+            create_test_session(&catalog, &data_dir, range_cache, mutable_registry, None);
 
         // Mirror production (recovery.rs): register a MutableTableProvider
         // override for the table so optimizer-BYPASSED queries
@@ -931,7 +925,6 @@ pub fn oracle_session() -> SessionContext {
 /// - [`rust_olap::default_session_config`] (the Parquet pushdown/reorder/
 ///   page-index settings `main.rs` uses) plus `information_schema`,
 /// - `StarTreeOptimizer` as the optimizer rule,
-/// - `TopKPushdown` as the physical optimizer rule,
 /// - `SegmentQueryPlanner` inside `StarTreeQueryPlanner` with the same caches
 ///   `main.rs` wires: star-tree index, inverted, bloom, range, decoded
 ///   column, parquet metadata, mutable segments, table providers, and the
@@ -969,17 +962,12 @@ pub fn oracle_session() -> SessionContext {
 /// there, so harnesses that register a `MutableTableProvider` (mirroring
 /// recovery) must register it here too or `select_hybrid_input` never takes
 /// its provider branch in tests.
-///
-/// `topk_pushdown` controls `FlareDB`'s own `TopKPushdown` rule only; every
-/// other rule, the query planner and the catalog wiring stay identical, so
-/// `false` gives the DataFusion-only comparison session for FLA-195.
 pub fn create_test_session(
     catalog: &Arc<RwLock<Catalog>>,
     data_dir: &Path,
     range_cache: Option<Arc<rust_olap::index_cache::RangeIndexCache>>,
     mutable_registry: Option<MutableSegmentsRegistry>,
     s3_config: Option<Arc<rust_olap::object_storage::ObjectStorageConfig>>,
-    topk_pushdown: bool,
 ) -> (
     SessionContext,
     Arc<rust_olap::index_cache::InvertedIndexCache>,
@@ -1051,15 +1039,10 @@ pub fn create_test_session(
         // Pinned for cross-machine plan determinism (FLA-194 finding 1);
         // `main.rs` leaves the machine default.
         .with_target_partitions(TEST_TARGET_PARTITIONS);
-    let mut state_builder = SessionStateBuilder::new()
+    let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer));
-    if topk_pushdown {
-        state_builder = state_builder
-            .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown));
-    }
-    let state = state_builder
+        .with_optimizer_rule(Arc::new(optimizer))
         .with_query_planner(Arc::new(query_planner))
         .build();
     let ctx = SessionContext::new_with_state(state);
@@ -1234,14 +1217,8 @@ pub async fn build_s3_plan_harness(
         cat.save().expect("save catalog");
     }
 
-    let (ctx, inverted_cache, _table_providers) = create_test_session(
-        &catalog,
-        &data_dir,
-        None,
-        None,
-        Some(Arc::clone(&config)),
-        true,
-    );
+    let (ctx, inverted_cache, _table_providers) =
+        create_test_session(&catalog, &data_dir, None, None, Some(Arc::clone(&config)));
 
     OptimizationTestHarness {
         ctx,

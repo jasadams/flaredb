@@ -39,7 +39,6 @@ use crate::object_storage::ObjectStorageConfig;
 use crate::query_exec::SegmentQueryPlanner;
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use crate::topk_pushdown::TopKPushdown;
 use futures::TryStreamExt as _;
 
 /// Tuning knobs for a read-replica engine. Cache sizes mirror the writer's CLI
@@ -247,7 +246,6 @@ pub async fn build_engine(
         .with_runtime_env(runtime_env)
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
-        .with_physical_optimizer_rule(Arc::new(TopKPushdown))
         .with_query_planner(Arc::new(query_planner));
     let state = builder.build();
 

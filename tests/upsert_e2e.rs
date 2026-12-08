@@ -976,7 +976,6 @@ async fn bitmap_registry_invalidation_across_segments() {
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
-        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
         .with_query_planner(Arc::new(query_planner))
         .build();
     let ctx = SessionContext::new_with_state(state);
@@ -1211,7 +1210,6 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_optimizer_rule(Arc::new(optimizer))
-        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
         .with_query_planner(Arc::new(query_planner))
         .build();
     let ctx = SessionContext::new_with_state(state);

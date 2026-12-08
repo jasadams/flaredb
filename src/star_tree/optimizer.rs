@@ -2212,7 +2212,6 @@ mod tests {
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
-            .with_physical_optimizer_rule(Arc::new(crate::topk_pushdown::TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build();
 
@@ -2700,7 +2699,6 @@ mod tests {
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_optimizer_rule(Arc::new(optimizer))
-            .with_physical_optimizer_rule(Arc::new(crate::topk_pushdown::TopKPushdown))
             .with_query_planner(Arc::new(query_planner))
             .build();
         let ctx = SessionContext::new_with_state(state);
