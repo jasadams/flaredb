@@ -37,7 +37,7 @@ use crate::star_tree::builder::StarTreeIndex;
 #[derive(Debug, Clone)]
 pub enum ColumnStatValue {
     Int64(i64),
-    /// UINT_64 columns: values above `i64::MAX` have no `Int64` form, and a
+    /// `UINT_64` columns: values above `i64::MAX` have no `Int64` form, and a
     /// signed read would turn `u64::MAX` into -1 and invert the [min, max].
     UInt64(u64),
     Double(f64),
