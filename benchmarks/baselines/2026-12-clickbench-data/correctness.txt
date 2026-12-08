@@ -1,0 +1,25 @@
+Q01 MATCH rows=1
+Q02 MATCH rows=1
+Q03 MATCH rows=1
+Q04 MATCH rows=1
+Q05 MATCH rows=1
+Q06 MATCH rows=1
+Q07 MATCH rows=1
+Q08 MATCH rows=18
+Q09 MATCH rows=10
+Q10 MATCH rows=10
+Q11 MATCH rows=10
+Q12 MATCH rows=10
+Q13 MATCH rows=10
+Q14 MATCH rows=10
+Q15 MATCH rows=10
+Q16 MATCH rows=10
+Q19 MATCH rows=10
+Q20 MISMATCH flaredb_rows=0 datafusion_rows=4 first_diff_row=0 flaredb=[] datafusion=[['435090932899640449']]
+Q21 MATCH rows=1
+Q22 MATCH rows=10
+Q25 MISMATCH flaredb_rows=10 datafusion_rows=10 first_diff_row=0 flaredb=[['galaxy s4 zoom фильм']] datafusion=[['d184d0b8d0bbd18cd0bc20d0bdd0b5d0b1d0bed0bbd18cd188d0bed0b920d0b1d0b8d0b7d0bdd0b5d181d0b020d181d0b5d0b2d0b5d180d0bed18fd182d0bdd0be']]
+Q26 MATCH rows=10
+Q30 MATCH rows=1
+Q28 NOT-COMPARED flaredb='HTTP 400: {"error":"SQL planning failed: Error during planning: Function \'octet_length\' requires String, but received Binary (DataType: BinaryView).\\n\\nHint: Binary types are not automatically coerced to String. Use CAST(column AS VARCHAR) to convert Binary data to String.. No function matches the given name ' datafusion="Error: Error during planning: Function 'octet_length' requires String, but received Binary (DataType: BinaryView).\n\nHint: Binary types are not automatically coerced to String. Use CAST(column AS VARCHAR) to convert Binary data to String.. No function matches the given name and argument types 'octet_"
+Q37 NOT-COMPARED flaredb='HTTP 400: {"error":"SQL planning failed: Optimizer rule \'simplify_expressions\' failed\\ncaused by\\nArrow error: Cast error: Cannot cast string \'2013-07-01\' to value of UInt16 type"}' datafusion="Error: Optimizer rule 'simplify_expressions' failed\ncaused by\nArrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type\n"

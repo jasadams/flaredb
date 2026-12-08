@@ -1,0 +1,12 @@
+{
+  "dimensions_split_order": ["AdvEngineID", "SearchEngineID", "IsRefresh", "DontCountHits", "CounterID", "RegionID"],
+  "metric_aggregations": [
+    {"column": "*", "functions": ["COUNT"]},
+    {"column": "AdvEngineID", "functions": ["SUM"]},
+    {"column": "ResolutionWidth", "functions": ["SUM"]},
+    {"column": "IsRefresh", "functions": ["SUM"]},
+    {"column": "UserID", "functions": ["SUM", "DISTINCT_COUNT_HLL"]},
+    {"column": "EventDate", "functions": ["MIN", "MAX"]}
+  ],
+  "max_leaf_records": 10000
+}
