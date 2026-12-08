@@ -330,6 +330,7 @@ impl OptimizationTestHarness {
             inverted_index_columns: None,
             range_index_columns: None,
             bloom_columns: None,
+            source_file: None,
             mutable_segment_csv: None,
         }
     }
@@ -567,6 +568,9 @@ pub struct HarnessBuilder {
     pub range_index_columns: Option<Vec<String>>,
     /// Columns to write Parquet bloom filters for (and register in the catalog).
     pub bloom_columns: Option<Vec<String>>,
+    /// A ready-made source file (for example Parquet with column types a CSV
+    /// cannot express) loaded as the first segment instead of `csv_content`.
+    pub source_file: Option<PathBuf>,
     /// `Some` registers a live mutable segment for the table (mirrors a
     /// table with active streaming ingestion). The CSV rows are appended
     /// to the segment; an empty string registers an empty segment (the
@@ -618,6 +622,11 @@ impl HarnessBuilder {
         self
     }
 
+    pub fn source_file(mut self, path: PathBuf) -> Self {
+        self.source_file = Some(path);
+        self
+    }
+
     pub fn bloom_columns(mut self, columns: Vec<String>) -> Self {
         self.bloom_columns = Some(columns);
         self
@@ -654,7 +663,10 @@ impl HarnessBuilder {
             });
         let bloom_ref = bloom_cfgs.as_deref();
 
-        let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
+        let csv_path = self
+            .source_file
+            .clone()
+            .unwrap_or_else(|| write_csv(&csv_dir, "data.csv", &self.csv_content));
         let seg1_id = load_csv_segment_with_blooms(
             &catalog,
             &data_dir,
@@ -685,6 +697,7 @@ impl HarnessBuilder {
 
         // Configure inverted index columns on the catalog so the optimizer
         // can detect coverage and route to the INVERTED_COUNT path.
+        // Register the Parquet bloom filter columns the segments were written with.
         if let Some(configs) = &bloom_cfgs {
             let mut cat = catalog.write().unwrap();
             cat.set_bloom_filter_columns(&self.table_name, configs.clone())

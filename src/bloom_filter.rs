@@ -1155,7 +1155,7 @@ mod tests {
         writer.close().expect("close");
 
         let set = <BloomFilterSet as CacheableIndex>::load_from_path(&path).expect("load");
-        let present: [(&str, &str); 8] = [
+        let present: [(&str, &str); 11] = [
             ("i16", "300"),
             ("u8", "250"),
             ("i32", "2147483647"),
@@ -1164,33 +1164,36 @@ mod tests {
             ("u64", "18446744073709551615"),
             ("s", "beta"),
             ("i64", "-435090932899640449"),
+            // Date32 is INT32 physical and probed with its 4-byte value.
+            ("d32", "19001"),
+            ("u64", "5"),
+            ("u32", "1"),
         ];
         for (col, lit) in present {
             assert!(!set.is_literal_absent(col, lit), "{col}={lit} is present");
         }
-        let absent: [(&str, &str); 6] = [
+        let absent: [(&str, &str); 7] = [
             ("i16", "301"),
             ("i32", "12345"),
             ("u32", "2"),
             ("i64", "435090932899640450"),
             ("u64", "6"),
             ("s", "gamma"),
+            ("d32", "19002"),
         ];
         for (col, lit) in absent {
             assert!(set.is_literal_absent(col, lit), "{col}={lit} is absent");
         }
-        // A literal that cannot be a value of the column, or a type whose
-        // hashed bytes a text literal cannot reproduce (floats: +0.0/-0.0/NaN;
-        // Date32 literals are never extracted), proves nothing. This is
-        // correct behaviour, not a fallback: "cannot prove absent" must never
-        // prune a segment.
+        // A literal that cannot be a value of the column, or a column whose
+        // hashed bytes a text literal cannot reproduce (floats: +0.0/-0.0/NaN),
+        // proves nothing. This is correct behaviour, not a fallback: "cannot
+        // prove absent" must never prune a segment. (`f64=2.5` is truly absent
+        // yet must still not be reported absent.)
         for (col, lit) in [
             ("i16", "99999999999"),
             ("i32", "not-a-number"),
             ("u64", "-1"),
-            ("f64", "1.5"),
             ("f64", "2.5"),
-            ("d32", "19000"),
         ] {
             assert!(
                 !set.is_literal_absent(col, lit),
