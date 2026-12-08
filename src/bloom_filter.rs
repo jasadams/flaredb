@@ -120,8 +120,12 @@ impl BloomFilterSet {
     /// value as absent. If the column has no bloom filters (not configured or
     /// not present in the file), returns `false` — the safe default that
     /// prevents incorrect pruning.
+    ///
+    /// `value` must already be the bytes the Parquet writer hashed for this
+    /// column (raw bytes for strings, little-endian for integers). Probing
+    /// from a predicate literal goes through [`Self::is_literal_absent`].
     #[must_use]
-    pub(crate) fn is_absent(&self, column: &str, value: &[u8]) -> bool {
+    pub fn is_absent(&self, column: &str, value: &[u8]) -> bool {
         let Some(sbbfs) = self.columns.get(column) else {
             return false;
         };
