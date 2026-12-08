@@ -107,6 +107,7 @@ impl std::fmt::Debug for BloomFilterSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BloomFilterSet")
             .field("columns", &self.columns.keys().collect::<Vec<_>>())
+            .field("encodings", &self.encodings)
             .field("byte_size", &self.byte_size)
             .finish()
     }
