@@ -645,8 +645,21 @@ impl SegmentIndexes {
                 };
 
                 let logical_type = col_meta.column_descr().logical_type_ref();
-                let (rg_min, rg_max) =
-                    extract_min_max(statistics, logical_type, arrow_types.get(&col_name));
+                let converted = col_meta.column_descr().converted_type();
+                // UINT_64 values above i64::MAX cannot be represented by the
+                // signed `Int64` stat: read as signed, `u64::MAX` becomes -1 and
+                // the [min, max] range inverts, pruning segments that hold the
+                // value. A column with no representable stats is simply not
+                // pruned by stats.
+                if converted == datafusion::parquet::basic::ConvertedType::UINT_64 {
+                    continue;
+                }
+                let (rg_min, rg_max) = extract_min_max(
+                    statistics,
+                    logical_type,
+                    arrow_types.get(&col_name),
+                    converted == datafusion::parquet::basic::ConvertedType::UINT_32,
+                );
 
                 let entry = stats_map.entry(col_name).or_insert(StatsAccumulator {
                     min: None,
@@ -773,14 +786,25 @@ fn extract_min_max(
     stats: &datafusion::parquet::file::statistics::Statistics,
     logical_type: Option<&datafusion::parquet::basic::LogicalType>,
     arrow_type: Option<&datafusion::arrow::datatypes::DataType>,
+    unsigned_32: bool,
 ) -> (Option<ColumnStatValue>, Option<ColumnStatValue>) {
     use datafusion::parquet::file::statistics::Statistics;
     let (ts_mul, ts_divisor) = timestamp_millis_conversion(arrow_type, logical_type);
     match stats {
-        Statistics::Int32(s) => (
-            s.min_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
-            s.max_opt().map(|v| ColumnStatValue::Int64(i64::from(*v))),
-        ),
+        Statistics::Int32(s) => {
+            // UINT_32 is stored as the INT32 bit pattern; widen as unsigned.
+            let widen = |v: i32| {
+                if unsigned_32 {
+                    i64::from(v.cast_unsigned())
+                } else {
+                    i64::from(v)
+                }
+            };
+            (
+                s.min_opt().map(|v| ColumnStatValue::Int64(widen(*v))),
+                s.max_opt().map(|v| ColumnStatValue::Int64(widen(*v))),
+            )
+        }
         Statistics::Int64(s) => (
             s.min_opt()
                 .map(|v| ColumnStatValue::Int64(v.saturating_mul(ts_mul).div_euclid(ts_divisor))),
