@@ -126,6 +126,7 @@ async fn flush_segment_to_s3(
         0,
         i64::try_from(row_count).expect("row count fits i64") - 1,
         Some(config),
+        None, // iceberg_write
     )
     .await
     .expect("flush_batches should succeed")

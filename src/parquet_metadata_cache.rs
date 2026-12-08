@@ -2492,7 +2492,6 @@ mod versioned_footer_tests {
                 Arc::clone(&schema),
                 None,
                 None,
-                None,
                 4,
                 Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
                 None,

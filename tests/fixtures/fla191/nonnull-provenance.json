@@ -8,8 +8,7 @@
     "src/star_tree/builder.rs": "108b474829821a27689aba94a395739b11c07da2b67c2d6890435551684432d0",
     "src/star_tree/config.rs": "123ffa7c78a7e46614491c36981663d5629c510d1df022349ee6262b87b994eb",
     "src/star_tree/format.rs": "e759b3a4bcc5a8e03537e23b3c3bc1a0b9f5bf913b944354165a6b8a184ed93c",
-    "src/star_tree/dictionary.rs": "f856c1119360d40acf426db1d1566ca1d22b414f7d8988c6e02147e20d440d79",
-    "src/cube_index/builder.rs": "ee76c419b4ce78e0f3374c1ed5b337cffee64cd51947a19bd75fe73a555f8740"
+    "src/star_tree/dictionary.rs": "f856c1119360d40acf426db1d1566ca1d22b414f7d8988c6e02147e20d440d79"
   },
   "generator_source_sha256": "0e9a3d2378244022ea40c7f49ecd209ed78327170c31e4016e550a0c83af2d32",
   "producer_witness": "The same verbatim old accumulator returns COUNT(duration_ms)=2 for [10,NULL], whose exact raw oracle is 1.",
@@ -47,7 +46,6 @@
   },
   "artifact_sha256": {
     "legacy-nonnull-star-tree.idx": "d5d649ec71b7b5289879fb21f9406a0a3854e9616b02dd1c751ed88d70ad0118",
-    "legacy-nonnull-cube.parquet": "35db2168cc7e2f358dd929918eb0e2e49f50a9aede02bdc13a4d787829505e7d",
     "raw-nonnull-nullable-schema.parquet": "ddf1d246ce2f9bf10d2d65b9b5539b39378aeab278f210a6c2b32d8bf2d228e9",
     "raw-nonnull-required-schema.parquet": "6d5f13e852b9f00f21724c0134e290180a1853d965d78113c2eda08eb34658ce",
     "raw-nonnull-unknown-statistics.parquet": "93625e18643b2a2b39ce5031169eae20b1ca97ca04dfe0db0ef117b8c2455cef"

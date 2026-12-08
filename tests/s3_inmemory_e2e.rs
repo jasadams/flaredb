@@ -120,6 +120,7 @@ async fn flush_segment_to_s3(
         partition,
         offset,
         Some(config),
+        None, // iceberg_write
     )
     .await
     .expect("flush_batches should succeed")
@@ -1016,6 +1017,7 @@ async fn fla189_managed_remote_sealed_index_and_admitted_hot() {
         0,
         7,
         Some(&config),
+        None, // iceberg_write
     )
     .await
     .unwrap()
@@ -1165,6 +1167,7 @@ async fn fla191_managed_remote_legacy_count_falls_back_and_rebuilt_count_indexes
             0,
             1,
             Some(&config),
+            None, // iceberg_write
         )
         .await
         .unwrap()

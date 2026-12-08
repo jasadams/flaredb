@@ -200,6 +200,7 @@ impl Fixture {
                 0,
                 i64::try_from(input.len()).unwrap(),
                 config.as_deref(),
+                None, // iceberg_write
             )
             .await
             .unwrap()
@@ -675,6 +676,7 @@ async fn fla193_admitted_aliases_append_invalidation_and_flush_keep_one_view() {
         0,
         offset,
         None,
+        None, // iceberg_write
     )
     .await
     .unwrap()

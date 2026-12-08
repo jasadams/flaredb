@@ -288,21 +288,6 @@ async fn upsert_nullable_count_plan() {
 // Corpus: FLA-191 legacy native COUNT scan fallback (unmanaged variant)
 // ---------------------------------------------------------------------------
 
-/// A legacy cube index cannot certify MIN semantics, so the native planner
-/// must fall back to the raw reader. `query_path_e2e.rs` guards the managed
-/// variant; this is the unmanaged plan of the same statement.
-#[tokio::test]
-async fn fla191_cube_min_diagnostic_plan() {
-    let h = build_fla191_cube_min_harness(false).await;
-    install_legacy_cube_index(&h);
-    snap(
-        &h,
-        "fla191_cube_min_diagnostic_uses_raw_path",
-        "SELECT MIN(duration_ms) FROM t WHERE country = 'US'",
-    )
-    .await;
-}
-
 /// The in-memory nullable-batch oracle of
 /// `fla191_corrected_count_nullable_types_all_null_and_roundtrip`. That test
 /// registers its own batch shape, so this statement's plan over the

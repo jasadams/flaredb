@@ -10,7 +10,6 @@ pub mod cached_parquet_source;
 pub mod catalog;
 pub mod column_cache;
 pub mod compaction;
-pub mod cube_index;
 pub mod deadline_storage;
 pub mod file_lifetime;
 pub mod health;

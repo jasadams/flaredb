@@ -72,7 +72,6 @@ async fn fixture(remote: bool, partial: bool) -> (tempfile::TempDir, ParquetSegm
         temporary.path().to_owned(),
         schema,
         None,
-        None,
         bitmap.map(|ids| Arc::new(RwLock::new(ids))),
         4,
         Arc::new(StarTreeIndexCache::new(0)),

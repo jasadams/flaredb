@@ -42,7 +42,7 @@ use rust_olap::iceberg_sink::{
     IcebergSink, IcebergSinkConfig, OffsetWatermark, PROP_KAFKA_OFFSETS, PROP_SEGMENT_ID,
     SegmentCommit, SegmentWriteConfig,
 };
-use rust_olap::ingestion::flush::{IcebergSegmentWrite, flush_batches_with_cube};
+use rust_olap::ingestion::flush::{IcebergSegmentWrite, flush_batches};
 use rust_olap::object_storage::{ObjectStorageConfig, object_exists};
 
 const MINIO_IMAGE: &str = "minio/minio";
@@ -215,7 +215,7 @@ async fn seal_iceberg_commit_is_idempotent() {
 /// Single-copy step 4.1b (the flip), LIVE: with an Iceberg sink configured (M3),
 /// the seal writes the data ONCE — to Iceberg — even though S3 is configured. It
 /// must NOT write the `tables/…` object (the dual-write copy). Drives the real
-/// `flush_batches_with_cube` M3 path against live MinIO + iceberg-rest.
+/// `flush_batches` M3 path against live MinIO + iceberg-rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a container runtime (podman/docker). Run with --ignored."]
 async fn m3_flush_writes_no_tables_object_only_iceberg() {
@@ -228,13 +228,12 @@ async fn m3_flush_writes_no_tables_object_only_iceberg() {
     let segment_id = "events__p0__o100";
     let watermark = OffsetWatermark::new("events", vec![(0, 100)]);
 
-    let meta = flush_batches_with_cube(
+    let meta = flush_batches(
         vec![events_batch()],
         "events",
         data_dir.path(),
         events_schema(),
         None, // star_tree_config
-        None, // cube_index_config
         None, // inverted_index_columns
         None, // bloom_filter_columns
         None, // range_index_columns

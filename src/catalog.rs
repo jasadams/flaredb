@@ -5448,17 +5448,14 @@ mod tests {
 
         let tmp_parquet = seg_dir.join("data.parquet.tmp");
         let tmp_index = seg_dir.join("startree.idx.tmp");
-        let tmp_cube = seg_dir.join("cube.parquet.tmp");
         let real_file = seg_dir.join("data.parquet");
 
         std::fs::write(&tmp_parquet, b"incomplete").expect("should write tmp parquet");
         std::fs::write(&tmp_index, b"incomplete").expect("should write tmp index");
-        std::fs::write(&tmp_cube, b"incomplete").expect("should write tmp cube");
         std::fs::write(&real_file, b"real data").expect("should write real file");
 
         assert!(tmp_parquet.exists());
         assert!(tmp_index.exists());
-        assert!(tmp_cube.exists());
 
         // Reload catalog — should clean up .tmp files.
         let _catalog = Catalog::load(data_dir).expect("should load");
@@ -5468,7 +5465,6 @@ mod tests {
             "data.parquet.tmp should be cleaned up"
         );
         assert!(!tmp_index.exists(), "startree.idx.tmp should be cleaned up");
-        assert!(!tmp_cube.exists(), "cube.parquet.tmp should be cleaned up");
         assert!(real_file.exists(), "non-.tmp files should not be removed");
     }
 

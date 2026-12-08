@@ -844,7 +844,6 @@ impl OlapSchema {
                     seg_dir.clone(),
                     Arc::clone(&schema),
                     None,
-                    None,
                     valid_doc_ids,
                     seg.row_count,
                     Arc::new(StarTreeIndexCache::new(0)),

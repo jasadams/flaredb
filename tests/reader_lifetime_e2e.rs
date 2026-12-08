@@ -2017,7 +2017,6 @@ async fn physical_warm(query: &ManagedQuery, expected_physical_sum: i64) -> Resu
         Arc::clone(&schema),
         None,
         None,
-        None,
         metadata.row_count,
         Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(0)),
         None,

@@ -21,7 +21,7 @@
 //! first, loading ~MB × N segments (cache thrash) for nothing.
 //!
 //! The fix: only engage the INDEX_COUNT fast-path when NO segment can serve the
-//! request via the star-tree/cube index. A genuine inverted-only column (or a
+//! request via the star-tree index. A genuine inverted-only column (or a
 //! table with no star-tree config) keeps the fast-path; a split-dimension column
 //! falls through to the star-tree fan-out — the exact path a non-inverted split
 //! dimension already takes.
