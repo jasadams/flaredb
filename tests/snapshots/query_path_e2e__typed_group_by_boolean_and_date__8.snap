@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT region, is_mobile, day, SUM(amount) FROM t GROUP BY region, is_mobile, day"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=2, group_by=[region, is_mobile, day], aggregates=1

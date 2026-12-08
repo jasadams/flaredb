@@ -240,6 +240,7 @@ fn sum_by_country_request() -> AggregationRequest {
         predicates: vec![],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     }
 }
 
@@ -1775,6 +1776,7 @@ async fn mixed_sum_and_hll_keep_remote_admission_between_real_raw_streams() {
         predicates: vec![],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     };
     let result = rust_olap::query_exec::execute_scan_query_public(&ctx, "mixed_events", &request)
         .await

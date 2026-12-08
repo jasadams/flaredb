@@ -246,6 +246,7 @@ impl TableProvider for SegmentTable {
                 .collect(),
             range_predicates: collect_range_predicates(filters),
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // FLA-198: both bloom strategies are session-scoped so a measurement can

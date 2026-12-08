@@ -104,6 +104,7 @@ fn selective_request() -> AggregationRequest {
         }],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     }
 }
 

@@ -213,6 +213,7 @@ async fn upsert_scan_group_by_counts_are_exact_and_stable() {
         predicates: vec![],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     };
 
     let expected = vec![

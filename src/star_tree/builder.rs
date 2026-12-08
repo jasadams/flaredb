@@ -699,17 +699,7 @@ impl StarTreeIndex {
         let dict_bytes: usize = self
             .dictionaries
             .iter()
-            .map(|d| {
-                // Column name string.
-                d.column_name().len()
-                    // Sorted values vector.
-                    + d.values()
-                        .iter()
-                        .map(|v| v.len() + std::mem::size_of::<String>())
-                        .sum::<usize>()
-                    // HashMap overhead: each entry is roughly (String, i32) + bucket.
-                    + d.values().len() * (std::mem::size_of::<String>() + std::mem::size_of::<i32>() + 8)
-            })
+            .map(DimensionDictionary::estimated_byte_size)
             .sum();
 
         let capability_bytes: usize = self
@@ -2216,8 +2206,14 @@ mod tests {
         assert_eq!(index.dictionaries.len(), 2);
         assert_eq!(index.dictionaries[0].column_name(), "country");
         assert_eq!(index.dictionaries[1].column_name(), "city");
-        assert_eq!(index.dictionaries[0].values(), &["DE", "JP", "US"]);
-        assert_eq!(index.dictionaries[1].values(), &["Berlin", "NYC", "Tokyo"]);
+        assert_eq!(
+            index.dictionaries[0].utf8_values().unwrap(),
+            &["DE", "JP", "US"]
+        );
+        assert_eq!(
+            index.dictionaries[1].utf8_values().unwrap(),
+            &["Berlin", "NYC", "Tokyo"]
+        );
     }
 
     // ─── Records batch schema is correct ─────────────────────────────

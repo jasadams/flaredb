@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: SELECT SUM(amount) FROM t WHERE region > 9 AND region <= 100
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=region@0 > 9 AND region@0 <= 100 AND region@0 > 9 AND region@0 <= 100, pruning_predicate=region_null_count@1 != row_count@2 AND region_max@0 > 9 AND region_null_count@1 != row_count@2 AND region_min@3 <= 100 AND region_null_count@1 != row_count@2 AND region_max@0 > 9 AND region_null_count@1 != row_count@2 AND region_min@3 <= 100, required_guarantees=[]

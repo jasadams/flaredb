@@ -30,7 +30,8 @@ use crate::segment_query::AggregationRequest;
 use crate::star_tree::builder::StarTreeIndex;
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
 use crate::star_tree::query::{
-    DimensionExclusionPredicate, DimensionPredicate, DimensionRangePredicate, StarTreeQuerier,
+    DimensionExclusionPredicate, DimensionInPredicate, DimensionPredicate, DimensionRangePredicate,
+    StarTreeQuerier,
 };
 
 /// Whether `config` covers every aggregate function in `request`.
@@ -91,6 +92,16 @@ pub fn all_range_predicates_covered(request: &AggregationRequest, config: &StarT
         .all(|rp| dims.contains(rp.column.as_str()))
 }
 
+/// Whether every IN predicate column in `request` is a star-tree dimension.
+#[must_use]
+pub fn all_in_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
+    let dims = dimension_set(config);
+    request
+        .in_predicates
+        .iter()
+        .all(|ip| dims.contains(ip.column.as_str()))
+}
+
 /// Whether every exclusion predicate column in `request` is a star-tree dimension.
 #[must_use]
 pub fn all_exclusion_predicates_covered(
@@ -126,6 +137,7 @@ pub fn can_serve_star_tree(config: &StarTreeConfig, request: &AggregationRequest
         && all_group_by_covered(request, config)
         && all_predicates_covered(request, config)
         && all_range_predicates_covered(request, config)
+        && all_in_predicates_covered(request, config)
         && all_exclusion_predicates_covered(request, config)
 }
 
@@ -174,6 +186,15 @@ pub(crate) fn query_star_tree_index_with_count_proofs(
         })
         .collect();
 
+    let in_predicates: Vec<DimensionInPredicate> = request
+        .in_predicates
+        .iter()
+        .map(|ip| DimensionInPredicate {
+            dimension: ip.column.clone(),
+            values: ip.values.clone(),
+        })
+        .collect();
+
     let exclusion_predicates: Vec<DimensionExclusionPredicate> = request
         .exclusion_predicates
         .iter()
@@ -193,6 +214,7 @@ pub(crate) fn query_star_tree_index_with_count_proofs(
         .query(
             &predicates,
             &range_predicates,
+            &in_predicates,
             &exclusion_predicates,
             &request.group_by,
             &agg_funcs,

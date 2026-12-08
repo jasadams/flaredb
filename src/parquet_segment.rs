@@ -1092,6 +1092,11 @@ pub fn needed_columns(request: &AggregationRequest) -> Vec<String> {
             cols.push(rp.column.clone());
         }
     }
+    for ip in &request.in_predicates {
+        if !cols.contains(&ip.column) {
+            cols.push(ip.column.clone());
+        }
+    }
     for ep in &request.exclusion_predicates {
         if !cols.contains(&ep.column) {
             cols.push(ep.column.clone());
@@ -2139,6 +2144,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2162,6 +2168,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2186,6 +2193,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2208,6 +2216,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2230,6 +2239,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2255,6 +2265,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2283,6 +2294,7 @@ mod tests {
                 upper_inclusive: false,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2314,6 +2326,7 @@ mod tests {
                 upper_inclusive: false,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2343,6 +2356,7 @@ mod tests {
                 upper_inclusive: false,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -2534,6 +2548,7 @@ mod tests {
                 column: "country".to_owned(),
                 values: vec!["DE".to_owned()],
             }],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2559,6 +2574,7 @@ mod tests {
                 column: "population".to_owned(),
                 values: vec!["8000000".to_owned()],
             }],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2589,6 +2605,7 @@ mod tests {
                 column: "country".to_owned(),
                 values: vec!["DE".to_owned()],
             }],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2646,6 +2663,7 @@ mod tests {
                 column: "country".to_owned(),
                 values: vec!["US".to_owned(), "JP".to_owned()],
             }],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2685,6 +2703,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -2740,6 +2759,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -2769,6 +2789,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -2818,6 +2839,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -2844,6 +2866,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -2944,6 +2967,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // First query — the no-bitmap S3 branch must fetch + cache the footer.
@@ -3026,6 +3050,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -3087,6 +3112,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let star_tree_result = star_tree_segment
@@ -3136,6 +3162,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let star_result = star_tree_segment
@@ -3306,6 +3333,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -3336,6 +3364,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -3375,6 +3404,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -3422,6 +3452,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -3458,6 +3489,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let result = segment.query(&request).expect("query should succeed");
@@ -3489,6 +3521,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // Should NOT use index because bitmap has invalidated rows.
@@ -3546,6 +3579,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // Invalidated rows force the scan path — this query provably
@@ -3606,6 +3640,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // The segment should report the index as available (file exists).
@@ -3675,6 +3710,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // No index file on disk — should not report index as available.
@@ -3802,6 +3838,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         // --- Phase 1: Segment A uses star-tree path ---
@@ -3895,6 +3932,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -3921,6 +3959,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -3950,6 +3989,7 @@ mod tests {
                 upper_inclusive: false,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -3979,6 +4019,7 @@ mod tests {
                 upper_inclusive: false,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -4010,6 +4051,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         assert!(
@@ -4096,6 +4138,7 @@ mod tests {
                 upper_inclusive,
             }],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -4216,6 +4259,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 

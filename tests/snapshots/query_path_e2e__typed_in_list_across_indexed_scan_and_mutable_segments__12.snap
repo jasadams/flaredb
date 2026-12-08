@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: SELECT COUNT(*) FROM t WHERE region IN (10) AND region IN (9)
+expression: text
+---
+ProjectionExec: expr=[0 as count(*)]
+  PlaceholderRowExec

@@ -16,9 +16,10 @@ use crate::ingestion::transform::{
 use crate::query_exec::SegmentQueryNode;
 use crate::segment_query::{
     AggFunction, AggregateExpr, AggregationRequest, EqualityPredicate, ExclusionPredicate,
-    RangePredicate,
+    InPredicate, RangePredicate,
 };
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
+use crate::star_tree::dictionary::{is_typed_dimension_type, is_valid_dimension_literal};
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -122,6 +123,18 @@ struct ExtractedPredicate {
     value: String,
 }
 
+/// A single inclusion predicate extracted from a WHERE clause:
+/// `column IN (v1, v2, ...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtractedInPredicate {
+    column: String,
+    values: Vec<String>,
+    /// Built from `col = a OR col = b ...`, which `DataFusion` writes for
+    /// short `IN` lists. Only served for integer, date and boolean columns:
+    /// OR on a text dimension has always bypassed the star-tree.
+    from_or: bool,
+}
+
 /// A single exclusion predicate extracted from a WHERE clause:
 /// `column != value` or `column NOT IN (v1, v2, ...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -141,6 +154,8 @@ struct ExtractedPredicates {
     /// Range predicates: `col > val`, `col >= val`, etc. — presence causes
     /// bail to Parquet scan.
     range: Vec<Expr>,
+    /// Inclusion predicates: `col IN (...)`.
+    in_list: Vec<ExtractedInPredicate>,
     /// Exclusion predicates: `col != 'value'` or `col NOT IN (...)`.
     exclusion: Vec<ExtractedExclusionPredicate>,
 }
@@ -150,6 +165,7 @@ impl ExtractedPredicates {
     fn merge(&mut self, other: Self) {
         self.equality.extend(other.equality);
         self.range.extend(other.range);
+        self.in_list.extend(other.in_list);
         self.exclusion.extend(other.exclusion);
     }
 }
@@ -172,7 +188,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
             // Try both orderings: `col = literal` and `literal = col`.
             if let (Some(col_name), Some(value)) = (
                 extract_column_name(&binary.left),
-                extract_string_literal(&binary.right),
+                extract_literal_text(&binary.right),
             ) {
                 Some(ExtractedPredicates {
                     equality: vec![ExtractedPredicate {
@@ -183,7 +199,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                 })
             } else if let (Some(col_name), Some(value)) = (
                 extract_column_name(&binary.right),
-                extract_string_literal(&binary.left),
+                extract_literal_text(&binary.left),
             ) {
                 Some(ExtractedPredicates {
                     equality: vec![ExtractedPredicate {
@@ -200,7 +216,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
             // Try both orderings: `col != literal` and `literal != col`.
             if let (Some(col_name), Some(value)) = (
                 extract_column_name(&binary.left),
-                extract_string_literal(&binary.right),
+                extract_literal_text(&binary.right),
             ) {
                 Some(ExtractedPredicates {
                     exclusion: vec![ExtractedExclusionPredicate {
@@ -211,7 +227,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                 })
             } else if let (Some(col_name), Some(value)) = (
                 extract_column_name(&binary.right),
-                extract_string_literal(&binary.left),
+                extract_literal_text(&binary.left),
             ) {
                 Some(ExtractedPredicates {
                     exclusion: vec![ExtractedExclusionPredicate {
@@ -235,16 +251,68 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                 ..ExtractedPredicates::default()
             })
         }
-        Expr::InList(in_list) if in_list.negated => {
-            // NOT IN: extract column and all literal string values.
+        Expr::InList(in_list) => {
+            // `col [NOT] IN ('v1', 'v2', ...)`: every list item must be a literal.
             let col_name = extract_column_name(&in_list.expr)?;
             let values: Option<Vec<String>> =
-                in_list.list.iter().map(extract_string_literal).collect();
+                in_list.list.iter().map(extract_literal_text).collect();
             let values = values?;
+            if in_list.negated {
+                Some(ExtractedPredicates {
+                    exclusion: vec![ExtractedExclusionPredicate {
+                        column: col_name,
+                        values,
+                    }],
+                    ..ExtractedPredicates::default()
+                })
+            } else {
+                Some(ExtractedPredicates {
+                    in_list: vec![ExtractedInPredicate {
+                        column: col_name,
+                        values,
+                        from_or: false,
+                    }],
+                    ..ExtractedPredicates::default()
+                })
+            }
+        }
+        // A bare boolean column (`WHERE flag`, which DataFusion also produces
+        // for `flag = true`) is `flag = true`; `NOT flag` (and `flag = false`)
+        // is `flag = false`. NULL satisfies neither, matching SQL.
+        Expr::Column(col) => Some(ExtractedPredicates {
+            equality: vec![ExtractedPredicate {
+                column: col.name.clone(),
+                value: "true".to_owned(),
+            }],
+            ..ExtractedPredicates::default()
+        }),
+        Expr::Not(inner) => {
+            let Expr::Column(col) = inner.as_ref() else {
+                return None;
+            };
             Some(ExtractedPredicates {
-                exclusion: vec![ExtractedExclusionPredicate {
-                    column: col_name,
+                equality: vec![ExtractedPredicate {
+                    column: col.name.clone(),
+                    value: "false".to_owned(),
+                }],
+                ..ExtractedPredicates::default()
+            })
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
+            // `col = a OR col = b OR ...` (how `DataFusion` rewrites a short
+            // `col IN (a, b, ...)`): one column, equality terms only.
+            let left = single_column_values(&extract_predicates(&binary.left)?)?;
+            let right = single_column_values(&extract_predicates(&binary.right)?)?;
+            if left.0 != right.0 {
+                return None;
+            }
+            let mut values = left.1;
+            values.extend(right.1);
+            Some(ExtractedPredicates {
+                in_list: vec![ExtractedInPredicate {
+                    column: left.0,
                     values,
+                    from_or: true,
                 }],
                 ..ExtractedPredicates::default()
             })
@@ -259,6 +327,19 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
     }
 }
 
+/// The column and values of a predicate that is exactly one equality or one
+/// IN list on a single column, `None` for anything else.
+fn single_column_values(extracted: &ExtractedPredicates) -> Option<(String, Vec<String>)> {
+    if !extracted.range.is_empty() || !extracted.exclusion.is_empty() {
+        return None;
+    }
+    match (extracted.equality.as_slice(), extracted.in_list.as_slice()) {
+        ([eq], []) => Some((eq.column.clone(), vec![eq.value.clone()])),
+        ([], [list]) => Some((list.column.clone(), list.values.clone())),
+        _ => None,
+    }
+}
+
 /// Extract a column name from an expression, if it is a simple column reference.
 fn extract_column_name(expr: &Expr) -> Option<String> {
     match expr {
@@ -267,10 +348,32 @@ fn extract_column_name(expr: &Expr) -> Option<String> {
     }
 }
 
-/// Extract a string literal value from an expression.
-fn extract_string_literal(expr: &Expr) -> Option<String> {
+/// Extract the text form of an equality / IN / exclusion literal.
+///
+/// Strings are kept as is; integers, dates and booleans use their canonical
+/// text (decimal integer, days or milliseconds since the epoch, `true` /
+/// `false`), which the star-tree and the scan path both parse against the
+/// column's real type. Anything else (floats, NULL, timestamps) is `None`.
+fn extract_literal_text(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Literal(ScalarValue::Utf8(Some(s)), _) => Some(s.clone()),
+        Expr::Literal(scalar, _) => scalar_text(scalar),
+        _ => None,
+    }
+}
+
+/// Canonical text of a string, integer, date or boolean scalar.
+fn scalar_text(scalar: &ScalarValue) -> Option<String> {
+    match scalar {
+        ScalarValue::Utf8(Some(s)) => Some(s.clone()),
+        ScalarValue::Int8(Some(v)) => Some(v.to_string()),
+        ScalarValue::Int16(Some(v)) => Some(v.to_string()),
+        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => Some(v.to_string()),
+        ScalarValue::Int64(Some(v)) | ScalarValue::Date64(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt8(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt16(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt32(Some(v)) => Some(v.to_string()),
+        ScalarValue::UInt64(Some(v)) => Some(v.to_string()),
+        ScalarValue::Boolean(Some(v)) => Some(v.to_string()),
         _ => None,
     }
 }
@@ -283,15 +386,12 @@ fn extract_string_literal(expr: &Expr) -> Option<String> {
 fn extract_literal_as_string(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Literal(scalar, _) => match scalar {
-            ScalarValue::Utf8(Some(s)) => Some(s.clone()),
-            ScalarValue::Int64(Some(v)) => Some(v.to_string()),
-            ScalarValue::Int32(Some(v)) => Some(v.to_string()),
             ScalarValue::Float64(Some(v)) => Some(v.to_string()),
             ScalarValue::TimestampMillisecond(Some(ms), _) => Some(ms.to_string()),
             ScalarValue::TimestampMicrosecond(Some(us), _) => Some((us / 1000).to_string()),
             ScalarValue::TimestampSecond(Some(s), _) => Some((s * 1000).to_string()),
             ScalarValue::TimestampNanosecond(Some(ns), _) => Some((ns / 1_000_000).to_string()),
-            _ => None,
+            other => scalar_text(other),
         },
         _ => None,
     }
@@ -731,6 +831,16 @@ fn all_predicates_covered(predicates: &[ExtractedPredicate], config: &StarTreeCo
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
+/// Check whether all IN predicate columns are among the star-tree dimensions.
+fn all_in_predicates_covered(predicates: &[ExtractedInPredicate], config: &StarTreeConfig) -> bool {
+    let dims: HashSet<&str> = config
+        .dimensions_split_order
+        .iter()
+        .map(String::as_str)
+        .collect();
+    predicates.iter().all(|p| dims.contains(p.column.as_str()))
+}
+
 /// Check whether all exclusion predicate columns are among the star-tree
 /// dimensions.
 fn all_exclusion_predicates_covered(
@@ -743,6 +853,54 @@ fn all_exclusion_predicates_covered(
         .map(String::as_str)
         .collect();
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
+}
+
+/// Whether every OR-built IN list is on an integer, date or boolean column.
+fn or_lists_are_typed_columns(
+    schema: &datafusion::arrow::datatypes::Schema,
+    extracted: &ExtractedPredicates,
+) -> bool {
+    extracted
+        .in_list
+        .iter()
+        .filter(|list| list.from_or)
+        .all(|list| {
+            schema
+                .field_with_name(&list.column)
+                .is_ok_and(|field| is_typed_dimension_type(field.data_type()))
+        })
+}
+
+/// Whether every dimension predicate literal is well-formed for its column's
+/// Arrow type (see [`is_valid_dimension_literal`]). A literal that is not
+/// (for example `5.5` against an integer column) means the predicate cannot
+/// be served exactly from a typed dictionary, so the rewrite is declined
+/// instead of ignoring or mis-parsing the filter.
+fn literals_fit_column_types(
+    schema: &datafusion::arrow::datatypes::Schema,
+    extracted: &ExtractedPredicates,
+    ranges: &[RangePredicate],
+) -> bool {
+    let fits = |column: &str, text: &str| {
+        schema.field_with_name(column).map_or(true, |field| {
+            is_valid_dimension_literal(field.data_type(), text)
+        })
+    };
+    extracted.equality.iter().all(|p| fits(&p.column, &p.value))
+        && extracted
+            .in_list
+            .iter()
+            .all(|p| p.values.iter().all(|v| fits(&p.column, v)))
+        && extracted
+            .exclusion
+            .iter()
+            .all(|p| p.values.iter().all(|v| fits(&p.column, v)))
+        && ranges.iter().all(|rp| {
+            rp.lower
+                .iter()
+                .chain(rp.upper.iter())
+                .all(|v| fits(&rp.column, v))
+        })
 }
 
 // ─── StarTreeOptimizer (OptimizerRule) ──────────────────────────────────
@@ -949,6 +1107,10 @@ impl StarTreeOptimizer {
                     table_ref,
                 } => (config, transforms, table_ref),
                 ConfigLookup::NonStarTree { is_upsert } => {
+                    // The non-star-tree rewrites have no IN support.
+                    if !extracted.in_list.is_empty() {
+                        return Ok(None);
+                    }
                     return Ok(self.try_non_star_tree_rewrite(
                         table_name,
                         is_upsert,
@@ -965,6 +1127,7 @@ impl StarTreeOptimizer {
         if !all_aggs_covered(&agg_funcs, &star_tree_config)
             || !all_group_by_covered(&group_by, &star_tree_config)
             || !all_predicates_covered(&extracted.equality, &star_tree_config)
+            || !all_in_predicates_covered(&extracted.in_list, &star_tree_config)
             || !all_exclusion_predicates_covered(&extracted.exclusion, &star_tree_config)
         {
             return Ok(None);
@@ -980,6 +1143,17 @@ impl StarTreeOptimizer {
         ) else {
             return Ok(None);
         };
+
+        // ── Step 6b: Literals must be well-formed for the column types ─
+        if !or_lists_are_typed_columns(table_scan.source.schema().as_ref(), &extracted)
+            || !literals_fit_column_types(
+                table_scan.source.schema().as_ref(),
+                &extracted,
+                &range_predicates,
+            )
+        {
+            return Ok(None);
+        }
 
         // ── Step 7: Build the SegmentQuery logical node ─────────────
         let request = AggregationRequest {
@@ -1000,6 +1174,14 @@ impl StarTreeOptimizer {
                 })
                 .collect(),
             range_predicates,
+            in_predicates: extracted
+                .in_list
+                .iter()
+                .map(|p| InPredicate {
+                    column: p.column.clone(),
+                    values: p.values.clone(),
+                })
+                .collect(),
             exclusion_predicates: extracted
                 .exclusion
                 .iter()
@@ -1091,6 +1273,7 @@ impl StarTreeOptimizer {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let node = SegmentQueryNode::new(
@@ -1156,6 +1339,14 @@ impl StarTreeOptimizer {
                 })
                 .collect(),
             range_predicates,
+            in_predicates: extracted
+                .in_list
+                .iter()
+                .map(|p| InPredicate {
+                    column: p.column.clone(),
+                    values: p.values.clone(),
+                })
+                .collect(),
             exclusion_predicates: extracted
                 .exclusion
                 .iter()
@@ -1240,6 +1431,7 @@ impl StarTreeOptimizer {
                 .collect(),
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let node = SegmentQueryNode::new(
@@ -1335,6 +1527,7 @@ impl StarTreeOptimizer {
                 .collect(),
             range_predicates,
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
 
         let node = SegmentQueryNode::new(
@@ -1576,36 +1769,71 @@ mod tests {
     }
 
     #[test]
-    fn extract_predicates_not_in_with_non_string_returns_none() {
-        // NOT IN with an integer literal should bail.
+    fn extract_predicates_not_in_with_unsupported_literal_returns_none() {
+        // A float (or NULL) literal in the list cannot be served exactly.
         let expr = Expr::InList(datafusion::logical_expr::expr::InList::new(
             Box::new(col("country")),
             vec![
                 Expr::Literal(ScalarValue::Utf8(Some("US".to_owned())), None),
-                Expr::Literal(ScalarValue::Int64(Some(42)), None),
+                Expr::Literal(ScalarValue::Float64(Some(4.2)), None),
             ],
             true,
         ));
-        let result = extract_predicates(&expr);
-        assert!(
-            result.is_none(),
-            "NOT IN with non-string literal should return None"
-        );
+        assert!(extract_predicates(&expr).is_none());
+        let null_in = Expr::InList(datafusion::logical_expr::expr::InList::new(
+            Box::new(col("id")),
+            vec![Expr::Literal(ScalarValue::Int32(None), None)],
+            false,
+        ));
+        assert!(extract_predicates(&null_in).is_none());
     }
 
     #[test]
-    fn extract_predicates_in_non_negated_returns_none() {
-        // IN (not negated) is not supported — only NOT IN.
+    fn extract_predicates_in_list_is_extracted() {
         let expr = Expr::InList(datafusion::logical_expr::expr::InList::new(
             Box::new(col("country")),
             vec![
                 Expr::Literal(ScalarValue::Utf8(Some("US".to_owned())), None),
                 Expr::Literal(ScalarValue::Utf8(Some("DE".to_owned())), None),
             ],
-            false, // not negated → IN, not NOT IN
+            false,
         ));
-        let result = extract_predicates(&expr);
-        assert!(result.is_none(), "IN (non-negated) should return None");
+        let extracted = extract_predicates(&expr).expect("IN is supported");
+        assert_eq!(extracted.in_list.len(), 1);
+        assert_eq!(extracted.in_list[0].column, "country");
+        assert_eq!(extracted.in_list[0].values, vec!["US", "DE"]);
+        assert!(extracted.equality.is_empty() && extracted.exclusion.is_empty());
+    }
+
+    #[test]
+    fn extract_predicates_typed_literals_use_canonical_text() {
+        let eq = |scalar| extract_predicates(&col("c").eq(Expr::Literal(scalar, None))).unwrap();
+        assert_eq!(eq(ScalarValue::Int8(Some(-5))).equality[0].value, "-5");
+        assert_eq!(
+            eq(ScalarValue::UInt64(Some(u64::MAX))).equality[0].value,
+            "18446744073709551615"
+        );
+        assert_eq!(
+            eq(ScalarValue::Date32(Some(19_000))).equality[0].value,
+            "19000"
+        );
+        assert_eq!(
+            eq(ScalarValue::Boolean(Some(true))).equality[0].value,
+            "true"
+        );
+        assert!(
+            extract_predicates(&col("c").eq(Expr::Literal(ScalarValue::Float64(Some(1.5)), None)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extract_predicates_boolean_column_forms() {
+        let bare = extract_predicates(&col("flag")).unwrap();
+        assert_eq!(bare.equality[0].column, "flag");
+        assert_eq!(bare.equality[0].value, "true");
+        let negated = extract_predicates(&Expr::Not(Box::new(col("flag")))).unwrap();
+        assert_eq!(negated.equality[0].value, "false");
     }
 
     #[test]

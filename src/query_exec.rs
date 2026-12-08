@@ -1367,12 +1367,20 @@ pub(crate) fn filter_scan_dataframe(
 ) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     use datafusion::prelude::lit;
     let schema = Arc::new(df.schema().as_arrow().clone());
-    // Apply equality predicates as filters.
+    // Apply equality predicates as filters, typed to the column's schema type
+    // for integer, date and boolean columns.
     for predicate in &request.predicates {
-        df = df
-            .filter(
-                crate::segment_query::storage_column(&predicate.column).eq(lit(&predicate.value)),
+        let literal = schema
+            .field_with_name(&predicate.column)
+            .map_or_else(
+                |_| Ok(lit(&predicate.value)),
+                |field| {
+                    crate::segment_query::dimension_literal(&predicate.value, field.data_type())
+                },
             )
+            .with_context(|| format!("equality value on column '{}'", predicate.column))?;
+        df = df
+            .filter(crate::segment_query::storage_column(&predicate.column).eq(literal))
             .with_context(|| {
                 format!(
                     "failed to apply filter: {} = '{}'",
@@ -1397,13 +1405,26 @@ pub(crate) fn filter_scan_dataframe(
         }
     }
 
+    // Apply IN predicates as filters.
+    for ip in &request.in_predicates {
+        let data_type = scan_column_type(&schema, &ip.column)?;
+        let list = ip
+            .values
+            .iter()
+            .map(|v| crate::segment_query::dimension_literal(v, &data_type))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        df = df
+            .filter(crate::segment_query::storage_column(&ip.column).in_list(list, false))
+            .with_context(|| format!("failed to apply IN filter on '{}'", ip.column))?;
+    }
+
     // Apply exclusion predicates as filters.
     for ep in &request.exclusion_predicates {
+        let data_type = scan_column_type(&schema, &ep.column)?;
         for value in &ep.values {
+            let literal = crate::segment_query::dimension_literal(value, &data_type)?;
             df = df
-                .filter(
-                    crate::segment_query::storage_column(&ep.column).not_eq(lit(value.as_str())),
-                )
+                .filter(crate::segment_query::storage_column(&ep.column).not_eq(literal))
                 .with_context(|| {
                     format!(
                         "failed to apply exclusion filter: {} != '{}'",
@@ -1414,6 +1435,17 @@ pub(crate) fn filter_scan_dataframe(
     }
 
     Ok(df)
+}
+
+fn scan_column_type(
+    schema: &datafusion::arrow::datatypes::Schema,
+    column: &str,
+) -> anyhow::Result<datafusion::arrow::datatypes::DataType> {
+    Ok(schema
+        .field_with_name(column)
+        .with_context(|| format!("predicate column '{column}' not in segment schema"))?
+        .data_type()
+        .clone())
 }
 
 #[derive(Debug)]
@@ -3174,6 +3206,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -3965,6 +3998,7 @@ mod tests {
                 predicates: vec![],
                 range_predicates: vec![],
                 exclusion_predicates: vec![],
+                in_predicates: vec![],
             })
             .await
             .unwrap();
@@ -4127,6 +4161,7 @@ mod tests {
             predicates: vec![],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         }
     }
 
@@ -4421,6 +4456,7 @@ mod tests {
             }],
             range_predicates: vec![],
             exclusion_predicates: vec![],
+            in_predicates: vec![],
         };
         let output = Arc::new(Schema::new(vec![Field::new(
             "count",

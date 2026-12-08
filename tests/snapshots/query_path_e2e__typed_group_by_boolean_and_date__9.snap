@@ -1,0 +1,10 @@
+---
+source: tests/common/mod.rs
+description: "SELECT region, is_mobile, day, SUM(amount) FROM t GROUP BY region, is_mobile, day"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[region@0 as region, is_mobile@1 as is_mobile, day@2 as day], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([region@0, is_mobile@1, day@2], 4), input_partitions=2
+    AggregateExec: mode=Partial, gby=[region@0 as region, is_mobile@1 as is_mobile, day@2 as day], aggr=[sum(t.amount)]
+      LeaseExec: files=2
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[region, is_mobile, day, amount], file_type=parquet

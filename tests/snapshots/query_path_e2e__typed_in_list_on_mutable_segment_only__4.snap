@@ -1,0 +1,14 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(amount) FROM t WHERE is_mobile IN (false) AND region IN (10, 7)"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.amount)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        UnionExec
+          LeaseExec: files=1
+            DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[amount], file_type=parquet, predicate=NOT is_mobile@1 AND (region@0 = 10 OR region@0 = 7) AND NOT is_mobile@1 AND (region@0 = 10 OR region@0 = 7), pruning_predicate=(NOT is_mobile_min@0 OR NOT is_mobile_max@1) AND (region_null_count@4 != row_count@5 AND region_min@2 <= 10 AND 10 <= region_max@3 OR region_null_count@4 != row_count@5 AND region_min@2 <= 7 AND 7 <= region_max@3) AND (NOT is_mobile_min@0 OR NOT is_mobile_max@1) AND (region_null_count@4 != row_count@5 AND region_min@2 <= 10 AND 10 <= region_max@3 OR region_null_count@4 != row_count@5 AND region_min@2 <= 7 AND 7 <= region_max@3), required_guarantees=[region in (10, 7)]
+          FilterExec: NOT is_mobile@1 AND (region@0 = 10 OR region@0 = 7), projection=[amount@2]
+            DataSourceExec: partitions=1, partition_sizes=[1]

@@ -2712,6 +2712,7 @@ fn fla191_star_count(
         &[],
         &[],
         &[],
+        &[],
         &[(column.to_owned(), AggregationFunction::Count)],
     )
 }
@@ -2726,6 +2727,7 @@ fn fla191_request(column: &str) -> rust_olap::segment_query::AggregationRequest 
         predicates: vec![],
         range_predicates: vec![],
         exclusion_predicates: vec![],
+        in_predicates: vec![],
     }
 }
 
@@ -2984,6 +2986,7 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
             }],
             &[],
             &[],
+            &[],
             &["country".to_owned()],
             &[
                 ("duration_ms".to_owned(), AggregationFunction::Count),
@@ -3173,6 +3176,7 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
         let index = StarTreeIndex::read_from(&path).unwrap();
         let star = fla189_rows(&[rust_olap::star_tree::query::StarTreeQuerier::new(&index)
             .query(
+                &[],
                 &[],
                 &[],
                 &[],
@@ -3378,5 +3382,373 @@ async fn fla189_controlled_same_fixture_raw_index_ab() {
                 })
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLA-220: integer, date and boolean star-tree dimensions
+// ---------------------------------------------------------------------------
+//
+// Dimensions: `region` (Int64, with negatives and a NULL), `is_mobile`
+// (Boolean), `day` (Date32), `label` (Utf8). Every case asserts the index path
+// and compares rows AND Arrow types with a plain scan of the same data.
+
+const TYPED_SEG1: &str = "\
+region,is_mobile,day,label,amount
+10,true,2024-01-01,a,1
+-5,false,2024-01-01,b,2
+9,true,2024-01-02,a,4
+100,false,2024-01-02,c,8
+10,false,2024-01-03,b,16
+-5,true,2024-01-03,a,32
+1000,true,2024-01-04,c,64
+5,false,2024-01-04,b,128
+";
+
+const TYPED_SEG2: &str = "\
+region,is_mobile,day,label,amount
+10,true,2024-01-02,a,256
+9223372036854775807,false,2024-01-05,c,512
+-9223372036854775808,true,2024-01-05,b,1024
+9,false,2024-01-01,a,2048
+";
+
+// Mutable segments cannot hold Date32 columns, so the segment-kind tests use
+// this day-less shape (Int64, Boolean and Utf8 dimensions).
+const TYPED_M_SEG1: &str = "\
+region,is_mobile,label,amount
+10,true,a,1
+-5,false,b,2
+9,true,a,4
+100,false,c,8
+10,false,b,16
+";
+
+const TYPED_M_SEG2: &str = "\
+region,is_mobile,label,amount
+10,true,a,256
+9,false,a,2048
+";
+
+const TYPED_MUTABLE: &str = "\
+region,is_mobile,label,amount
+10,false,a,4096
+7,true,b,8192
+";
+
+fn typed_m_star_tree_config() -> StarTreeConfig {
+    let mut config = typed_star_tree_config();
+    config.dimensions_split_order = vec![
+        "region".to_owned(),
+        "is_mobile".to_owned(),
+        "label".to_owned(),
+    ];
+    config
+}
+
+fn typed_star_tree_config() -> StarTreeConfig {
+    StarTreeConfig {
+        dimensions_split_order: vec![
+            "region".to_owned(),
+            "is_mobile".to_owned(),
+            "day".to_owned(),
+            "label".to_owned(),
+        ],
+        metric_aggregations: vec![
+            MetricAggregation {
+                column: "amount".to_owned(),
+                functions: vec![
+                    AggregationFunction::Sum,
+                    AggregationFunction::Min,
+                    AggregationFunction::Max,
+                ],
+            },
+            MetricAggregation {
+                column: "*".to_owned(),
+                functions: vec![AggregationFunction::Count],
+            },
+        ],
+        max_leaf_records: 2,
+    }
+}
+
+/// Indexed harness and a plain-scan harness over the same rows.
+async fn typed_harnesses() -> (OptimizationTestHarness, OptimizationTestHarness) {
+    let build = |indexed: bool| async move {
+        let mut b = OptimizationTestHarness::builder()
+            .table("t", TYPED_SEG1)
+            .extra_segment(TYPED_SEG2);
+        if indexed {
+            b = b.star_tree_config(typed_star_tree_config());
+        }
+        b.build().await
+    };
+    (build(true).await, build(false).await)
+}
+
+fn sorted_rows_and_types(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+) -> (Vec<datafusion::arrow::datatypes::DataType>, Vec<String>) {
+    use datafusion::arrow::util::display::array_value_to_string;
+    let types = batches
+        .first()
+        .map(|b| {
+            b.schema()
+                .fields()
+                .iter()
+                .map(|f| f.data_type().clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let cells: Vec<String> = (0..batch.num_columns())
+                .map(|c| array_value_to_string(batch.column(c), row).unwrap())
+                .collect();
+            rows.push(cells.join("|"));
+        }
+    }
+    rows.sort();
+    (types, rows)
+}
+
+/// Run `sql` on both harnesses; require identical Arrow types and rows.
+/// Returns the row count so a test can pin that the query was not vacuous.
+async fn assert_matches_plain_scan(
+    indexed: &OptimizationTestHarness,
+    scan: &OptimizationTestHarness,
+    sql: &str,
+) -> usize {
+    let (index_types, index_rows) = sorted_rows_and_types(&indexed.execute_sql(sql).await);
+    let (scan_types, scan_rows) = sorted_rows_and_types(&scan.execute_sql(sql).await);
+    // An empty scan result carries no batch and so no schema.
+    if !index_types.is_empty() && !scan_types.is_empty() {
+        assert_eq!(index_types, scan_types, "output types differ for: {sql}");
+    }
+    assert_eq!(index_rows, scan_rows, "rows differ for: {sql}");
+    index_rows.len()
+}
+
+async fn assert_typed_index_query(sql: &str, min_rows: usize) {
+    let (indexed, scan) = typed_harnesses().await;
+    indexed.assert_uses_index(sql).await;
+    let rows = assert_matches_plain_scan(&indexed, &scan, sql).await;
+    assert!(rows >= min_rows, "{sql}: expected >= {min_rows} rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_group_by_integer_keeps_int64_type() {
+    assert_typed_index_query("SELECT region, SUM(amount) FROM t GROUP BY region", 8).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_group_by_boolean_and_date() {
+    assert_typed_index_query("SELECT is_mobile, COUNT(*) FROM t GROUP BY is_mobile", 2).await;
+    assert_typed_index_query("SELECT day, MAX(amount) FROM t GROUP BY day", 5).await;
+    assert_typed_index_query(
+        "SELECT region, is_mobile, day, SUM(amount) FROM t GROUP BY region, is_mobile, day",
+        10,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_integer_equality_and_negative_values() {
+    assert_typed_index_query("SELECT SUM(amount) FROM t WHERE region = 10", 1).await;
+    assert_typed_index_query("SELECT SUM(amount) FROM t WHERE region = -5", 1).await;
+    assert_typed_index_query(
+        "SELECT label, SUM(amount) FROM t WHERE region = -9223372036854775808 GROUP BY label",
+        1,
+    )
+    .await;
+    assert_typed_index_query(
+        "SELECT SUM(amount) FROM t WHERE region = 9223372036854775807",
+        1,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_integer_in_list() {
+    assert_typed_index_query(
+        "SELECT SUM(amount) FROM t WHERE region IN (10, -5, 424242)",
+        1,
+    )
+    .await;
+    assert_typed_index_query(
+        "SELECT region, COUNT(*) FROM t WHERE region IN (9, 100) GROUP BY region",
+        2,
+    )
+    .await;
+    // Only absent values: empty result, same as a scan.
+    let (indexed, scan) = typed_harnesses().await;
+    let sql = "SELECT region, SUM(amount) FROM t WHERE region IN (1, 2, 3) GROUP BY region";
+    indexed.assert_uses_index(sql).await;
+    assert_eq!(assert_matches_plain_scan(&indexed, &scan, sql).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_integer_range_is_numeric_not_lexicographic() {
+    // "9" > "10" as strings; numerically 9 < 10 <= 100 < 1000.
+    assert_typed_index_query(
+        "SELECT SUM(amount) FROM t WHERE region > 9 AND region <= 100",
+        1,
+    )
+    .await;
+    assert_typed_index_query(
+        "SELECT region, SUM(amount) FROM t WHERE region >= -5 AND region < 10 GROUP BY region",
+        2,
+    )
+    .await;
+    assert_typed_index_query(
+        "SELECT SUM(amount) FROM t WHERE region BETWEEN -5 AND 10",
+        1,
+    )
+    .await;
+    assert_typed_index_query("SELECT COUNT(*) FROM t WHERE region < 0", 1).await;
+    assert_typed_index_query("SELECT COUNT(*) FROM t WHERE region > 1000000", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_integer_not_equal_and_not_in() {
+    assert_typed_index_query("SELECT SUM(amount) FROM t WHERE region != 10", 1).await;
+    assert_typed_index_query("SELECT SUM(amount) FROM t WHERE region NOT IN (10, -5)", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_boolean_predicates() {
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE is_mobile",
+        "SELECT SUM(amount) FROM t WHERE NOT is_mobile",
+        "SELECT SUM(amount) FROM t WHERE is_mobile = true",
+        "SELECT SUM(amount) FROM t WHERE is_mobile = false",
+        "SELECT label, SUM(amount) FROM t WHERE is_mobile IN (true) GROUP BY label",
+    ] {
+        assert_typed_index_query(sql, 1).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_date_predicates() {
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE day = DATE '2024-01-02'",
+        "SELECT SUM(amount) FROM t WHERE day >= DATE '2024-01-02' AND day < DATE '2024-01-05'",
+        "SELECT SUM(amount) FROM t WHERE day IN (DATE '2024-01-01', DATE '2024-01-04')",
+        "SELECT day, COUNT(*) FROM t WHERE day > DATE '2024-01-02' GROUP BY day",
+    ] {
+        assert_typed_index_query(sql, 1).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_text_in_list_uses_index() {
+    // DataFusion rewrites an IN list of up to three items into ORs, which a
+    // text dimension has always bypassed; longer lists stay IN and are served.
+    assert_typed_index_query(
+        "SELECT SUM(amount) FROM t WHERE label IN ('a', 'c', 'q', 'r', 's')",
+        1,
+    )
+    .await;
+    assert_typed_index_query(
+        "SELECT label, COUNT(*) FROM t WHERE label IN ('a', 'zzz', 'q', 'r', 's') GROUP BY label",
+        1,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_mixed_predicates() {
+    assert_typed_index_query(
+        "SELECT label, SUM(amount) FROM t \
+         WHERE region IN (10, 9, -5) AND is_mobile AND day >= DATE '2024-01-01' GROUP BY label",
+        1,
+    )
+    .await;
+    assert_typed_index_query(
+        "SELECT region, SUM(amount) FROM t WHERE region IN (10, 9, -5) AND region NOT IN (9) GROUP BY region",
+        1,
+    )
+    .await;
+}
+
+/// Literals DataFusion coerces to the column type must give the scan's answer
+/// whether or not the index serves them. A literal that cannot be served
+/// exactly makes the optimizer decline; it is never dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_literal_coercion_matches_plain_scan() {
+    let (indexed, scan) = typed_harnesses().await;
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE region = 1.5",
+        "SELECT SUM(amount) FROM t WHERE region = 10.0",
+        "SELECT SUM(amount) FROM t WHERE region = '10'",
+        "SELECT SUM(amount) FROM t WHERE region > 9.5",
+        "SELECT SUM(amount) FROM t WHERE region IN (10, 1.5)",
+        "SELECT SUM(amount) FROM t WHERE region = 99999999999999999999",
+        "SELECT SUM(amount) FROM t WHERE region < 99999999999999999999",
+        "SELECT SUM(amount) FROM t WHERE region > -99999999999999999999",
+        "SELECT SUM(amount) FROM t WHERE day = '2024-01-02'",
+    ] {
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+}
+
+/// IN must reach every segment kind: indexed, scan-only and mutable segments
+/// in one query, plus the no-predicate shortcuts (metadata and inverted COUNT).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_in_list_across_indexed_scan_and_mutable_segments() {
+    let build = |indexed: bool| async move {
+        let mut b = OptimizationTestHarness::builder()
+            .table("t", TYPED_M_SEG1)
+            .extra_segment(TYPED_M_SEG2)
+            .mutable_segment(TYPED_MUTABLE)
+            .inverted_index_columns(vec!["region".to_owned(), "label".to_owned()]);
+        if indexed {
+            b = b
+                .star_tree_config(typed_m_star_tree_config())
+                .skip_index_on_second_segment();
+        }
+        b.build().await
+    };
+    let (indexed, scan) = (build(true).await, build(false).await);
+    let queries = [
+        "SELECT SUM(amount) FROM t WHERE region IN (10, 7, 9)",
+        "SELECT region, SUM(amount) FROM t WHERE region IN (10, 7, 9) GROUP BY region",
+        "SELECT COUNT(*) FROM t WHERE region IN (10, 7)",
+        "SELECT COUNT(*) FROM t WHERE label = 'a' AND region IN (10, 9)",
+        "SELECT COUNT(*) FROM t WHERE label IN ('a', 'b')",
+        "SELECT COUNT(*) FROM t WHERE region IN (10) AND region IN (9)",
+        "SELECT SUM(amount) FROM t WHERE label IN ('a') AND region NOT IN (10)",
+        "SELECT region, SUM(amount) FROM t GROUP BY region",
+        "SELECT SUM(amount) FROM t WHERE region > 8 AND region < 11",
+    ];
+    for sql in queries {
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+    indexed
+        .assert_partial_index("SELECT SUM(amount) FROM t WHERE region IN (10, 7, 9)")
+        .await;
+}
+
+/// A mutable segment on its own (no sealed segments indexed) serves IN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_in_list_on_mutable_segment_only() {
+    let build = |indexed: bool| async move {
+        let mut b = OptimizationTestHarness::builder()
+            .table("t", TYPED_M_SEG1)
+            .mutable_segment(TYPED_MUTABLE);
+        if indexed {
+            b = b.star_tree_config(typed_m_star_tree_config());
+        }
+        b.build().await
+    };
+    let (indexed, scan) = (build(true).await, build(false).await);
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE region IN (7)",
+        "SELECT SUM(amount) FROM t WHERE is_mobile IN (false) AND region IN (10, 7)",
+        "SELECT region, COUNT(*) FROM t WHERE is_mobile IN (true) GROUP BY region",
+        "SELECT region, COUNT(*) FROM t WHERE region NOT IN (7) GROUP BY region",
+    ] {
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
     }
 }

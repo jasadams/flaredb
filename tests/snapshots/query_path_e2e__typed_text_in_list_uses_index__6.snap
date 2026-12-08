@@ -1,0 +1,12 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, COUNT(*) FROM t WHERE label IN ('a', 'zzz', 'q', 'r', 's') GROUP BY label"
+expression: text
+---
+ProjectionExec: expr=[label@0 as label, count(Int64(1))@1 as count(*)]
+  AggregateExec: mode=FinalPartitioned, gby=[label@0 as label], aggr=[count(Int64(1))]
+    RepartitionExec: partitioning=Hash([label@0], 4), input_partitions=4
+      AggregateExec: mode=Partial, gby=[label@0 as label], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+          LeaseExec: files=2
+            DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[label], file_type=parquet, predicate=label@3 IN (SET) ([a, zzz, q, r, s]) AND label@3 IN (SET) ([a, zzz, q, r, s]), pruning_predicate=(label_null_count@2 != row_count@3 AND label_min@0 <= a AND a <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= zzz AND zzz <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= q AND q <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= r AND r <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= s AND s <= label_max@1) AND (label_null_count@2 != row_count@3 AND label_min@0 <= a AND a <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= zzz AND zzz <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= q AND q <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= r AND r <= label_max@1 OR label_null_count@2 != row_count@3 AND label_min@0 <= s AND s <= label_max@1), required_guarantees=[label in (a, q, r, s, zzz)]
