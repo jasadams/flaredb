@@ -321,55 +321,6 @@ impl IndexFilter for RangeIndexFilter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// OrFilter
-// ---------------------------------------------------------------------------
-
-/// Composes multiple [`IndexFilter`]s by unioning (OR-ing) their bitmaps.
-///
-/// All children must be able to produce bitmaps for the composite to produce
-/// a bitmap or count. An `OrFilter` with no children is considered inert
-/// (cannot optimize or produce bitmaps).
-#[derive(Debug)]
-pub struct OrFilter {
-    children: Vec<Box<dyn IndexFilter>>,
-}
-
-impl OrFilter {
-    #[must_use]
-    pub fn new(children: Vec<Box<dyn IndexFilter>>) -> Self {
-        Self { children }
-    }
-}
-
-impl IndexFilter for OrFilter {
-    fn can_optimize_count(&self) -> bool {
-        !self.children.is_empty() && self.children.iter().all(|c| c.can_produce_bitmap())
-    }
-
-    fn count(&self) -> Option<usize> {
-        let combined = self.bitmap()?;
-        usize::try_from(combined.len()).ok()
-    }
-
-    fn can_produce_bitmap(&self) -> bool {
-        !self.children.is_empty() && self.children.iter().all(|c| c.can_produce_bitmap())
-    }
-
-    fn bitmap(&self) -> Option<RoaringBitmap> {
-        self.children
-            .iter()
-            .try_fold(None::<RoaringBitmap>, |acc, child| {
-                let child_bitmap = child.bitmap()?;
-                Some(match acc {
-                    None => Some(child_bitmap),
-                    Some(existing) => Some(existing | child_bitmap),
-                })
-            })
-            .flatten()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,69 +578,5 @@ mod tests {
         // lower > upper → empty
         let filter = RangeIndexFilter::new(bitmap, Some(5), true, Some(2), true);
         assert_eq!(filter.count(), Some(0), "inverted range should be empty");
-    }
-
-    // ─── OrFilter tests ─────────────────────────────────────────────
-
-    #[test]
-    fn or_filter_unions() {
-        // Child A: rows {1, 2}
-        let mut a = RoaringBitmap::new();
-        a.insert(1);
-        a.insert(2);
-        // Child B: rows {3, 4}
-        let mut b = RoaringBitmap::new();
-        b.insert(3);
-        b.insert(4);
-
-        let filter = OrFilter::new(vec![
-            Box::new(InvertedIndexFilter::new(a)),
-            Box::new(InvertedIndexFilter::new(b)),
-        ]);
-
-        assert!(filter.can_optimize_count());
-        assert_eq!(
-            filter.count(),
-            Some(4),
-            "union of {{1, 2}} and {{3, 4}} should be {{1, 2, 3, 4}}"
-        );
-
-        let bm = filter.bitmap().expect("should produce a bitmap");
-        assert!(bm.contains(1));
-        assert!(bm.contains(2));
-        assert!(bm.contains(3));
-        assert!(bm.contains(4));
-        assert!(!bm.contains(0));
-    }
-
-    #[test]
-    fn or_filter_overlapping() {
-        // Child A: rows {1, 2, 3}
-        let mut a = RoaringBitmap::new();
-        a.insert_range(1..=3);
-        // Child B: rows {3, 4, 5}
-        let mut b = RoaringBitmap::new();
-        b.insert_range(3..=5);
-
-        let filter = OrFilter::new(vec![
-            Box::new(InvertedIndexFilter::new(a)),
-            Box::new(InvertedIndexFilter::new(b)),
-        ]);
-
-        assert_eq!(
-            filter.count(),
-            Some(5),
-            "union of {{1..=3}} and {{3..=5}} should be {{1, 2, 3, 4, 5}}"
-        );
-    }
-
-    #[test]
-    fn or_filter_empty_children() {
-        let filter = OrFilter::new(vec![]);
-
-        assert!(!filter.can_optimize_count());
-        assert_eq!(filter.count(), None);
-        assert!(!filter.can_produce_bitmap());
-        assert_eq!(filter.bitmap(), None);
     }
 }

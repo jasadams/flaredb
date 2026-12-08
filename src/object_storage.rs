@@ -314,30 +314,16 @@ pub fn delete_object(config: &ObjectStorageConfig, key: &str) -> std::future::Re
     )))
 }
 
-/// Delete every object whose key starts with `key_prefix`; returns the count.
+/// Explicit cleanup of isolated standalone test fixtures outside managed storage.
+/// The caller owns the fixture namespace and guarantees it has no managed reader.
 ///
-/// A raw byte-prefix sweep used by the real-MinIO integration test to remove
-/// its fixtures (including any left by an earlier interrupted run) without
-/// touching unrelated data.
-///
+/// Deletes every object whose key starts with `key_prefix`; returns the count.
 /// `object_store::list` matches whole path *segments* (`tables/foo` is not a
 /// prefix of `tables/foobar/x`), so a partial-segment prefix like
 /// `tables/fla108_` would list nothing. We therefore list from the last
 /// complete segment of the prefix and apply the raw byte-prefix filter in code,
 /// which both finds partial-segment matches and guarantees only matching keys
 /// are deleted.
-pub fn delete_prefix(
-    config: &ObjectStorageConfig,
-    key_prefix: &str,
-) -> std::future::Ready<Result<usize>> {
-    let _ = (config, key_prefix);
-    std::future::ready(Err(anyhow::anyhow!(
-        "owned prefix deletion cannot prove reader-safe reachability; use retirement roots"
-    )))
-}
-
-/// Explicit cleanup of isolated standalone test fixtures outside managed storage.
-/// The caller owns the fixture namespace and guarantees it has no managed reader.
 pub async fn delete_fixture_prefix(
     config: &ObjectStorageConfig,
     key_prefix: &str,
@@ -372,7 +358,7 @@ pub async fn delete_fixture_prefix(
 ///
 /// `object_store::list` matches whole path *segments*, so this lists from the
 /// last complete path segment of `key_prefix` and applies a raw byte-prefix
-/// filter in code (same technique as [`delete_prefix`]).
+/// filter in code (same technique as [`delete_fixture_prefix`]).
 pub async fn list_object_keys(
     config: &ObjectStorageConfig,
     key_prefix: &str,
@@ -430,41 +416,6 @@ pub async fn download_from_object_store(
 }
 
 // ─── Streaming reads (no local persistence) ─────────────────────────────────
-
-/// Load only the Parquet footer metadata for an S3-backed segment, via a ranged
-/// object-store read (no full download, nothing written to disk).
-///
-/// Used by the scan path to build a validity-bitmap [`ParquetAccessPlan`] (which
-/// needs per-row-group row counts) without materializing the segment locally.
-///
-/// The footer offset is derived from the object's REAL size via a `store.head()`
-/// — NOT from the catalog-recorded `size_bytes`. Compaction and the bloom-filter
-/// rewrite both replace an S3 segment in place at the same key with a
-/// different-sized object, and the catalog `size_bytes` can drift from the live
-/// object (FLA-120). Issuing the footer suffix range from a stale size reads past
-/// EOF (HTTP 416) or parses the wrong trailing bytes. Heading the object for its
-/// live size makes the footer read self-healing regardless of catalog drift. This
-/// matches [`read_record_batches`], which already heads for the true size.
-pub async fn load_parquet_metadata(
-    config: &ObjectStorageConfig,
-    parquet_location: &str,
-) -> Result<Arc<parquet::file::metadata::ParquetMetaData>> {
-    let store = build_object_store(config)?;
-    let key = key_from_s3_url(parquet_location, &config.bucket)
-        .with_context(|| format!("malformed S3 parquet_location URL: {parquet_location}"))?;
-    let obj_path = ObjPath::from(key);
-    let head = store
-        .head(&obj_path)
-        .await
-        .with_context(|| format!("failed to stat S3 object for {parquet_location}"))?;
-    let mut reader = crate::parquet_object_reader::ObjectStoreParquetReader::new(store, obj_path)
-        .with_file_size(head.size);
-    let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
-        .load_and_finish(&mut reader, head.size)
-        .await
-        .with_context(|| format!("failed to load Parquet metadata from {parquet_location}"))?;
-    Ok(Arc::new(metadata))
-}
 
 /// Stream an S3-backed segment's record batches into memory, optionally
 /// projecting to a subset of columns.

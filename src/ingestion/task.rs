@@ -235,11 +235,6 @@ struct LoopContext {
     /// [`PressureLevel::Critical`], the ingestion loop triggers an emergency
     /// flush and pauses consumption. Ordinary control uses managed admission.
     memory_pressure: Arc<AtomicU8>,
-    /// Shared registry of all mutable segments across tables. Available for
-    /// future use by the memory pressure subsystem (e.g. coordinating which
-    /// segment to flush first across tables).
-    #[allow(dead_code)]
-    segments_registry: crate::query_exec::MutableSegmentsRegistry,
     /// In-memory bitmap registry for upsert invalidation. Bitmaps are flipped
     /// in memory during upsert processing and flushed to disk alongside
     /// offset checkpoints.
@@ -742,14 +737,8 @@ fn nominal_queue_kib(cap: usize, partitions: usize) -> Result<usize> {
 /// and one processing/persistence lane. The source stops cooperatively when
 /// [`IngestionTask::shutdown`] is called.
 #[derive(Debug)]
-#[allow(dead_code)] // Fields intentionally retained: task owns these Arcs to keep them alive.
 pub struct IngestionTask {
     manual_flush_requested: Arc<AtomicU64>,
-    config: IngestionConfig,
-    schema: SchemaRef,
-    mutable_segment: Arc<MutableSegment>,
-    catalog: Arc<std::sync::RwLock<Catalog>>,
-    data_dir: PathBuf,
     shutdown: Arc<AtomicBool>,
     stats: Arc<IngestionStats>,
     handle: Option<JoinHandle<()>>,
@@ -783,7 +772,6 @@ impl IngestionTask {
         shared_upsert_manager: Option<Arc<std::sync::Mutex<PartitionUpsertManager>>>,
         health_registry: HealthRegistry,
         memory_pressure: Arc<AtomicU8>,
-        segments_registry: crate::query_exec::MutableSegmentsRegistry,
         bitmap_registry: crate::bitmap_registry::BitmapRegistry,
         object_store_config: Option<std::sync::Arc<crate::object_storage::ObjectStorageConfig>>,
         iceberg_sink: Option<std::sync::Arc<crate::iceberg_sink::IcebergSink>>,
@@ -852,20 +840,19 @@ impl IngestionTask {
                 + runtime.source_baseline_bytes
                 + runtime.completion.as_slice().len(),
             stats: Arc::clone(&stats),
-            config: config.clone(),
+            config,
             native_uuid,
-            schema: Arc::clone(&schema),
+            schema,
             deser_schema,
-            mutable_segment: Arc::clone(&mutable_segment),
-            catalog: Arc::clone(&catalog),
-            data_dir: data_dir.clone(),
+            mutable_segment,
+            catalog,
+            data_dir,
             partition,
             table_provider,
             transforms,
             upsert_manager: shared_upsert_manager,
             health_registry,
             memory_pressure,
-            segments_registry,
             bitmap_registry,
             object_store_config,
             iceberg_sink,
@@ -876,11 +863,6 @@ impl IngestionTask {
 
         Ok(Self {
             manual_flush_requested,
-            config,
-            schema,
-            mutable_segment,
-            catalog,
-            data_dir,
             shutdown,
             stats,
             handle: None,
