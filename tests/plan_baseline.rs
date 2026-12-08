@@ -145,6 +145,29 @@ async fn range_index_filtered_select_star_plan() {
 }
 
 // ---------------------------------------------------------------------------
+// Corpus: ORDER BY ... LIMIT with a filter (FLA-194 design line "with and
+// without a filter"; the unfiltered case is in `query_path_e2e.rs`).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn order_by_limit_with_filter_plans() {
+    let h = build_topk_harness().await;
+
+    snap(
+        &h,
+        "order_by_asc_limit_with_filter",
+        "SELECT name, value FROM topk WHERE value > 50 ORDER BY value ASC LIMIT 3",
+    )
+    .await;
+    snap(
+        &h,
+        "order_by_desc_limit_with_filter",
+        "SELECT name, value FROM topk WHERE value > 50 ORDER BY value DESC LIMIT 3",
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
 // Corpus: FLA-106 boundary elision — the one COUNT(*) clause no
 // `query_path_e2e.rs` statement reaches
 // (`fla106_assert_exact` runs its COUNT/SUM pairs there).
