@@ -180,26 +180,45 @@ Done when: one checkout, one baseline, and every open question below has an answ
 
 ### Phase 1: Remove dead weight (no behaviour change)
 
-- Delete `cube_index` and its wiring in `query_exec.rs`, `parquet_segment.rs`, the
-  `Segment` trait and tests.
-- Move or delete `src/bin/*` benchmarks and `examples/`; delete stranded-ticket and
-  reclamation scripts and workflow, `benchmark-native-polling.py`, stale `deploy/local-*`.
-- Delete unused code: `OrFilter`, `extract_eq_predicates`, `load_parquet_metadata`,
-  `delete_prefix`, dual-write remnants, `local_tail_segments`.
-- Remove numbered fail-points and thread-local test hooks from production code; move
-  `*_acceptance.rs` out of `src/`.
-- One session-builder function shared by `main.rs`, `read_replica.rs` and tests.
-- Delete `TopKPushdown` and its registrations: FLA-195 showed it changes no plan on
-  DataFusion 55.1 (see the "To verify" row), because the engine's own
-  `EnsureRequirements`/`LimitPushdown` already produce its output shape.
-- Rewrite `docs/ARCHITECTURE.md` to describe what exists; archive superseded plans.
+Tickets run one at a time, in this order, because several touch the same files:
 
-Done when: about 8-10k lines are gone and no query plan in the baseline has changed.
+1. FLA-203: delete `src/bin/*` benchmarks, `examples/`, stale `deploy/local-*`, the
+   stranded-ticket and reclamation scripts and workflow, and `benchmark-native-polling.py`
+   with its CI step.
+2. FLA-204: delete `TopKPushdown` and its registrations. FLA-195 showed it changes no
+   plan on DataFusion 55.1 (see the "To verify" row), because the engine's own
+   `EnsureRequirements`/`LimitPushdown` already produce its output shape.
+3. FLA-205: delete `cube_index` and its wiring in `flush.rs`, `query_exec.rs`,
+   `parquet_segment.rs`, the `Segment` trait and tests. No production path builds or
+   reads a cube: every production flush passes `None` for its config.
+4. FLA-206: delete unused code: `OrFilter`, `extract_eq_predicates`,
+   `load_parquet_metadata`, `delete_prefix`, `local_tail_segments`, and the dead fields
+   behind `#[allow(dead_code)]` in `ingestion/task.rs`.
+5. FLA-207: one session-builder function shared by `main.rs`, `read_replica.rs`,
+   `http_api.rs` and tests.
+6. FLA-208: rewrite `docs/ARCHITECTURE.md` to describe what exists; archive superseded
+   plans and handoff docs under `docs/archive/`.
+
+Moved out of this phase after checking main at 9111a5a:
+
+- Dual-write is not a remnant. `maybe_commit_to_iceberg` (`ingestion/task.rs`) still runs
+  on every seal when an Iceberg sink is configured, so removing it changes behaviour. It
+  goes with the seal branches in Phase 2.
+- The fail-points, barriers and test hooks in `ingestion/task.rs` and its neighbours are
+  all `#[cfg(test)]`, so they are not in production builds. The `*_acceptance.rs` files
+  are `#[path]` test modules (about 5.3k lines) that reach private items and guard
+  durability; moving them to `tests/` would mean widening the public API of code Phase 3
+  rewrites. They move or go in Phase 3, with the code they test.
+
+Done when: FLA-203 to FLA-208 are merged and no query plan in the baseline has changed.
+The line count removed is recorded in each PR rather than set as a target.
 
 ### Phase 2: One storage path
 
 - Delete the local and S3-only seal branches in `flush.rs`, `task.rs` and `recovery.rs`,
   and the `LOAD` writer's separate path.
+- Delete the dual-write after the local catalog commit (`maybe_commit_to_iceberg` in
+  `ingestion/task.rs`), so a seal is exactly one Iceberg commit (moved here from Phase 1).
 - Reduce `catalog.rs` to table configuration and a rebuildable cache; drop the per-index
   mutator families and startup disk repair.
 - Collapse the two validity stores into one.
@@ -227,6 +246,9 @@ coverage including restart.
   (`recover_pending_drops`), so DROP must be re-based in this same phase. The replacement
   mechanism is not chosen here.
 - Re-evaluate the vendored `iceberg-rust` patch once its hooks have fewer callers.
+- Move or delete the `#[cfg(test)]` fail-points and the `*_acceptance.rs` test modules in
+  `ingestion/` and `recovery.rs` as `task.rs` and `mutable_segment.rs` are rewritten
+  (moved here from Phase 1).
 
 Done when: a concurrent ingest-and-query test shows no double count, no dip and no retry
 error, and ingestion memory stays within the configured pool under load.
