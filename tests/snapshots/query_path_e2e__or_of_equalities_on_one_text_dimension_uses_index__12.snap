@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT SUM(duration_ms) FROM t WHERE (country = 'US' OR country = 'DE') AND device = 'mobile'"
+expression: text
+---
+AggregateExec: mode=Final, gby=[], aggr=[sum(t.duration_ms)]
+  CoalescePartitionsExec
+    AggregateExec: mode=Partial, gby=[], aggr=[sum(t.duration_ms)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+        LeaseExec: files=1
+          DataSourceExec: file_groups={1 group: [[<SCAN_FILE>]]}, projection=[duration_ms], file_type=parquet, predicate=(country@0 = US OR country@0 = DE) AND device@1 = mobile AND (country@0 = US OR country@0 = DE) AND device@1 = mobile, pruning_predicate=(country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1) AND device_null_count@6 != row_count@3 AND device_min@4 <= mobile AND mobile <= device_max@5 AND (country_null_count@2 != row_count@3 AND country_min@0 <= US AND US <= country_max@1 OR country_null_count@2 != row_count@3 AND country_min@0 <= DE AND DE <= country_max@1) AND device_null_count@6 != row_count@3 AND device_min@4 <= mobile AND mobile <= device_max@5, required_guarantees=[country in (DE, US), device in (mobile)]

@@ -19,7 +19,7 @@ use crate::segment_query::{
     InPredicate, RangePredicate,
 };
 use crate::star_tree::config::{AggregationFunction, StarTreeConfig};
-use crate::star_tree::dictionary::{is_typed_dimension_type, is_valid_dimension_literal};
+use crate::star_tree::dictionary::is_valid_dimension_literal;
 
 // ─── Constants ──────────────────────────────────────────────────────────
 
@@ -129,10 +129,6 @@ struct ExtractedPredicate {
 struct ExtractedInPredicate {
     column: String,
     values: Vec<String>,
-    /// Built from `col = a OR col = b ...`, which `DataFusion` writes for
-    /// short `IN` lists. Only served for integer, date and boolean columns:
-    /// OR on a text dimension has always bypassed the star-tree.
-    from_or: bool,
 }
 
 /// A single exclusion predicate extracted from a WHERE clause:
@@ -270,7 +266,6 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                     in_list: vec![ExtractedInPredicate {
                         column: col_name,
                         values,
-                        from_or: false,
                     }],
                     ..ExtractedPredicates::default()
                 })
@@ -300,7 +295,7 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
         }
         Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
             // `col = a OR col = b OR ...` (how `DataFusion` rewrites a short
-            // `col IN (a, b, ...)`): one column, equality terms only.
+            // `col IN (a, b, ...)`), served as an IN list: one column, equality terms only.
             let left = single_column_values(&extract_predicates(&binary.left)?)?;
             let right = single_column_values(&extract_predicates(&binary.right)?)?;
             if left.0 != right.0 {
@@ -312,7 +307,6 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                 in_list: vec![ExtractedInPredicate {
                     column: left.0,
                     values,
-                    from_or: true,
                 }],
                 ..ExtractedPredicates::default()
             })
@@ -855,22 +849,6 @@ fn all_exclusion_predicates_covered(
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
-/// Whether every OR-built IN list is on an integer, date or boolean column.
-fn or_lists_are_typed_columns(
-    schema: &datafusion::arrow::datatypes::Schema,
-    extracted: &ExtractedPredicates,
-) -> bool {
-    extracted
-        .in_list
-        .iter()
-        .filter(|list| list.from_or)
-        .all(|list| {
-            schema
-                .field_with_name(&list.column)
-                .is_ok_and(|field| is_typed_dimension_type(field.data_type()))
-        })
-}
-
 /// Whether every dimension predicate literal is well-formed for its column's
 /// Arrow type (see [`is_valid_dimension_literal`]). A literal that is not
 /// (for example `5.5` against an integer column) means the predicate cannot
@@ -1145,13 +1123,11 @@ impl StarTreeOptimizer {
         };
 
         // ── Step 6b: Literals must be well-formed for the column types ─
-        if !or_lists_are_typed_columns(table_scan.source.schema().as_ref(), &extracted)
-            || !literals_fit_column_types(
-                table_scan.source.schema().as_ref(),
-                &extracted,
-                &range_predicates,
-            )
-        {
+        if !literals_fit_column_types(
+            table_scan.source.schema().as_ref(),
+            &extracted,
+            &range_predicates,
+        ) {
             return Ok(None);
         }
 

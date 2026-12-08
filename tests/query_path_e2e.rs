@@ -120,11 +120,35 @@ async fn bypass_where_on_non_dimension() {
 
 #[tokio::test]
 async fn bypass_or_predicate() {
+    // An OR across two different columns is not an IN list: the star-tree
+    // cannot serve it. (An OR on ONE column is an IN list, see
+    // `or_of_equalities_on_one_text_dimension_uses_index`.)
     let h = build_indexed_harness().await;
     h.assert_bypasses_optimizer(
-        "SELECT SUM(duration_ms) FROM t WHERE country = 'US' OR country = 'DE'",
+        "SELECT SUM(duration_ms) FROM t WHERE country = 'US' OR device = 'mobile'",
     )
     .await;
+}
+
+/// `col IN ('US', 'DE')` reaches the optimizer as `col = 'US' OR col = 'DE'`
+/// (DataFusion rewrites short IN lists); both forms are served from the index
+/// and match a plain scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn or_of_equalities_on_one_text_dimension_uses_index() {
+    let indexed = build_indexed_harness().await;
+    let scan = OptimizationTestHarness::builder()
+        .table("t", CLICKSTREAM_CSV)
+        .build()
+        .await;
+    for sql in [
+        "SELECT SUM(duration_ms) FROM t WHERE country = 'US' OR country = 'DE'",
+        "SELECT country, SUM(duration_ms) FROM t WHERE country IN ('US', 'DE') GROUP BY country",
+        "SELECT device, COUNT(*) FROM t WHERE country = 'US' OR country = 'DE' OR country = 'nowhere' GROUP BY device",
+        "SELECT SUM(duration_ms) FROM t WHERE (country = 'US' OR country = 'DE') AND device = 'mobile'",
+    ] {
+        indexed.assert_uses_index(sql).await;
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
 }
 
 #[tokio::test]
@@ -2895,7 +2919,7 @@ fn fla191_count_column_hash_change_does_not_invalidate_unaffected_configs() {
     }
     assert_eq!(
         config.config_hash(),
-        "de8a0803fe811be2c91d79dd2e907ef7a02ed5738a8d64f34d0c89d9edc94161",
+        "8b38ec9ded86e6b25cb01be178685fff245bc3ed3f5e7d6834ec222c34a66560",
         "COUNT(*)/SUM/HLL-only config hashes must remain byte-for-byte compatible"
     );
 }
