@@ -273,7 +273,6 @@ impl CapacityFixture {
                 None,
                 Arc::new(RwLock::new(HashMap::new())),
                 Arc::new(AtomicU8::new(0)),
-                Arc::new(RwLock::new(HashMap::new())),
                 bitmaps,
                 None,
                 None,
@@ -1535,7 +1534,7 @@ async fn polling_native_main_before_split() -> Result<()> {
     let consumer: Arc<StreamConsumer> = Arc::new(
         ClientConfig::new()
             .set("bootstrap.servers", &brokers)
-            .set("group.id", &source.tasks[0].config.group_id)
+            .set("group.id", &contexts[0].config.group_id)
             .set("enable.auto.commit", "false")
             .set("enable.auto.offset.store", "false")
             .set("queued.min.messages", "1")

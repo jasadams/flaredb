@@ -154,21 +154,6 @@ impl ExtractedPredicates {
     }
 }
 
-/// Recursively extract equality-only predicates from a filter expression.
-///
-/// Thin wrapper over [`extract_predicates`] that rejects expressions
-/// containing range or exclusion predicates. Used in tests to verify
-/// backwards compatibility with the original strict equality-only extraction.
-#[cfg(test)]
-fn extract_eq_predicates(expr: &Expr) -> Option<Vec<ExtractedPredicate>> {
-    let extracted = extract_predicates(expr)?;
-    if extracted.range.is_empty() && extracted.exclusion.is_empty() {
-        Some(extracted.equality)
-    } else {
-        None
-    }
-}
-
 /// Recursively extract predicates from a filter expression, separating
 /// equality predicates (for star-tree traversal) from range predicates
 /// (for post-filtering).
@@ -1536,78 +1521,6 @@ mod tests {
         assert!(result.is_none(), "should reject non-column group-by");
     }
 
-    #[test]
-    fn extract_eq_predicates_single() {
-        let expr = col("country").eq(Expr::Literal(
-            ScalarValue::Utf8(Some("US".to_owned())),
-            None,
-        ));
-        let result = extract_eq_predicates(&expr);
-        assert_eq!(
-            result,
-            Some(vec![ExtractedPredicate {
-                column: "country".to_owned(),
-                value: "US".to_owned(),
-            }])
-        );
-    }
-
-    #[test]
-    fn extract_eq_predicates_and_conjunction() {
-        let expr = col("country")
-            .eq(Expr::Literal(
-                ScalarValue::Utf8(Some("US".to_owned())),
-                None,
-            ))
-            .and(col("city").eq(Expr::Literal(
-                ScalarValue::Utf8(Some("NYC".to_owned())),
-                None,
-            )));
-
-        let result = extract_eq_predicates(&expr);
-        assert_eq!(
-            result,
-            Some(vec![
-                ExtractedPredicate {
-                    column: "country".to_owned(),
-                    value: "US".to_owned(),
-                },
-                ExtractedPredicate {
-                    column: "city".to_owned(),
-                    value: "NYC".to_owned(),
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn extract_eq_predicates_rejects_or() {
-        let expr = col("country")
-            .eq(Expr::Literal(
-                ScalarValue::Utf8(Some("US".to_owned())),
-                None,
-            ))
-            .or(col("country").eq(Expr::Literal(
-                ScalarValue::Utf8(Some("DE".to_owned())),
-                None,
-            )));
-
-        let result = extract_eq_predicates(&expr);
-        assert!(result.is_none(), "OR predicates should not be extractable");
-    }
-
-    #[test]
-    fn extract_eq_predicates_rejects_range() {
-        // extract_eq_predicates is the strict equality-only wrapper — it
-        // should still return None when range predicates are present.
-        let expr = col("population").gt(Expr::Literal(ScalarValue::Int64(Some(1_000_000)), None));
-        let result = extract_eq_predicates(&expr);
-        assert!(
-            result.is_none(),
-            "extract_eq_predicates should reject range predicates"
-        );
-    }
-
     // ─── Exclusion predicate extraction tests ────────────────────────────
 
     #[test]
@@ -1719,20 +1632,6 @@ mod tests {
         assert_eq!(extracted.exclusion.len(), 1, "one exclusion predicate");
         assert_eq!(extracted.exclusion[0].column, "device_type");
         assert_eq!(extracted.exclusion[0].values, vec![""]);
-    }
-
-    #[test]
-    fn extract_eq_predicates_rejects_exclusion() {
-        // The strict equality-only wrapper should reject exclusion predicates.
-        let expr = col("country").not_eq(Expr::Literal(
-            ScalarValue::Utf8(Some("US".to_owned())),
-            None,
-        ));
-        let result = extract_eq_predicates(&expr);
-        assert!(
-            result.is_none(),
-            "extract_eq_predicates should reject exclusion predicates"
-        );
     }
 
     // ─── Exclusion predicate coverage tests ─────────────────────────────

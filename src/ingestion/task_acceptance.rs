@@ -157,7 +157,6 @@ pub(super) fn pipeline(
         .refresh_immutable_from_catalog(catalog, table)
         .unwrap();
     let health = Arc::new(RwLock::new(HashMap::new()));
-    let registry = Arc::new(RwLock::new(HashMap::new()));
     let transforms = derived.then(|| {
         vec![TransformConfig {
             derived_column: "initial".to_owned(),
@@ -190,7 +189,6 @@ pub(super) fn pipeline(
                 manager.as_ref().map(Arc::clone),
                 Arc::clone(&health),
                 Arc::new(AtomicU8::new(0)),
-                Arc::clone(&registry),
                 Arc::clone(&bitmaps),
                 None,
                 None,
