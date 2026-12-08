@@ -329,6 +329,8 @@ impl OptimizationTestHarness {
             index_second_segment: true,
             inverted_index_columns: None,
             range_index_columns: None,
+            bloom_columns: None,
+            source_file: None,
             mutable_segment_csv: None,
         }
     }
@@ -564,6 +566,11 @@ pub struct HarnessBuilder {
     pub index_second_segment: bool,
     pub inverted_index_columns: Option<Vec<String>>,
     pub range_index_columns: Option<Vec<String>>,
+    /// Columns to write Parquet bloom filters for (and register in the catalog).
+    pub bloom_columns: Option<Vec<String>>,
+    /// A ready-made source file (for example Parquet with column types a CSV
+    /// cannot express) loaded as the first segment instead of `csv_content`.
+    pub source_file: Option<PathBuf>,
     /// `Some` registers a live mutable segment for the table (mirrors a
     /// table with active streaming ingestion). The CSV rows are appended
     /// to the segment; an empty string registers an empty segment (the
@@ -615,6 +622,16 @@ impl HarnessBuilder {
         self
     }
 
+    pub fn source_file(mut self, path: PathBuf) -> Self {
+        self.source_file = Some(path);
+        self
+    }
+
+    pub fn bloom_columns(mut self, columns: Vec<String>) -> Self {
+        self.bloom_columns = Some(columns);
+        self
+    }
+
     pub fn range_index_columns(mut self, columns: Vec<String>) -> Self {
         self.range_index_columns = Some(columns);
         self
@@ -634,15 +651,30 @@ impl HarnessBuilder {
 
         let transforms_ref = self.transform_configs.as_deref();
         let inverted_ref = self.inverted_index_columns.as_deref();
+        let bloom_cfgs: Option<Vec<rust_olap::catalog::BloomFilterColumnConfig>> =
+            self.bloom_columns.as_ref().map(|cols| {
+                cols.iter()
+                    .map(|column| rust_olap::catalog::BloomFilterColumnConfig {
+                        column: column.clone(),
+                        fpp: 0.01,
+                        ndv: None,
+                    })
+                    .collect()
+            });
+        let bloom_ref = bloom_cfgs.as_deref();
 
-        let csv_path = write_csv(&csv_dir, "data.csv", &self.csv_content);
-        let seg1_id = load_csv_segment_with_transforms(
+        let csv_path = self
+            .source_file
+            .clone()
+            .unwrap_or_else(|| write_csv(&csv_dir, "data.csv", &self.csv_content));
+        let seg1_id = load_csv_segment_with_blooms(
             &catalog,
             &data_dir,
             &csv_path,
             &self.table_name,
             transforms_ref,
             inverted_ref,
+            bloom_ref,
         )
         .await;
 
@@ -650,13 +682,14 @@ impl HarnessBuilder {
 
         for (i, extra) in self.extra_csvs.iter().enumerate() {
             let extra_path = write_csv(&csv_dir, &format!("data{}.csv", i + 2), extra);
-            let extra_seg_id = load_csv_segment_with_transforms(
+            let extra_seg_id = load_csv_segment_with_blooms(
                 &catalog,
                 &data_dir,
                 &extra_path,
                 &self.table_name,
                 transforms_ref,
                 inverted_ref,
+                bloom_ref,
             )
             .await;
             seg_ids.push(extra_seg_id);
@@ -664,6 +697,13 @@ impl HarnessBuilder {
 
         // Configure inverted index columns on the catalog so the optimizer
         // can detect coverage and route to the INVERTED_COUNT path.
+        // Register the Parquet bloom filter columns the segments were written with.
+        if let Some(configs) = &bloom_cfgs {
+            let mut cat = catalog.write().unwrap();
+            cat.set_bloom_filter_columns(&self.table_name, configs.clone())
+                .expect("set bloom filter columns");
+            cat.save().expect("save catalog");
+        }
         if let Some(columns) = &self.inverted_index_columns {
             let mut cat = catalog.write().unwrap();
             cat.set_inverted_index_columns(&self.table_name, columns.clone())
@@ -823,13 +863,36 @@ pub async fn load_csv_segment_with_transforms(
     transforms: Option<&[TransformConfig]>,
     inverted_index_columns: Option<&[String]>,
 ) -> String {
+    load_csv_segment_with_blooms(
+        catalog,
+        data_dir,
+        csv_path,
+        table_name,
+        transforms,
+        inverted_index_columns,
+        None,
+    )
+    .await
+}
+
+/// As [`load_csv_segment_with_transforms`], also writing Parquet bloom filters
+/// for `bloom_columns`.
+pub async fn load_csv_segment_with_blooms(
+    catalog: &Arc<RwLock<Catalog>>,
+    data_dir: &Path,
+    csv_path: &Path,
+    table_name: &str,
+    transforms: Option<&[TransformConfig]>,
+    inverted_index_columns: Option<&[String]>,
+    bloom_columns: Option<&[rust_olap::catalog::BloomFilterColumnConfig]>,
+) -> String {
     let (full_schema, metadata) = write_segment(
         csv_path,
         table_name,
         data_dir,
         transforms,
         inverted_index_columns,
-        None,
+        bloom_columns,
         None,
         None,
         None,

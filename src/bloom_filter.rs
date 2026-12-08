@@ -4,9 +4,11 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use datafusion::parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use datafusion::parquet::basic::{ConvertedType, Type as PhysicalType};
 use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+use datafusion::parquet::schema::types::ColumnDescriptor;
 use std::sync::Arc;
 
 use crate::index_cache::CacheableIndex;
@@ -27,13 +29,85 @@ use crate::parquet_object_reader::ObjectStoreParquetReader;
 pub struct BloomFilterSet {
     /// `column_name` → Vec of `Sbbf` (one per row group)
     columns: HashMap<String, Vec<Sbbf>>,
+    /// `column_name` → how the Parquet writer encoded values before hashing
+    /// them into the filter. A probe must hash the same bytes (FLA-219).
+    encodings: HashMap<String, ValueEncoding>,
     byte_size: usize,
+}
+
+/// The byte form the Parquet writer hashes for a column's values.
+///
+/// Parquet bloom filters hash the PLAIN-encoded value: raw bytes for
+/// `BYTE_ARRAY`, little-endian bytes for `INT32`/`INT64`. A decimal string
+/// such as `"435090932899640449"` is a different byte sequence and would
+/// report a present value as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueEncoding {
+    Utf8Bytes,
+    Int32 {
+        unsigned: bool,
+    },
+    Int64 {
+        unsigned: bool,
+    },
+    /// Floats (`-0.0`/`+0.0`/NaN hash differently from their text), booleans,
+    /// INT96 and fixed-length types: a text literal cannot be mapped to the
+    /// hashed bytes safely, so these columns never prove absence.
+    Unprobeable,
+}
+
+impl ValueEncoding {
+    fn of(descr: &ColumnDescriptor) -> Self {
+        // Unsigned integers are stored as the INT32/INT64 bit pattern and
+        // hashed from it, so a value above i32::MAX / i64::MAX must be parsed
+        // as unsigned.
+        let unsigned = matches!(
+            descr.converted_type(),
+            ConvertedType::UINT_8
+                | ConvertedType::UINT_16
+                | ConvertedType::UINT_32
+                | ConvertedType::UINT_64
+        );
+        match descr.physical_type() {
+            PhysicalType::BYTE_ARRAY => Self::Utf8Bytes,
+            PhysicalType::INT32 => Self::Int32 { unsigned },
+            PhysicalType::INT64 => Self::Int64 { unsigned },
+            _ => Self::Unprobeable,
+        }
+    }
+
+    /// Encode a predicate literal exactly as the writer hashed it, or `None`
+    /// when the literal cannot be a value of this column (so absence cannot be
+    /// proven from it).
+    fn encode(self, literal: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Utf8Bytes => Some(literal.as_bytes().to_vec()),
+            Self::Int32 { unsigned: false } => literal
+                .parse::<i32>()
+                .ok()
+                .map(|v| v.to_le_bytes().to_vec()),
+            Self::Int32 { unsigned: true } => literal
+                .parse::<u32>()
+                .ok()
+                .map(|v| v.to_le_bytes().to_vec()),
+            Self::Int64 { unsigned: false } => literal
+                .parse::<i64>()
+                .ok()
+                .map(|v| v.to_le_bytes().to_vec()),
+            Self::Int64 { unsigned: true } => literal
+                .parse::<u64>()
+                .ok()
+                .map(|v| v.to_le_bytes().to_vec()),
+            Self::Unprobeable => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for BloomFilterSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BloomFilterSet")
             .field("columns", &self.columns.keys().collect::<Vec<_>>())
+            .field("encodings", &self.encodings)
             .field("byte_size", &self.byte_size)
             .finish()
     }
@@ -46,6 +120,10 @@ impl BloomFilterSet {
     /// value as absent. If the column has no bloom filters (not configured or
     /// not present in the file), returns `false` — the safe default that
     /// prevents incorrect pruning.
+    ///
+    /// `value` must already be the bytes the Parquet writer hashed for this
+    /// column (raw bytes for strings, little-endian for integers). Probing
+    /// from a predicate literal goes through [`Self::is_literal_absent`].
     #[must_use]
     pub fn is_absent(&self, column: &str, value: &[u8]) -> bool {
         let Some(sbbfs) = self.columns.get(column) else {
@@ -58,6 +136,22 @@ impl BloomFilterSet {
 
         // Every row group must report "definitely not present" for the value.
         sbbfs.iter().all(|sbbf| !sbbf.check(value))
+    }
+
+    /// Like [`Self::is_absent`], for a predicate literal in text form: the
+    /// literal is encoded the way the Parquet writer hashed the column's values
+    /// before probing. A literal that cannot be encoded for the column proves
+    /// nothing, so it is never reported absent.
+    #[must_use]
+    pub fn is_literal_absent(&self, column: &str, literal: &str) -> bool {
+        let Some(bytes) = self
+            .encodings
+            .get(column)
+            .and_then(|encoding| encoding.encode(literal))
+        else {
+            return false;
+        };
+        self.is_absent(column, &bytes)
     }
 
     /// Check multiple conjunctive equality predicates against the cached bloom
@@ -74,7 +168,7 @@ impl BloomFilterSet {
     pub fn should_prune(&self, predicates: &[(String, String)]) -> bool {
         predicates
             .iter()
-            .any(|(col, val)| self.is_absent(col, val.as_bytes()))
+            .any(|(col, val)| self.is_literal_absent(col, val))
     }
 
     /// Load bloom filters for an S3-backed segment by range-reading ONLY the
@@ -175,6 +269,7 @@ impl BloomFilterSet {
         let num_row_groups = builder.metadata().num_row_groups();
 
         let mut columns: HashMap<String, Vec<Sbbf>> = HashMap::new();
+        let mut encodings: HashMap<String, ValueEncoding> = HashMap::new();
         let mut byte_size: usize = 0;
         let mut poisoned_columns: HashSet<String> = HashSet::new();
 
@@ -202,6 +297,16 @@ impl BloomFilterSet {
                 {
                     Ok(Some(sbbf)) => {
                         byte_size += sbbf.num_blocks() * 32;
+                        encodings.insert(
+                            col_name.clone(),
+                            ValueEncoding::of(
+                                builder
+                                    .metadata()
+                                    .row_group(rg_idx)
+                                    .column(col_idx)
+                                    .column_descr(),
+                            ),
+                        );
                         columns.entry(col_name).or_default().push(sbbf);
                     }
                     Ok(None) => {
@@ -226,7 +331,11 @@ impl BloomFilterSet {
             }
         }
 
-        Ok(Self { columns, byte_size })
+        Ok(Self {
+            columns,
+            encodings,
+            byte_size,
+        })
     }
 }
 
@@ -257,6 +366,7 @@ impl CacheableIndex for BloomFilterSet {
         })?;
 
         let mut columns: HashMap<String, Vec<Sbbf>> = HashMap::new();
+        let mut encodings: HashMap<String, ValueEncoding> = HashMap::new();
         let mut byte_size: usize = 0;
         // Track columns with read errors — these must be excluded entirely
         // to prevent `is_absent` from claiming "absent from all row groups"
@@ -273,6 +383,8 @@ impl CacheableIndex for BloomFilterSet {
                 match Sbbf::read_from_column_chunk(col_meta, &bloom_file) {
                     Ok(Some(sbbf)) => {
                         byte_size += sbbf.num_blocks() * 32;
+                        encodings
+                            .insert(col_name.clone(), ValueEncoding::of(col_meta.column_descr()));
                         columns.entry(col_name).or_default().push(sbbf);
                     }
                     Ok(None) => {
@@ -301,7 +413,11 @@ impl CacheableIndex for BloomFilterSet {
             }
         }
 
-        Ok(Self { columns, byte_size })
+        Ok(Self {
+            columns,
+            encodings,
+            byte_size,
+        })
     }
 
     fn estimated_byte_size(&self) -> usize {
@@ -948,6 +1064,141 @@ mod tests {
                 assert!(!old.can_prune(&present));
                 assert!(!new.can_prune(&present));
             }
+        }
+    }
+
+    /// FLA-219: the probe must hash what the Parquet writer hashed. One file
+    /// with every bloom-eligible physical encoding, a present value above the
+    /// signed range for the unsigned columns, and a value that is truly absent.
+    #[test]
+    fn typed_literal_probe_matches_writer_hash_for_every_encoding() {
+        use datafusion::arrow::array::{
+            ArrayRef, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array, StringArray,
+            UInt8Array, UInt32Array, UInt64Array,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        const BIG: i64 = 435_090_932_899_640_449;
+        let columns: Vec<(&str, DataType, ArrayRef)> = vec![
+            (
+                "i16",
+                DataType::Int16,
+                Arc::new(Int16Array::from(vec![-3, 300])),
+            ),
+            (
+                "u8",
+                DataType::UInt8,
+                Arc::new(UInt8Array::from(vec![7, 250])),
+            ),
+            (
+                "i32",
+                DataType::Int32,
+                Arc::new(Int32Array::from(vec![-1, i32::MAX])),
+            ),
+            (
+                "u32",
+                DataType::UInt32,
+                Arc::new(UInt32Array::from(vec![1, u32::MAX])),
+            ),
+            (
+                "i64",
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![BIG, -BIG])),
+            ),
+            (
+                "u64",
+                DataType::UInt64,
+                Arc::new(UInt64Array::from(vec![5, u64::MAX])),
+            ),
+            (
+                "d32",
+                DataType::Date32,
+                Arc::new(Date32Array::from(vec![19_000, 19_001])),
+            ),
+            (
+                "f64",
+                DataType::Float64,
+                Arc::new(Float64Array::from(vec![0.0, 1.5])),
+            ),
+            (
+                "s",
+                DataType::Utf8,
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+            ),
+        ];
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|(n, t, _)| Field::new(*n, t.clone(), false))
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            columns.iter().map(|(_, _, a)| Arc::clone(a)).collect(),
+        )
+        .expect("batch");
+        let tmp = TempDir::new().expect("tmp");
+        let path = tmp.path().join("t.parquet");
+        let props = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).expect("create"),
+            schema,
+            Some(props),
+        )
+        .expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+
+        let set = <BloomFilterSet as CacheableIndex>::load_from_path(&path).expect("load");
+        let present: [(&str, &str); 11] = [
+            ("i16", "300"),
+            ("u8", "250"),
+            ("i32", "2147483647"),
+            ("u32", "4294967295"),
+            ("i64", "435090932899640449"),
+            ("u64", "18446744073709551615"),
+            ("s", "beta"),
+            ("i64", "-435090932899640449"),
+            // Date32 is INT32 physical and probed with its 4-byte value.
+            ("d32", "19001"),
+            ("u64", "5"),
+            ("u32", "1"),
+        ];
+        for (col, lit) in present {
+            assert!(!set.is_literal_absent(col, lit), "{col}={lit} is present");
+        }
+        let absent: [(&str, &str); 7] = [
+            ("i16", "301"),
+            ("i32", "12345"),
+            ("u32", "2"),
+            ("i64", "435090932899640450"),
+            ("u64", "6"),
+            ("s", "gamma"),
+            ("d32", "19002"),
+        ];
+        for (col, lit) in absent {
+            assert!(set.is_literal_absent(col, lit), "{col}={lit} is absent");
+        }
+        // A literal that cannot be a value of the column, or a column whose
+        // hashed bytes a text literal cannot reproduce (floats: +0.0/-0.0/NaN),
+        // proves nothing. This is correct behaviour, not a fallback: "cannot
+        // prove absent" must never prune a segment. (`f64=2.5` is truly absent
+        // yet must still not be reported absent.)
+        for (col, lit) in [
+            ("i16", "99999999999"),
+            ("i32", "not-a-number"),
+            ("u64", "-1"),
+            ("f64", "2.5"),
+        ] {
+            assert!(
+                !set.is_literal_absent(col, lit),
+                "{col}={lit} proves nothing"
+            );
         }
     }
 }
