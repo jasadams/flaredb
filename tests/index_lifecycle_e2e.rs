@@ -813,6 +813,7 @@ async fn flush_with_star_tree_config_builds_index_inline() {
         0,
         0,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush should succeed")
@@ -886,6 +887,7 @@ async fn flush_without_star_tree_config_skips_index() {
         0,
         0,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush should succeed")
@@ -1386,6 +1388,7 @@ async fn flush_with_inverted_index_then_query() {
         0,
         0,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush should succeed")
@@ -1406,6 +1409,7 @@ async fn flush_with_inverted_index_then_query() {
         0,
         1,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush should succeed")

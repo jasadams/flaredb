@@ -9,8 +9,6 @@ use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringBitmap;
 
 use crate::column_cache::DecodedColumnCache;
-use crate::cube_index::CUBE_INDEX_FILENAME;
-use crate::cube_index::query::CubeQuerier;
 use crate::index_cache::{
     BloomFilterCache, InvertedIndexCache, RangeIndexCache, StarTreeIndexCache,
 };
@@ -48,7 +46,6 @@ struct PreparedColumnCounts {
     star_legacy: Option<HashSet<String>>,
     star_generation: Option<crate::index_cache::IndexFileGeneration>,
     raw: RawCountProofs,
-    cube: Option<Arc<crate::cube_index::capabilities::CubeCountSnapshot>>,
 }
 
 // ─── ParquetSegment ─────────────────────────────────────────────────────
@@ -79,18 +76,11 @@ pub struct ParquetSegment {
     /// Per-segment handle for accessing all index types (star-tree,
     /// inverted, bloom) through shared LRU caches.
     indexes: SegmentIndexes,
-    /// Cube index config. When present with a cube.parquet file on disk,
-    /// the segment can answer queries via the cube index path.
-    cube_index_config: Option<StarTreeConfig>,
     /// Whether a star-tree index file exists on disk at construction time.
     /// Cached here to avoid a filesystem stat syscall on every query.
     has_star_tree_file: bool,
-    /// Whether a cube index file exists on disk at construction time.
-    /// Cached to avoid a filesystem stat syscall on every query.
-    has_cube_index_file: bool,
     /// Prepared COUNT(column) capabilities, without retaining an index outside its LRU budget.
     prepared_star_counts: Arc<RwLock<Option<PreparedColumnCounts>>>,
-    cube_count_capabilities: Arc<crate::cube_index::capabilities::CubeCountCapabilities>,
     /// Whether a data.parquet file exists on disk at construction time.
     /// Cached to avoid a filesystem stat syscall on every query.
     has_parquet_file: bool,
@@ -172,8 +162,6 @@ impl std::fmt::Debug for ParquetSegment {
             .field("star_tree_config", &self.star_tree_config)
             .field("indexes", &self.indexes)
             .field("has_star_tree_file", &self.has_star_tree_file)
-            .field("cube_index_config", &self.cube_index_config)
-            .field("has_cube_index", &self.has_cube_index_file)
             .field("has_parquet_file", &self.has_parquet_file)
             .field("has_validity_bitmap", &self.valid_doc_ids.is_some())
             .field("catalog_row_count", &self.catalog_row_count)
@@ -213,25 +201,6 @@ impl ParquetSegment {
         valid_doc_ids: Option<RoaringBitmap>,
         catalog_row_count: usize,
     ) -> Self {
-        Self::with_cube_config(
-            segment_dir,
-            schema,
-            star_tree_config,
-            None,
-            valid_doc_ids,
-            catalog_row_count,
-        )
-    }
-
-    #[must_use]
-    pub fn with_cube_config(
-        segment_dir: PathBuf,
-        schema: SchemaRef,
-        star_tree_config: Option<StarTreeConfig>,
-        cube_index_config: Option<StarTreeConfig>,
-        valid_doc_ids: Option<RoaringBitmap>,
-        catalog_row_count: usize,
-    ) -> Self {
         let (index_generation, index_directory_handle) = capture_index_directory(&segment_dir);
         let local_generation = (true).then(|| {
             crate::file_lifetime::local_generation(&segment_dir.join("data.parquet"))
@@ -239,8 +208,6 @@ impl ParquetSegment {
         });
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
-        let has_cube_index_file =
-            cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
         let has_parquet_file = segment_dir.join("data.parquet").exists();
 
         // For the non-cache (test/eager) path, create unbounded caches
@@ -284,11 +251,8 @@ impl ParquetSegment {
             schema,
             star_tree_config,
             indexes,
-            cube_index_config,
             has_star_tree_file,
-            has_cube_index_file,
             prepared_star_counts: Arc::new(RwLock::new(None)),
-            cube_count_capabilities: Arc::default(),
             has_parquet_file,
             valid_doc_ids: valid_doc_ids.map(|bm| Arc::new(RwLock::new(bm))),
             index_validity_source: None,
@@ -321,7 +285,6 @@ impl ParquetSegment {
         segment_dir: PathBuf,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
-        cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
         catalog_row_count: usize,
         star_tree_cache: Arc<StarTreeIndexCache>,
@@ -333,7 +296,6 @@ impl ParquetSegment {
             segment_dir,
             schema,
             star_tree_config,
-            cube_index_config,
             valid_doc_ids,
             catalog_row_count,
             star_tree_cache,
@@ -361,7 +323,6 @@ impl ParquetSegment {
         segment_dir: PathBuf,
         schema: SchemaRef,
         star_tree_config: Option<StarTreeConfig>,
-        cube_index_config: Option<StarTreeConfig>,
         valid_doc_ids: Option<Arc<RwLock<RoaringBitmap>>>,
         catalog_row_count: usize,
         star_tree_cache: Arc<StarTreeIndexCache>,
@@ -382,8 +343,6 @@ impl ParquetSegment {
         });
         let has_star_tree_file =
             star_tree_config.is_some() && segment_dir.join(STAR_TREE_INDEX_FILENAME).exists();
-        let has_cube_index_file =
-            cube_index_config.is_some() && segment_dir.join(CUBE_INDEX_FILENAME).exists();
         // Remote segments have no local Parquet file.
         let has_parquet_file =
             parquet_location.is_none() && segment_dir.join("data.parquet").exists();
@@ -418,11 +377,8 @@ impl ParquetSegment {
             schema,
             star_tree_config,
             indexes,
-            cube_index_config,
             has_star_tree_file,
-            has_cube_index_file,
             prepared_star_counts: Arc::new(RwLock::new(None)),
-            cube_count_capabilities: Arc::default(),
             has_parquet_file,
             valid_doc_ids,
             index_validity_source: None,
@@ -684,36 +640,18 @@ impl ParquetSegment {
         let star_legacy = index
             .as_ref()
             .map(|index| index.legacy_count_columns.clone());
-        let cube_covered = self.has_cube_index_file
-            && self
-                .cube_index_config
-                .as_ref()
-                .is_some_and(|config| crate::star_tree::serve::all_aggs_covered(request, config));
-        let cube = if cube_covered {
-            Some(self.cube_count_capabilities.prepare(
-                &self.segment_dir.join(CUBE_INDEX_FILENAME),
-                request,
-                &HashSet::new(),
-            )?)
-        } else {
-            None
-        };
         let legacy_requested = request.aggregates.iter().any(|aggregate| {
             aggregate.function == crate::segment_query::AggFunction::Count
                 && star_legacy
                     .as_ref()
                     .is_some_and(|legacy| legacy.contains(&aggregate.column))
-        }) || match &cube {
-            Some(cube) => !cube.supports(request, &HashSet::new())?,
-            None => false,
-        };
+        });
         let mut raw = if legacy_requested {
             self.capture_raw_count_proofs()?
         } else {
             RawCountProofs::default()
         };
         if !raw.columns.is_empty() {
-            let cube_generation = cube.as_ref().map(|cube| cube.generation().clone());
             let binding_matches = crate::file_lifetime::with_local_mutation(|| {
                 let raw_matches = raw.lease.as_ref().is_none_or(|lease| {
                     let path = self
@@ -729,13 +667,7 @@ impl ParquetSegment {
                     )
                     .is_ok_and(|actual| actual == *expected)
                 });
-                let cube_matches = cube_generation.as_ref().is_none_or(|expected| {
-                    crate::index_cache::IndexFileGeneration::read(
-                        &self.segment_dir.join(CUBE_INDEX_FILENAME),
-                    )
-                    .is_ok_and(|actual| actual == *expected)
-                });
-                Ok(raw_matches && star_matches && cube_matches)
+                Ok(raw_matches && star_matches)
             })?;
             if !binding_matches {
                 raw.columns.clear();
@@ -749,7 +681,6 @@ impl ParquetSegment {
                 star_legacy,
                 star_generation,
                 raw,
-                cube,
             });
         Ok(())
     }
@@ -789,84 +720,6 @@ impl ParquetSegment {
                     })
                 })
             })
-    }
-
-    fn can_use_cube_index(&self, request: &AggregationRequest) -> bool {
-        if self.has_invalidated_rows() {
-            return false;
-        }
-
-        if !request.range_predicates.is_empty() {
-            return false;
-        }
-
-        if !request.exclusion_predicates.is_empty() {
-            return false;
-        }
-
-        let Some(config) = &self.cube_index_config else {
-            return false;
-        };
-
-        if !self.has_cube_index_file {
-            return false;
-        }
-
-        (!request.has_column_count()
-            || self.prepared_star_counts.read().is_ok_and(|prepared| {
-                prepared.as_ref().is_some_and(|prepared| {
-                    prepared.cube.as_ref().is_some_and(|cube| {
-                        matches!(cube.supports(request, &prepared.raw.columns), Ok(true))
-                    })
-                })
-            }))
-            && crate::star_tree::serve::all_aggs_covered(request, config)
-            && crate::star_tree::serve::all_group_by_covered(request, config)
-            && crate::star_tree::serve::all_predicates_covered(request, config)
-    }
-
-    fn query_via_cube(&self, request: &AggregationRequest) -> Result<RecordBatch> {
-        let input = self
-            .cube_index_info(request)
-            .context("cube input no longer eligible")?;
-        let (lease, ()) = crate::file_lifetime::acquire_local_snapshot(&input.path, |_| {
-            self.validate_index_generation()?;
-            Ok(())
-        })?;
-        CubeQuerier::query_with_count_proofs(
-            lease.path().context("missing cube lease path")?,
-            request,
-            &input.dimensions,
-            &input.count_proofs,
-        )
-    }
-
-    async fn query_via_cube_async(
-        &self,
-        request: &AggregationRequest,
-        execution: Option<&crate::query_exec::ScanExecutionContext>,
-    ) -> Result<RecordBatch> {
-        let input = self
-            .cube_index_info(request)
-            .context("cube input no longer eligible")?;
-        let segment = self.clone();
-        let path = input.path.clone();
-        let lease = tokio::task::spawn_blocking(move || {
-            segment.check_lifetime()?;
-            crate::file_lifetime::acquire_local_snapshot(&path, |_| {
-                segment.validate_index_generation()
-            })
-            .map(|(lease, ())| lease)
-        })
-        .await??;
-        CubeQuerier::query_async_with_count_proofs(
-            lease.path().context("missing cube lease path")?,
-            request,
-            &input.dimensions,
-            execution,
-            &input.count_proofs,
-        )
-        .await
     }
 
     /// Whether a star-tree index is available for this segment.
@@ -1265,9 +1118,7 @@ impl Segment for ParquetSegment {
         execution: &crate::query_exec::ScanExecutionContext,
     ) -> Result<RecordBatch> {
         self.prepare_column_counts_async(request).await?;
-        if self.can_use_cube_index(request) && self.star_tree_request(request).is_none() {
-            self.query_via_cube_async(request, Some(execution)).await
-        } else if self.can_use_index(request) {
+        if self.can_use_index(request) {
             self.query_async(request).await
         } else {
             self.query_via_scan_with_execution(request, Some(execution))
@@ -1305,13 +1156,7 @@ impl Segment for ParquetSegment {
     fn query_prepared_index(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         self.check_lifetime()?;
         let result = self.star_tree_request(request).map_or_else(
-            || {
-                if self.can_use_cube_index(request) {
-                    self.query_via_cube(request)
-                } else {
-                    Err(crate::segment_query::IndexSnapshotUnavailable.into())
-                }
-            },
+            || Err(crate::segment_query::IndexSnapshotUnavailable.into()),
             |request| self.query_star_tree(&request),
         );
         self.check_lifetime()?;
@@ -1323,18 +1168,15 @@ impl Segment for ParquetSegment {
     }
 
     fn can_use_index(&self, request: &AggregationRequest) -> bool {
-        self.star_tree_request(request).is_some() || self.can_use_cube_index(request)
+        self.star_tree_request(request).is_some()
     }
 
     fn index_storage_available(&self, request: &AggregationRequest) -> bool {
         crate::file_lifetime::with_local_mutation(|| {
             Ok(!self.index_has_invalidated_rows()
                 && self.index_generation_matches()
-                && if self.star_tree_request(request).is_some() {
-                    self.segment_dir.join(STAR_TREE_INDEX_FILENAME).is_file()
-                } else {
-                    self.segment_dir.join(CUBE_INDEX_FILENAME).is_file()
-                })
+                && self.star_tree_request(request).is_some()
+                && self.segment_dir.join(STAR_TREE_INDEX_FILENAME).is_file())
         })
         .unwrap_or(false)
     }
@@ -1342,15 +1184,13 @@ impl Segment for ParquetSegment {
     /// Async query: the Parquet-scan branch is awaited directly (no
     /// `block_on`), so the query fan-out can run many segment scans
     /// concurrently and overlap their S3 read latency. The index branches
-    /// (star-tree / cube) are CPU-bound and run inline.
+    /// (star-tree) are CPU-bound and run inline.
     async fn query_async(&self, request: &AggregationRequest) -> Result<RecordBatch> {
         self.prepare_column_counts_async(request).await?;
         if let Some(st_request) = self.star_tree_request(request) {
             let segment = self.clone();
             let request = st_request.into_owned();
             tokio::task::spawn_blocking(move || segment.query_star_tree(&request)).await?
-        } else if self.can_use_cube_index(request) {
-            self.query_via_cube_async(request, None).await
         } else {
             self.query_via_scan_async(request).await
         }
@@ -1387,9 +1227,6 @@ impl Segment for ParquetSegment {
                 );
             }
             self.query_star_tree(&st_request)
-        } else if self.can_use_cube_index(request) {
-            tracing::debug!(segment = %seg_name, "cube index");
-            self.query_via_cube(request)
         } else {
             tracing::debug!(segment = %seg_name, "parquet scan");
             self.query_via_scan(request)
@@ -1423,46 +1260,6 @@ impl Segment for ParquetSegment {
         } else {
             None
         }
-    }
-
-    fn cube_index_info(
-        &self,
-        request: &AggregationRequest,
-    ) -> Option<crate::segment_query::CubeIndexInfo> {
-        if !self.can_use_cube_index(request) {
-            return None;
-        }
-        let dimensions = self
-            .cube_index_config
-            .as_ref()?
-            .dimensions_split_order
-            .clone();
-        if !request.has_column_count() {
-            return Some(crate::segment_query::CubeIndexInfo::new(
-                self.segment_dir.join(CUBE_INDEX_FILENAME),
-                dimensions,
-            ));
-        }
-        let prepared = self.prepared_star_counts.read().ok()?;
-        let selected = prepared.as_ref()?;
-        let cube = selected.cube.as_ref()?;
-        if !cube.supports(request, &selected.raw.columns).ok()? {
-            return None;
-        }
-        let lease = cube.lease();
-        let path = lease.path()?.to_path_buf();
-        let mut leases = vec![lease];
-        if let Some(raw_lease) = &selected.raw.lease {
-            leases.push(Arc::clone(raw_lease));
-        }
-        let count_proofs = selected.raw.columns.clone();
-        drop(prepared);
-        Some(crate::segment_query::CubeIndexInfo {
-            path,
-            dimensions,
-            leases,
-            count_proofs,
-        })
     }
 
     fn build_filter(&self, request: &AggregationRequest) -> Option<Box<dyn IndexFilter>> {
@@ -1740,7 +1537,7 @@ impl ParquetSegment {
     /// Returns the request as-is when it already qualifies for the
     /// star-tree, or a simplified copy with vacuously-true non-dimension
     /// range predicates removed when THAT qualifies. Returns `None` when the
-    /// segment must answer the original request another way (cube or scan).
+    /// segment must answer the original request another way (scan).
     ///
     /// Both [`Segment::can_use_index`] and [`Segment::query`] route through
     /// this method, so plan-time classification and execution always agree.
@@ -2090,7 +1887,6 @@ impl ParquetSegment {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::prelude::*;
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Array, AsArray, Int64Array};
@@ -2130,7 +1926,6 @@ mod tests {
         let segment = ParquetSegment::with_index_cache_and_location(
             sidecars,
             schema,
-            None,
             None,
             None,
             1,
@@ -3125,7 +2920,6 @@ mod tests {
             Arc::clone(&schema),
             None,
             None,
-            None,
             6,
             Arc::new(crate::index_cache::StarTreeIndexCache::new(usize::MAX)),
             None,
@@ -3780,397 +3574,6 @@ mod tests {
         );
     }
 
-    // ─── Cube index helper ─────────────────────────────────────────────
-
-    use crate::cube_index::builder::CubeIndexBuilder;
-
-    async fn build_cube_for_segment(segment_dir: &std::path::Path, config: &StarTreeConfig) {
-        let parquet_path = segment_dir.join("data.parquet");
-        let ctx = SessionContext::new();
-        let batches = ctx
-            .read_parquet(
-                parquet_path.to_str().unwrap(),
-                ParquetReadOptions::default(),
-            )
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-
-        let cube_batch = CubeIndexBuilder::build(&batches, config).unwrap();
-
-        let cube_path = segment_dir.join(crate::cube_index::CUBE_INDEX_FILENAME);
-        let file = std::fs::File::create(&cube_path).unwrap();
-        let mut writer =
-            datafusion::parquet::arrow::ArrowWriter::try_new(file, cube_batch.schema(), None)
-                .unwrap();
-        writer.write(&cube_batch).unwrap();
-        writer.close().unwrap();
-    }
-
-    async fn setup_cube_segment() -> (TempDir, PathBuf, SchemaRef, StarTreeConfig) {
-        let tmp = TempDir::new().expect("create temp dir");
-        let data_dir = tmp.path().join("data");
-        let csv_dir = tmp.path().join("csvs");
-        std::fs::create_dir_all(&csv_dir).expect("create csv dir");
-
-        let csv_path = write_test_csv(&csv_dir);
-
-        let (schema, seg_meta) = write_segment(
-            &csv_path, "cities", &data_dir, None, None, None, None, None, None,
-        )
-        .await
-        .expect("write_segment should succeed");
-
-        let segment_dir = data_dir.join("tables").join("cities").join(&seg_meta.id);
-        let config = test_star_tree_config();
-
-        build_cube_for_segment(&segment_dir, &config).await;
-
-        (tmp, segment_dir, schema, config)
-    }
-
-    // ─── Cube index query tests ────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_can_use_index_returns_true_when_covered() {
-        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
-        let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        assert!(
-            segment.can_use_index(&request),
-            "should use cube index when it covers the request"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_query_group_by_country() {
-        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
-        let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let result = segment.query(&request).expect("cube query should succeed");
-
-        assert_eq!(result.num_rows(), 3, "should return 3 countries");
-
-        let countries = extract_string_values(result.column(0).as_ref());
-        let pops = extract_i64_values(result.column(1).as_ref());
-
-        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(pops).collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-
-        assert_eq!(
-            rows,
-            vec![
-                ("DE".to_owned(), 5_200_000),
-                ("JP".to_owned(), 14_000_000),
-                ("US".to_owned(), 14_700_000),
-            ],
-            "cube query GROUP BY country should return correct results"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_query_with_predicate() {
-        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
-        let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![EqualityPredicate {
-                column: "country".to_owned(),
-                value: "US".to_owned(),
-            }],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let result = segment.query(&request).expect("cube query should succeed");
-
-        assert_eq!(result.num_rows(), 1, "should return a single row");
-        let pops = extract_i64_values(result.column(0).as_ref());
-        assert_eq!(
-            pops[0], 14_700_000,
-            "US total population should be 14,700,000"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_query_total() {
-        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
-        let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![
-                AggregateExpr {
-                    column: "population".to_owned(),
-                    function: AggFunction::Sum,
-                },
-                AggregateExpr {
-                    column: "*".to_owned(),
-                    function: AggFunction::Count,
-                },
-            ],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let result = segment.query(&request).expect("cube query should succeed");
-
-        assert_eq!(result.num_rows(), 1, "should return 1 row");
-        let pops = extract_i64_values(result.column(0).as_ref());
-        let counts = extract_i64_values(result.column(1).as_ref());
-
-        assert_eq!(pops[0], 33_900_000, "total population should be 33,900,000");
-        assert_eq!(counts[0], 6, "total count should be 6");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_count_star_group_by() {
-        let (_tmp, segment_dir, schema, config) = setup_cube_segment().await;
-        let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, Some(config), None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "*".to_owned(),
-                function: AggFunction::Count,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let result = segment.query(&request).expect("cube query should succeed");
-
-        let countries = extract_string_values(result.column(0).as_ref());
-        let counts = extract_i64_values(result.column(1).as_ref());
-
-        let mut rows: Vec<(String, i64)> = countries.into_iter().zip(counts).collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-
-        assert_eq!(
-            rows,
-            vec![
-                ("DE".to_owned(), 2),
-                ("JP".to_owned(), 1),
-                ("US".to_owned(), 3),
-            ],
-            "cube COUNT(*) GROUP BY country should match"
-        );
-    }
-
-    // ─── Cube vs star-tree cross-validation ────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_and_star_tree_return_same_group_by_results() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-
-        // Build cube index alongside the star-tree
-        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
-
-        let star_tree_segment = ParquetSegment::new(
-            segment_dir.clone(),
-            Arc::clone(&schema),
-            config.clone(),
-            None,
-            0,
-        );
-        let cube_segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let star_result = star_tree_segment.query(&request).expect("star-tree query");
-        let cube_result = cube_segment.query(&request).expect("cube query");
-
-        let star_rows = extract_sorted_string_i64(&star_result);
-        let cube_rows = extract_sorted_string_i64(&cube_result);
-
-        assert_eq!(
-            star_rows, cube_rows,
-            "star-tree and cube should return identical GROUP BY results"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_and_star_tree_return_same_total() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
-
-        let star_tree_segment = ParquetSegment::new(
-            segment_dir.clone(),
-            Arc::clone(&schema),
-            config.clone(),
-            None,
-            0,
-        );
-        let cube_segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: vec![
-                AggregateExpr {
-                    column: "population".to_owned(),
-                    function: AggFunction::Sum,
-                },
-                AggregateExpr {
-                    column: "*".to_owned(),
-                    function: AggFunction::Count,
-                },
-            ],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let star_result = star_tree_segment.query(&request).expect("star-tree query");
-        let cube_result = cube_segment.query(&request).expect("cube query");
-
-        let star_pop = extract_i64_values(star_result.column(0).as_ref());
-        let cube_pop = extract_i64_values(cube_result.column(0).as_ref());
-        assert_eq!(
-            star_pop[0], cube_pop[0],
-            "total population should match between star-tree and cube"
-        );
-
-        let star_count = extract_i64_values(star_result.column(1).as_ref());
-        let cube_count = extract_i64_values(cube_result.column(1).as_ref());
-        assert_eq!(
-            star_count[0], cube_count[0],
-            "total count should match between star-tree and cube"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cube_and_star_tree_return_same_filtered_results() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
-
-        let star_tree_segment = ParquetSegment::new(
-            segment_dir.clone(),
-            Arc::clone(&schema),
-            config.clone(),
-            None,
-            0,
-        );
-        let cube_segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, None, config, None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec!["city".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![EqualityPredicate {
-                column: "country".to_owned(),
-                value: "US".to_owned(),
-            }],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        let star_result = star_tree_segment.query(&request).expect("star-tree query");
-        let cube_result = cube_segment.query(&request).expect("cube query");
-
-        let star_rows = extract_sorted_string_i64(&star_result);
-        let cube_rows = extract_sorted_string_i64(&cube_result);
-
-        assert_eq!(
-            star_rows, cube_rows,
-            "star-tree and cube should return identical filtered results"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn star_tree_preferred_over_cube_when_both_available() {
-        let (_tmp, segment_dir, schema, config) = setup_segment(true).await;
-        build_cube_for_segment(&segment_dir, config.as_ref().unwrap()).await;
-
-        let segment =
-            ParquetSegment::with_cube_config(segment_dir, schema, config.clone(), config, None, 0);
-
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-
-        assert!(
-            segment.can_use_star_tree(&request),
-            "star-tree should be available"
-        );
-        assert!(
-            segment.can_use_cube_index(&request),
-            "cube should be available"
-        );
-        assert!(
-            segment.can_use_index(&request),
-            "should be able to use index"
-        );
-
-        let result = segment.query(&request).expect("query should succeed");
-        let rows = extract_sorted_string_i64(&result);
-        assert_eq!(
-            rows,
-            vec![
-                ("DE".to_owned(), 5_200_000),
-                ("JP".to_owned(), 14_000_000),
-                ("US".to_owned(), 14_700_000),
-            ],
-            "should return correct results regardless of which index is used"
-        );
-    }
-
     // ─── Lazy-loaded (index cache) tests ──────────────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4186,7 +3589,6 @@ mod tests {
             segment_dir,
             schema,
             config,
-            None,
             None,
             0,
             Arc::clone(&cache),
@@ -4256,7 +3658,6 @@ mod tests {
             segment_dir,
             schema,
             config,
-            None,
             None,
             0,
             Arc::clone(&cache),
@@ -4384,7 +3785,6 @@ mod tests {
             seg_dir_a.clone(),
             Arc::clone(&schema_a),
             config_a.clone(),
-            None,
             None,
             0,
             Arc::clone(&cache),
@@ -4901,7 +4301,6 @@ mod tests {
             schema,
             None,
             None,
-            None,
             6,
             Arc::new(StarTreeIndexCache::new(0)),
             Some(Arc::clone(&inverted_cache)),
@@ -5064,549 +4463,6 @@ mod tests {
             !segment.can_prune(&request),
             "can_prune must NOT check validity bitmap — all-dead-rows \
              segment should NOT be pruned (by design)"
-        );
-    }
-
-    async fn assert_direct_cube_worker_context(
-        segment: &ParquetSegment,
-        execution: &crate::query_exec::ScanExecutionContext,
-    ) {
-        let context = crate::cube_index::query::cube_scan_context(Some(execution)).unwrap();
-        let actual = context.runtime_env();
-        assert!(Arc::ptr_eq(&actual, &execution.runtime));
-        assert!(Arc::ptr_eq(
-            &actual.memory_pool,
-            &execution.runtime.memory_pool
-        ));
-        assert!(Arc::ptr_eq(
-            &actual.disk_manager,
-            &execution.runtime.disk_manager
-        ));
-        assert_eq!(context.copied_config().batch_size(), 1);
-        assert_eq!(context.copied_config().target_partitions(), 1);
-        let batches = context
-            .read_parquet(
-                segment
-                    .segment_dir
-                    .join(CUBE_INDEX_FILENAME)
-                    .to_str()
-                    .unwrap(),
-                ParquetReadOptions::default(),
-            )
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert!(
-            batches.len() > 1,
-            "actual supplied-context cube reader produces multiple batches"
-        );
-        assert!(
-            batches.iter().all(|batch| batch.num_rows() == 1),
-            "worker batch size reaches physical cube reads"
-        );
-    }
-
-    async fn verify_direct_cube_uses_supplied_worker_execution_on_single_thread() {
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-
-        let (_temporary, directory, schema, config) = setup_cube_segment().await;
-        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
-            4 * 1024 * 1024,
-        ));
-        let segment =
-            ParquetSegment::with_cube_config(directory, schema, None, Some(config), None, 6)
-                .with_column_cache(Arc::clone(&cache));
-        let request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![AggregateExpr {
-                column: "population".to_owned(),
-                function: AggFunction::Sum,
-            }],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-        assert!(segment.can_use_cube_index(&request));
-        assert!(segment.star_tree_request(&request).is_none());
-        let config = crate::default_session_config()
-            .with_target_partitions(1)
-            .with_batch_size(1)
-            .with_extension(Arc::clone(&cache));
-        let normal = SessionContext::new_with_config(config.clone());
-        let execution = crate::query_exec::ScanExecutionContext {
-            config: normal.copied_config(),
-            runtime: normal.runtime_env(),
-        };
-        let result = segment
-            .query_async_with_execution(&request, &execution)
-            .await
-            .unwrap();
-        assert_eq!(
-            extract_sorted_string_i64(&result),
-            vec![
-                ("DE".to_owned(), 5_200_000),
-                ("JP".to_owned(), 14_000_000),
-                ("US".to_owned(), 14_700_000),
-            ]
-        );
-        assert_eq!(
-            segment.native_scan_count(),
-            0,
-            "direct execution actually uses the cube artifact"
-        );
-        assert_eq!(
-            cache.stats().decoded_rows,
-            0,
-            "cube execution never decodes raw columns"
-        );
-
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024)))
-            .build_arc()
-            .unwrap();
-        let constrained = SessionContext::new_with_config_rt(config, runtime);
-        let execution = crate::query_exec::ScanExecutionContext {
-            config: constrained.copied_config(),
-            runtime: constrained.runtime_env(),
-        };
-        assert_direct_cube_worker_context(&segment, &execution).await;
-        let supplied = segment
-            .query_async_with_execution(&request, &execution)
-            .await
-            .unwrap();
-        assert_eq!(
-            extract_sorted_string_i64(&supplied),
-            extract_sorted_string_i64(&result)
-        );
-        assert_eq!(segment.native_scan_count(), 0);
-        assert_eq!(cache.stats().decoded_rows, 0);
-    }
-
-    #[test]
-    fn direct_cube_async_execution_honors_worker_resources_without_nested_blocking() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                verify_direct_cube_uses_supplied_worker_execution_on_single_thread(),
-            )
-            .await
-        });
-        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-        result.expect("direct cube async execution must complete on a single blocking worker");
-    }
-
-    async fn direct_cube_mixed_quote_fixture(
-        cache: &Arc<crate::column_cache::DecodedColumnCache>,
-    ) -> (TempDir, ParquetSegment) {
-        use datafusion::arrow::array::StringArray;
-        use datafusion::arrow::datatypes::{Field, Schema};
-        use parquet::arrow::ArrowWriter;
-
-        let temporary = TempDir::new().unwrap();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("country", DataType::Utf8, false),
-            Field::new("population", DataType::Int64, false),
-        ]));
-        let raw = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["O'Reilly", "O'Reilly", "Other"])),
-                Arc::new(Int64Array::from(vec![10, 20, 30])),
-            ],
-        )
-        .unwrap();
-        let mut writer = ArrowWriter::try_new(
-            std::fs::File::create(temporary.path().join("data.parquet")).unwrap(),
-            Arc::clone(&schema),
-            None,
-        )
-        .unwrap();
-        writer.write(&raw).unwrap();
-        writer.close().unwrap();
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["country".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "population".to_owned(),
-                functions: vec![
-                    AggregationFunction::Sum,
-                    AggregationFunction::DistinctCountHll,
-                ],
-            }],
-            max_leaf_records: 1,
-        };
-        build_cube_for_segment(temporary.path(), &config).await;
-        let segment = ParquetSegment::with_cube_config(
-            temporary.path().to_owned(),
-            schema,
-            None,
-            Some(config),
-            None,
-            3,
-        )
-        .with_column_cache(Arc::clone(cache));
-        (temporary, segment)
-    }
-
-    fn assert_direct_grouped_quote_totals(result: &RecordBatch) {
-        use datafusion::arrow::array::StringArray;
-
-        let countries = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let sums = result
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let counts = result
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let mut actual = (0..result.num_rows())
-            .map(|row| {
-                (
-                    countries.value(row).to_owned(),
-                    sums.value(row),
-                    counts.value(row),
-                )
-            })
-            .collect::<Vec<_>>();
-        actual.sort_unstable();
-        assert_eq!(
-            actual,
-            vec![("O'Reilly".to_owned(), 30, 2), ("Other".to_owned(), 30, 1)]
-        );
-    }
-
-    async fn verify_direct_cube_grouped_mixed_states_and_quoted_predicate() {
-        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
-            4 * 1024 * 1024,
-        ));
-        let (_temporary, segment) = direct_cube_mixed_quote_fixture(&cache).await;
-        let ctx = SessionContext::new_with_config(
-            crate::default_session_config()
-                .with_target_partitions(1)
-                .with_batch_size(1)
-                .with_extension(Arc::clone(&cache)),
-        );
-        let execution = crate::query_exec::ScanExecutionContext {
-            config: ctx.copied_config(),
-            runtime: ctx.runtime_env(),
-        };
-        let mut request = AggregationRequest {
-            group_by: vec!["country".to_owned()],
-            aggregates: vec![
-                AggregateExpr {
-                    column: "population".to_owned(),
-                    function: AggFunction::Sum,
-                },
-                AggregateExpr {
-                    column: "population".to_owned(),
-                    function: AggFunction::DistinctCountHll,
-                },
-            ],
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-        assert!(segment.can_use_cube_index(&request));
-        let raw = segment
-            .query_async_with_execution(&request, &execution)
-            .await
-            .unwrap();
-        let result = crate::segment_query::finalize_hll_columns(&raw, &request).unwrap();
-        assert_direct_grouped_quote_totals(&result);
-        request.group_by.clear();
-        request.predicates.push(EqualityPredicate {
-            column: "country".to_owned(),
-            value: "O'Reilly".to_owned(),
-        });
-        assert!(segment.can_use_cube_index(&request));
-        let raw_filtered = segment
-            .query_async_with_execution(&request, &execution)
-            .await
-            .unwrap();
-        let filtered = crate::segment_query::finalize_hll_columns(&raw_filtered, &request).unwrap();
-        assert_eq!(filtered.num_rows(), 1);
-        assert_eq!(
-            filtered
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            30
-        );
-        assert_eq!(
-            filtered
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            2
-        );
-        assert_eq!(
-            segment.native_scan_count(),
-            0,
-            "mixed and quoted requests remain direct cube execution"
-        );
-        assert_eq!(cache.stats().decoded_rows, 0);
-    }
-
-    #[test]
-    fn direct_cube_async_grouped_sum_hll_and_quoted_predicate_finish_with_single_blocking_worker() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                verify_direct_cube_grouped_mixed_states_and_quoted_predicate(),
-            )
-            .await
-        });
-        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-        result.expect(
-            "direct mixed cube execution must avoid nested blocking and preserve predicates",
-        );
-    }
-
-    async fn direct_float_cube_fixture(
-        cache: &Arc<crate::column_cache::DecodedColumnCache>,
-    ) -> (TempDir, ParquetSegment) {
-        use datafusion::arrow::array::{Float64Array, StringArray};
-        use datafusion::arrow::datatypes::{Field, Schema};
-        use parquet::arrow::ArrowWriter;
-
-        let temporary = TempDir::new().unwrap();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("Country", DataType::Utf8, false),
-            Field::new("value", DataType::Float64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["O'Reilly", "O'Reilly", "Other"])),
-                Arc::new(Float64Array::from(vec![1.25, 2.5, -0.5])),
-            ],
-        )
-        .unwrap();
-        let mut writer = ArrowWriter::try_new(
-            std::fs::File::create(temporary.path().join("data.parquet")).unwrap(),
-            Arc::clone(&schema),
-            None,
-        )
-        .unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let config = StarTreeConfig {
-            dimensions_split_order: vec!["Country".to_owned()],
-            metric_aggregations: vec![MetricAggregation {
-                column: "value".to_owned(),
-                functions: vec![
-                    AggregationFunction::Sum,
-                    AggregationFunction::Min,
-                    AggregationFunction::Max,
-                    AggregationFunction::DistinctCountHll,
-                ],
-            }],
-            max_leaf_records: 1,
-        };
-        build_cube_for_segment(temporary.path(), &config).await;
-        let segment = ParquetSegment::with_cube_config(
-            temporary.path().to_owned(),
-            schema,
-            None,
-            Some(config),
-            None,
-            3,
-        )
-        .with_column_cache(Arc::clone(cache));
-        (temporary, segment)
-    }
-
-    async fn assert_empty_direct_float_cube_schema(
-        segment: &ParquetSegment,
-        execution: &crate::query_exec::ScanExecutionContext,
-        request: &AggregationRequest,
-    ) {
-        let mut missing = request.clone();
-        missing.group_by = vec!["Country".to_owned()];
-        missing.predicates.push(EqualityPredicate {
-            column: "Country".to_owned(),
-            value: "missing".to_owned(),
-        });
-        assert!(segment.can_use_cube_index(&missing));
-        let empty = segment
-            .query_async_with_execution(&missing, execution)
-            .await
-            .unwrap();
-        assert_eq!(empty.num_rows(), 0);
-        let fields = empty.schema();
-        for (index, name, data_type) in [
-            (0, "Country", DataType::Utf8),
-            (1, "sum(value)", DataType::Float64),
-            (2, "min(value)", DataType::Float64),
-            (3, "max(value)", DataType::Float64),
-            (4, "distinctcounthll(value)", DataType::Binary),
-        ] {
-            assert_eq!(fields.field(index).name(), name);
-            assert_eq!(fields.field(index).data_type(), &data_type);
-        }
-        assert_eq!(
-            crate::segment_query::finalize_hll_columns(&empty, &missing)
-                .unwrap()
-                .num_rows(),
-            0
-        );
-    }
-
-    async fn assert_mixed_case_quoted_direct_float_cube(
-        segment: &ParquetSegment,
-        execution: &crate::query_exec::ScanExecutionContext,
-        request: &AggregationRequest,
-    ) {
-        use datafusion::arrow::array::Float64Array;
-
-        let mut quoted = request.clone();
-        quoted.group_by = vec!["Country".to_owned()];
-        quoted.predicates.push(EqualityPredicate {
-            column: "Country".to_owned(),
-            value: "O'Reilly".to_owned(),
-        });
-        let selected = segment
-            .query_async_with_execution(&quoted, execution)
-            .await
-            .unwrap();
-        assert_eq!(selected.num_rows(), 1);
-        assert_eq!(
-            selected
-                .column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::StringArray>()
-                .unwrap()
-                .value(0),
-            "O'Reilly"
-        );
-        assert_eq!(
-            selected
-                .column(1)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .unwrap()
-                .value(0)
-                .to_bits(),
-            3.75_f64.to_bits()
-        );
-        let selected = crate::segment_query::finalize_hll_columns(&selected, &quoted).unwrap();
-        assert_eq!(
-            selected
-                .column(4)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            2
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn direct_float_cube_preserves_sum_min_max_types_and_hll_sketch() {
-        use datafusion::arrow::array::{BinaryArray, Float64Array};
-
-        let cache = Arc::new(crate::column_cache::DecodedColumnCache::new(
-            4 * 1024 * 1024,
-        ));
-        let (_temporary, segment) = direct_float_cube_fixture(&cache).await;
-        let request = AggregationRequest {
-            group_by: vec![],
-            aggregates: [
-                AggFunction::Sum,
-                AggFunction::Min,
-                AggFunction::Max,
-                AggFunction::DistinctCountHll,
-            ]
-            .into_iter()
-            .map(|function| AggregateExpr {
-                column: "value".to_owned(),
-                function,
-            })
-            .collect(),
-            predicates: vec![],
-            range_predicates: vec![],
-            exclusion_predicates: vec![],
-        };
-        assert!(segment.can_use_cube_index(&request));
-        assert!(segment.star_tree_request(&request).is_none());
-        let ctx = SessionContext::new_with_config(
-            crate::default_session_config()
-                .with_batch_size(1)
-                .with_target_partitions(1)
-                .with_extension(Arc::clone(&cache)),
-        );
-        let execution = crate::query_exec::ScanExecutionContext {
-            config: ctx.copied_config(),
-            runtime: ctx.runtime_env(),
-        };
-        let raw = segment
-            .query_async_with_execution(&request, &execution)
-            .await
-            .unwrap();
-        for (column, expected) in [(0, 3.25_f64), (1, -0.5), (2, 2.5)] {
-            assert_eq!(raw.column(column).data_type(), &DataType::Float64);
-            assert_eq!(
-                raw.column(column)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap()
-                    .value(0)
-                    .to_bits(),
-                expected.to_bits()
-            );
-        }
-        let mut oracle = crate::hll::HyperLogLog::new(crate::hll::DEFAULT_LOG2M);
-        for value in ["1.25", "2.5", "-0.5"] {
-            oracle.insert_value(value);
-        }
-        assert_eq!(
-            raw.column(3)
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .unwrap()
-                .value(0),
-            oracle.serialize()
-        );
-        let final_result = crate::segment_query::finalize_hll_columns(&raw, &request).unwrap();
-        assert_eq!(
-            final_result
-                .column(3)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            3
-        );
-        assert_mixed_case_quoted_direct_float_cube(&segment, &execution, &request).await;
-        assert_empty_direct_float_cube_schema(&segment, &execution, &request).await;
-        assert_eq!(segment.native_scan_count(), 0);
-        assert_eq!(
-            cache.stats().decoded_rows,
-            0,
-            "fractional values use the genuine cube artifact"
         );
     }
 }

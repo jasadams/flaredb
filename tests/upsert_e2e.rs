@@ -487,6 +487,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         0,
         0,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush should succeed")
@@ -508,6 +509,7 @@ async fn overlapping_pk_segments_with_bitmap_filtering() {
         0,
         1,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush should succeed")
@@ -764,6 +766,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         0,
         10,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush batch 1 should succeed")
@@ -872,6 +875,7 @@ async fn bitmap_registry_invalidation_across_segments() {
         0,
         20,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush batch 2 should succeed")
@@ -1082,6 +1086,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         0,
         10,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush batch 1 should succeed")
@@ -1130,6 +1135,7 @@ async fn group_by_on_upsert_table_excludes_dead_rows() {
         0,
         20,
         None,
+        None, // iceberg_write
     )
     .await
     .expect("flush batch 2 should succeed")

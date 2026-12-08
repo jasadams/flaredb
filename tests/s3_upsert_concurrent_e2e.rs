@@ -157,6 +157,7 @@ async fn flush_segment_to_s3(
         partition,
         offset,
         Some(config),
+        None, // iceberg_write
     )
     .await
     .expect("flush_batches should succeed")

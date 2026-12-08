@@ -302,7 +302,7 @@ pub trait IndexCatalog: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Default)]
 struct TableIndexConfig {
     /// Whether the table has a star-tree config (gates star-tree resolution,
-    /// mirroring `with_cube_config`'s `star_tree_config.is_some()` check).
+    /// mirroring `ParquetSegment::new`'s `star_tree_config.is_some()` check).
     has_star_tree: bool,
     /// Inverted-index covered columns. `None` ⇒ unknown (pre-FLA-119
     /// always-probe); `Some` ⇒ the exact set (possibly empty).
@@ -407,7 +407,7 @@ impl ManifestIndexCatalog {
     /// sidecar-existence check.
     ///
     /// Only the star-tree is config-gated here, mirroring exactly the
-    /// `star_tree_config.is_some()` check in `ParquetSegment::with_cube_config`
+    /// `star_tree_config.is_some()` check in `ParquetSegment::new`
     /// (`has_star_tree_file = star_tree_config.is_some() && …exists()`). When the
     /// table is unregistered (`empty()` fallback), the star-tree is permitted so
     /// the eager accessor path — where star-tree-cache presence is the real
@@ -659,7 +659,7 @@ mod tests {
 
         // A table registered WITHOUT a star-tree config must not resolve the
         // star-tree sidecar even though the file exists on disk — mirroring the
-        // `star_tree_config.is_some()` gate in `with_cube_config`.
+        // `star_tree_config.is_some()` gate in `new`.
         let (_cat_tmp, cat) = catalog_with_cities();
         let table = cat.get_table("cities").expect("table present");
         let catalog = ManifestIndexCatalog::from_table("cities", table);

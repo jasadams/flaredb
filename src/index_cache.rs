@@ -919,7 +919,6 @@ mod tests {
             schema,
             Some(config),
             None,
-            None,
             0,
             Arc::clone(&cache),
             None,

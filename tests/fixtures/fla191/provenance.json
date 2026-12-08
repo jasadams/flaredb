@@ -6,8 +6,7 @@
   "source_sha256": {
     "src/star_tree/aggregate.rs": "e69ff94dd9bdb72877e66236fa9892d47264b69486232bbe3c35af9884022205",
     "src/star_tree/builder.rs": "108b474829821a27689aba94a395739b11c07da2b67c2d6890435551684432d0",
-    "src/star_tree/format.rs": "e759b3a4bcc5a8e03537e23b3c3bc1a0b9f5bf913b944354165a6b8a184ed93c",
-    "src/cube_index/builder.rs": "ee76c419b4ce78e0f3374c1ed5b337cffee64cd51947a19bd75fe73a555f8740"
+    "src/star_tree/format.rs": "e759b3a4bcc5a8e03537e23b3c3bc1a0b9f5bf913b944354165a6b8a184ed93c"
   },
   "config_hash": "8bfd74eccf648eb0ab9f547db40bf6bd3b766f71752da6560bb86c73864dbcce",
   "raw_sealed_oracle": {
@@ -29,14 +28,11 @@
     "distinct_session": 2
   },
   "known_legacy_errors": {
-    "star_tree_count_duration_ms": 2,
-    "cube_count_duration_ms": 2,
-    "cube_min_duration_ms": 0
+    "star_tree_count_duration_ms": 2
   },
   "artifact_sha256": {
     "config.json": "09a7d5529ec5026dd8efcffa6456df8fdb5f404d2f4350c074f13f2f74235616",
     "hot.csv": "f488fe85173ca4e355f3e3be861457a60da6ee2b804f191c0970cea13b97f601",
-    "legacy-cube.parquet": "ab47e2f7062db070f5cdabfd5d1f9abd00664150b5442bc0718340442c802722",
     "legacy-star-tree.idx": "ce6de8b5e6d37c456d6db9e6794e51d41af7b655413cc14e7c19c1b17ae7e971",
     "raw.parquet": "9755805b122f3a019666805e5344ec1902c66e525999545e9619d9b3f7fc26a3",
     "sealed.csv": "4854ad9c96e577faae1e3b4d953712ad3e2f465484c7223c4ffd0dd66391392e"

@@ -841,7 +841,6 @@ mod tests {
                 schema,
                 None,
                 None,
-                None,
                 4,
                 Arc::new(crate::index_cache::StarTreeIndexCache::new(0)),
                 None,
@@ -883,7 +882,6 @@ mod tests {
             crate::parquet_segment::ParquetSegment::with_index_cache_and_location(
                 directory.to_owned(),
                 schema,
-                None,
                 None,
                 None,
                 4,

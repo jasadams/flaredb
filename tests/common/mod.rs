@@ -1206,6 +1206,7 @@ pub async fn build_s3_plan_harness(
         0,
         0,
         Some(&config),
+        None, // iceberg_write
     )
     .await
     .expect("flush_batches should succeed")
@@ -1890,7 +1891,7 @@ pub async fn fla189_harness(hot: &str, managed: bool, partial: bool) -> Optimiza
 }
 
 // ---------------------------------------------------------------------------
-// Shared test data: FLA-191 clickstream-shaped fixture (legacy cube tests)
+// Shared test data: FLA-191 clickstream-shaped fixture (legacy star-tree tests)
 // ---------------------------------------------------------------------------
 
 pub const FLA191_SEALED: &str = "country,device,browser,page_url,duration_ms,session\nUS,mobile,Chrome,/a,10,a\nUS,mobile,Chrome,/b,,a\n";
@@ -1935,23 +1936,6 @@ pub fn install_legacy_star_tree_index(h: &OptimizationTestHarness) {
         .join(id)
         .join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME);
     std::fs::copy(fla191_fixture("legacy-star-tree.idx"), path).unwrap();
-}
-
-/// Replace segment 0's star-tree index with the legacy cube index — the
-/// FLA-191 cube-min diagnostic: a legacy cube index cannot certify MIN
-/// semantics, so the native planner must fall back to the raw reader.
-pub fn install_legacy_cube_index(h: &OptimizationTestHarness) {
-    let id = h.catalog.read().unwrap().get_table("t").unwrap().segments()[0]
-        .id
-        .clone();
-    let directory = h.tmp_dir.path().join("data/tables/t").join(id);
-    std::fs::remove_file(directory.join(rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME))
-        .unwrap();
-    std::fs::copy(
-        fla191_fixture("legacy-cube.parquet"),
-        directory.join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
-    )
-    .unwrap();
 }
 
 /// Install the mixed legacy pair on table `t`: segment 0's legacy index
@@ -2000,19 +1984,6 @@ pub async fn build_fla191_legacy_harness(managed: bool) -> OptimizationTestHarne
         .table("t", FLA191_SEALED)
         .star_tree_config(fla191_config())
         .mutable_segment(FLA191_HOT);
-    if managed {
-        builder = builder.managed();
-    }
-    builder.build().await
-}
-
-/// FLA-191 cube-min diagnostic fixture: the sealed segment with an empty
-/// mutable segment — the chain `install_legacy_cube_index` installs into.
-pub async fn build_fla191_cube_min_harness(managed: bool) -> OptimizationTestHarness {
-    let mut builder = OptimizationTestHarness::builder()
-        .table("t", FLA191_SEALED)
-        .star_tree_config(fla191_config())
-        .mutable_segment("");
     if managed {
         builder = builder.managed();
     }

@@ -76,7 +76,6 @@ fn write_segment(directory: &Path, parity: i64) -> Arc<ParquetSegment> {
         schema(),
         None,
         None,
-        None,
         ROW_GROUPS * ROWS_PER_GROUP,
         Arc::new(StarTreeIndexCache::new(0)),
         None,

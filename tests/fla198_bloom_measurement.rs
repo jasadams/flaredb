@@ -407,7 +407,6 @@ fn provider_table(
             Arc::clone(&schema),
             None,
             None,
-            None,
             ROWS_PER_SEGMENT,
             Arc::new(StarTreeIndexCache::new(0)),
             Some(Arc::new(InvertedIndexCache::new(usize::MAX))),

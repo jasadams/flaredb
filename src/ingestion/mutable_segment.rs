@@ -6837,6 +6837,7 @@ mod managed_tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .unwrap()

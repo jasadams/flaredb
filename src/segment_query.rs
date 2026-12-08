@@ -325,13 +325,6 @@ pub trait Segment: Send + Sync {
         None
     }
 
-    /// Path to the cube index parquet file and its dimension list, if this
-    /// segment has a cube index that covers the request. Returns `None`
-    /// if no cube index exists or it can't serve this query.
-    fn cube_index_info(&self, _request: &AggregationRequest) -> Option<CubeIndexInfo> {
-        None
-    }
-
     /// Build a composable [`IndexFilter`] for the given request, if possible.
     ///
     /// Returns `Some(filter)` when the segment's indexes can produce a bitmap
@@ -362,30 +355,6 @@ pub trait Segment: Send + Sync {
     /// query execution.
     fn can_prune(&self, _request: &AggregationRequest) -> bool {
         false
-    }
-}
-
-/// Info needed to include a segment's cube index in a batched query plan.
-#[derive(Debug, Clone)]
-pub struct CubeIndexInfo {
-    pub path: std::path::PathBuf,
-    pub dimensions: Vec<String>,
-    /// Owners of the selected cube and any raw-data proof generation.
-    pub leases: Vec<Arc<crate::file_lifetime::FileLease>>,
-    /// Transient exact raw-data evidence, never persisted capability metadata.
-    pub count_proofs: std::collections::HashSet<String>,
-}
-
-impl CubeIndexInfo {
-    /// Construct an unleased custom-provider input without certifying legacy states.
-    #[must_use]
-    pub fn new(path: std::path::PathBuf, dimensions: Vec<String>) -> Self {
-        Self {
-            path,
-            dimensions,
-            leases: Vec::new(),
-            count_proofs: std::collections::HashSet::new(),
-        }
     }
 }
 

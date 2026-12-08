@@ -10,7 +10,6 @@
 #[path = "../src/http_api.rs"]
 mod http_api;
 
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use rust_olap::query_exec::SegmentQueryPlanner;
@@ -2450,6 +2449,7 @@ async fn fla189_managed_captured_hot_survives_indexed_flush_publication() {
         0,
         offset,
         None,
+        None, // iceberg_write
     )
     .await
     .unwrap()
@@ -2876,110 +2876,6 @@ fn fla191_foreign_iceberg_segment_respects_artifact_count_capability() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_cube_genuine_legacy_rejects_count_and_native_scan_is_exact() {
-    use rust_olap::segment_query::Segment;
-    let request = fla191_request("duration_ms");
-    let config = fla191_config();
-    assert!(
-        rust_olap::cube_index::CubeQuerier::query(
-            &fla191_fixture("legacy-cube.parquet"),
-            &request,
-            &config.dimensions_split_order
-        )
-        .is_err(),
-        "direct cube reader must reject legacy count states"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
-            &fla191_fixture("legacy-cube.parquet"),
-            &fla191_request("*"),
-            &config.dimensions_split_order
-        )
-        .unwrap()]),
-        2
-    );
-    let root = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        fla191_fixture("raw.parquet"),
-        root.path().join("data.parquet"),
-    )
-    .unwrap();
-    std::fs::copy(
-        fla191_fixture("legacy-cube.parquet"),
-        root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
-    )
-    .unwrap();
-    let segment = Arc::new(
-        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
-            root.path().to_owned(),
-            fla191_raw_batch().schema(),
-            None,
-            Some(config.clone()),
-            None,
-            2,
-        ),
-    );
-    assert!(
-        !segment.can_use_index(&request),
-        "unprepared capability cannot claim cube acceleration"
-    );
-    Arc::clone(&segment)
-        .prepare_scan_provider(&request)
-        .await
-        .unwrap();
-    assert!(
-        !segment.can_use_index(&request),
-        "genuine legacy cube count must take common raw reader"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
-        1
-    );
-    let cube =
-        rust_olap::cube_index::CubeIndexBuilder::build(&[fla191_raw_batch()], &config).unwrap();
-    let replacement = root.path().join("replacement.parquet");
-    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-        std::fs::File::create(&replacement).unwrap(),
-        cube.schema(),
-        None,
-    )
-    .unwrap();
-    writer.write(&cube).unwrap();
-    writer.close().unwrap();
-    std::fs::rename(
-        replacement,
-        root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME),
-    )
-    .unwrap();
-    let corrected = Arc::new(
-        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
-            root.path().to_owned(),
-            fla191_raw_batch().schema(),
-            None,
-            Some(config),
-            None,
-            2,
-        ),
-    );
-    Arc::clone(&corrected)
-        .prepare_scan_provider(&request)
-        .await
-        .unwrap();
-    assert!(
-        corrected.can_use_index(&request),
-        "rebuilt cube count must actually accelerate"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[corrected.query_async(&request).await.unwrap()]),
-        1
-    );
-    assert!(
-        !segment.can_use_index(&request),
-        "old segment's exact cube generation must retain legacy capability"
-    );
-}
-
 #[test]
 fn fla191_count_column_hash_change_does_not_invalidate_unaffected_configs() {
     let mut config = fla191_config();
@@ -3000,17 +2896,6 @@ fn fla191_count_column_hash_change_does_not_invalidate_unaffected_configs() {
         "de8a0803fe811be2c91d79dd2e907ef7a02ed5738a8d64f34d0c89d9edc94161",
         "COUNT(*)/SUM/HLL-only config hashes must remain byte-for-byte compatible"
     );
-}
-
-fn fla191_write_cube(path: &Path, batch: &datafusion::arrow::record_batch::RecordBatch) {
-    let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(
-        std::fs::File::create(path).unwrap(),
-        batch.schema(),
-        None,
-    )
-    .unwrap();
-    writer.write(batch).unwrap();
-    writer.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3040,20 +2925,6 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
             fla90_scalar_i64(&[fla191_star_count(&restored, column).unwrap()]),
             expected,
             "persisted corrected COUNT({column}) must ignore NULL for numeric and string inputs"
-        );
-    }
-    let cube = rust_olap::cube_index::CubeIndexBuilder::build(&[all_null], &config).unwrap();
-    let path = root.path().join("corrected.parquet");
-    fla191_write_cube(&path, &cube);
-    for (column, expected) in [("duration_ms", 0), ("session", 1), ("*", 2)] {
-        assert_eq!(
-            fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
-                &path,
-                &fla191_request(column),
-                &config.dimensions_split_order
-            )
-            .unwrap()]),
-            expected
         );
     }
     let grouped = datafusion::arrow::record_batch::RecordBatch::try_new(
@@ -3127,227 +2998,81 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
         indexed, oracle,
         "persisted star-tree must answer grouped numeric/string counts including an all-NULL group"
     );
-    let cube = rust_olap::cube_index::CubeIndexBuilder::build(&[grouped], &config).unwrap();
-    let path = root.path().join("corrected-grouped.parquet");
-    fla191_write_cube(&path, &cube);
-    let mut request = fla191_request("duration_ms");
-    request.group_by = vec!["country".to_owned()];
-    request
-        .predicates
-        .push(rust_olap::segment_query::EqualityPredicate {
-            column: "device".to_owned(),
-            value: "mobile".to_owned(),
-        });
-    request.aggregates.extend([
-        rust_olap::segment_query::AggregateExpr {
-            column: "session".to_owned(),
-            function: rust_olap::segment_query::AggFunction::Count,
-        },
-        rust_olap::segment_query::AggregateExpr {
-            column: "*".to_owned(),
-            function: rust_olap::segment_query::AggFunction::Count,
-        },
-    ]);
-    let mut indexed = fla189_rows(&[rust_olap::cube_index::CubeQuerier::query(
-        &path,
-        &request,
-        &config.dimensions_split_order,
-    )
-    .unwrap()]);
-    indexed.sort();
-    assert_eq!(
-        indexed, oracle,
-        "persisted cube must answer covered filtered GROUP BY using corrected states"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_cube_malformed_count_marker_fails_closed_before_raw_or_union() {
-    use rust_olap::segment_query::Segment;
-    let config = fla191_config();
-    let cube =
-        rust_olap::cube_index::CubeIndexBuilder::build(&[fla191_raw_batch()], &config).unwrap();
-    let mut fields = cube.schema().fields().to_vec();
-    let column = cube.schema().index_of("duration_ms_COUNT").unwrap();
-    assert_eq!(
-        fields[column]
-            .metadata()
-            .get("flaredb.count_column_semantics")
-            .map(String::as_str),
-        Some("non_null_v1")
-    );
-    let mut metadata = fields[column].metadata().clone();
-    metadata.insert(
-        "flaredb.count_column_semantics".to_owned(),
-        "future_unknown_semantics".to_owned(),
-    );
-    fields[column] = Arc::new(fields[column].as_ref().clone().with_metadata(metadata));
-    let malformed = datafusion::arrow::record_batch::RecordBatch::try_new(
-        Arc::new(datafusion::arrow::datatypes::Schema::new(fields)),
-        cube.columns().to_vec(),
-    )
-    .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME);
-    fla191_write_cube(&path, &malformed);
-    assert!(
-        rust_olap::cube_index::CubeQuerier::query(
-            &path,
-            &fla191_request("duration_ms"),
-            &config.dimensions_split_order
-        )
-        .is_err(),
-        "unknown marker must be rejected using original field schema"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
-            &path,
-            &fla191_request("*"),
-            &config.dimensions_split_order
-        )
-        .unwrap()]),
-        2,
-        "unrequested COUNT(column) marker must not invalidate COUNT(*)"
-    );
-    std::fs::copy(
-        fla191_fixture("raw-nonnull-nullable-schema.parquet"),
-        root.path().join("data.parquet"),
-    )
-    .unwrap();
-    let segment = Arc::new(
-        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
-            root.path().to_owned(),
-            fla191_raw_batch().schema(),
-            None,
-            Some(config),
-            None,
-            2,
-        ),
-    );
-    assert!(
-        segment
-            .prepare_scan_provider(&fla191_request("duration_ms"))
-            .await
-            .is_err(),
-        "unknown marker must fail even when this raw generation proves every value nonnull"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_managed_cube_min_diagnostic_uses_raw_path() {
-    let h = build_fla191_cube_min_harness(true).await;
-    install_legacy_cube_index(&h);
-    let sql = "SELECT MIN(duration_ms) FROM t WHERE country = 'US'";
-    let path = h.query_path(sql).await;
-    assert_eq!(path.path, QueryPath::SegmentQuery);
-    assert_eq!(
-        path.indexed_segments, 0,
-        "managed native planner does not select cube indexes"
-    );
-    let managed = fla90_scalar_i64(&h.execute_sql(sql).await);
-    assert_eq!(managed, 10, "managed fallback MIN must ignore NULL");
-    let mut min = fla191_request("duration_ms");
-    min.aggregates[0].function = rust_olap::segment_query::AggFunction::Min;
-    let direct = fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
-        &fla191_fixture("legacy-cube.parquet"),
-        &min,
-        &fla191_config().dimensions_split_order,
-    )
-    .unwrap()]);
-    println!(
-        "FLA192 bounded MIN diagnostic raw_oracle=10 managed={managed} direct_legacy_cube={direct} managed_path={path:?}; cube NULL MIN tracked separately, COUNT marker certifies no MIN semantics"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
     use rust_olap::segment_query::Segment;
     use rust_olap::star_tree::builder::StarTreeIndex;
-    for cube in [false, true] {
-        for (raw_file, legacy_file, expected_index, expected_count) in [
-            (
-                "raw-nonnull-required-schema.parquet",
-                "legacy-nonnull",
-                true,
-                2,
-            ),
-            (
-                "raw-nonnull-nullable-schema.parquet",
-                "legacy-nonnull",
-                true,
-                2,
-            ),
-            (
-                "raw-nonnull-unknown-statistics.parquet",
-                "legacy-nonnull",
-                false,
-                2,
-            ),
-            ("raw.parquet", "legacy", false, 1),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
-            let filename = if cube {
-                rust_olap::cube_index::CUBE_INDEX_FILENAME
-            } else {
-                rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME
-            };
-            let legacy = format!(
-                "{legacy_file}-{}",
-                if cube {
-                    "cube.parquet"
-                } else {
-                    "star-tree.idx"
-                }
-            );
-            std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
-            let config = fla191_config();
-            let segment = Arc::new(
-                rust_olap::parquet_segment::ParquetSegment::with_cube_config(
-                    root.path().to_owned(),
-                    fla191_read_raw(raw_file).schema(),
-                    (!cube).then(|| config.clone()),
-                    cube.then_some(config),
-                    None,
-                    2,
-                ),
-            );
-            let request = fla191_request("duration_ms");
+    for (raw_file, legacy_file, expected_index, expected_count) in [
+        (
+            "raw-nonnull-required-schema.parquet",
+            "legacy-nonnull",
+            true,
+            2,
+        ),
+        (
+            "raw-nonnull-nullable-schema.parquet",
+            "legacy-nonnull",
+            true,
+            2,
+        ),
+        (
+            "raw-nonnull-unknown-statistics.parquet",
+            "legacy-nonnull",
+            false,
+            2,
+        ),
+        ("raw.parquet", "legacy", false, 1),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
+        let filename = rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+        let legacy = format!("{legacy_file}-star-tree.idx");
+        std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
+        let config = fla191_config();
+        let segment = Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
+            root.path().to_owned(),
+            fla191_read_raw(raw_file).schema(),
+            Some(config),
+            None,
+            2,
+        ));
+        let request = fla191_request("duration_ms");
+        assert!(
+            !segment.can_use_index(&request),
+            "capability check must be conservative and perform no lazy IO before prepare"
+        );
+        Arc::clone(&segment)
+            .prepare_scan_provider(&request)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment.can_use_index(&request),
+            expected_index,
+            "raw={raw_file}: schema-required or exact zero metadata permits this file only; unknown/positive must scan"
+        );
+        assert_eq!(
+            fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
+            expected_count
+        );
+        if expected_index {
+            let index = StarTreeIndex::read_from(&root.path().join(filename)).unwrap();
             assert!(
-                !segment.can_use_index(&request),
-                "capability check must be conservative and perform no lazy IO before prepare"
+                fla191_star_count(&index, "duration_ms").is_err(),
+                "source proof must not mutate a legacy artifact's persistent certification"
             );
-            Arc::clone(&segment)
-                .prepare_scan_provider(&request)
-                .await
+            let rewritten = root.path().join("rewritten.idx");
+            fla191_materialize_legacy(index)
+                .write_to(&rewritten)
                 .unwrap();
-            assert_eq!(
-                segment.can_use_index(&request),
-                expected_index,
-                "cube={cube}, raw={raw_file}: schema-required or exact zero metadata permits this file only; unknown/positive must scan"
+            assert!(
+                fla191_star_count(
+                    &StarTreeIndex::read_from(&rewritten).unwrap(),
+                    "duration_ms"
+                )
+                .is_err()
             );
-            assert_eq!(
-                fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
-                expected_count
-            );
-            if !cube && expected_index {
-                let index = StarTreeIndex::read_from(&root.path().join(filename)).unwrap();
-                assert!(
-                    fla191_star_count(&index, "duration_ms").is_err(),
-                    "source proof must not mutate a legacy artifact's persistent certification"
-                );
-                let rewritten = root.path().join("rewritten.idx");
-                fla191_materialize_legacy(index)
-                    .write_to(&rewritten)
-                    .unwrap();
-                assert!(
-                    fla191_star_count(
-                        &StarTreeIndex::read_from(&rewritten).unwrap(),
-                        "duration_ms"
-                    )
-                    .is_err()
-                );
-            }
         }
     }
 }
@@ -3370,80 +3095,6 @@ async fn fla191_mixed_legacy_files_do_not_share_nonnull_proof() {
             vec![vec!["3", "4", "40"]]
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fla191_selected_cube_input_owns_generation_across_cache_refresh() {
-    use rust_olap::segment_query::Segment;
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join(rust_olap::cube_index::CUBE_INDEX_FILENAME);
-    let config = fla191_config();
-    let cube =
-        rust_olap::cube_index::CubeIndexBuilder::build(&[fla191_raw_batch()], &config).unwrap();
-    fla191_write_cube(&path, &cube);
-    std::fs::copy(
-        fla191_fixture("raw.parquet"),
-        root.path().join("data.parquet"),
-    )
-    .unwrap();
-    let segment = Arc::new(
-        rust_olap::parquet_segment::ParquetSegment::with_cube_config(
-            root.path().to_owned(),
-            fla191_raw_batch().schema(),
-            None,
-            Some(config.clone()),
-            None,
-            2,
-        ),
-    );
-    let request = fla191_request("duration_ms");
-    Arc::clone(&segment)
-        .prepare_scan_provider(&request)
-        .await
-        .unwrap();
-    let old = segment.cube_index_info(&request).unwrap();
-    assert!(
-        !old.leases.is_empty(),
-        "selected immutable cube must own its lifetime, not borrow cache ownership"
-    );
-    let replacement = root.path().join("replacement.parquet");
-    let cube = rust_olap::cube_index::CubeIndexBuilder::build(
-        &[fla191_read_raw("raw-nonnull-nullable-schema.parquet")],
-        &config,
-    )
-    .unwrap();
-    fla191_write_cube(&replacement, &cube);
-    std::fs::rename(replacement, &path).unwrap();
-    Arc::clone(&segment)
-        .prepare_scan_provider(&request)
-        .await
-        .unwrap();
-    let current = segment.cube_index_info(&request).unwrap();
-    assert_ne!(
-        old.path, current.path,
-        "each selected input must name its exact leased generation"
-    );
-    assert_eq!(
-        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
-            &current.path,
-            &request,
-            &current.dimensions
-        )
-        .unwrap()]),
-        2
-    );
-    drop(current);
-    drop(segment);
-    assert_eq!(
-        fla90_scalar_i64(&[rust_olap::cube_index::CubeQuerier::query(
-            &old.path,
-            &request,
-            &old.dimensions
-        )
-        .unwrap()]),
-        1,
-        "cache refresh and segment drop must not retire another plan's old selected cube lease"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3532,30 +3183,13 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
                 ],
             )
             .unwrap()]);
-        let cube = rust_olap::cube_index::CubeIndexBuilder::build(&[batch], &config).unwrap();
-        let path = root.path().join(format!("{label}.parquet"));
-        fla191_write_cube(&path, &cube);
-        let mut request = fla191_request("value");
-        request
-            .aggregates
-            .push(rust_olap::segment_query::AggregateExpr {
-                column: "*".to_owned(),
-                function: rust_olap::segment_query::AggFunction::Count,
-            });
-        let cube = fla189_rows(&[rust_olap::cube_index::CubeQuerier::query(
-            &path,
-            &request,
-            &config.dimensions_split_order,
-        )
-        .unwrap()]);
         println!(
-            "FLA191 logical NULL literal label={label} expected_count={expected} raw={oracle:?} indexed_star={star:?} indexed_cube={cube:?}"
+            "FLA191 logical NULL literal label={label} expected_count={expected} raw={oracle:?} indexed_star={star:?}"
         );
-        evidence.push((label, expected, oracle, star, cube));
+        evidence.push((label, expected, oracle, star));
     }
-    // Collect all three literal variants and both engines before any result assertion,
-    // so one physical-null bug cannot hide the other indexed engine's evidence.
-    for (label, expected, oracle, star, cube) in evidence {
+    // Collect all three literal variants before any result assertion.
+    for (label, expected, oracle, star) in evidence {
         assert_eq!(
             oracle,
             vec![vec![expected.to_string(), "2".to_owned()]],
@@ -3564,10 +3198,6 @@ async fn fla191_logical_null_counts_match_datafusion_in_both_indexes() {
         assert_eq!(
             star, oracle,
             "persisted star-tree must count logical non-NULL values for {label}"
-        );
-        assert_eq!(
-            cube, oracle,
-            "persisted cube must count logical non-NULL values for {label}"
         );
     }
 }

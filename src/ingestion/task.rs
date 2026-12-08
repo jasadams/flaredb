@@ -2271,7 +2271,7 @@ impl IngestionTask {
         // Whether this segment's Parquet lives in object storage (M2 `tables/…`
         // or M3 Iceberg). Object-store seals write NO local data.parquet, so the
         // PK rebuild below streams the PK columns from object storage. See
-        // `flush_batches_with_cube`.
+        // `flush_batches`.
         let is_s3_backed = meta.parquet_location.is_some();
         // The object-store URL (M2 `tables/…` or M3 Iceberg). Captured before
         // `meta` is moved into the catalog — the PK index is rebuilt by re-reading
@@ -2429,16 +2429,12 @@ impl IngestionTask {
         let mut last_error = None;
 
         for attempt in 0..MAX_FLUSH_RETRIES {
-            // Call `flush_batches_with_cube` directly (not the `flush_batches`
-            // wrapper) so we can thread the single-copy `iceberg_write` through;
-            // `cube`/`range` stay `None` exactly as the wrapper passed them.
-            match super::flush::flush_batches_with_cube(
+            match super::flush::flush_batches(
                 frozen.to_vec(),
                 table_name,
                 data_dir,
                 Arc::clone(&schema),
                 star_tree_config,
-                None,
                 inverted_index_columns,
                 bloom_filter_columns,
                 None,

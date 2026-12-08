@@ -878,7 +878,6 @@ impl MutableTableProvider {
                     seg_dir,
                     Arc::clone(&self.schema),
                     None,
-                    None,
                     valid_doc_ids,
                     *row_count,
                     Arc::clone(&self.star_tree_cache),
@@ -1524,6 +1523,7 @@ mod tests {
             0,
             offset,
             None,
+            None, // iceberg_write
         )
         .await
         .unwrap()
@@ -1994,6 +1994,7 @@ mod tests {
             0,
             latest_offset,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed")

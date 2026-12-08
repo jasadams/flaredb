@@ -200,7 +200,7 @@ async fn upsert_scan_group_by_counts_are_exact_and_stable() {
         "fixture bitmap must be partial"
     );
 
-    // No star-tree, no cube index — Segment::query falls through to the
+    // No star-tree — Segment::query falls through to the
     // Parquet scan path (query_via_scan_async), the path under test.
     let segment = ParquetSegment::new(segment_dir, schema, None, Some(bitmap), TOTAL_ROWS as usize);
 

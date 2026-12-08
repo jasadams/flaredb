@@ -22,8 +22,6 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::parquet::file::reader::FileReader;
 
 use crate::catalog::{BloomFilterColumnConfig, Catalog, SegmentMetadata};
-use crate::cube_index::CUBE_INDEX_FILENAME;
-use crate::cube_index::builder::CubeIndexBuilder;
 use crate::inverted_index;
 use crate::range_bitmap::RangeBitmapBuilder;
 use crate::segment::build_writer_properties;
@@ -34,7 +32,7 @@ use crate::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
 /// Inputs for the single-copy (M3) seal write: commit the sealed segment's rows
 /// to Iceberg as the ONE data copy (no local `data.parquet`, no `tables/…`).
 ///
-/// When `Some`, [`flush_batches_with_cube`] writes the data through the sink
+/// When `Some`, [`flush_batches`] writes the data through the sink
 /// instead of locally and records the Iceberg data-file URL as the segment's
 /// `parquet_location`. `None` keeps the local-write path (M1/M2).
 #[derive(Clone, Copy)]
@@ -107,42 +105,6 @@ async fn fetch_committed_file(
 /// The segment ID is derived deterministically from `{table_name}__p{partition}__o{latest_offset}`,
 /// making the flush idempotent: if a crash occurs mid-flush, replaying the same
 /// messages produces the same segment ID and skips already-written files.
-#[allow(clippy::too_many_arguments)]
-pub async fn flush_batches(
-    batches: Vec<RecordBatch>,
-    table_name: &str,
-    data_dir: &Path,
-    schema: SchemaRef,
-    star_tree_config: Option<&StarTreeConfig>,
-    inverted_index_columns: Option<&[String]>,
-    bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
-    range_index_columns: Option<&[String]>,
-    sorted_column: Option<&str>,
-    no_dictionary_columns: Option<&[String]>,
-    partition: i32,
-    latest_offset: i64,
-    object_store_config: Option<&crate::object_storage::ObjectStorageConfig>,
-) -> Result<Option<SegmentMetadata>> {
-    flush_batches_with_cube(
-        batches,
-        table_name,
-        data_dir,
-        schema,
-        star_tree_config,
-        None,
-        inverted_index_columns,
-        bloom_filter_columns,
-        range_index_columns,
-        sorted_column,
-        no_dictionary_columns,
-        partition,
-        latest_offset,
-        object_store_config,
-        None,
-    )
-    .await
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "flush orchestration is inherently sequential; splitting would scatter related logic"
@@ -151,13 +113,12 @@ pub async fn flush_batches(
     clippy::too_many_arguments,
     reason = "flush needs all these parameters; a config struct would add indirection for no benefit"
 )]
-pub async fn flush_batches_with_cube(
+pub async fn flush_batches(
     batches: Vec<RecordBatch>,
     table_name: &str,
     data_dir: &Path,
     schema: SchemaRef,
     star_tree_config: Option<&StarTreeConfig>,
-    cube_index_config: Option<&StarTreeConfig>,
     inverted_index_columns: Option<&[String]>,
     bloom_filter_columns: Option<&[BloomFilterColumnConfig]>,
     range_index_columns: Option<&[String]>,
@@ -420,12 +381,10 @@ pub async fn flush_batches_with_cube(
         .map(crate::catalog::compute_bloom_filter_hash);
 
     // Prepare inverted index build input by zipping the two Options together.
-    // Clone the batch before the star-tree/cube closures take ownership.
+    // Clone the batch before the star-tree closure takes ownership.
     let inv_build_input = inverted_index_columns
         .filter(|c| !c.is_empty())
         .map(|cols| (cols.to_vec(), merged.clone()));
-
-    let cube_build_input = cube_index_config.map(|config| (config.clone(), merged.clone()));
 
     // Single-copy step 3: build the range index from the in-memory (sorted)
     // `merged` batch — the SAME batch the other sidecars + the validity bitmap are
@@ -482,47 +441,6 @@ pub async fn flush_batches_with_cube(
     } else {
         (None, None, None)
     };
-
-    // Build cube index if configured.
-    if let Some((cube_config, cube_batch)) = cube_build_input {
-        let seg_dir = segment_dir.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let cube_batch = CubeIndexBuilder::build(&[cube_batch], &cube_config)
-                .context("failed to build cube index during flush")?;
-
-            let cube_final = seg_dir.join(CUBE_INDEX_FILENAME);
-            let cube_tmp = seg_dir.join(format!("{CUBE_INDEX_FILENAME}.tmp"));
-            let file = std::fs::File::create(&cube_tmp).with_context(|| {
-                format!("failed to create temp cube parquet: {}", cube_tmp.display())
-            })?;
-            let file_for_sync = file
-                .try_clone()
-                .context("failed to clone file handle for cube fsync")?;
-            let mut writer =
-                datafusion::parquet::arrow::ArrowWriter::try_new(file, cube_batch.schema(), None)
-                    .context("failed to create ArrowWriter for cube index")?;
-            writer
-                .write(&cube_batch)
-                .context("failed to write cube index to parquet")?;
-            writer
-                .close()
-                .context("failed to close ArrowWriter for cube index")?;
-            file_for_sync
-                .sync_all()
-                .context("failed to fsync temp cube parquet")?;
-            std::fs::rename(&cube_tmp, &cube_final).with_context(|| {
-                format!(
-                    "failed to rename cube index: {} -> {}",
-                    cube_tmp.display(),
-                    cube_final.display()
-                )
-            })?;
-            Ok(())
-        })
-        .await
-        .context("cube index build task panicked")?
-        .context("cube index build failed during flush")?;
-    }
 
     // Build inverted index if columns are configured. Record the config hash so
     // recovery recognizes the on-disk inverted.idx as valid and skips a needless
@@ -956,6 +874,7 @@ mod tests {
             0,
             100,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed")
@@ -1012,6 +931,7 @@ mod tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed")
@@ -1078,6 +998,7 @@ mod tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed for empty input");
@@ -1099,6 +1020,7 @@ mod tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed for zero-row batch");
@@ -1133,6 +1055,7 @@ mod tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed")
@@ -1165,6 +1088,7 @@ mod tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed")
@@ -1214,6 +1138,7 @@ mod tests {
             0,
             0,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush_batches should succeed")
@@ -1285,6 +1210,7 @@ mod tests {
             3,
             42,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush should succeed")
@@ -1322,6 +1248,7 @@ mod tests {
             0,
             100,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("first flush should succeed")
@@ -1346,6 +1273,7 @@ mod tests {
             0,
             100,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("second flush should succeed (idempotent)")
@@ -1566,6 +1494,7 @@ mod tests {
             0,
             10,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush should succeed")
@@ -1616,6 +1545,7 @@ mod tests {
             0,
             10,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush should succeed")
@@ -1680,13 +1610,12 @@ mod tests {
             write_config: crate::iceberg_sink::SegmentWriteConfig::default(),
         };
 
-        let meta = flush_batches_with_cube(
+        let meta = flush_batches(
             vec![batch],
             "events",
             data_dir.path(),
             Arc::clone(&schema),
             None, // star_tree_config
-            None, // cube_index_config
             None, // inverted_index_columns
             None, // bloom_filter_columns
             None, // range_index_columns
@@ -1763,6 +1692,7 @@ mod tests {
             0,
             10,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("flush should succeed")
@@ -1813,6 +1743,7 @@ mod tests {
             0,
             10,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("first flush should succeed")
@@ -1839,6 +1770,7 @@ mod tests {
             0,
             10,
             None,
+            None, // iceberg_write
         )
         .await
         .expect("idempotent flush should succeed")
@@ -1906,6 +1838,7 @@ mod tests {
             0,
             10,
             Some(&config),
+            None, // iceberg_write
         )
         .await
         .expect("M2 flush should succeed")
@@ -1978,6 +1911,7 @@ mod tests {
             0,
             10,
             None, // M1: no object store
+            None, // iceberg_write
         )
         .await
         .expect("M1 flush should succeed")
@@ -2042,6 +1976,7 @@ mod tests {
             0,
             10,
             Some(&config),
+            None, // iceberg_write
         )
         .await
         .expect("M2 flush should succeed")
@@ -2141,6 +2076,7 @@ mod tests {
             0,
             30,
             Some(&config),
+            None, // iceberg_write
         )
         .await
         .expect("M2 upsert flush should succeed")
