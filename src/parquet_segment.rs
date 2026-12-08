@@ -1472,7 +1472,7 @@ impl ParquetSegment {
             columns
                 .get(column)
                 .and_then(|cell| cell.get())
-                .is_some_and(|bloom| bloom.is_absent(column, value.as_bytes()))
+                .is_some_and(|bloom| bloom.is_literal_absent(column, value))
         })
     }
 

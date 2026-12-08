@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: SELECT user_id FROM hits WHERE user_id = 435090932899640450
+expression: text
+---
+FilterExec: user_id@0 = 435090932899640450
+  EmptyExec
