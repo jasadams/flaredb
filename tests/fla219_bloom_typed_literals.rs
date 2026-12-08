@@ -264,6 +264,10 @@ async fn unsigned_stats_do_not_prune_present_values_without_bloom() {
             ),
             ("SELECT u32 FROM t WHERE u32 = 1", 1, false),
             ("SELECT u32 FROM t WHERE u32 = 4294967295", 1, false),
+            // Stats still prune what they can prove: outside [min, max] of the
+            // column, with no bloom filter, as an unsigned comparison.
+            ("SELECT u64 FROM t WHERE u64 = 4", 0, true),
+            ("SELECT u32 FROM t WHERE u32 = 0", 0, true),
             ("SELECT u32 FROM t WHERE u32 = 7", 1, false),
         ],
     )
@@ -330,4 +334,56 @@ async fn binaryview_equality_returns_exact_results() {
     assert_eq!((rows, pruned), (1, false));
     let (rows, _) = run(&h, "SELECT b FROM t WHERE b = X'67616d6d61'").await;
     assert_eq!(rows, 0);
+}
+
+/// Range predicates over values above `i64::MAX` must match a plain scan, with
+/// and without bloom.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uint64_range_predicates_match_a_plain_scan() {
+    let src = tempfile::tempdir().expect("tmp");
+    let h = OptimizationTestHarness::builder()
+        .table("t", "")
+        .source_file(typed_harness_source(src.path()))
+        .build()
+        .await;
+    // u64 values: 5, 2^40, u64::MAX - 1, u64::MAX.
+    check(
+        &h,
+        &[
+            (
+                "SELECT u64 FROM t WHERE u64 > 9223372036854775807",
+                2,
+                false,
+            ),
+            (
+                "SELECT u64 FROM t WHERE u64 >= 18446744073709551615",
+                1,
+                false,
+            ),
+            (
+                "SELECT u64 FROM t WHERE u64 < 18446744073709551614",
+                2,
+                false,
+            ),
+            (
+                "SELECT u64 FROM t WHERE u64 >= 5 AND u64 <= 1099511627776",
+                2,
+                false,
+            ),
+            (
+                "SELECT u64 FROM t WHERE u64 BETWEEN 6 AND 1099511627775",
+                0,
+                false,
+            ),
+            // outside [min, max]: exact results (range extraction does not
+            // reach stats pruning for these literals; that is unchanged).
+            ("SELECT u64 FROM t WHERE u64 < 5", 0, false),
+            (
+                "SELECT u64 FROM t WHERE u64 > 18446744073709551615",
+                0,
+                false,
+            ),
+        ],
+    )
+    .await;
 }
