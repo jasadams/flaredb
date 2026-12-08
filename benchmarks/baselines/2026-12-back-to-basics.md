@@ -252,13 +252,24 @@ docker volume rm fla200bench_flink-checkpoints fla200bench_iceberg-catalog fla20
 ## Re-ingesting this dataset for the after-run
 
 The topics of this run are in the volume `fla200bench_redpanda-data` (project name
-`fla200bench`, 21.07 GB as reported by Docker). With no container running:
+`fla200bench`, 21.07 GB as reported by Docker). In a new shell, first run the setup block
+at the top of "Reproducing the procedure" (the exports and the `c` function) and step 1 (write
+`$WORK/bench-override.yml` and `$WORK/pins.yml` into a fresh `$WORK`). With no container
+running:
 
 ```bash
-c up -d redpanda minio iceberg-rest          # same project name, so the volume is reused
+docker volume ls --format '{{.Name}}' | grep -E 'fla200bench_(minio-data|iceberg-catalog)' \
+  && echo "stale MinIO/catalog volumes exist: remove them first" || echo "fresh"
+c up -d redpanda minio iceberg-rest          # same project name, so the redpanda volume is reused
 c exec redpanda rpk topic describe unified-events -p      # expect end offset 28497763
-mkdir $WORK/data                             # fresh FlareDB data dir; fresh MinIO bucket and catalog
+mkdir $WORK/data                             # fresh FlareDB data dir
 ```
+
+The `minio-data` and `iceberg-catalog` volumes must be absent (the check above), so the bucket and
+the catalog are fresh. FlareDB starts at offset 0 because its start offset comes from its own
+data directory and the Iceberg watermark (`src/recovery.rs:1300`), with auto-commit off and
+explicit partition assignment (`src/ingestion/task.rs:609-632`); the Kafka group offsets kept
+in the Redpanda volume do not matter.
 
 Then follow steps 5 to 8 (table configs, build the *after* commit, one uninterrupted start,
 two runs with the same `--as-of`). Do not start Flink or the producer.
@@ -278,7 +289,8 @@ Query order and the Pinot logic are as before.
 times, in ms. Any timed run that does not return HTTP 200 turns the query into `FAIL`.
 Q46 runs last in `--flaredb-only` mode (it can take a memory-limited server down). Rows is
 the result row count; Path and Segs come from `EXPLAIN` (`seg-query` = `SegmentQueryExec`,
-Segs = segments it scans; `df-scan` = DataFusion scan).
+Segs = segments it scans; `df-scan` = DataFusion scan, for which Segs is not measured, so its
+0 does not mean zero segments were scanned).
 
 | # | Category | Run 1 median (ms) | Run 2 median (ms) | Run 1 p95 (ms) | Run 2 p95 (ms) | Spread (ms) | Spread (%) | Status | Rows | Path | Segs |
 |---|----------|------:|------:|------:|------:|------:|------:|--------|-----:|------|-----:|
