@@ -1,0 +1,540 @@
+{
+  "tableName": "hits",
+  "schema": [
+    {
+      "name": "WatchID",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "JavaEnable",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "Title",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "GoodEvent",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "EventTime",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "EventDate",
+      "data_type": "UInt16",
+      "nullable": true
+    },
+    {
+      "name": "CounterID",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "ClientIP",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "RegionID",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "UserID",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "CounterClass",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "OS",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "UserAgent",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "URL",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "Referer",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "IsRefresh",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "RefererCategoryID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "RefererRegionID",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "URLCategoryID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "URLRegionID",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "ResolutionWidth",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "ResolutionHeight",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "ResolutionDepth",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "FlashMajor",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "FlashMinor",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "FlashMinor2",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "NetMajor",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "NetMinor",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "UserAgentMajor",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "UserAgentMinor",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "CookieEnable",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "JavascriptEnable",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "IsMobile",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "MobilePhone",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "MobilePhoneModel",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "Params",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "IPNetworkID",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "TraficSourceID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "SearchEngineID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "SearchPhrase",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "AdvEngineID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "IsArtifical",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "WindowClientWidth",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "WindowClientHeight",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "ClientTimeZone",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "ClientEventTime",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "SilverlightVersion1",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "SilverlightVersion2",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "SilverlightVersion3",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "SilverlightVersion4",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "PageCharset",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "CodeVersion",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "IsLink",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "IsDownload",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "IsNotBounce",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "FUniqID",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "OriginalURL",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "HID",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "IsOldCounter",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "IsEvent",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "IsParameter",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "DontCountHits",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "WithHash",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "HitColor",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "LocalEventTime",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "Age",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "Sex",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "Income",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "Interests",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "Robotness",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "RemoteIP",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "WindowName",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "OpenerName",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "HistoryLength",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "BrowserLanguage",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "BrowserCountry",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "SocialNetwork",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "SocialAction",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "HTTPError",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "SendTiming",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "DNSTiming",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "ConnectTiming",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "ResponseStartTiming",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "ResponseEndTiming",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "FetchTiming",
+      "data_type": "Int32",
+      "nullable": true
+    },
+    {
+      "name": "SocialSourceNetworkID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "SocialSourcePage",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "ParamPrice",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "ParamOrderID",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "ParamCurrency",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "ParamCurrencyID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "OpenstatServiceName",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "OpenstatCampaignID",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "OpenstatAdID",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "OpenstatSourceID",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "UTMSource",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "UTMMedium",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "UTMCampaign",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "UTMContent",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "UTMTerm",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "FromTag",
+      "data_type": "BinaryView",
+      "nullable": true
+    },
+    {
+      "name": "HasGCLID",
+      "data_type": "Int16",
+      "nullable": true
+    },
+    {
+      "name": "RefererHash",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "URLHash",
+      "data_type": "Int64",
+      "nullable": true
+    },
+    {
+      "name": "CLID",
+      "data_type": "Int32",
+      "nullable": true
+    }
+  ],
+  "indexConfig": {
+    "invertedIndexColumns": [
+      "CounterID"
+    ],
+    "bloomFilterColumns": [
+      "UserID",
+      "URLHash",
+      "RefererHash"
+    ]
+  }
+}

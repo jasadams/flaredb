@@ -1,3 +1,7 @@
+> **SUPERSEDED (2026-12-08, FLA-218):** the reset's baseline is now the ClickBench run in
+> [`2026-12-clickbench.md`](2026-12-clickbench.md), taken on public data anyone can download. This
+> arcstream baseline stays as history; its dataset cannot be regenerated (see below).
+
 # FlareDB release baseline: back-to-basics reset (FLA-200)
 
 Per-query medians, p95s and `EXPLAIN` plans for the 48 dashboard queries, recorded **before**

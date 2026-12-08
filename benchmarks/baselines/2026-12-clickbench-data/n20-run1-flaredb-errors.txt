@@ -1,0 +1,27 @@
+Q28 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Error during planning: Function 'octet_length' requires String, but received Binary (DataType: BinaryView).
+
+Hint: Binary types are not automatically coerced to String. Use CAST(column AS VARCHAR) to convert Binary data to String.. No function matches the given name and argument
+Q29 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Error during planning: Function 'octet_length' requires String, but received Binary (DataType: BinaryView).
+
+Hint: Binary types are not automatically coerced to String. Use CAST(column AS VARCHAR) to convert Binary data to String.. No function matches the given name and argument
+Q37 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type
+Q38 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type
+Q39 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type
+Q40 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type
+Q41 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type
+Q42 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-01' to value of UInt16 type
+Q43 ERROR (20 of 20 runs): HTTP 400: SQL planning failed: Optimizer rule 'simplify_expressions' failed
+caused by
+Arrow error: Cast error: Cannot cast string '2013-07-14' to value of UInt16 type
