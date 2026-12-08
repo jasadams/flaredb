@@ -6,7 +6,6 @@ use anyhow::{Context, Result, ensure};
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use parquet::arrow::ArrowWriter;
 use roaring::RoaringBitmap;
@@ -108,15 +107,14 @@ async fn initial_bitmap_publication_blocks_planning_and_cached_segments_keep_liv
     )
     .with_bitmap_registry(Arc::clone(&registry))
     .with_column_cache(Arc::clone(&cache));
-    let state = SessionStateBuilder::new()
-        .with_config(rust_olap::default_session_config().with_extension(Arc::clone(&cache)))
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(Arc::clone(&catalog))))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let mut parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(Arc::clone(&catalog)),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+        },
+    );
+    parts.config = rust_olap::default_session_config().with_extension(Arc::clone(&cache));
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .context("default catalog")?
         .register_schema("public", Arc::new(schema_provider))?;

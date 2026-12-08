@@ -1438,7 +1438,6 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::test::function_stub::{count, max, min, sum};
     use datafusion::prelude::*;
     use tempfile::TempDir;
@@ -2108,13 +2107,8 @@ mod tests {
             extension_planners: vec![Arc::new(segment_query_planner)],
         };
 
-        let state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_query_planner(Arc::new(query_planner))
-            .build();
-
-        let ctx = SessionContext::new_with_state(state);
+        let parts = crate::session::SessionParts::new(optimizer, query_planner);
+        let ctx = crate::session::build_session(parts).expect("build FlareDB session");
 
         // Register the table using our SegmentTable provider.
         let cat = catalog.read().expect("read catalog");
@@ -2595,12 +2589,8 @@ mod tests {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_query_planner(Arc::new(query_planner))
-            .build();
-        let ctx = SessionContext::new_with_state(state);
+        let parts = crate::session::SessionParts::new(optimizer, query_planner);
+        let ctx = crate::session::build_session(parts).expect("build FlareDB session");
 
         // Register the table provider.
         let cat = catalog.read().expect("read catalog");

@@ -418,7 +418,6 @@ async fn old_current_age_restart_lost_journal_and_drop_recreate_use_installed_ga
 /// barrier waits for publication before building the mixed physical plan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_mixed_aliases_keep_admitted_generation_across_compaction() -> Result<()> {
-    use datafusion::execution::SessionStateBuilder;
     use rust_olap::index_cache::StarTreeIndexCache;
     use rust_olap::managed_query::{ManagedQuery, QuerySettings};
     use rust_olap::query_exec::SegmentQueryPlanner;
@@ -439,20 +438,17 @@ async fn managed_mixed_aliases_keep_admitted_generation_across_compaction() -> R
     )
     .with_bitmap_registry(Arc::clone(&fixture.bitmaps))
     .with_metadata_cache(Arc::clone(&fixture.metadata));
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_config(SessionConfig::new().with_extension(Arc::new(QuerySettings {
-            timeout: Duration::from_secs(1),
-            managed_gc: true,
-        })))
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(Arc::clone(
-            &fixture.catalog,
-        ))))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let mut parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(Arc::clone(&fixture.catalog)),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let context = SessionContext::new_with_state(state);
+        },
+    );
+    parts.config = rust_olap::default_session_config().with_extension(Arc::new(QuerySettings {
+        timeout: Duration::from_secs(1),
+        managed_gc: true,
+    }));
+    let context = rust_olap::session::build_session(parts).expect("build FlareDB session");
     context
         .catalog("datafusion")
         .context("default catalog")?

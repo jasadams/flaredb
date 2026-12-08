@@ -11,8 +11,9 @@ use std::sync::{Arc, RwLock};
 
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::*;
+use rust_olap::query_exec::SegmentQueryPlanner;
+use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 use tempfile::TempDir;
 
 use rust_olap::catalog::Catalog;
@@ -25,7 +26,7 @@ use rust_olap::segment::write_segment;
 
 /// Create a `SessionContext` with `information_schema` enabled and the
 /// `OlapSchema` registered under the `public` schema.
-fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>) -> SessionContext {
+fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>, data_dir: &Path) -> SessionContext {
     let inverted_cache = Arc::new(rust_olap::index_cache::InvertedIndexCache::new(
         256 * 1024 * 1024,
     ));
@@ -34,17 +35,30 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>) -> SessionContext 
     ));
     let olap_schema = OlapSchema::new(
         Arc::clone(catalog),
-        inverted_cache,
-        bloom_cache,
+        Arc::clone(&inverted_cache),
+        Arc::clone(&bloom_cache),
         None,
         Arc::new(rust_olap::parquet_metadata_cache::ParquetMetadataCache::new(0)),
     );
-    let config = SessionConfig::new().with_information_schema(true);
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+    let optimizer = StarTreeOptimizer::new(Arc::clone(&catalog));
+    let planner = SegmentQueryPlanner::new(
+        Arc::clone(&catalog),
+        data_dir.to_path_buf(),
+        Arc::new(rust_olap::index_cache::StarTreeIndexCache::new(
+            256 * 1024 * 1024,
+        )),
+        Some(Arc::clone(&inverted_cache)),
+        Some(Arc::clone(&bloom_cache)),
+        None,
+    );
+    let query_planner = StarTreeQueryPlanner {
+        extension_planners: vec![Arc::new(planner)],
+    };
+    let ctx = rust_olap::session::build_session(rust_olap::session::SessionParts::new(
+        optimizer,
+        query_planner,
+    ))
+    .expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog should exist")
         .register_schema("public", Arc::new(olap_schema))
@@ -110,7 +124,7 @@ async fn information_schema_tables_lists_registered_table() {
         .expect("add segment");
 
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql(
@@ -158,7 +172,7 @@ async fn information_schema_columns_shows_schema() {
         .expect("add segment");
 
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql(
@@ -217,7 +231,7 @@ async fn information_schema_schemata_includes_public() {
 
     let catalog = Catalog::load(&data_dir).expect("load catalog");
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql("SELECT schema_name FROM information_schema.schemata")
@@ -256,7 +270,7 @@ async fn information_schema_tables_includes_empty_table() {
         .expect("create table");
 
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql(
@@ -293,7 +307,7 @@ async fn information_schema_columns_for_empty_table() {
         .expect("create table");
 
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql(
@@ -344,7 +358,7 @@ async fn information_schema_tables_multiple_tables() {
     catalog.add_segment("beta", meta_b).expect("add beta seg");
 
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql(
@@ -381,7 +395,7 @@ async fn information_schema_tables_count() {
     catalog.create_table("t2", schema).expect("t2");
 
     let catalog_arc = Arc::new(RwLock::new(catalog));
-    let ctx = create_info_schema_session(&catalog_arc);
+    let ctx = create_info_schema_session(&catalog_arc, &data_dir);
 
     let df = ctx
         .sql(

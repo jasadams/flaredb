@@ -1611,7 +1611,6 @@ async fn optimized_retirement_context(
     base: &SessionContext,
     lifetime: Arc<rust_olap::read_lifetime::ReadLifetime>,
 ) -> (SessionContext, Arc<RwLock<RoaringBitmap>>) {
-    use datafusion::execution::SessionStateBuilder;
     use rust_olap::query_exec::SegmentQueryPlanner;
     use rust_olap::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
 
@@ -1667,20 +1666,18 @@ async fn optimized_retirement_context(
         .lock()
         .await
         .insert("events".into(), Arc::clone(&admitted));
-    let state = SessionStateBuilder::new()
-        .with_config(
-            base.copied_config()
-                .with_extension(lifetime)
-                .with_extension(views),
-        )
-        .with_runtime_env(base.runtime_env())
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(catalog)))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let mut parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(catalog),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
+        },
+    );
+    parts.config = base
+        .copied_config()
+        .with_extension(lifetime)
+        .with_extension(views);
+    parts.runtime_env = Some(base.runtime_env());
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.register_table("events", Arc::clone(&admitted.provider))
         .unwrap();
     (ctx, bitmap)

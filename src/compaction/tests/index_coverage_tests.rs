@@ -7,7 +7,6 @@ use crate::query_exec::SegmentQueryPlanner;
 use crate::query_path::{QueryPath, extract_query_path};
 use crate::schema_provider::OlapSchema;
 use crate::star_tree::optimizer::{StarTreeOptimizer, StarTreeQueryPlanner};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 
 fn bloom_config() -> Vec<BloomFilterColumnConfig> {
@@ -65,14 +64,13 @@ fn session(
         planner = planner.with_object_store_config(Arc::new(config.clone()));
         schema = schema.with_object_store_config(Some(Arc::new(config.clone())));
     }
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(Arc::clone(catalog))))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let parts = crate::session::SessionParts::new(
+        StarTreeOptimizer::new(Arc::clone(catalog)),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let context = SessionContext::new_with_state(state);
+        },
+    );
+    let context = crate::session::build_session(parts).expect("build FlareDB session");
     context
         .catalog("datafusion")
         .unwrap()

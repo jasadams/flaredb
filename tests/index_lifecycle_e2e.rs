@@ -146,8 +146,6 @@ async fn indexed_population_sum_plan(
     datafusion::prelude::SessionContext,
     Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) {
-    use datafusion::execution::SessionStateBuilder;
-    use datafusion::prelude::SessionContext;
     use rust_olap::index_cache::{BloomFilterCache, InvertedIndexCache, StarTreeIndexCache};
     use rust_olap::parquet_metadata_cache::ParquetMetadataCache;
     use rust_olap::query_exec::SegmentQueryPlanner;
@@ -171,14 +169,13 @@ async fn indexed_population_sum_plan(
         Some(bloom),
         None,
     );
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(StarTreeOptimizer::new(Arc::clone(catalog))))
-        .with_query_planner(Arc::new(StarTreeQueryPlanner {
+    let parts = rust_olap::session::SessionParts::new(
+        StarTreeOptimizer::new(Arc::clone(catalog)),
+        StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
-        }))
-        .build();
-    let context = SessionContext::new_with_state(state);
+        },
+    );
+    let context = rust_olap::session::build_session(parts).expect("build FlareDB session");
     context
         .catalog("datafusion")
         .unwrap()

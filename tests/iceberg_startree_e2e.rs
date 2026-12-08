@@ -40,7 +40,6 @@ use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::Schema as ArrowSchema;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema as IcebergSchema, Type};
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -614,14 +613,9 @@ impl Engine {
         let query_planner = StarTreeQueryPlanner {
             extension_planners: vec![Arc::new(planner)],
         };
-        let state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_optimizer_rule(Arc::new(optimizer))
-            .with_query_planner(Arc::new(query_planner))
-            .build();
-        let ctx = SessionContext::new_with_state(state);
-        rust_olap::register_s3_object_store(&ctx, &env.object_store_config)
-            .expect("register s3 store");
+        let mut parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+        parts.object_store = Some(Arc::new(env.object_store_config.clone()));
+        let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
 
         Self {
             ctx,

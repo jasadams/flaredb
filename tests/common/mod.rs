@@ -51,7 +51,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::*;
 use tempfile::TempDir;
@@ -1102,14 +1101,9 @@ pub fn create_test_session(
         // Pinned for cross-machine plan determinism (FLA-194 finding 1);
         // `main.rs` leaves the machine default.
         .with_target_partitions(TEST_TARGET_PARTITIONS);
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_default_features()
-        .with_optimizer_rule(Arc::new(optimizer))
-        .with_query_planner(Arc::new(query_planner))
-        .build();
-    let ctx = SessionContext::new_with_state(state);
-    ctx.register_udaf(rust_olap::udaf::distinctcounthll_udaf_owned());
+    let mut parts = rust_olap::session::SessionParts::new(optimizer, query_planner);
+    parts.config = config;
+    let ctx = rust_olap::session::build_session(parts).expect("build FlareDB session");
     ctx.catalog("datafusion")
         .expect("default catalog")
         .register_schema("public", Arc::new(olap_schema))
