@@ -3004,77 +3004,75 @@ async fn fla191_corrected_count_nullable_types_all_null_and_roundtrip() {
 async fn fla191_legacy_nonnull_proof_is_per_file_ephemeral_and_conservative() {
     use rust_olap::segment_query::Segment;
     use rust_olap::star_tree::builder::StarTreeIndex;
-    {
-        for (raw_file, legacy_file, expected_index, expected_count) in [
-            (
-                "raw-nonnull-required-schema.parquet",
-                "legacy-nonnull",
-                true,
-                2,
-            ),
-            (
-                "raw-nonnull-nullable-schema.parquet",
-                "legacy-nonnull",
-                true,
-                2,
-            ),
-            (
-                "raw-nonnull-unknown-statistics.parquet",
-                "legacy-nonnull",
-                false,
-                2,
-            ),
-            ("raw.parquet", "legacy", false, 1),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
-            let filename = rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
-            let legacy = format!("{legacy_file}-star-tree.idx");
-            std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
-            let config = fla191_config();
-            let segment = Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
-                root.path().to_owned(),
-                fla191_read_raw(raw_file).schema(),
-                Some(config),
-                None,
-                2,
-            ));
-            let request = fla191_request("duration_ms");
+    for (raw_file, legacy_file, expected_index, expected_count) in [
+        (
+            "raw-nonnull-required-schema.parquet",
+            "legacy-nonnull",
+            true,
+            2,
+        ),
+        (
+            "raw-nonnull-nullable-schema.parquet",
+            "legacy-nonnull",
+            true,
+            2,
+        ),
+        (
+            "raw-nonnull-unknown-statistics.parquet",
+            "legacy-nonnull",
+            false,
+            2,
+        ),
+        ("raw.parquet", "legacy", false, 1),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(fla191_fixture(raw_file), root.path().join("data.parquet")).unwrap();
+        let filename = rust_olap::star_tree::optimizer::STAR_TREE_INDEX_FILENAME;
+        let legacy = format!("{legacy_file}-star-tree.idx");
+        std::fs::copy(fla191_fixture(&legacy), root.path().join(filename)).unwrap();
+        let config = fla191_config();
+        let segment = Arc::new(rust_olap::parquet_segment::ParquetSegment::new(
+            root.path().to_owned(),
+            fla191_read_raw(raw_file).schema(),
+            Some(config),
+            None,
+            2,
+        ));
+        let request = fla191_request("duration_ms");
+        assert!(
+            !segment.can_use_index(&request),
+            "capability check must be conservative and perform no lazy IO before prepare"
+        );
+        Arc::clone(&segment)
+            .prepare_scan_provider(&request)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment.can_use_index(&request),
+            expected_index,
+            "raw={raw_file}: schema-required or exact zero metadata permits this file only; unknown/positive must scan"
+        );
+        assert_eq!(
+            fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
+            expected_count
+        );
+        if expected_index {
+            let index = StarTreeIndex::read_from(&root.path().join(filename)).unwrap();
             assert!(
-                !segment.can_use_index(&request),
-                "capability check must be conservative and perform no lazy IO before prepare"
+                fla191_star_count(&index, "duration_ms").is_err(),
+                "source proof must not mutate a legacy artifact's persistent certification"
             );
-            Arc::clone(&segment)
-                .prepare_scan_provider(&request)
-                .await
+            let rewritten = root.path().join("rewritten.idx");
+            fla191_materialize_legacy(index)
+                .write_to(&rewritten)
                 .unwrap();
-            assert_eq!(
-                segment.can_use_index(&request),
-                expected_index,
-                "raw={raw_file}: schema-required or exact zero metadata permits this file only; unknown/positive must scan"
+            assert!(
+                fla191_star_count(
+                    &StarTreeIndex::read_from(&rewritten).unwrap(),
+                    "duration_ms"
+                )
+                .is_err()
             );
-            assert_eq!(
-                fla90_scalar_i64(&[segment.query_async(&request).await.unwrap()]),
-                expected_count
-            );
-            if expected_index {
-                let index = StarTreeIndex::read_from(&root.path().join(filename)).unwrap();
-                assert!(
-                    fla191_star_count(&index, "duration_ms").is_err(),
-                    "source proof must not mutate a legacy artifact's persistent certification"
-                );
-                let rewritten = root.path().join("rewritten.idx");
-                fla191_materialize_legacy(index)
-                    .write_to(&rewritten)
-                    .unwrap();
-                assert!(
-                    fla191_star_count(
-                        &StarTreeIndex::read_from(&rewritten).unwrap(),
-                        "duration_ms"
-                    )
-                    .is_err()
-                );
-            }
         }
     }
 }

@@ -35,7 +35,7 @@ use crate::star_tree::query::{
 
 /// Whether `config` covers every aggregate function in `request`.
 #[must_use]
-pub fn all_aggs_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
+fn all_aggs_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
     let configured: HashSet<(&str, AggregationFunction)> = config
         .metric_aggregations
         .iter()
@@ -63,7 +63,7 @@ pub(crate) fn index_supports_request(
 
 /// Whether every GROUP BY column in `request` is a star-tree dimension.
 #[must_use]
-pub fn all_group_by_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
+fn all_group_by_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
     let dims = dimension_set(config);
     request
         .group_by
@@ -73,7 +73,7 @@ pub fn all_group_by_covered(request: &AggregationRequest, config: &StarTreeConfi
 
 /// Whether every equality predicate column in `request` is a star-tree dimension.
 #[must_use]
-pub fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
+fn all_predicates_covered(request: &AggregationRequest, config: &StarTreeConfig) -> bool {
     let dims = dimension_set(config);
     request
         .predicates
