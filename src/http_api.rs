@@ -1019,7 +1019,6 @@ mod tests {
         let session_state = SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
-            .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
             .build();
         let ctx = SessionContext::new_with_state(session_state);
         ctx.catalog("datafusion")

@@ -43,7 +43,6 @@ fn create_info_schema_session(catalog: &Arc<RwLock<Catalog>>) -> SessionContext 
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
-        .with_physical_optimizer_rule(Arc::new(rust_olap::topk_pushdown::TopKPushdown))
         .build();
     let ctx = SessionContext::new_with_state(state);
     ctx.catalog("datafusion")

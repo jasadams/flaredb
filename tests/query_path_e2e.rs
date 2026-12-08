@@ -1073,23 +1073,23 @@ async fn startree_servable_filtered_count_not_inverted_count_path() {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: TopK pushdown optimizer (FLA-61)
+// Tests: ORDER BY ... LIMIT (TopK)
 // ---------------------------------------------------------------------------
 
-/// End-to-end correctness test for the `TopKPushdown` physical optimizer.
+/// End-to-end correctness test for `ORDER BY ... LIMIT` (`DataFusion`'s TopK).
 ///
 /// Creates a two-segment table (ensuring multi-partition execution), runs
 /// `ORDER BY value ASC LIMIT 3` and `ORDER BY value DESC LIMIT 3`, and
 /// verifies:
 /// 1. Result values match the expected order and count.
-/// 2. The EXPLAIN plan contains `SortPreservingMergeExec` (proving the
-///    optimizer fired and replaced `CoalescePartitionsExec`).
+/// 2. The EXPLAIN plan contains `SortPreservingMergeExec` and no
+///    `CoalescePartitionsExec`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn topk_pushdown_results_match_expected_order() {
+async fn topk_results_match_expected_order() {
     use datafusion::arrow::array::{Array, Int64Array, StringArray};
 
-    // Build a two-segment harness — no star-tree config needed; TopK pushdown
-    // is a physical optimizer that applies to any multi-partition sort+limit.
+    // Build a two-segment harness — no star-tree config needed; TopK applies
+    // to any multi-partition sort+limit.
     let h = build_topk_harness().await;
 
     // --- ASC LIMIT 3: expect the 3 lowest values (10, 20, 30) ---
@@ -1168,7 +1168,7 @@ async fn topk_pushdown_results_match_expected_order() {
         "ORDER BY value DESC LIMIT 3 names should be [jack, iris, henry], got {desc_names:?}"
     );
 
-    // --- Verify the optimizer fired: EXPLAIN should show SortPreservingMergeExec ---
+    // --- EXPLAIN should show SortPreservingMergeExec over the per-partition TopK ---
     let explain_sql = "EXPLAIN SELECT name, value FROM topk ORDER BY value ASC LIMIT 3";
     let explain_batches = h.execute_sql(explain_sql).await;
 
@@ -1176,13 +1176,13 @@ async fn topk_pushdown_results_match_expected_order() {
 
     assert!(
         explain_text.contains("SortPreservingMergeExec"),
-        "EXPLAIN plan should contain SortPreservingMergeExec (TopK pushdown fired), \
+        "EXPLAIN plan should contain SortPreservingMergeExec (per-partition TopK merged in order), \
          but got:\n{explain_text}"
     );
-    // SortPreservingMergeExec replaces CoalescePartitionsExec — verify it's gone.
+    // The ordered merge replaces CoalescePartitionsExec — verify it's gone.
     assert!(
         !explain_text.contains("CoalescePartitionsExec"),
-        "EXPLAIN plan should NOT contain CoalescePartitionsExec after TopK pushdown, \
+        "EXPLAIN plan should NOT contain CoalescePartitionsExec with TopK, \
          but got:\n{explain_text}"
     );
 }

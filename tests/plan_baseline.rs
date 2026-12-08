@@ -10,7 +10,7 @@
 //! The plans are planned through the shared test session builder
 //! (`common::create_test_session`, mirroring `src/main.rs`'s inline builder
 //! for the plan-shaping parts: `default_session_config` +
-//! `information_schema`, `StarTreeOptimizer`, `TopKPushdown`,
+//! `information_schema`, `StarTreeOptimizer`,
 //! `SegmentQueryPlanner`, `StarTreeQueryPlanner`, `OlapSchema`, and the
 //! `DISTINCTCOUNTHLL` udaf) and rendered with
 //! `displayable(plan).indent(true)` ([`common::render_plan`]).
@@ -140,31 +140,6 @@ async fn range_index_filtered_select_star_plan() {
         &h,
         "range_index_filtered_select_star",
         "SELECT * FROM ri WHERE value >= 300",
-    )
-    .await;
-}
-
-// ---------------------------------------------------------------------------
-// Corpus: TopK pushdown (ORDER BY ... LIMIT) — the rule whose removal must
-// fail the baseline with a readable diff.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn topk_pushdown_plans() {
-    let h = build_topk_harness().await;
-
-    // Design line: ORDER BY ... LIMIT "with and without a filter" — the
-    // filtered variants keep the same TopK shape plus a scan predicate.
-    snap(
-        &h,
-        "topk_order_by_asc_limit_with_filter",
-        "SELECT name, value FROM topk WHERE value > 50 ORDER BY value ASC LIMIT 3",
-    )
-    .await;
-    snap(
-        &h,
-        "topk_order_by_desc_limit_with_filter",
-        "SELECT name, value FROM topk WHERE value > 50 ORDER BY value DESC LIMIT 3",
     )
     .await;
 }
