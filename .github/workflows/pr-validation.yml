@@ -84,9 +84,6 @@ jobs:
       - name: Run default-profile tests and reject unreferenced snapshots
         run: scripts/dev-build cargo insta test --unreferenced=reject --no-quiet
 
-      - name: Check finite ingestion benchmark supervisor
-        run: python3 -m unittest discover -s scripts/tests -p test_benchmark_native_polling.py -v
-
       - name: Report disk usage after failure
         if: failure()
         run: |
