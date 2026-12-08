@@ -635,13 +635,14 @@ pub(crate) fn empty_ungrouped_row(
         .zip(schema.fields())
         .map(|(agg, field)| -> ArrayRef {
             match agg.function {
-                AggFunction::Count => Arc::new(Int64Array::from(vec![0_i64])),
                 AggFunction::DistinctCountHll if field.data_type() == &DataType::Binary => {
                     let sketch = HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize();
                     Arc::new(BinaryArray::from(vec![sketch.as_slice()]))
                 }
-                // A finalized distinct count over no rows is 0.
-                AggFunction::DistinctCountHll => Arc::new(Int64Array::from(vec![0_i64])),
+                // COUNT, and a finalized distinct count, over no rows is 0.
+                AggFunction::Count | AggFunction::DistinctCountHll => {
+                    Arc::new(Int64Array::from(vec![0_i64]))
+                }
                 _ => datafusion::arrow::array::new_null_array(field.data_type(), 1),
             }
         })

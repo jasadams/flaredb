@@ -32,7 +32,7 @@ pub const fn is_typed_dimension_type(data_type: &DataType) -> bool {
 
 /// Whether `data_type` can be a star-tree dimension.
 #[must_use]
-pub fn is_supported_dimension_type(data_type: &DataType) -> bool {
+pub const fn is_supported_dimension_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Utf8 | DataType::Utf8View) || int_range(data_type).is_some()
 }
 
@@ -61,7 +61,7 @@ const fn int_range(data_type: &DataType) -> Option<(i128, i128)> {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 const fn key_from_logical(data_type: &DataType, value: i128) -> i64 {
     if matches!(data_type, DataType::UInt64) {
-        ((value as u64) ^ U64_ORDER_BIT) as i64
+        ((value as u64) ^ U64_ORDER_BIT).cast_signed()
     } else {
         value as i64
     }
@@ -538,7 +538,7 @@ fn for_each_int_key(array: &dyn Array, mut visit: impl FnMut(Option<i64>)) -> Re
         DataType::Date32 => visit_primitive!(Date32Type, i64::from),
         DataType::Date64 => visit_primitive!(Date64Type, |v| v),
         DataType::Boolean => {
-            for value in array.as_boolean().iter() {
+            for value in array.as_boolean() {
                 visit(value.map(i64::from));
             }
         }
@@ -705,10 +705,11 @@ fn encode_column(
                         });
                     }
                 },
-                Some(key) => match sorted.binary_search(&key) {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    Ok(id) => builder.append_value(id as i32),
-                    Err(_) => {
+                Some(key) => {
+                    if let Ok(id) = sorted.binary_search(&key) {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        builder.append_value(id as i32);
+                    } else {
                         error.get_or_insert_with(|| {
                             anyhow::anyhow!(
                                 "value not found in dictionary for column '{column_name}'"
@@ -716,7 +717,7 @@ fn encode_column(
                         });
                         builder.append_null();
                     }
-                },
+                }
             })?;
             if let Some(error) = error {
                 return Err(error);

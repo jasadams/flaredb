@@ -247,70 +247,16 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
                 ..ExtractedPredicates::default()
             })
         }
-        Expr::InList(in_list) => {
-            // `col [NOT] IN ('v1', 'v2', ...)`: every list item must be a literal.
-            let col_name = extract_column_name(&in_list.expr)?;
-            let values: Option<Vec<String>> =
-                in_list.list.iter().map(extract_literal_text).collect();
-            let values = values?;
-            if in_list.negated {
-                Some(ExtractedPredicates {
-                    exclusion: vec![ExtractedExclusionPredicate {
-                        column: col_name,
-                        values,
-                    }],
-                    ..ExtractedPredicates::default()
-                })
-            } else {
-                Some(ExtractedPredicates {
-                    in_list: vec![ExtractedInPredicate {
-                        column: col_name,
-                        values,
-                    }],
-                    ..ExtractedPredicates::default()
-                })
-            }
-        }
+        Expr::InList(in_list) => extract_in_list(in_list),
         // A bare boolean column (`WHERE flag`, which DataFusion also produces
         // for `flag = true`) is `flag = true`; `NOT flag` (and `flag = false`)
         // is `flag = false`. NULL satisfies neither, matching SQL.
-        Expr::Column(col) => Some(ExtractedPredicates {
-            equality: vec![ExtractedPredicate {
-                column: col.name.clone(),
-                value: "true".to_owned(),
-            }],
-            ..ExtractedPredicates::default()
-        }),
-        Expr::Not(inner) => {
-            let Expr::Column(col) = inner.as_ref() else {
-                return None;
-            };
-            Some(ExtractedPredicates {
-                equality: vec![ExtractedPredicate {
-                    column: col.name.clone(),
-                    value: "false".to_owned(),
-                }],
-                ..ExtractedPredicates::default()
-            })
-        }
-        Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
-            // `col = a OR col = b OR ...` (how `DataFusion` rewrites a short
-            // `col IN (a, b, ...)`), served as an IN list: one column, equality terms only.
-            let left = single_column_values(&extract_predicates(&binary.left)?)?;
-            let right = single_column_values(&extract_predicates(&binary.right)?)?;
-            if left.0 != right.0 {
-                return None;
-            }
-            let mut values = left.1;
-            values.extend(right.1);
-            Some(ExtractedPredicates {
-                in_list: vec![ExtractedInPredicate {
-                    column: left.0,
-                    values,
-                }],
-                ..ExtractedPredicates::default()
-            })
-        }
+        Expr::Column(col) => Some(boolean_equality(&col.name, true)),
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::Column(col) => Some(boolean_equality(&col.name, false)),
+            _ => None,
+        },
+        Expr::BinaryExpr(binary) if binary.op == Operator::Or => extract_or_as_in(binary),
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             let mut left = extract_predicates(&binary.left)?;
             let right = extract_predicates(&binary.right)?;
@@ -319,6 +265,59 @@ fn extract_predicates(expr: &Expr) -> Option<ExtractedPredicates> {
         }
         _ => None,
     }
+}
+
+/// `col [NOT] IN ('v1', 'v2', ...)`: every list item must be a literal.
+fn extract_in_list(
+    in_list: &datafusion::logical_expr::expr::InList,
+) -> Option<ExtractedPredicates> {
+    let column = extract_column_name(&in_list.expr)?;
+    let values = in_list
+        .list
+        .iter()
+        .map(extract_literal_text)
+        .collect::<Option<Vec<String>>>()?;
+    Some(if in_list.negated {
+        ExtractedPredicates {
+            exclusion: vec![ExtractedExclusionPredicate { column, values }],
+            ..ExtractedPredicates::default()
+        }
+    } else {
+        ExtractedPredicates {
+            in_list: vec![ExtractedInPredicate { column, values }],
+            ..ExtractedPredicates::default()
+        }
+    })
+}
+
+/// `flag = true` / `flag = false` on a boolean column.
+fn boolean_equality(column: &str, value: bool) -> ExtractedPredicates {
+    ExtractedPredicates {
+        equality: vec![ExtractedPredicate {
+            column: column.to_owned(),
+            value: value.to_string(),
+        }],
+        ..ExtractedPredicates::default()
+    }
+}
+
+/// `col = a OR col = b OR ...` (how `DataFusion` rewrites a short
+/// `col IN (a, b, ...)`), served as an IN list: one column, equality terms only.
+fn extract_or_as_in(binary: &datafusion::logical_expr::BinaryExpr) -> Option<ExtractedPredicates> {
+    let left = single_column_values(&extract_predicates(&binary.left)?)?;
+    let right = single_column_values(&extract_predicates(&binary.right)?)?;
+    if left.0 != right.0 {
+        return None;
+    }
+    let mut values = left.1;
+    values.extend(right.1);
+    Some(ExtractedPredicates {
+        in_list: vec![ExtractedInPredicate {
+            column: left.0,
+            values,
+        }],
+        ..ExtractedPredicates::default()
+    })
 }
 
 /// The column and values of a predicate that is exactly one equality or one
@@ -849,6 +848,50 @@ fn all_exclusion_predicates_covered(
     predicates.iter().all(|p| dims.contains(p.column.as_str()))
 }
 
+/// The pushed-down request for a star-tree-eligible aggregate.
+fn build_star_tree_request(
+    group_by: Vec<String>,
+    agg_funcs: &[ExtractedAgg],
+    extracted: &ExtractedPredicates,
+    range_predicates: Vec<RangePredicate>,
+) -> AggregationRequest {
+    AggregationRequest {
+        group_by,
+        aggregates: agg_funcs
+            .iter()
+            .map(|a| AggregateExpr {
+                column: a.column.clone(),
+                function: a.function.into(),
+            })
+            .collect(),
+        predicates: extracted
+            .equality
+            .iter()
+            .map(|p| EqualityPredicate {
+                column: p.column.clone(),
+                value: p.value.clone(),
+            })
+            .collect(),
+        range_predicates,
+        in_predicates: extracted
+            .in_list
+            .iter()
+            .map(|p| InPredicate {
+                column: p.column.clone(),
+                values: p.values.clone(),
+            })
+            .collect(),
+        exclusion_predicates: extracted
+            .exclusion
+            .iter()
+            .map(|p| ExclusionPredicate {
+                column: p.column.clone(),
+                values: p.values.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Whether every dimension predicate literal is well-formed for its column's
 /// Arrow type (see [`is_valid_dimension_literal`]). A literal that is not
 /// (for example `5.5` against an integer column) means the predicate cannot
@@ -1132,41 +1175,7 @@ impl StarTreeOptimizer {
         }
 
         // ── Step 7: Build the SegmentQuery logical node ─────────────
-        let request = AggregationRequest {
-            group_by,
-            aggregates: agg_funcs
-                .iter()
-                .map(|a| AggregateExpr {
-                    column: a.column.clone(),
-                    function: a.function.into(),
-                })
-                .collect(),
-            predicates: extracted
-                .equality
-                .iter()
-                .map(|p| EqualityPredicate {
-                    column: p.column.clone(),
-                    value: p.value.clone(),
-                })
-                .collect(),
-            range_predicates,
-            in_predicates: extracted
-                .in_list
-                .iter()
-                .map(|p| InPredicate {
-                    column: p.column.clone(),
-                    values: p.values.clone(),
-                })
-                .collect(),
-            exclusion_predicates: extracted
-                .exclusion
-                .iter()
-                .map(|p| ExclusionPredicate {
-                    column: p.column.clone(),
-                    values: p.values.clone(),
-                })
-                .collect(),
-        };
+        let request = build_star_tree_request(group_by, &agg_funcs, &extracted, range_predicates);
 
         tracing::debug!(table = %node_table_ref, "query rewritten to use star-tree index");
 
