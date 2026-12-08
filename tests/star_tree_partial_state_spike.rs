@@ -404,7 +404,7 @@ impl StarTree {
 
         let group_by: Vec<String> = group_by.iter().map(|d| (*d).to_owned()).collect();
         let queried = StarTreeQuerier::new(&self.index)
-            .query(&[], &[], &[], &group_by, &agg_funcs)
+            .query(&[], &[], &[], &[], &group_by, &agg_funcs)
             .expect("the querier must serve every configured metric");
 
         // The querier emits group columns first, then metrics in `agg_funcs`
@@ -855,7 +855,7 @@ mod tests {
         let schema = table_schema();
         let tree = StarTree::from_rows(&covered_rows());
         let queried = StarTreeQuerier::new(&tree.index)
-            .query(&[], &[], &[], &[], &StarTree::star_specs())
+            .query(&[], &[], &[], &[], &[], &StarTree::star_specs())
             .expect("the querier must serve the fixture");
 
         for (idx, func) in AggFn::ALL.iter().enumerate() {

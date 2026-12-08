@@ -2005,14 +2005,76 @@ mod tests {
     }
 
     #[test]
-    fn reaggregate_empty_batches_returns_empty() {
-        let result = reaggregate(&[], &total_request()).unwrap();
-        assert_eq!(result.num_rows(), 0, "empty input should produce zero rows");
+    fn reaggregate_empty_batches_returns_empty_for_grouped_request() {
+        let result = reaggregate(&[], &grouped_request()).unwrap();
+        assert_eq!(result.num_rows(), 0, "no groups means zero rows");
         assert_eq!(
             result.num_columns(),
-            2,
+            3,
             "empty result should still have the correct number of columns"
         );
+    }
+
+    #[test]
+    fn reaggregate_of_nothing_is_one_row_for_ungrouped_request() {
+        // SQL: an ungrouped aggregate over zero rows is one row, COUNT 0 and
+        // SUM NULL.
+        for batches in [vec![], vec![make_metric_batch(&[], &[])]] {
+            let result = reaggregate(&batches, &total_request()).unwrap();
+            assert_eq!(result.num_rows(), 1);
+            assert_eq!(result.num_columns(), 2);
+            assert!(result.column(0).is_null(0), "SUM over no rows is NULL");
+            let count = result
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("COUNT is Int64");
+            assert_eq!(count.value(0), 0);
+        }
+    }
+
+    #[test]
+    fn reaggregate_grouped_keeps_group_types_and_separates_null_from_empty_string() {
+        // Before the row-format keys, a NULL string key read as "" and merged
+        // with the real empty string, and an integer key was rejected.
+        let request = grouped_request();
+        let batch = |keys: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("country", keys.data_type().clone(), true),
+                Field::new("sum(revenue)", DataType::Int64, true),
+                Field::new("count(Int64(1))", DataType::Int64, true),
+            ]));
+            let n = keys.len();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    keys,
+                    Arc::new(Int64Array::from(vec![1_i64; n])),
+                    Arc::new(Int64Array::from(vec![1_i64; n])),
+                ],
+            )
+            .unwrap()
+        };
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some(""), None, Some(""), None]));
+        let merged = reaggregate(&[batch(strings)], &request).unwrap();
+        assert_eq!(merged.num_rows(), 2, "'' and NULL are different groups");
+        assert_eq!(merged.column(0).null_count(), 1);
+
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), Some(-3), Some(7), None]));
+        let merged = reaggregate(&[batch(Arc::clone(&ints)), batch(ints)], &request).unwrap();
+        assert_eq!(merged.column(0).data_type(), &DataType::Int64);
+        assert_eq!(merged.num_rows(), 3, "-3, 7 and NULL");
+        let keys = merged
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        let sums = merged
+            .column(1)
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        let by_key: Vec<(Option<i64>, i64)> = (0..3)
+            .map(|i| ((!keys.is_null(i)).then(|| keys.value(i)), sums.value(i)))
+            .collect();
+        assert!(by_key.contains(&(Some(7), 4)) && by_key.contains(&(Some(-3), 2)));
+        assert!(by_key.contains(&(None, 2)));
     }
 
     // ─── hll_column_names tests ───────────────────────────────────────
