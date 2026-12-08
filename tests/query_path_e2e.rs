@@ -3426,7 +3426,7 @@ region,is_mobile,day,label,amount
 10,false,2024-01-03,b,16
 -5,true,2024-01-03,a,32
 1000,true,2024-01-04,c,64
-5,false,2024-01-04,b,128
+,false,2024-01-04,b,128
 ";
 
 const TYPED_SEG2: &str = "\
@@ -3435,6 +3435,8 @@ region,is_mobile,day,label,amount
 9223372036854775807,false,2024-01-05,c,512
 -9223372036854775808,true,2024-01-05,b,1024
 9,false,2024-01-01,a,2048
+20,true,,a,4096
+30,,2024-01-05,,8192
 ";
 
 // Mutable segments cannot hold Date32 columns, so the segment-kind tests use
@@ -3774,5 +3776,42 @@ async fn typed_in_list_on_mutable_segment_only() {
         "SELECT region, COUNT(*) FROM t WHERE region NOT IN (7) GROUP BY region",
     ] {
         assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+}
+
+/// NULL dimension values are their own group and never match a comparison
+/// (FLA-220: they were stored as dictionary ID 0 and merged into the smallest
+/// value of the dimension). Rows with NULL in each of the four dimensions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_null_dimension_values_are_their_own_group() {
+    let (indexed, scan) = typed_harnesses().await;
+    for sql in [
+        "SELECT region, SUM(amount) FROM t GROUP BY region",
+        "SELECT is_mobile, SUM(amount) FROM t GROUP BY is_mobile",
+        "SELECT day, SUM(amount) FROM t GROUP BY day",
+        "SELECT label, SUM(amount) FROM t GROUP BY label",
+        "SELECT region, label, COUNT(*) FROM t GROUP BY region, label",
+        "SELECT SUM(amount) FROM t WHERE region = -9223372036854775808",
+        "SELECT SUM(amount) FROM t WHERE region < 0",
+        "SELECT SUM(amount) FROM t WHERE region IN (-9223372036854775808, 10)",
+        "SELECT SUM(amount) FROM t WHERE region != 10",
+        "SELECT SUM(amount) FROM t WHERE region NOT IN (10, 9)",
+        "SELECT SUM(amount) FROM t WHERE NOT is_mobile",
+        "SELECT SUM(amount) FROM t WHERE is_mobile",
+        "SELECT SUM(amount) FROM t WHERE label != 'a'",
+        "SELECT SUM(amount) FROM t WHERE label IN ('a', 'b', 'c', 'q')",
+        "SELECT SUM(amount) FROM t WHERE day >= DATE '2024-01-01'",
+        "SELECT SUM(amount) FROM t WHERE day < DATE '2024-01-05'",
+        "SELECT SUM(amount) FROM t WHERE region IS NULL",
+        "SELECT SUM(amount) FROM t WHERE label IS NOT NULL",
+        "SELECT label, SUM(amount) FROM t WHERE region IS NULL GROUP BY label",
+    ] {
+        assert_matches_plain_scan(&indexed, &scan, sql).await;
+    }
+    for sql in [
+        "SELECT region, SUM(amount) FROM t GROUP BY region",
+        "SELECT label, SUM(amount) FROM t WHERE region != 10 GROUP BY label",
+    ] {
+        indexed.assert_uses_index(sql).await;
     }
 }

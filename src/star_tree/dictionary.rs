@@ -133,6 +133,10 @@ pub struct DimensionDictionary {
     /// The dimension column name this dictionary belongs to.
     column_name: String,
     values: DictValues,
+    /// Whether the column has NULLs. NULL gets its own ID, one past the last
+    /// value ([`Self::null_id`]), so it is a group of its own and can never
+    /// be confused with a stored value.
+    has_null: bool,
 }
 
 impl DimensionDictionary {
@@ -163,6 +167,7 @@ impl DimensionDictionary {
                 sorted: unique,
                 value_to_id,
             },
+            has_null: false,
         }
     }
 
@@ -188,6 +193,7 @@ impl DimensionDictionary {
         Ok(Self {
             column_name: column_name.to_owned(),
             values: DictValues::Int { data_type, sorted },
+            has_null: false,
         })
     }
 
@@ -215,6 +221,30 @@ impl DimensionDictionary {
             })
             .collect::<Result<Vec<i64>>>()?;
         Self::from_keys(column_name, data_type, keys)
+    }
+
+    /// Record whether the column contains NULLs (see [`Self::null_id`]).
+    #[must_use]
+    pub const fn with_null(mut self, has_null: bool) -> Self {
+        self.has_null = has_null;
+        self
+    }
+
+    /// Whether the column contains NULLs.
+    pub const fn has_null(&self) -> bool {
+        self.has_null
+    }
+
+    /// The ID NULL is encoded as: one past the last value, so it sorts last.
+    /// `None` when the column has no NULLs.
+    pub fn null_id(&self) -> Option<i32> {
+        self.has_null
+            .then(|| i32::try_from(self.len()).expect("dictionary cardinality fits i32"))
+    }
+
+    /// Size of the ID space: every value plus the NULL ID if there is one.
+    pub const fn cardinality(&self) -> usize {
+        self.len() + self.has_null as usize
     }
 
     /// Return the column name this dictionary belongs to.
@@ -387,24 +417,34 @@ impl DimensionDictionary {
 
     /// Decode dictionary IDs into an Arrow array of the dimension's real
     /// type (`Utf8` for strings; the matching integer, date or boolean array
-    /// otherwise). No intermediate strings are built for integer-like types.
+    /// otherwise). The NULL ID decodes to NULL. No intermediate strings are
+    /// built for integer-like types.
     ///
     /// # Errors
     ///
     /// Returns an error if an ID is the star sentinel or out of range.
     pub fn decode_array(&self, ids: impl ExactSizeIterator<Item = i32>) -> Result<ArrayRef> {
-        let mut keys: Vec<i64> = Vec::with_capacity(ids.len());
+        let null_id = self.null_id();
         match &self.values {
             DictValues::Utf8 { sorted, .. } => {
-                let mut out: Vec<&str> = Vec::with_capacity(ids.len());
+                let mut out: Vec<Option<&str>> = Vec::with_capacity(ids.len());
                 for id in ids {
-                    out.push(self.lookup(sorted, id)?.as_str());
+                    out.push(if Some(id) == null_id {
+                        None
+                    } else {
+                        Some(self.lookup(sorted, id)?.as_str())
+                    });
                 }
-                return Ok(Arc::new(StringArray::from(out)));
+                Ok(Arc::new(StringArray::from(out)))
             }
             DictValues::Int { data_type, sorted } => {
+                let mut keys: Vec<Option<i64>> = Vec::with_capacity(ids.len());
                 for id in ids {
-                    keys.push(*self.lookup(sorted, id)?);
+                    keys.push(if Some(id) == null_id {
+                        None
+                    } else {
+                        Some(*self.lookup(sorted, id)?)
+                    });
                 }
                 Ok(keys_to_array(data_type, &keys))
             }
@@ -424,12 +464,15 @@ impl DimensionDictionary {
     }
 }
 
-/// Build the Arrow array of `data_type` from order-preserving keys.
+/// Build the Arrow array of `data_type` from order-preserving keys
+/// (`None` is NULL).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn keys_to_array(data_type: &DataType, keys: &[i64]) -> ArrayRef {
+fn keys_to_array(data_type: &DataType, keys: &[Option<i64>]) -> ArrayRef {
     macro_rules! build {
         ($array:ty, $cast:ty) => {
-            Arc::new(<$array>::from_iter_values(keys.iter().map(|&k| k as $cast)))
+            Arc::new(<$array>::from_iter(
+                keys.iter().map(|k| k.map(|k| k as $cast)),
+            ))
         };
     }
     match data_type {
@@ -440,13 +483,16 @@ fn keys_to_array(data_type: &DataType, keys: &[i64]) -> ArrayRef {
         DataType::UInt8 => build!(UInt8Array, u8),
         DataType::UInt16 => build!(UInt16Array, u16),
         DataType::UInt32 => build!(UInt32Array, u32),
-        DataType::UInt64 => Arc::new(UInt64Array::from_iter_values(
-            keys.iter()
-                .map(|&k| logical_from_key(&DataType::UInt64, k) as u64),
-        )),
+        DataType::UInt64 => {
+            Arc::new(UInt64Array::from_iter(keys.iter().map(|k| {
+                k.map(|k| logical_from_key(&DataType::UInt64, k) as u64)
+            })))
+        }
         DataType::Date32 => build!(Date32Array, i32),
         DataType::Date64 => build!(Date64Array, i64),
-        DataType::Boolean => Arc::new(BooleanArray::from_iter(keys.iter().map(|&k| Some(k != 0)))),
+        DataType::Boolean => Arc::new(BooleanArray::from_iter(
+            keys.iter().map(|k| k.map(|k| k != 0)),
+        )),
         other => unreachable!("not an integer-like dimension type: {other}"),
     }
 }
@@ -537,9 +583,15 @@ fn dimension_kind(batches: &[RecordBatch], column_name: &str) -> Result<DataType
 /// Build the dictionary for one dimension column across all batches.
 fn build_dictionary(batches: &[RecordBatch], column_name: &str) -> Result<DimensionDictionary> {
     let data_type = dimension_kind(batches, column_name)?;
+    let has_null = batches.iter().any(|batch| {
+        batch
+            .schema()
+            .index_of(column_name)
+            .is_ok_and(|idx| batch.column(idx).null_count() > 0)
+    });
     if data_type == DataType::Utf8 {
         let values = collect_unique_strings(batches, column_name)?;
-        return Ok(DimensionDictionary::from_values(column_name, values));
+        return Ok(DimensionDictionary::from_values(column_name, values).with_null(has_null));
     }
 
     // Deduplicate per batch so memory is bounded by distinct values, not rows.
@@ -556,7 +608,7 @@ fn build_dictionary(batches: &[RecordBatch], column_name: &str) -> Result<Dimens
         batch_keys.dedup();
         keys.extend(batch_keys);
     }
-    DimensionDictionary::from_keys(column_name, data_type, keys)
+    Ok(DimensionDictionary::from_keys(column_name, data_type, keys)?.with_null(has_null))
 }
 
 /// Collect unique string values from the given column across all batches.
@@ -603,12 +655,17 @@ fn encode_column(
     let array = batch.column(col_idx);
     let len = array.len();
     let mut builder = datafusion::arrow::array::Int32Builder::with_capacity(len);
+    // NULL rows get the dictionary's NULL ID (a dictionary built from these
+    // batches has one whenever a column has NULLs).
+    let null_id = dict.null_id();
 
     match &dict.values {
         DictValues::Utf8 { value_to_id, .. } => {
             let mut push = |value: Option<&str>| -> Result<()> {
                 match value {
-                    None => builder.append_null(),
+                    None => builder.append_value(null_id.with_context(|| {
+                        format!("column '{column_name}' has a NULL but no NULL ID")
+                    })?),
                     Some(val) => {
                         let id = value_to_id.get(val).with_context(|| {
                             format!(
@@ -640,7 +697,14 @@ fn encode_column(
         DictValues::Int { sorted, .. } => {
             let mut error = None;
             for_each_int_key(array.as_ref(), |key| match key {
-                None => builder.append_null(),
+                None => match null_id {
+                    Some(id) => builder.append_value(id),
+                    None => {
+                        error.get_or_insert_with(|| {
+                            anyhow::anyhow!("column '{column_name}' has a NULL but no NULL ID")
+                        });
+                    }
+                },
                 Some(key) => match sorted.binary_search(&key) {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     Ok(id) => builder.append_value(id as i32),
@@ -1107,16 +1171,37 @@ mod tests {
 
         let encoded_batch = &result.batches[0];
 
-        // Null values should remain null in the encoded output.
-        let country_col = encoded_batch.column(0);
-        assert!(!country_col.is_null(0), "US should not be null");
-        assert!(country_col.is_null(1), "null country should stay null");
-        assert!(!country_col.is_null(2), "DE should not be null");
+        // NULL gets its own ID, one past the last value, and is never null in
+        // the encoded column (a null slot would read back as ID 0, the first
+        // value). The column is sorted US/DE => DE=0, US=1, NULL=2.
+        let country = &result.dictionaries[0];
+        assert!(country.has_null());
+        assert_eq!(country.null_id(), Some(2));
+        assert_eq!(country.cardinality(), 3);
+        let country_col = encoded_batch.column(0).as_primitive::<Int32Type>();
+        assert_eq!(country_col.null_count(), 0);
+        assert_eq!(country_col.values().to_vec(), vec![1, 2, 0]);
 
-        let city_col = encoded_batch.column(1);
-        assert!(!city_col.is_null(0), "NYC should not be null");
-        assert!(!city_col.is_null(1), "Berlin should not be null");
-        assert!(city_col.is_null(2), "null city should stay null");
+        let city = &result.dictionaries[1];
+        assert_eq!(city.null_id(), Some(2));
+        let city_col = encoded_batch.column(1).as_primitive::<Int32Type>();
+        assert_eq!(city_col.values().to_vec(), vec![1, 0, 2]);
+
+        // Decoding the NULL ID gives NULL, not a value.
+        let decoded = country
+            .decode_array(country_col.values().iter().copied())
+            .unwrap();
+        assert_eq!(
+            decoded.as_string::<i32>().iter().collect::<Vec<_>>(),
+            vec![Some("US"), None, Some("DE")]
+        );
+        // A column without NULLs has no NULL ID.
+        let no_nulls = DimensionDictionary::from_values("c", vec!["x".to_owned()]);
+        assert_eq!(no_nulls.null_id(), None);
+        assert_eq!(no_nulls.cardinality(), 1);
+        // A NULL never matches a literal or a range.
+        assert_eq!(country.encode(""), None);
+        assert!(!country.resolve_range(None, None).unwrap().contains(&2));
     }
 
     #[test]
@@ -1271,10 +1356,19 @@ mod tests {
             ids_of(&dict, &["-128", "-1", "0", "5", "127"]),
             vec![Some(0), Some(1), Some(2), Some(3), Some(4)]
         );
-        // NULL keeps a null ID; other rows get the ordinal.
+        // NULL gets the ID after the last value; other rows get the ordinal.
+        assert_eq!(dict.null_id(), Some(5));
         assert_eq!(
             ids.iter().collect::<Vec<_>>(),
-            vec![Some(3), Some(1), Some(4), Some(0), None, Some(2), Some(3)]
+            vec![
+                Some(3),
+                Some(1),
+                Some(4),
+                Some(0),
+                Some(5),
+                Some(2),
+                Some(3)
+            ]
         );
         // Out-of-range and malformed literals match nothing.
         assert_eq!(dict.encode("128"), None);
@@ -1378,8 +1472,9 @@ mod tests {
         assert_eq!(db.encode("1"), None, "only true/false are boolean literals");
         assert_eq!(
             ids.iter().collect::<Vec<_>>(),
-            vec![Some(1), None, Some(0), Some(1)]
+            vec![Some(1), Some(2), Some(0), Some(1)]
         );
+        assert_eq!(db.null_id(), Some(2));
         let decoded = db.decode_array(0..2).unwrap();
         assert_eq!(
             decoded.as_boolean().iter().collect::<Vec<_>>(),
@@ -1518,7 +1613,15 @@ mod tests {
     fn typed_dictionary_survives_encode_for_all_null_and_empty_columns() {
         let (dict, ids) = encode_one(Arc::new(Int64Array::from(vec![None, None])));
         assert!(dict.is_empty());
-        assert_eq!(ids.null_count(), 2);
+        // An all-NULL column is just the NULL ID.
+        assert_eq!(dict.null_id(), Some(0));
+        assert_eq!(ids.values().to_vec(), vec![0, 0]);
+        assert_eq!(ids.null_count(), 0);
+        assert!(
+            dict.decode_array(ids.values().iter().copied())
+                .unwrap()
+                .is_null(0)
+        );
         assert_eq!(dict.encode("0"), None);
         assert!(
             dict.resolve_range(Some(("0", true)), None)

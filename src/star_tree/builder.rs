@@ -829,7 +829,7 @@ impl StarTreeBuilder {
         // Build bit-packed dimension columns.
         let dim_columns: Vec<BitPackedColumn> = (0..num_dimensions)
             .map(|d| {
-                let cardinality = builder.dictionaries[d].len();
+                let cardinality = builder.dictionaries[d].cardinality();
                 let bit_width = bits_for_cardinality(cardinality);
                 let values = &builder.dim_columns[d];
 

@@ -983,7 +983,11 @@ impl<'a> StarTreeQuerier<'a> {
 
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
             let dict = &self.index.dictionaries[dim_idx];
-            fields.push(Field::new(dict.column_name(), dict.data_type(), false));
+            fields.push(Field::new(
+                dict.column_name(),
+                dict.data_type(),
+                dict.has_null(),
+            ));
             columns.push(dict.decode_array(sorted_groups.iter().map(|acc| acc.dim_key[key_pos]))?);
         }
 
@@ -1045,7 +1049,11 @@ impl<'a> StarTreeQuerier<'a> {
 
         for (key_pos, &dim_idx) in resolved_group_by.iter().enumerate() {
             let dict = &self.index.dictionaries[dim_idx];
-            fields.push(Field::new(dict.column_name(), dict.data_type(), false));
+            fields.push(Field::new(
+                dict.column_name(),
+                dict.data_type(),
+                dict.has_null(),
+            ));
             columns.push(dict.decode_array(rows.iter().map(|&(_, key)| key[key_pos]))?);
         }
 
@@ -3316,7 +3324,7 @@ mod tests {
         let n = dim.len();
         let metric: Vec<i64> = (0..n).map(|i| 1_i64 << i).collect();
         let schema = Arc::new(Schema::new(vec![
-            Field::new("d", dim.data_type().clone(), false),
+            Field::new("d", dim.data_type().clone(), true),
             Field::new("v", DataType::Int64, false),
         ]));
         let batch = RecordBatch::try_new(schema, vec![dim, Arc::new(Int64Array::from(metric))])
@@ -3597,5 +3605,106 @@ mod tests {
             )
             .expect_err("a non-integer bound must not be ignored");
         assert!(error.to_string().contains("not a valid"), "{error}");
+    }
+
+    /// NULL is a group of its own and matches no comparison. Rows: 1 (v=1),
+    /// NULL (v=2), 3 (v=4), NULL (v=8).
+    fn check_null_group(dim: ArrayRef, first: &str, third: &str) {
+        let index = typed_index(dim);
+        let q = StarTreeQuerier::new(&index);
+        let run = |ranges: &[DimensionRangePredicate],
+                   ins: &[DimensionInPredicate],
+                   excl: &[DimensionExclusionPredicate]| {
+            let batch = q
+                .query(
+                    &[],
+                    ranges,
+                    ins,
+                    excl,
+                    &["d".to_owned()],
+                    &[("v".to_owned(), AggregationFunction::Sum)],
+                )
+                .unwrap();
+            let sums = batch.column(1).as_primitive::<Int64Type>();
+            (0..batch.num_rows())
+                .map(|i| {
+                    (
+                        (!batch.column(0).is_null(i))
+                            .then(|| array_value_to_string(batch.column(0), i).unwrap()),
+                        sums.value(i),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let named = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            run(&[], &[], &[]),
+            vec![(named(first), 1), (named(third), 4), (None, 10)],
+            "NULL is its own group, not merged into the smallest value"
+        );
+        // IN and equality never match NULL.
+        let in_both = DimensionInPredicate {
+            dimension: "d".to_owned(),
+            values: vec![first.to_owned(), third.to_owned()],
+        };
+        assert_eq!(
+            run(&[], &[in_both], &[]),
+            vec![(named(first), 1), (named(third), 4)]
+        );
+        // NOT IN excludes NULL too (NULL != x is not true).
+        let not_first = DimensionExclusionPredicate {
+            dimension: "d".to_owned(),
+            values: vec![first.to_owned()],
+        };
+        assert_eq!(run(&[], &[], &[not_first]), vec![(named(third), 4)]);
+        // An unbounded range does not match NULL.
+        let at_least_first = DimensionRangePredicate {
+            dimension: "d".to_owned(),
+            lower: Some(first.to_owned()),
+            lower_inclusive: true,
+            upper: None,
+            upper_inclusive: false,
+        };
+        assert_eq!(
+            run(&[at_least_first], &[], &[]),
+            vec![(named(first), 1), (named(third), 4)]
+        );
+        // The field is nullable and survives the file format.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nulls.idx");
+        index.write_to(&path).unwrap();
+        let loaded = StarTreeIndex::read_from(&path).unwrap();
+        assert!(loaded.dictionaries[0].has_null());
+        let batch = StarTreeQuerier::new(&loaded)
+            .query(
+                &[],
+                &[],
+                &[],
+                &[],
+                &["d".to_owned()],
+                &[("v".to_owned(), AggregationFunction::Sum)],
+            )
+            .unwrap();
+        assert!(batch.schema().field(0).is_nullable());
+        assert_eq!(batch.column(0).null_count(), 1);
+    }
+
+    #[test]
+    fn null_dimension_values_are_their_own_group() {
+        check_null_group(
+            Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None])),
+            "1",
+            "3",
+        );
+        check_null_group(
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("c"), None])),
+            "a",
+            "c",
+        );
+        check_null_group(
+            Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None])),
+            "1",
+            "3",
+        );
     }
 }

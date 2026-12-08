@@ -1,0 +1,7 @@
+---
+source: tests/common/mod.rs
+description: "SELECT is_mobile, SUM(amount) FROM t GROUP BY is_mobile"
+expression: text
+---
+CooperativeExec
+  SegmentQueryExec: segments=2, group_by=[is_mobile], aggregates=1

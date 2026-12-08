@@ -1,0 +1,10 @@
+---
+source: tests/common/mod.rs
+description: "SELECT day, SUM(amount) FROM t GROUP BY day"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[day@0 as day], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([day@0], 4), input_partitions=2
+    AggregateExec: mode=Partial, gby=[day@0 as day], aggr=[sum(t.amount)]
+      LeaseExec: files=2
+        DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[day, amount], file_type=parquet

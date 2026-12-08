@@ -1,0 +1,11 @@
+---
+source: tests/common/mod.rs
+description: "SELECT label, SUM(amount) FROM t WHERE region IS NULL GROUP BY label"
+expression: text
+---
+AggregateExec: mode=FinalPartitioned, gby=[label@0 as label], aggr=[sum(t.amount)]
+  RepartitionExec: partitioning=Hash([label@0], 4), input_partitions=4
+    AggregateExec: mode=Partial, gby=[label@0 as label], aggr=[sum(t.amount)]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
+        LeaseExec: files=2
+          DataSourceExec: file_groups={2 groups: [[<SCAN_FILE>], [<SCAN_FILE>]]}, projection=[label, amount], file_type=parquet, predicate=region@0 IS NULL AND region@0 IS NULL, pruning_predicate=region_null_count@0 > 0 AND region_null_count@0 > 0, required_guarantees=[]

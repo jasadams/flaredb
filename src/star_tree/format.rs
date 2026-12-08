@@ -306,6 +306,7 @@ impl StarTreeIndex {
         for dict in &self.dictionaries {
             write_string(&mut w, dict.column_name())?;
             write_u8(&mut w, dimension_type_tag(&dict.data_type())?)?;
+            write_u8(&mut w, u8::from(dict.has_null()))?;
             #[allow(clippy::cast_possible_truncation)]
             let num_values = dict.len() as u32;
             write_u32(&mut w, num_values)?;
@@ -480,19 +481,27 @@ impl StarTreeIndex {
         for _ in 0..num_dimensions {
             let name = read_string(&mut r)?;
             let data_type = dimension_type_from_tag(read_u8(&mut r)?)?;
+            let has_null = match read_u8(&mut r)? {
+                0 => false,
+                1 => true,
+                other => bail!("invalid NULL flag {other} for dimension '{name}'"),
+            };
             let num_values = read_u32(&mut r)?;
             if data_type == DataType::Utf8 {
                 let mut values = Vec::with_capacity(num_values as usize);
                 for _ in 0..num_values {
                     values.push(read_string(&mut r)?);
                 }
-                dictionaries.push(DimensionDictionary::from_values(&name, values));
+                dictionaries
+                    .push(DimensionDictionary::from_values(&name, values).with_null(has_null));
             } else {
                 let mut keys = Vec::with_capacity(num_values as usize);
                 for _ in 0..num_values {
                     keys.push(i64::from_le_bytes(read_u64(&mut r)?.to_le_bytes()));
                 }
-                dictionaries.push(DimensionDictionary::from_keys(&name, data_type, keys)?);
+                dictionaries.push(
+                    DimensionDictionary::from_keys(&name, data_type, keys)?.with_null(has_null),
+                );
             }
         }
 
@@ -547,7 +556,7 @@ impl StarTreeIndex {
             r.read_exact(&mut packed)
                 .context("failed to read bit-packed dimension column")?;
 
-            let cardinality = dict.len();
+            let cardinality = dict.cardinality();
             dim_columns.push(BitPackedColumn {
                 data: packed,
                 bit_width,
