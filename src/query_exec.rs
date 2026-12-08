@@ -581,7 +581,14 @@ impl SegmentQueryExec {
                     rows_scanned: 0,
                 })?;
             }
-            let empty = RecordBatch::new_empty(Arc::clone(&self.schema));
+            // A grouped query over no rows has no rows; an ungrouped aggregate
+            // over no rows is one row (COUNT 0, the rest NULL), as in SQL.
+            let empty = if self.request.group_by.is_empty() && !self.request.aggregates.is_empty() {
+                crate::segment_query::empty_ungrouped_row(&self.schema, &self.request)
+                    .map_err(|e| DataFusionError::Execution(format!("{e:#}")))?
+            } else {
+                RecordBatch::new_empty(Arc::clone(&self.schema))
+            };
             let stream = MemoryStream::try_new(vec![empty], Arc::clone(&self.schema), None)?;
             return Ok(Box::pin(stream));
         }

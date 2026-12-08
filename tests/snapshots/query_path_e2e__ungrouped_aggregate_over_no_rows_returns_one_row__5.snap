@@ -1,0 +1,8 @@
+---
+source: tests/common/mod.rs
+description: "SELECT MIN(amount), MAX(amount), SUM(amount), COUNT(*) FROM t WHERE region = 12345"
+expression: text
+---
+ProjectionExec: expr=[min(t.amount)@0 as min(t.amount), max(t.amount)@1 as max(t.amount), sum(t.amount)@2 as sum(t.amount), count(Int64(1))@3 as count(*)]
+  CooperativeExec
+    SegmentQueryExec: segments=1, group_by=[], aggregates=4

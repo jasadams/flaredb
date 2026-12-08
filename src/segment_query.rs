@@ -583,6 +583,9 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
         let schema = batches
             .first()
             .map_or_else(|| build_reaggregate_schema(request), RecordBatch::schema);
+        if request.group_by.is_empty() && !request.aggregates.is_empty() {
+            return empty_ungrouped_row(&schema, request);
+        }
         return Ok(RecordBatch::new_empty(schema));
     }
 
@@ -610,6 +613,46 @@ pub fn reaggregate(batches: &[RecordBatch], request: &AggregationRequest) -> Res
     } else {
         reaggregate_grouped(&concatenated, request)
     }
+}
+
+/// The single row an ungrouped aggregate produces over zero rows, as in SQL:
+/// `COUNT` is 0, `SUM`/`MIN`/`MAX` are NULL, and a distinct-count sketch is
+/// empty. Segments that found no match return no row at all, so when every
+/// segment is empty (or every segment was pruned) the merged result must supply it.
+pub(crate) fn empty_ungrouped_row(
+    schema: &SchemaRef,
+    request: &AggregationRequest,
+) -> Result<RecordBatch> {
+    anyhow::ensure!(
+        schema.fields().len() == request.aggregates.len(),
+        "ungrouped aggregate schema has {} columns for {} aggregates",
+        schema.fields().len(),
+        request.aggregates.len()
+    );
+    let columns: Vec<ArrayRef> = request
+        .aggregates
+        .iter()
+        .zip(schema.fields())
+        .map(|(agg, field)| -> ArrayRef {
+            match agg.function {
+                AggFunction::Count => Arc::new(Int64Array::from(vec![0_i64])),
+                AggFunction::DistinctCountHll if field.data_type() == &DataType::Binary => {
+                    let sketch = HyperLogLog::new(crate::hll::DEFAULT_LOG2M).serialize();
+                    Arc::new(BinaryArray::from(vec![sketch.as_slice()]))
+                }
+                // A finalized distinct count over no rows is 0.
+                AggFunction::DistinctCountHll => Arc::new(Int64Array::from(vec![0_i64])),
+                _ => datafusion::arrow::array::new_null_array(field.data_type(), 1),
+            }
+        })
+        .collect();
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone().with_nullable(true))
+        .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .context("failed to build the empty ungrouped aggregate row")
 }
 
 /// Convert intermediate HLL sketch columns (Binary) to final cardinality

@@ -3815,3 +3815,28 @@ async fn typed_null_dimension_values_are_their_own_group() {
         indexed.assert_uses_index(sql).await;
     }
 }
+
+/// An ungrouped aggregate over zero matching rows is ONE row (COUNT 0, the
+/// other aggregates NULL), as in DataFusion; the star-tree path returned none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ungrouped_aggregate_over_no_rows_returns_one_row() {
+    let (indexed, scan) = typed_harnesses().await;
+    for sql in [
+        "SELECT SUM(amount) FROM t WHERE region = 12345",
+        "SELECT COUNT(*) FROM t WHERE region = 12345",
+        "SELECT MIN(amount), MAX(amount), SUM(amount), COUNT(*) FROM t WHERE region = 12345",
+        "SELECT SUM(amount) FROM t WHERE region IN (1, 2)",
+        "SELECT SUM(amount) FROM t WHERE region > 5000 AND region < 6000",
+        "SELECT SUM(amount) FROM t WHERE label = 'nowhere'",
+        "SELECT MAX(amount) FROM t WHERE label = 'a' AND region = 100",
+    ] {
+        assert_eq!(
+            assert_matches_plain_scan(&indexed, &scan, sql).await,
+            1,
+            "{sql}"
+        );
+    }
+    // A grouped query over no rows is zero rows.
+    let sql = "SELECT region, SUM(amount) FROM t WHERE region = 12345 GROUP BY region";
+    assert_eq!(assert_matches_plain_scan(&indexed, &scan, sql).await, 0);
+}
