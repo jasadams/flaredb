@@ -85,6 +85,7 @@ Row counts were checked against the topics before timing: `SELECT COUNT(*)` retu
 
 Works with `docker compose` or `podman compose` (replace `docker` in the `c` function).
 The credentials are placeholders; use any throwaway values. The commands are for bash or zsh.
+Stop any other stack that holds ports 19092 or 8099 (for example `arcstream-kascada`) before starting.
 
 ```bash
 export BENCH_S3_KEY=<minio-user>  BENCH_S3_SECRET=<minio-password>   # throwaway, never committed
@@ -254,7 +255,8 @@ docker volume rm fla200bench_flink-checkpoints fla200bench_iceberg-catalog fla20
 The topics of this run are in the volume `fla200bench_redpanda-data` (project name
 `fla200bench`, 21.07 GB as reported by Docker). In a new shell, first run the setup block
 at the top of "Reproducing the procedure" (the exports and the `c` function) and step 1 (write
-`$WORK/bench-override.yml` and `$WORK/pins.yml` into a fresh `$WORK`). With no container
+`$WORK/bench-override.yml` and `$WORK/pins.yml` into a fresh `$WORK`). Stop any other stack that
+holds ports 19092 or 8099 (for example `arcstream-kascada`) first. With no container
 running:
 
 ```bash

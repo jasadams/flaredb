@@ -38,11 +38,9 @@
 //! instead, and `src/query_exec.rs` takes a different planning branch there
 //! (admitted catalog/bitmaps/segment cache; native views clear
 //! `mutable_segments`/`table_providers` and inject `admitted_hot_batches`),
-//! so the managed path needs its own cases. `ManagedQuery::begin` requires
-//! the Linux-only `BoottimeClock` (`src/read_lifetime.rs`) — the same
-//! pre-existing platform constraint behind the FLA-189 managed test failures
-//! on macOS — so the managed cases are gated `#[cfg(target_os = "linux")]`
-//! and their snapshots are generated and verified in the Linux CI container.
+//! so the managed path needs its own cases. They run on Linux and macOS: the
+//! reader clock works on both, and the partitions are pinned, so the snapshots
+//! are the same on both.
 
 mod common;
 
@@ -429,18 +427,12 @@ async fn s3_filtered_scans() {
 // Managed-path corpus — the plan production's HTTP, Flight SQL, and REPL
 // entry points produce through `ManagedQuery::begin` (FLA-194 finding 2).
 //
-// `ManagedQuery::begin` requires the Linux-only `BoottimeClock`, so these
-// cases are gated `#[cfg(target_os = "linux")]` — the same pre-existing
-// platform constraint behind the FLA-189 managed test failures on macOS.
-// Their snapshots are generated and verified in the Linux CI container.
-//
 // The managed planning branch differs from the unmanaged one (`src/query_exec.rs`
 // takes an admitted-catalog/bitmaps/segment-cache path; native views clear
 // `mutable_segments`/`table_providers` and inject `admitted_hot_batches`), so
 // the unmanaged snapshots above do NOT cover it.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 mod managed_path_plans {
     use super::*;
 

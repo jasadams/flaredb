@@ -2757,7 +2757,6 @@ mod counting_object_store_tests {
     use super::{CountingObjectStore, ObjectLayout, ReadKind};
     use object_store::ObjectStore as _;
     use object_store::ObjectStoreExt as _;
-    use std::ops::Range;
 
     /// A 100-byte object whose bloom bitset sits at 10..20 and blanket footer at
     /// 90..100, matching the real ordering (blooms before the footer).

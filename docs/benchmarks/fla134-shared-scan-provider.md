@@ -21,12 +21,8 @@ The final candidate-v3 executable SHA-256 is
 frozen build; this benchmark report is a later documentation-only addition.
 The build/freeze receipt records actual Cargo exit 0 and a retained queue slot.
 
-Both optimized executables use this Cargo recipe through the shared build queue:
-
-```sh
-scripts/dev-build cargo build --release --locked --bin column_cache_bench \
-  --target-dir /home/jason/repos/rust-olap/target -j2
-```
+Both optimized executables were built with `cargo build --release --locked` through the shared
+build queue (the benchmark binary has since been deleted by FLA-203).
 
 The candidate wrapper retains the build slot across Cargo completion, an actual
 exit/source/artifact receipt, and freezing the executable. The freezer rejects

@@ -35,8 +35,5 @@ Thumbs.db
 !/data/sample.csv
 .gstack/
 
-# Local-only review tooling + scratch (kept on disk, not tracked)
-examples/count_star_poc.rs
-
 # Per-process scheduled-task state
 /.claude/scheduled_tasks.lock
