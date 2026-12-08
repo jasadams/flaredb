@@ -4,20 +4,48 @@
 # Results logged to benchmarks/results/<timestamp>.md
 #
 # Usage:
-#   ./benchmarks/query_benchmark.sh [--runs N]
+#   ./benchmarks/query_benchmark.sh [N]               # Pinot vs FlareDB, N runs (default 30)
+#   ./benchmarks/query_benchmark.sh --flaredb-only [--runs N] [--as-of 'YYYY-MM-DD HH:MM:SS']
 #
-# Prerequisites:
+# --as-of anchors every "last 30 minutes / 24 hours / 7 days" window at a fixed UTC time
+# instead of now, so a frozen dataset gives the same windows on any day (set it to the
+# end of the backfill).
+#
+# --flaredb-only skips Pinot entirely: dynamic values (canonical id, event id,
+# event time) come from FlareDB, and each query's median, p95 and EXPLAIN output
+# are written next to the markdown result as <timestamp>-flaredb.tsv and
+# <timestamp>-flaredb-plans.md. Feed two such TSV files to
+# benchmarks/baseline_report.sh to get per-query run-to-run spread.
+#
+# Prerequisites (Pinot comparison mode):
 #   kubectl port-forward svc/pinot-broker 18099:8099 -n data-pipeline &
 #   kubectl port-forward svc/flaredb 28099:8099 -n data-pipeline &
+# Prerequisites (--flaredb-only): a FlareDB at http://localhost:28099 (override
+# with FLARE_URL) with the events, profiles and sessions tables fully ingested.
 
 set -e
 
-RUNS=${1:-30}
+FLARE_ONLY=0
+RUNS=30
+AS_OF=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --flaredb-only) FLARE_ONLY=1 ;;
+    --runs) shift; RUNS="$1" ;;
+    --runs=*) RUNS="${1#--runs=}" ;;
+    --as-of) shift; AS_OF="$1" ;;
+    --as-of=*) AS_OF="${1#--as-of=}" ;;
+    *[!0-9]*|"") echo "unknown argument: $1" >&2; exit 2 ;;
+    *) RUNS="$1" ;; # legacy positional run count
+  esac
+  shift
+done
+FLARE_URL=${FLARE_URL:-http://localhost:28099}
 RESULTS_DIR="$(dirname "$0")/results"
 mkdir -p "$RESULTS_DIR"
 
 TIMESTAMP=$(date -u +"%Y%m%d-%H%M%S")
-FLARE_VERSION=$(curl -s http://localhost:28099/health 2>/dev/null | jq -r '"\(.version // "unknown") (\(.image_tag // "unknown"))"' 2>/dev/null || echo "unknown")
+FLARE_VERSION=$(curl -s "$FLARE_URL/health" 2>/dev/null | jq -r '"\(.version // "unknown") (\(.image_tag // "unknown"))"' 2>/dev/null || echo "unknown")
 OUTFILE="$RESULTS_DIR/${TIMESTAMP}.md"
 
 # Value-comparison state: temp files survive subshell boundaries; MISMATCHES
@@ -28,22 +56,49 @@ trap 'rm -f "$_PBODY" "$_FBODY"' EXIT
 MISMATCHES=()
 LAST_VERDICT="OK"
 
-# Fetch dynamic values from Pinot
-CANONICAL=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
-  -d '{"sql":"SELECT canonical_id FROM events WHERE tenant_id = '\''acme-corp'\'' LIMIT 1"}' | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
-EVENT_ROW=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
-  -d '{"sql":"SELECT event_id, event_time FROM events WHERE tenant_id = '\''acme-corp'\'' ORDER BY event_time DESC LIMIT 1"}')
-EVENT_ID=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
-EVENT_TIME=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][1]' 2>/dev/null)
+# Relative timestamps, anchored at "now" or at --as-of. GNU date (-d) on Linux, BSD
+# date (-j, -r) on macOS.
+if [ -n "$AS_OF" ]; then
+  NOW_EPOCH=$(date -u -d "$AS_OF" +%s 2>/dev/null || date -u -j -f "%Y-%m-%d %H:%M:%S" "$AS_OF" +%s) \
+    || { echo "cannot parse --as-of '$AS_OF' (use 'YYYY-MM-DD HH:MM:SS', UTC)" >&2; exit 2; }
+else
+  NOW_EPOCH=$(date +%s)
+fi
+ts_ago() { # $1 = amount, $2 = unit: M (minutes), H (hours), d (days)
+  local secs
+  case "$2" in M) secs=60 ;; H) secs=3600 ;; d) secs=86400 ;; esac
+  local epoch=$((NOW_EPOCH - $1 * secs))
+  date -u -d "@$epoch" +"%Y-%m-%d %H:%M:%S.000" 2>/dev/null || date -u -r "$epoch" +"%Y-%m-%d %H:%M:%S.000"
+}
+
+# Fetch dynamic values (canonical id, event id, event time) from Pinot, or from
+# FlareDB in --flaredb-only mode.
+if [ "$FLARE_ONLY" = 1 ]; then
+  # One deterministic row: the newest acme-corp event. Its canonical_id (rather than
+  # an arbitrary "LIMIT 1" row) keeps the user-scoped queries (Q37, Q39-Q41) on the
+  # same user across runs and restarts, so runs stay comparable.
+  EVENT_ROW=$(curl -s -X POST "$FLARE_URL/query/sql" -H 'Content-Type: application/json' \
+    -d '{"sql":"SELECT event_id, event_time, canonical_id FROM events WHERE tenant_id = '\''acme-corp'\'' ORDER BY event_time DESC LIMIT 1"}')
+  EVENT_ID=$(echo "$EVENT_ROW" | jq -r '.result_table.rows[0][0]' 2>/dev/null)
+  EVENT_TIME=$(echo "$EVENT_ROW" | jq -r '.result_table.rows[0][1]' 2>/dev/null)
+  CANONICAL=$(echo "$EVENT_ROW" | jq -r '.result_table.rows[0][2]' 2>/dev/null)
+else
+  CANONICAL=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
+    -d '{"sql":"SELECT canonical_id FROM events WHERE tenant_id = '\''acme-corp'\'' LIMIT 1"}' | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
+  EVENT_ROW=$(curl -s -X POST http://localhost:18099/query/sql -H 'Content-Type: application/json' \
+    -d '{"sql":"SELECT event_id, event_time FROM events WHERE tenant_id = '\''acme-corp'\'' ORDER BY event_time DESC LIMIT 1"}')
+  EVENT_ID=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][0]' 2>/dev/null)
+  EVENT_TIME=$(echo "$EVENT_ROW" | jq -r '.resultTable.rows[0][1]' 2>/dev/null)
+fi
 # event_date = the day portion of event_time; the real event-detail page filters
 # on the coarse event_date derived from the ?t= URL param, NOT the exact event_time.
 EVENT_DATE=$(echo "$EVENT_TIME" | cut -d' ' -f1)
 
-T30M=$(date -u -d "30 minutes ago" +"%Y-%m-%d %H:%M:%S.000")
-T24H=$(date -u -d "24 hours ago" +"%Y-%m-%d %H:%M:%S.000")
-T7D=$(date -u -d "7 days ago" +"%Y-%m-%d %H:%M:%S.000")
-T30D=$(date -u -d "30 days ago" +"%Y-%m-%d %H:%M:%S.000")
-T90D=$(date -u -d "90 days ago" +"%Y-%m-%d %H:%M:%S.000")
+T30M=$(ts_ago 30 M)
+T24H=$(ts_ago 24 H)
+T7D=$(ts_ago 7 d)
+T30D=$(ts_ago 30 d)
+T90D=$(ts_ago 90 d)
 
 echo "Benchmark: $TIMESTAMP | FlareDB: $FLARE_VERSION | Runs: $RUNS" >&2
 echo "canonical_id=$CANONICAL event_id=$EVENT_ID" >&2
@@ -167,14 +222,114 @@ compare_result() {
   fi
 }
 
+# FlareDB-only measurement: one TSV row (median, p95 in ms with two decimals)
+# plus the query's EXPLAIN output in the plans file. Errors and empty results
+# are recorded as FAIL/EMPTY, never timed.
+FLARE_TSV="$RESULTS_DIR/${TIMESTAMP}-flaredb.tsv"
+FLARE_PLANS="$RESULTS_DIR/${TIMESTAMP}-flaredb-plans.md"
+FLARE_FAILURES=()
+
+# Median and p95 of $RUNS timed runs, in ms. Median is element RUNS/2 of the
+# ascending sort (same convention as run_median); p95 is the ceil(0.95*RUNS)-th.
+# A run that does not return HTTP 200 (server down, query error) is not a timing:
+# if any run fails the query is reported as FAIL with the failure count, never
+# as a fast median.
+run_flare_stats() {
+  local sql="$1"
+  local i
+  for i in $(seq 1 "$RUNS"); do
+    curl -s -o /dev/null -w '%{http_code} %{time_total}\n' -X POST "$FLARE_URL/query/sql" \
+      -H 'Content-Type: application/json' -H 'X-Include-Stats: true' \
+      -d "{\"sql\":\"$sql\"}" || echo "000 0"
+  done | awk -v runs="$RUNS" '
+    $1 != 200 { bad++; next }
+    { t[++n] = $2 * 1000 }
+    END {
+      if (bad > 0) { printf "FAIL\tFAIL\t%d\n", bad; exit }
+      # insertion sort (n is small)
+      for (i = 2; i <= n; i++) { v = t[i]; j = i - 1; while (j > 0 && t[j] > v) { t[j + 1] = t[j]; j-- } t[j + 1] = v }
+      m = t[int(runs / 2) + 1]
+      k = int((runs * 95 + 99) / 100); if (k < 1) k = 1
+      printf "%.2f\t%.2f\t0\n", m, t[k]
+    }'
+}
+
+run_query_flare() {
+  local num="$1" cat="$2" sql="$3"
+  local body err rows stats
+  local curl_rc=0
+  body=$(curl -s -X POST "$FLARE_URL/query/sql" -H 'Content-Type: application/json' \
+    -d "{\"sql\":\"$sql\"}") || curl_rc=$?
+  err=$(echo "$body" | jq -r '.error // empty' 2>/dev/null | head -1) || true
+  # curl failed outright (connection refused/reset): the server is down.
+  [ "$curl_rc" -ne 0 ] && err="no response from $FLARE_URL (curl exit $curl_rc)"
+  if [ -z "$err" ] && ! echo "$body" | jq -e '.result_table' >/dev/null 2>&1; then
+    err="malformed response (no result_table): ${body:0:120}"
+  fi
+  rows=$(echo "$body" | jq -r '(.result_table.rows // []) | length' 2>/dev/null) || rows=0
+
+  # EXPLAIN first: a query that kills the server must still leave its plan.
+  local explain plan
+  explain=$(curl -s -X POST "$FLARE_URL/query/sql" -H 'Content-Type: application/json' \
+    -d "{\"sql\":\"EXPLAIN $sql\"}") || explain=""
+  plan=$(echo "$explain" | jq -r '(.result_table.rows // [])[] | "\(.[0]):\n\(.[1])"' 2>/dev/null) || plan=""
+  if [ -z "$plan" ]; then
+    plan="(no EXPLAIN output: $(echo "$explain" | jq -r '.error // "empty response"' 2>/dev/null || echo "unparseable response"))"
+  fi
+
+  local path="?" segs="-"
+  if echo "$plan" | grep -q "SegmentQueryExec"; then
+    path="seg-query"
+    segs=$(echo "$plan" | grep -o 'segments=[0-9]*' | head -1 | cut -d= -f2)
+  elif echo "$plan" | grep -q "PlaceholderRowExec"; then
+    path="metadata"; segs="0"
+  elif echo "$plan" | grep -q "DataSourceExec"; then
+    path="df-scan"
+    segs=$(echo "$plan" | grep -o 'data\.parquet' | wc -l | tr -d ' ')
+  fi
+
+  local median="FAIL" p95="FAIL" status="OK"
+  if [ -n "$err" ]; then
+    status="ERROR"
+    FLARE_FAILURES+=("$num ERROR: $err")
+    echo "$num FLARE ERROR: $err" >&2
+  else
+    [ "$rows" = "0" ] && { status="EMPTY"; FLARE_FAILURES+=("$num EMPTY: 0 rows"); echo "$num FLARE EMPTY RESULT" >&2; }
+    stats=$(run_flare_stats "$sql")
+    median=$(echo "$stats" | cut -f1)
+    p95=$(echo "$stats" | cut -f2)
+    if [ "$median" = "FAIL" ]; then
+      status="ERROR"
+      FLARE_FAILURES+=("$num ERROR: $(echo "$stats" | cut -f3) of $RUNS timed runs did not return HTTP 200")
+      echo "$num FLARE ERROR during timed runs" >&2
+    fi
+  fi
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$num" "$cat" "$median" "$p95" "$status" "$rows" "$path" "$segs" >> "$FLARE_TSV"
+  {
+    echo "### $num ($cat)"
+    echo
+    echo '```sql'
+    echo "$sql"
+    echo '```'
+    echo
+    echo '```text'
+    echo "$plan"
+    echo '```'
+    echo
+  } >> "$FLARE_PLANS"
+  echo "| $num | $cat | $median | $p95 | $status | $rows | $path | $segs |" | tee -a "$OUTFILE"
+}
+
 run_query() {
+  if [ "$FLARE_ONLY" = 1 ]; then run_query_flare "$@"; return; fi
   local num="$1"
   local cat="$2"
   local sql="$3"
 
   local p_err f_err p f
   p_err=$(check_query "http://localhost:18099/query/sql" "$sql" "pinot")
-  f_err=$(check_query "http://localhost:28099/query/sql" "$sql" "flare")
+  f_err=$(check_query "$FLARE_URL/query/sql" "$sql" "flare")
 
   if [ -n "$p_err" ]; then
     p="FAIL"
@@ -186,7 +341,7 @@ run_query() {
     f="FAIL"
     echo "$num FLARE ERROR: $f_err" >&2
   else
-    f=$(run_median "http://localhost:28099/query/sql" "$sql" "X-Include-Stats: true")
+    f=$(run_median "$FLARE_URL/query/sql" "$sql" "X-Include-Stats: true")
   fi
 
   local ratio="N/A"
@@ -196,7 +351,7 @@ run_query() {
 
   # Run EXPLAIN once to extract query path and segment count.
   local plan
-  plan=$(curl -s -X POST http://localhost:28099/query/sql -H 'Content-Type: application/json' \
+  plan=$(curl -s -X POST "$FLARE_URL/query/sql" -H 'Content-Type: application/json' \
     -d "{\"sql\":\"EXPLAIN $sql\"}" 2>/dev/null | jq -r '.result_table.rows[1][1] // ""' 2>/dev/null)
 
   local path="?"
@@ -230,6 +385,22 @@ run_query() {
 }
 
 # Write header
+if [ "$FLARE_ONLY" = 1 ]; then
+cat > "$OUTFILE" <<HEADER
+# Query Benchmark (FlareDB only) — $TIMESTAMP
+
+- FlareDB version: $FLARE_VERSION
+- Runs per query: $RUNS
+- canonical_id: $CANONICAL
+- event_id: $EVENT_ID
+- event_time: $EVENT_TIME
+
+| # | Category | Median (ms) | p95 (ms) | Status | Rows | Path | Segs |
+|---|----------|-------------|----------|--------|------|------|------|
+HEADER
+: > "$FLARE_TSV"
+printf '# Query plans — %s\n\n' "$TIMESTAMP" > "$FLARE_PLANS"
+else
 cat > "$OUTFILE" <<HEADER
 # Query Benchmark — $TIMESTAMP
 
@@ -241,11 +412,12 @@ cat > "$OUTFILE" <<HEADER
 | # | Category | Pinot (ms) | Flare (ms) | Ratio | Path | Segs | Verdict |
 |---|----------|-----------|-----------|-------|------|------|---------|
 HEADER
+fi
 
 # Warm up
 for i in 1 2 3; do
-  curl -s http://localhost:18099/query/sql -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) FROM events"}' > /dev/null
-  curl -s http://localhost:28099/query/sql -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) FROM events"}' > /dev/null
+  [ "$FLARE_ONLY" = 1 ] || curl -s http://localhost:18099/query/sql -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) FROM events"}' > /dev/null
+  curl -s "$FLARE_URL/query/sql" -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) FROM events"}' > /dev/null
 done
 
 # Cat 1: Global Stats
@@ -328,11 +500,31 @@ run_query "Q45" "TenantAgg" "SELECT page_url as key, COUNT(*) as count FROM even
 #   Q47 = /events/:t/:c/:id detail page (mod.rs:240): event_id + coarse event_date,
 #         NO exact event_time (that is what Q38 has, which is why Q38 misleads).
 #   Q48 = same detail page when the ?t= date hint is absent (event_id only).
-run_query "Q46" "PageEvents" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events ORDER BY event_time DESC LIMIT 100"
+[ "$FLARE_ONLY" = 1 ] || run_query "Q46" "PageEvents" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events ORDER BY event_time DESC LIMIT 100"
 run_query "Q47" "PageDetail" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND event_id = '$EVENT_ID' AND event_date = '$EVENT_DATE' LIMIT 1"
 run_query "Q48" "PageDetail" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events WHERE tenant_id = 'acme-corp' AND event_id = '$EVENT_ID' LIMIT 1"
+# --flaredb-only runs Q46 last: at the FLA-200 baseline commit it can take the server
+# down on a memory-limited host (global ORDER BY event_time DESC LIMIT 100 over 26M
+# rows), which would turn every later query into a connection error. Pinot mode keeps
+# the original order.
+[ "$FLARE_ONLY" = 1 ] && run_query "Q46" "PageEvents" "SELECT event_id, event_type, tenant_id, event_time, canonical_id, anonymous_id, user_id, page_url, device_type, browser, country FROM events ORDER BY event_time DESC LIMIT 100"
 
 # Summary
+if [ "$FLARE_ONLY" = 1 ]; then
+  {
+    echo ""
+    echo "Measured with curl wall-clock time against $FLARE_URL."
+    if [ ${#FLARE_FAILURES[@]} -gt 0 ]; then
+      echo ""
+      echo "## Errors and empty results"
+      printf -- '- %s\n' "${FLARE_FAILURES[@]}"
+    fi
+  } | tee -a "$OUTFILE" >&2
+  echo "TSV: $FLARE_TSV" >&2
+  echo "Plans: $FLARE_PLANS" >&2
+  echo "Results saved to: $OUTFILE" >&2
+  exit 0
+fi
 echo "" >> "$OUTFILE"
 echo "Measured with curl wall-clock time (includes network round-trip to k8s pod)." >> "$OUTFILE"
 
